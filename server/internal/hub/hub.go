@@ -143,8 +143,10 @@ func (h *Hub) decorated(m *Machine) []proto.Session {
 		}
 	}
 	h.mu.Unlock()
+	dir := m.assistantCwd()
 	for i := range list {
 		list[i].PendingInteractions = counts[list[i].SessionID]
+		list[i].Assistant = isAssistant(list[i].Cwd, dir)
 	}
 	return list
 }

@@ -219,6 +219,22 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 	case "session.unwatch":
 		n.unwatch(p.SessionID)
 		return ok(nil)
+	case "assistant.prepare":
+		var a struct {
+			Dir      string `json:"dir"`
+			ClaudeMD string `json:"claude_md"`
+		}
+		if err := json.Unmarshal(params, &a); err != nil || a.Dir == "" || strings.Contains(a.Dir, "..") {
+			return nil, fmt.Errorf("bad assistant dir")
+		}
+		dir := filepath.Join(n.home, a.Dir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte(a.ClaudeMD), 0o600); err != nil {
+			return nil, err
+		}
+		return map[string]any{"cwd": dir}, nil
 	case "session.close":
 		return ok(n.close(ctx, p.SessionID))
 	}
