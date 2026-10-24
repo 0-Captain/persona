@@ -28,6 +28,7 @@ install_bin() { # host binary
 for t in "${TARGETS[@]}"; do
   case "$t" in
     devbox)
+      ssh devbox 'bash -s' < ../scripts/db.sh
       install_bin devbox bin/jarvisd-linux-amd64
       ssh devbox 'bash -s' <<'EOF'
 set -e
