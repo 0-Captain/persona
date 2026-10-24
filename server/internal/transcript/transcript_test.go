@@ -402,3 +402,11 @@ func TestRecapDropsConfigHint(t *testing.T) {
 		t.Fatalf("items = %+v", items)
 	}
 }
+
+func TestFirstUserFromContentBlocks(t *testing.T) {
+	var m Meta
+	ParseLine(1, []byte(`{"type":"user","uuid":"u","message":{"role":"user","content":[{"type":"text","text":"devbox 负载"}]}}`), &m)
+	if m.FirstUser != "devbox 负载" {
+		t.Fatalf("first user = %q", m.FirstUser)
+	}
+}
