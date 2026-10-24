@@ -1,0 +1,276 @@
+import SwiftUI
+import VisionKit
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var confirmUnpair = false
+    @State private var showPair = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 14) {
+                        AppGlyph(size: 54)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Jarvis").font(.title3.weight(.bold))
+                            Text(model.config?.url.absoluteString ?? "").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            HStack(spacing: 5) {
+                                Circle().fill(model.live.state == .connected ? Theme.idle : Theme.attention).frame(width: 7, height: 7)
+                                Text(model.live.state == .connected ? "已连接 hub" : "未连接").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    NavigationLink { PhoneDataView() } label: {
+                        Label("手机数据", systemImage: "iphone.gen3")
+                    }
+                    Button { UIApplication.shared.open(URL(string: UIApplication.openNotificationSettingsURLString)!) } label: {
+                        Label("通知", systemImage: "bell.badge")
+                    }
+                } footer: {
+                    Text("打开的数据，Claude 可以通过 phone_* 工具读取；新建日程、提醒等写操作会先在手机上问你。")
+                }
+
+                Section("服务器") {
+                    Button { showPair = true } label: { Label("重新配对", systemImage: "qrcode.viewfinder") }
+                    Button(role: .destructive) { confirmUnpair = true } label: { Label("断开并忘记服务器", systemImage: "xmark.circle") }
+                }
+
+                Section("关于") {
+                    LabeledContent("版本", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""))")
+                    LabeledContent("机器", value: "\(model.machines.filter(\.online).count) / \(model.machines.count) 在线")
+                }
+            }
+            .navigationTitle("设置")
+            .confirmationDialog("断开后需要重新扫码配对。", isPresented: $confirmUnpair, titleVisibility: .visible) {
+                Button("断开", role: .destructive) { model.unpair() }
+            }
+            .sheet(isPresented: $showPair) { PairView() }
+        }
+    }
+}
+
+struct PhoneDataView: View {
+    @Environment(AppModel.self) private var model
+    @State private var statuses: [PhoneDataSource: PhoneAuthStatus] = [:]
+    @State private var enabled: [PhoneDataSource: Bool] = [:]
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(PhoneDataSource.allCases) { s in
+                    HStack(spacing: 12) {
+                        Image(systemName: s.symbol)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Theme.accent.gradient, in: .rect(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(s.title)
+                            Text(s.detail).font(.caption).foregroundStyle(.secondary)
+                            if let st = statuses[s], st != .notNeeded {
+                                Button {
+                                    Task {
+                                        if st == .denied {
+                                            await UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+                                        } else {
+                                            statuses[s] = await PhoneAuthorization.request(s)
+                                        }
+                                    }
+                                } label: {
+                                    Text(st == .granted || st == .limited ? st.title : st == .denied ? "已拒绝 · 去设置" : "点此授权")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(st.isUsable ? Theme.idle : Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(st == .granted)
+                            }
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { enabled[s] ?? s.isEnabled }, set: { v in
+                            s.isEnabled = v
+                            enabled[s] = v
+                            model.registerPhone()
+                        }))
+                        .labelsHidden()
+                    }
+                    .padding(.vertical, 2)
+                }
+            } footer: {
+                Text("Jarvis 在前台（或刚切到后台）时，hub 才能调到手机。iOS 不开放短信、备忘录、第三方 App 的数据。")
+            }
+        }
+        .navigationTitle("手机数据")
+        .task {
+            for s in PhoneDataSource.allCases { statuses[s] = PhoneAuthorization.status(s) }
+        }
+    }
+}
+
+struct AppGlyph: View {
+    var size: CGFloat
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+            .fill(LinearGradient(colors: [Color(hex: 0x2A1810), Color(hex: 0x120B08)], startPoint: .top, endPoint: .bottom))
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: "sparkle")
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(LinearGradient(colors: [Color(hex: 0xFFB08A), Theme.accent], startPoint: .top, endPoint: .bottom))
+            }
+            .shadow(color: Theme.accent.opacity(0.25), radius: size * 0.15, y: size * 0.05)
+    }
+}
+
+struct WelcomeView: View {
+    @State private var showPair = false
+    @State private var appear = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer()
+            AppGlyph(size: 96)
+                .scaleEffect(appear ? 1 : 0.8)
+                .opacity(appear ? 1 : 0)
+            Text("Jarvis")
+                .font(.system(size: 40, weight: .bold, design: .rounded))
+                .padding(.top, 24)
+            Text("把每台电脑上的 Claude 装进口袋")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 18) {
+                feature("bubble.left.and.text.bubble.right", "像聊天一样驱动 Claude", "devbox、公司 Mac、家里的 Mac，herdr 里的同一个会话")
+                feature("bolt.horizontal", "实时看它在做什么", "思考、工具调用、终端画面，流式更新")
+                feature("hand.tap", "在手机上拍板", "回答提问、审批计划、授权工具，手表也行")
+                feature("iphone.gen3", "带上你的手机和邮箱", "日历、提醒、通讯录、健康、照片、Gmail")
+            }
+            .padding(.top, 40)
+            .padding(.horizontal, 32)
+            Spacer()
+            Button { showPair = true } label: {
+                Label("连接 hub", systemImage: "qrcode.viewfinder").font(.headline).frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+            .padding(.horizontal, 24)
+            Text("在 devbox 上运行 `jarvisd hub pair` 显示二维码")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+        }
+        .sheet(isPresented: $showPair) { PairView() }
+        .onAppear { withAnimation(.spring(duration: 0.8, bounce: 0.35)) { appear = true } }
+    }
+
+    private func feature(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(Theme.accent)
+                .frame(width: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(detail).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct PairView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = "http://hub.example.com:18660"
+    @State private var token = ""
+    @State private var connecting = false
+    @State private var error: String?
+    @State private var scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if scanning {
+                    Section {
+                        QRScanner { code in
+                            if let cfg = ServerConfig(pairURL: code) {
+                                url = cfg.url.absoluteString
+                                token = cfg.token
+                                scanning = false
+                                Task { await connect() }
+                            }
+                        }
+                        .frame(height: 280)
+                        .clipShape(.rect(cornerRadius: 16, style: .continuous))
+                        .listRowInsets(EdgeInsets())
+                    } footer: {
+                        Text("扫描 `jarvisd hub pair` 打印的二维码。")
+                    }
+                }
+                Section("手动输入") {
+                    TextField("服务器地址", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Token", text: $token)
+                }
+                if let error { Section { Text(error).foregroundStyle(Theme.danger).font(.footnote) } }
+            }
+            .navigationTitle("连接 hub")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { Task { await connect() } } label: { if connecting { ProgressView() } else { Text("连接") } }
+                        .disabled(connecting || token.isEmpty || URL(string: url) == nil)
+                }
+            }
+        }
+    }
+
+    private func connect() async {
+        guard let u = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        connecting = true
+        defer { connecting = false }
+        do {
+            try await model.pair(ServerConfig(url: u, token: token.trimmingCharacters(in: .whitespaces)))
+            Haptics.success()
+            dismiss()
+        } catch {
+            self.error = "连接失败：\(error.localizedDescription)。手机需要能访问公司内网（CorpLink）。"
+            Haptics.error()
+        }
+    }
+}
+
+struct QRScanner: UIViewControllerRepresentable {
+    var onCode: (String) -> Void
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let vc = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced,
+                                           isHighlightingEnabled: true)
+        vc.delegate = context.coordinator
+        try? vc.startScanning()
+        return vc
+    }
+
+    func updateUIViewController(_ vc: DataScannerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onCode: (String) -> Void
+        init(onCode: @escaping (String) -> Void) { self.onCode = onCode }
+
+        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            for item in items {
+                if case .barcode(let b) = item, let s = b.payloadStringValue {
+                    Haptics.success()
+                    onCode(s)
+                    return
+                }
+            }
+        }
+    }
+}
