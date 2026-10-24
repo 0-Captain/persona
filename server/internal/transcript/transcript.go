@@ -35,7 +35,15 @@ type entry struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
-	AITitle       string          `json:"aiTitle"`
+	AITitle    string `json:"aiTitle"`
+	Attachment *struct {
+		Type        string          `json:"type"`
+		Prompt      json.RawMessage `json:"prompt"`
+		CommandMode string          `json:"commandMode"`
+		Origin      *struct {
+			Kind string `json:"kind"`
+		} `json:"origin"`
+	} `json:"attachment"`
 	Cwd           string          `json:"cwd"`
 	ToolUseResult json.RawMessage `json:"toolUseResult"`
 }
@@ -96,6 +104,32 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return proto.Item{ID: fmt.Sprintf("%s#%d", id, idx), Seq: seq, TS: e.Timestamp, Role: role, Kind: kind}
 	}
 	switch e.Type {
+	case "attachment":
+		// Input typed while Claude was working is queued, then absorbed into the running turn; it is stored as a
+		// queued_command attachment instead of a user message, so without this it never shows up in the chat.
+		a := e.Attachment
+		if a == nil || a.Type != "queued_command" || (a.CommandMode != "" && a.CommandMode != "prompt") ||
+			(a.Origin != nil && a.Origin.Kind != "human") {
+			return nil
+		}
+		var text string
+		if json.Unmarshal(a.Prompt, &text) != nil {
+			var blocks []block
+			if json.Unmarshal(a.Prompt, &blocks) == nil {
+				var parts []string
+				for _, b := range blocks {
+					if b.Type == "text" {
+						parts = append(parts, b.Text)
+					}
+				}
+				text = strings.Join(parts, "\n")
+			}
+		}
+		items := userText(mk, text)
+		if meta.FirstUser == "" && len(items) > 0 && items[0].Kind == proto.KindText {
+			meta.FirstUser = items[0].Text
+		}
+		return items
 	case "system":
 		var text string
 		switch e.Subtype {
