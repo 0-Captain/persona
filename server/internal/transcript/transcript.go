@@ -67,18 +67,31 @@ type block struct {
 
 // Meta is session-level information collected while parsing.
 type Meta struct {
-	FirstUser string // first thing the user typed; titles untitled (headless) sessions
-	Title     string
-	Cwd       string
-	Model     string
-	LastText  string
-	Updated   time.Time
+	// LastActivity is the time of the last real exchange (user input, assistant output, tool calls). Claude Code
+	// also appends recaps, titles and mode lines to idle sessions, so the file mtime is not "last used".
+	LastActivity time.Time
+	FirstUser    string // first thing the user typed; titles untitled (headless) sessions
+	Title        string
+	Cwd          string
+	Model        string
+	LastText     string
+	Updated      time.Time
 }
 
 var tagRe = regexp.MustCompile(`(?s)<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|task-notification|system-reminder)>(.*?)</(command-name|command-message|command-args|local-command-stdout|local-command-stderr|task-notification|system-reminder)>`)
 
 // ParseLine converts one JSONL line (1-based seq) into items, updating meta.
 func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
+	items := parseLine(seq, line, meta)
+	for _, it := range items {
+		if it.Role != "system" && !it.TS.IsZero() && it.TS.After(meta.LastActivity) {
+			meta.LastActivity = it.TS
+		}
+	}
+	return items
+}
+
+func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 	var e entry
 	if err := json.Unmarshal(line, &e); err != nil {
 		return nil
