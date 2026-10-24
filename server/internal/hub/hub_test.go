@@ -1,0 +1,505 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chyroc/jarvis/server/internal/proto"
+)
+
+func TestDefaultConfig(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.Listen != ":18660" {
+		t.Fatalf("listen = %q", cfg.Listen)
+	}
+	if cfg.HookTimeoutMinutes != 30 {
+		t.Fatalf("hook timeout = %d", cfg.HookTimeoutMinutes)
+	}
+	if len(cfg.Token) != 48 {
+		t.Fatalf("token should be 24 random bytes of hex, got %q", cfg.Token)
+	}
+	if other := defaultConfig(); other.Token == cfg.Token {
+		t.Fatal("each default config needs its own token")
+	}
+	if !strings.Contains(cfg.PublicURL, ":18660") {
+		t.Fatalf("public url = %q", cfg.PublicURL)
+	}
+	ids := map[string]bool{}
+	for _, m := range cfg.Machines {
+		if m.ID == "" || m.Name == "" || (m.Kind != "local" && m.Kind != "ssh") {
+			t.Fatalf("bad machine %+v", m)
+		}
+		if m.Kind == "ssh" && m.SSHHost == "" {
+			t.Fatalf("ssh machine %s has no host", m.ID)
+		}
+		ids[m.ID] = true
+	}
+	for _, want := range []string{"devbox", "mac-office", "mac-homework", "mac-home"} {
+		if !ids[want] {
+			t.Fatalf("missing machine %s", want)
+		}
+	}
+	if local := cfg.Machines[0]; local.Kind != "local" {
+		t.Fatalf("the first machine should be the local hub, got %+v", local)
+	}
+}
+
+func TestLoadConfigCreatesAndReloads(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".jarvis", "hub.json")
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("config file was not created: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("config file mode = %v", st.Mode().Perm())
+	}
+	again, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Token != cfg.Token {
+		t.Fatal("the token must survive a reload")
+	}
+}
+
+func TestLoadConfigFillsMissingTimeout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".jarvis")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"listen":":1","token":"abc","public_url":"http://x","hook_timeout_minutes":0,"machines":[]}`
+	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HookTimeoutMinutes != 30 {
+		t.Fatalf("hook timeout = %d", cfg.HookTimeoutMinutes)
+	}
+	if cfg.Listen != ":1" || cfg.Token != "abc" {
+		t.Fatalf("explicit values were not kept: %+v", cfg)
+	}
+}
+
+func TestLoadConfigRejectsEmptyToken(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".jarvis")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte(`{"listen":":1","token":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "token is empty") {
+		t.Fatalf("want a token error, got %v", err)
+	}
+}
+
+func TestLoadConfigRejectsBadJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".jarvis")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte(`{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "parse") {
+		t.Fatalf("want a parse error, got %v", err)
+	}
+}
+
+func TestPairURLRoundTrips(t *testing.T) {
+	cfg := &Config{PublicURL: "http://hub.example.com:18660", Token: "a b&c=d/é"}
+	link := cfg.PairURL()
+	if !strings.HasPrefix(link, "jarvis://pair?") {
+		t.Fatalf("pair url = %q", link)
+	}
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Scheme != "jarvis" || u.Host != "pair" {
+		t.Fatalf("unexpected scheme/host %q %q", u.Scheme, u.Host)
+	}
+	q := u.Query()
+	if q.Get("url") != cfg.PublicURL {
+		t.Fatalf("url = %q", q.Get("url"))
+	}
+	if q.Get("token") != cfg.Token {
+		t.Fatalf("token = %q", q.Get("token"))
+	}
+}
+
+// newTestHub builds a Hub with no machines, no clients and push disabled, so interaction logic can be exercised offline.
+func newTestHub(t *testing.T) *Hub {
+	t.Helper()
+	cfg := defaultConfig()
+	cfg.Machines = nil
+	cfg.dir = t.TempDir()
+	return &Hub{
+		cfg: cfg, version: "test", logger: log.New(io.Discard, "", 0),
+		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
+		interactions: map[string]*pending{}, calls: map[string]chan proto.ToolResult{},
+		push: newPusher(cfg.dir, func(string, ...any) {}),
+	}
+}
+
+func TestWaitInteractionResolved(t *testing.T) {
+	h := newTestHub(t)
+	ix := proto.Interaction{ID: "ix_1", MachineID: "devbox", SessionID: "s1", Kind: proto.IxPermission, Summary: "send mail"}
+	done := make(chan proto.Resolution, 1)
+	go func() {
+		r, err := h.waitInteraction(context.Background(), ix)
+		if err != nil {
+			t.Errorf("waitInteraction: %v", err)
+		}
+		done <- r
+	}()
+
+	// The interaction must show up as pending for the app.
+	deadline := time.After(5 * time.Second)
+	for {
+		if len(h.pendingInteractions()) == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("interaction never became pending")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	allow := true
+	if err := h.resolve("ix_1", proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	select {
+	case r := <-done:
+		if r.Allow == nil || !*r.Allow {
+			t.Fatalf("resolution = %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitInteraction did not return")
+	}
+	if got := h.pendingInteractions(); len(got) != 0 {
+		t.Fatalf("interaction still pending: %+v", got)
+	}
+	if err := h.resolve("ix_1", proto.Resolution{}); err == nil || !strings.Contains(err.Error(), "no longer pending") {
+		t.Fatalf("a second resolve should fail, got %v", err)
+	}
+}
+
+func TestWaitInteractionExpiresAsDismiss(t *testing.T) {
+	h := newTestHub(t)
+	ix := proto.Interaction{ID: "ix_exp", MachineID: "devbox", Kind: proto.IxQuestion,
+		ExpiresAt: time.Now().Add(50 * time.Millisecond)}
+	r, err := h.waitInteraction(context.Background(), ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Dismiss {
+		t.Fatalf("an expired interaction must dismiss, got %+v", r)
+	}
+	if got := h.pendingInteractions(); len(got) != 0 {
+		t.Fatalf("expired interaction left behind: %+v", got)
+	}
+}
+
+func TestWaitInteractionDefaultExpiry(t *testing.T) {
+	h := newTestHub(t)
+	ix := proto.Interaction{ID: "ix_def", MachineID: "devbox", Kind: proto.IxPlan}
+	got := make(chan proto.Interaction, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = h.waitInteraction(ctx, ix)
+	}()
+	for {
+		pending := h.pendingInteractions()
+		if len(pending) == 1 {
+			got <- pending[0]
+			break
+		}
+		select {
+		case <-time.After(5 * time.Second):
+			t.Fatal("interaction never became pending")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	cancel()
+	announced := <-got
+	want := time.Now().Add(time.Duration(h.cfg.HookTimeoutMinutes) * time.Minute)
+	if diff := announced.ExpiresAt.Sub(want); diff > time.Minute || diff < -time.Minute {
+		t.Fatalf("default expiry = %v, want about %v", announced.ExpiresAt, want)
+	}
+}
+
+func TestWaitInteractionCancelledDismisses(t *testing.T) {
+	h := newTestHub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	ix := proto.Interaction{ID: "ix_ctx", MachineID: "devbox", Kind: proto.IxPermission,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	done := make(chan proto.Resolution, 1)
+	go func() {
+		r, _ := h.waitInteraction(ctx, ix)
+		done <- r
+	}()
+	for len(h.pendingInteractions()) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case r := <-done:
+		if !r.Dismiss {
+			t.Fatalf("cancelled interaction should dismiss, got %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not unblock waitInteraction")
+	}
+}
+
+func TestWaitInteractionReplacesScreenGuess(t *testing.T) {
+	h := newTestHub(t)
+	// A screen interaction (a guess from a blocked agent) is already pending for the session.
+	scr := proto.Interaction{ID: "scr_devbox_s1", MachineID: "devbox", SessionID: "s1", Kind: proto.IxScreen,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	h.mu.Lock()
+	h.interactions[scr.ID] = &pending{ix: scr, done: make(chan proto.Resolution, 1)}
+	h.mu.Unlock()
+
+	ix := proto.Interaction{ID: "ix_hook", MachineID: "devbox", SessionID: "s1", Kind: proto.IxPermission,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = h.waitInteraction(context.Background(), ix)
+	}()
+	for {
+		h.mu.Lock()
+		_, stillThere := h.interactions[scr.ID]
+		_, hookThere := h.interactions[ix.ID]
+		h.mu.Unlock()
+		if hookThere {
+			if stillThere {
+				t.Fatal("the screen guess must be dropped once the hook speaks")
+			}
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = h.resolve("ix_hook", proto.Resolution{})
+	<-done
+}
+
+func TestScreenInteractionResolveRunsLocally(t *testing.T) {
+	h := newTestHub(t)
+	ran := make(chan proto.Resolution, 1)
+	h.mu.Lock()
+	h.interactions["scr_x"] = &pending{
+		ix:    proto.Interaction{ID: "scr_x", MachineID: "devbox", SessionID: "s1", Kind: proto.IxScreen},
+		local: func(r proto.Resolution) { ran <- r },
+	}
+	h.mu.Unlock()
+
+	if err := h.resolve("scr_x", proto.Resolution{Keys: []string{"down", "enter"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-ran:
+		if len(r.Keys) != 2 {
+			t.Fatalf("keys = %+v", r.Keys)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("local handler did not run")
+	}
+	if got := h.pendingInteractions(); len(got) != 0 {
+		t.Fatalf("screen interaction still pending: %+v", got)
+	}
+}
+
+func TestPendingInteractionsSortedByCreatedAt(t *testing.T) {
+	h := newTestHub(t)
+	base := time.Now().UTC()
+	h.mu.Lock()
+	for i, id := range []string{"b", "a", "c"} {
+		h.interactions[id] = &pending{ix: proto.Interaction{ID: id, CreatedAt: base.Add(time.Duration(i) * time.Second)}}
+	}
+	h.mu.Unlock()
+	var ids []string
+	for _, ix := range h.pendingInteractions() {
+		ids = append(ids, ix.ID)
+	}
+	if strings.Join(ids, ",") != "b,a,c" {
+		t.Fatalf("ids = %v", ids)
+	}
+}
+
+func TestCancelMachineInteractions(t *testing.T) {
+	h := newTestHub(t)
+	h.mu.Lock()
+	h.interactions["a"] = &pending{ix: proto.Interaction{ID: "a", MachineID: "devbox"}, done: make(chan proto.Resolution, 1)}
+	h.interactions["b"] = &pending{ix: proto.Interaction{ID: "b", MachineID: "mac-office"}, done: make(chan proto.Resolution, 1)}
+	h.mu.Unlock()
+	h.cancelMachineInteractions("devbox")
+	left := h.pendingInteractions()
+	if len(left) != 1 || left[0].ID != "b" {
+		t.Fatalf("left = %+v", left)
+	}
+}
+
+func TestApproveAsksThePhone(t *testing.T) {
+	h := newTestHub(t)
+	done := make(chan bool, 1)
+	go func() { done <- h.approve(context.Background(), "devbox", "mail_send", "send it", nil) }()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		pending := h.pendingInteractions()
+		if len(pending) == 1 {
+			ix := pending[0]
+			if ix.Kind != proto.IxPermission || ix.ToolName != "mail_send" || ix.Summary != "send it" {
+				t.Fatalf("unexpected interaction %+v", ix)
+			}
+			allow := true
+			if err := h.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("no interaction reached the phone")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("approve returned false")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("approve did not return")
+	}
+}
+
+func TestApproveDeclined(t *testing.T) {
+	h := newTestHub(t)
+	done := make(chan bool, 1)
+	go func() { done <- h.approve(context.Background(), "devbox", "mail_send", "send it", nil) }()
+	for len(h.pendingInteractions()) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	deny := false
+	if err := h.resolve(h.pendingInteractions()[0].ID, proto.Resolution{Allow: &deny}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("approve returned true for a denial")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("approve did not return")
+	}
+}
+
+func TestCallPhoneWithoutPhone(t *testing.T) {
+	h := newTestHub(t)
+	r := h.callPhone(context.Background(), "phone_device_info", json.RawMessage(`{}`))
+	if !r.IsError || !strings.Contains(textOf(r), "not connected") {
+		t.Fatalf("unexpected result %+v", r)
+	}
+}
+
+func TestToolResultDeliversToWaiter(t *testing.T) {
+	h := newTestHub(t)
+	ch := make(chan proto.ToolResult, 1)
+	h.mu.Lock()
+	h.calls["c1"] = ch
+	h.mu.Unlock()
+	h.toolResult("c1", proto.TextResult("hello", false))
+	select {
+	case r := <-ch:
+		if textOf(r) != "hello" {
+			t.Fatalf("result = %+v", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tool result was not delivered")
+	}
+	// An unknown call id is ignored rather than blocking.
+	h.toolResult("nope", proto.TextResult("x", false))
+}
+
+func TestCallToolDispatch(t *testing.T) {
+	h := newTestHub(t)
+	if r := h.callTool(context.Background(), "devbox", "phone_device_info", json.RawMessage(`{}`)); !r.IsError {
+		t.Fatalf("phone tool without a phone should fail: %+v", r)
+	}
+	if r := h.callTool(context.Background(), "devbox", "mail_send", json.RawMessage(`{}`)); !r.IsError {
+		t.Fatalf("mail tool without mail should fail: %+v", r)
+	}
+	r := h.callTool(context.Background(), "devbox", "something_else", nil)
+	if !r.IsError || !strings.Contains(textOf(r), "unknown tool") {
+		t.Fatalf("unknown tool result = %+v", r)
+	}
+}
+
+func TestPhoneToolsPersist(t *testing.T) {
+	h := newTestHub(t)
+	tools := []proto.Tool{{Name: "phone_device_info", Description: "info", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	h.setPhoneTools(tools)
+	if got := h.mcpTools(); len(got) != 1 || got[0].Name != "phone_device_info" {
+		t.Fatalf("tools = %+v", got)
+	}
+	if _, err := os.Stat(h.phoneToolsPath()); err != nil {
+		t.Fatalf("tools were not written: %v", err)
+	}
+	reloaded := newTestHub(t)
+	reloaded.cfg.dir = h.cfg.dir
+	reloaded.loadPhoneTools()
+	if got := reloaded.mcpTools(); len(got) != 1 || got[0].Name != "phone_device_info" {
+		t.Fatalf("reloaded tools = %+v", got)
+	}
+}
+
+func TestTrimScreen(t *testing.T) {
+	got := trimScreen("\n  \n⏺ hi\n> \n\n")
+	if got != "⏺ hi\n>" {
+		t.Fatalf("trimScreen = %q", got)
+	}
+	if trimScreen("") != "" {
+		t.Fatal("empty screen should stay empty")
+	}
+}
+
+func textOf(r proto.ToolResult) string {
+	var b strings.Builder
+	for _, c := range r.Content {
+		b.WriteString(c.Text)
+	}
+	return b.String()
+}
