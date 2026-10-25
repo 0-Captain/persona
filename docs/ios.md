@@ -23,10 +23,17 @@ Bundle ID `com.chirpet.jarvis`、`com.chirpet.jarvis.watchkitapp`。界面中文
   （`GET /api/v1/machines/{mid}/file`，最多 2 MB，拒绝 iCloud 目录），Markdown 渲染 / 代码带行号 / 图片 / PDF / 目录浏览。
 - 同空间同伴条（开发页）：同一 herdr workspace 的其他 tab 列在顶部，点了直接切换（`docs/agent-states.md`）。
 - 离开回顾（recap）：Claude Code 的 away_summary 显示成「离开期间回顾」卡片，去掉了「(disable recaps in /config)」；关掉它在 设置 › Claude Code 设置。
-- 展示逻辑（助手和开发统一，`ChatBlock.build`）：按轮次分组。一轮 = 一条用户消息 + 这一轮里 Claude 工作时吸收的排队消息
-  （transcript 的 `queued_command`，`Item.queued`）。已完成的轮次显示成：用户消息 1、2、3…连续排在最前 → 一行折叠的
-  「过程 · 用了 N 个工具 · 思考 M 段 · 中间回复 K 条」（点开看全部步骤）→ 最后一条回复。轮次中途的上下文压缩 / API 错误归入过程，
-  「已中断」跟在轮次末尾；recap 单独成行。正在进行的那一轮（agent 工作中的最后一轮）按到达顺序完整显示每一步。
+- 展示逻辑（助手和开发统一，`ChatBlock.build` + `TurnView`，参照 Codex）：按轮次分组。一轮 = 一条用户消息 + 这一轮里 Claude 工作时吸收的排队消息
+  （transcript 的 `queued_command`，`Item.queued`）。用户消息之后是一条细线标题：进行中「正在工作 39 秒」（每秒走，右侧终端按钮），
+  已完成「已工作 5 分 12 秒」，点它展开 / 收起过程。过程里 Claude 的话照常显示，思考 / 工具之间的叙述是灰色小字，工具调用不显示名字和参数，
+  一段连续的调用只是一行「调用了 N 个工具 ›」（正在跑的是「正在调用工具 · 第 N 个」带转圈），点开才看每个调用。
+  已完成的轮次默认收起，只留最后一条回复，消息 1、2、3…连续排在最前；进行中的轮次默认展开，消息按发出的位置穿插。
+  轮次中途的上下文压缩 / API 错误归入过程，「已中断」跟在轮次末尾；recap 单独成行。底部不再有 spinner / token 状态条。
+  注意：新版 Claude Code 会把工具之间的叙述写成非空的 `thinking` 块，不能当思考直接藏掉。
+- 历史：滑到最上面自动加载更早的一页（顶部转圈，`task(id: 第一行)` 在加载完后若仍可见会继续加载），没有「加载更早」按钮。
+- 长按消息（`MessageMenu.swift`）：像微信一样在按下的位置上方弹出深色操作条（复制 / 选择 / 引用 / 分享，自己的消息多一个编辑），
+  不再先把消息浮起来；按的位置靠近导航栏时放到下方。点任意处或手指拖动列表关闭（内容流入导致的程序滚动不关）。
+  「选择」打开可任意选取的纯文本页；「引用」把消息以 `> ` 引用放到输入框前面；「编辑」把自己的旧消息放回输入框。
 - 排队消息：Claude 工作中发的消息不进对话记录，显示在输入框上方的「排队中」列表；每条可「撤回编辑」（回到输入框）、拷贝、删除。
   实现照 TUI：↑ 把全部排队消息拉回输入框（transcript 记 popAll），清空输入框后把保留的重新排队（`POST …/queue {"keep":[…]}`）。
 - 开发列表：忙碌的空间里只显示需要你 / 工作中 / 完成未看的 agent，空闲的折成一行「还有 N 个空闲」，点开展开。
@@ -77,7 +84,7 @@ Bundle ID `com.chirpet.jarvis`、`com.chirpet.jarvis.watchkitapp`。界面中文
 `-showNewChat YES`、`-tab dev|mail|settings`、`-openAssistant <machine>/<session>`、`-newAssistant YES`、`-openFirstImage YES`（打开会话里第一张图的查看器）、`-openTerminal YES`、`-showPad YES`、`-openLark <feedId>`（直接打开飞书会话，`-openLarkName` 标题，`-openLarkTopic YES` 话题群）、`-larkFocus <messageId>`（滚到该条消息）、`-inboxDrawer YES`（打开信息页的分组抽屉）；信息页的分组 / 视图可用 `-inbox.group done|flagged|mail|label:<id>:<名字>`、`-inbox.tab 未读` 直接指定（@AppStorage 读启动参数）、`-larkTop YES`（飞书会话从最早一条开始显示，截长卡片用）。`scripts/sim.sh` 封装了编译、安装、配对、启动（`SIM=<udid>` 换模拟器；多个 agent 同时开发时各用各的模拟器，否则会互相覆盖安装）。
 检查历史渲染：`-loadAll YES`（加载全部历史并滚到顶）、`-fromSeq <seq>`（从包含这条用户消息的那一轮开始显示，长历史里滚动定位会漂）、
 `-dropUsers YES`（隐藏那一轮的用户气泡，一屏看全过程行和答复）。`-openPane terminal|git|files` 打开会话页的某个选项卡；
-`-simulateTap <machine>/<session>` 启动 4 秒后走一遍「点通知」的处理。
+`-simulateTap <machine>/<session>` 启动 4 秒后走一遍「点通知」的处理；`-showMenu YES` 在最后一条回复（配合 `-fromSeq` 是那一轮的回复）上打开长按操作条。
 
 ## 飞书消息渲染（`Jarvis/Views/Inbox/Lark/`）
 
