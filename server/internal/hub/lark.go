@@ -7,33 +7,107 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/chyroc/jarvis/server/internal/lark"
 )
 
 // larkRoutes exposes Feishu chats from the user's Open Lark instance to the app's 信息 tab.
 func (h *Hub) larkRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/lark/conversations", func(w http.ResponseWriter, r *http.Request) {
-		convs, next, err := h.lark.Conversations(r.Context(), r.URL.Query().Get("cursor"), atoi(r.URL.Query().Get("limit")))
+		q := r.URL.Query()
+		convs, next, err := h.lark.Conversations(r.Context(), q.Get("scope"), q.Get("cursor"), atoi(q.Get("limit")))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
 		writeJSON(w, map[string]any{"conversations": convs, "next_cursor": next})
 	})
-	api.HandleFunc("GET /api/v1/lark/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
-		msgs, older, err := h.lark.Messages(r.Context(), r.PathValue("id"), r.URL.Query().Get("before"), atoi(r.URL.Query().Get("limit")), r.URL.Query().Get("topic") == "1")
+	api.HandleFunc("GET /api/v1/lark/pinned", func(w http.ResponseWriter, r *http.Request) {
+		convs, err := h.lark.Pinned(r.Context())
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		writeJSON(w, map[string]any{"messages": msgs, "has_older": older})
+		writeJSON(w, map[string]any{"conversations": convs})
+	})
+	api.HandleFunc("GET /api/v1/lark/labels", func(w http.ResponseWriter, r *http.Request) {
+		labels, err := h.lark.Labels(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, map[string]any{"labels": labels})
+	})
+	api.HandleFunc("GET /api/v1/lark/unread-count", func(w http.ResponseWriter, r *http.Request) {
+		n, err := h.lark.UnreadTotal(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, map[string]any{"count": n})
+	})
+	api.HandleFunc("GET /api/v1/lark/flags", func(w http.ResponseWriter, r *http.Request) {
+		convs, msgs, err := h.lark.Flags(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, map[string]any{"conversations": convs, "messages": msgs})
+	})
+	api.HandleFunc("GET /api/v1/lark/conversations/{id}/labels", func(w http.ResponseWriter, r *http.Request) {
+		ids, opts, err := h.lark.ChatLabels(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		if ids == nil {
+			ids = []string{}
+		}
+		writeJSON(w, map[string]any{"label_ids": ids, "labels": opts})
+	})
+	api.HandleFunc("POST /api/v1/lark/conversations/{id}/settings", func(w http.ResponseWriter, r *http.Request) {
+		var in lark.Settings
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := h.lark.UpdateSettings(r.Context(), r.PathValue("id"), in); err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	api.HandleFunc("POST /api/v1/lark/conversations/{id}/unread", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Unread bool `json:"unread"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := h.lark.SetUnread(r.Context(), r.PathValue("id"), in.Unread); err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	api.HandleFunc("GET /api/v1/lark/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		page, err := h.lark.Messages(r.Context(), r.PathValue("id"), lark.Window{Before: q.Get("before"), After: q.Get("after"), Around: q.Get("around")},
+			atoi(q.Get("limit")), q.Get("topic") == "1")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, page)
 	})
 	api.HandleFunc("GET /api/v1/lark/messages/{id}/thread", func(w http.ResponseWriter, r *http.Request) {
-		msgs, older, err := h.lark.Thread(r.Context(), r.PathValue("id"), r.URL.Query().Get("before"), atoi(r.URL.Query().Get("limit")))
+		page, err := h.lark.Thread(r.Context(), r.PathValue("id"), r.URL.Query().Get("before"), atoi(r.URL.Query().Get("limit")))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		writeJSON(w, map[string]any{"messages": msgs, "has_older": older})
+		writeJSON(w, page)
 	})
 	api.HandleFunc("POST /api/v1/lark/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -50,14 +124,12 @@ func (h *Hub) larkRoutes(api *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	api.HandleFunc("POST /api/v1/lark/conversations/{id}/read", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Position string `json:"position"`
-		}
+		var in lark.Read
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Position == "" {
 			writeErr(w, http.StatusBadRequest, errors.New("position is required"))
 			return
 		}
-		if err := h.lark.MarkRead(r.Context(), r.PathValue("id"), in.Position); err != nil {
+		if err := h.lark.MarkRead(r.Context(), r.PathValue("id"), in); err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
