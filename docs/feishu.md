@@ -1,0 +1,69 @@
+# 飞书信息能力（工作台）
+
+目标：把飞书 iOS 客户端里「获取信息」的能力搬进 Jarvis——功能和交互参考飞书官方源码（本机 `florak/`，已 gitignore，
+只读参考，**绝不复制代码**），数据全部来自 devbox 上的 Open Lark（经 hub 的只读代理），UI 按 Jarvis 自己的规范写。
+
+## 架构
+
+- **数据**：`GET /api/v1/lark/raw/<path>` = Open Lark `GET /agent/v1/<path>`（只读；JSON 里的 `/api/...` 媒体路径已改写回 hub，
+  直接给 `LarkRemoteImage` / `LarkMedia` 用）；`POST /api/v1/lark/raw/search/page` 是唯一放行的 POST（只读搜索）。
+  iOS 用 `api.larkRaw(_:query:)`（Decodable）、`api.larkRawJSON(_:)`（JSONValue）、`api.larkSearchPage(_:)`
+  （`Views/Feishu/Foundation/FeishuFoundation.swift`）。**只做读取**：RSVP、完成任务、审批通过、发消息等写操作不做。
+- **入口**：底部「工作台」Tab（`WorkbenchView`）按飞书工作台排成宫格；「信息」页右上角搜索；聊天页右上角「…」→ 搜索聊天记录 / 会话信息。
+- **路由**：任何页面打开别的内容都用 `@Environment(\.feishuOpen)` 推 `FeishuRoute`（会话、会话信息、文档、个人资料、搜索、日程、会议、
+  妙记、任务、审批、字节圈帖子、部门、知识空间、整页）；拥有 NavigationStack 的页面加 `.feishuRoutes()` 和
+  `.environment(\.feishuOpen) { path.append($0) }`；`.feishuHandlesLinks` 让飞书文档链接走原生阅读器。
+- **复用**：`LarkAvatarImage`、`LarkRemoteImage`、`LarkNameTag`、`LarkColor`（飞书色板）、`FeishuAppIcon`、`EmptyStateView`、
+  `LarkPartsView` / `LarkMessageRow`（消息渲染）、`LarkProfileView`、`LarkImageGallery`、`LarkPlayerView`、`LarkFileOpener`、
+  `MarkdownUI` 的 `.larkMessage` 主题、`FeishuLoader`、`FeishuTime`。
+- **约定**：每个领域一个目录 `ios/Jarvis/Views/Feishu/<Area>/`，占位 struct 名字不变（路由靠它们）；界面中文；按钮单行；
+  深色 / 浅色都截图；DEBUG 启动参数 `-tab workbench -workbench <screen>` 直达页面（`FeishuScreen` 的 rawValue）。
+
+## 领域与接口（全部已在 devbox 实测）
+
+### 搜索（`Search/`）
+- 分类：`search/tabs` → `{tabs[{key,label}]}`（消息 / 云文档 / 应用 / 联系人 / 群组 / 邮箱 / 服务台 / 日程）；空查询首页 `search/home` →
+  `{frequent[{id,kind:user|chat,name,avatarUrl,feedId}],history[string]}`。
+- 分页 + 筛选：`POST search/page` body `{tab,query,cursor,limit,senderIds,chatIds,feedId,startTime,endTime,attachmentTypes,chatType,
+  docTypes,ownerIds,sortType…}` → `{items,nextCursor,total}`（条目按 tab 分型、带高亮区间，见 Open Lark `src/shared/contracts/search.ts`）。
+- 快速：`search?q=`（消息）、`search/people?q=`、`search/documents?q=`、`calendar/search?q=`、`mail/search?q=`、`minutes/search?q=`、
+  `todos/search?q=`；会话内 `search/in-chat?feedId=&q=`。
+- 点击：消息 → 会话定位到那条（`LarkConversation.focus = position`）；文档 → 阅读器；人 → 资料卡；群 → 会话；日程 → 日程详情。
+
+### 云文档 / 知识库 / 文档通知（`Docs/`）
+- 列表：`documents/recent?cursor`；`documents/drive?view=mine|shared|starred|pinned`（view 必填）；`documents/drive/discover`。
+- 阅读：`documents/read?url=&format=markdown`（403 `DOCUMENT_EXPORT_FORBIDDEN` 时改 `format=json`：ProseMirror 风格节点树
+  `doc/heading/paragraph/text/mention/image/columns/bookmark/horizontalRule…`，自己渲染）；`documents/header?url`、`documents/reader/info?url`、
+  `documents/ai-summary?url`、`documents/comments?url`。多维表格 / 文件 / 白板返回 422：给「在飞书中打开」。
+- 知识库：`wiki/spaces?scope=all|starred|recent`、`wiki/spaces/:id/tree`、`/children?node`、`/updates`。
+- 通知：`documents/notifications?cursor` → `{items[{title,url,kind:mention|comment|reply|solve|share|reopen|reaction,summary,atMe,unreadCount,updatedAt}]}`。
+
+### 日历 / 会议 / 妙记（`Calendar/`）
+- 日程：`calendar/week?start&end`（ISO，≤62 天）→ `{calendars,events[{id,title,startAt,endAt,allDay,selfAttendeeStatus,calendarId}]}`；
+  详情 `calendar/event/:id`（参会人 + 回复状态 1 待定 / 2 接受 / 3 暂定 / 4 拒绝、category 2 = 会议室、`attendeeSummary`、`meetingUrl`、
+  会议号、文档、`meetingNotes`、提醒）；搜索 `calendar/search?q`。
+- 会议：`meetings?count&cursor` → `{items[{historyId,topic,sortedAt,artifacts}]}`；`meetings/:historyId`（参会人、录制、文档）；
+  `meetings/:historyId/insights`（AI 纪要：要点、高亮、待办）。
+- 妙记：`minutes?scope=all&cursor`；`minutes/:token`（摘要、关键词、章节、待办）；`minutes/:token/transcript`（段落 + 说话人）；
+  `minutes/:token/summary-items`；`minutes/:token/media`（可流式播放）。
+
+### 任务 / 审批 / OKR（`Work/`）
+- 任务：`todos?count`（我的未完成）、`todos/completed`、`todos/search?q`、`todos/:guid/detail`、`/subtasks`、`/comments`、`task-list-nav/sidebar`。
+- 审批：`approvals/counts`、`approvals?tab=todo|done|initiated|cc…&cursor`、`approvals/detail?instanceId`（表单、流程、时间线）。
+- OKR：`okr/people`、`okr/owners/:ownerId/periods`、`okr/:okrId`（目标、KR、进度、得分）。
+
+### 通讯录 / 字节圈 / 飞书邮箱（`People/`）
+- 通讯录：`contacts/org` → 根部门；`contacts/departments/:id`（面包屑、负责人、子部门、成员）；`conversations/groups`（我的群组）；
+  `contacts/external`；`contacts/bots`；`contacts/closest/people`；`people/:id/report-line`。
+- 字节圈：`moments/tabs`、`moments/feed?tabId=&pageToken`、`moments/notifications`、`moments/badge`、`moments/broadcasts`；帖子用已有的 `LarkMomentsPostView`。
+- 飞书邮箱：`mail/labels`、`mail/threads?label=INBOX&cursor…`（label 必填）、`mail/threads/:threadId`、`mail/messages/:id(/html)`、`mail/search?q`。
+
+### 会话信息 / 收藏 / 话题（`Chat/`）
+- 会话信息：群公告 `conversations/:feedId/settings`（`announcement` 或 `announcementDoc`）；Pin `conversations/:feedId/pins`、`top-pins`；
+  资源 `conversations/:feedId/resources?kind=docs|files|media&cursor`；群待办 `conversations/:feedId/todos`；群妙记 `conversations/:feedId/meeting-minutes`；
+  成员数等从 settings 拿；入口「搜索聊天记录」。
+- 收藏：`favorites`（完整消息 + `target{messageId,position}`，点开定位）。
+- 话题：`threads/feed?cursor` → `{items[{feedId,conversationName,threadId,root,lastReply,replyCount,unreadCount}]}`，点开用 `LarkThreadView`。
+
+### 今日（`Today/`，leader 最后做）
+聚合：今天的日程（`calendar/week`）、待办（`todos`）、审批待办数、未读 @我（`conversations/unread-mentions`）、文档通知、关注话题的新回复。
