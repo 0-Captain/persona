@@ -1,0 +1,586 @@
+import SwiftUI
+import UIKit
+
+// Native rendering of `documents/read?format=json` (ProseMirror-style nodes, see Open Lark
+// src/server/lark/domains/documents-content.ts for what each docx block becomes). Used when the owner forbids
+// export (no Markdown), and for mind notes / slides that arrive as trees. Top-level blocks are separate lazy rows so
+// a 400-block document scrolls smoothly and the outline can jump to any heading.
+
+// MARK: - Colors
+
+nonisolated enum FeishuDocColor {
+    /// `#rgb`, `#rrggbb[aa]`, `rgb(r, g, b)` or `rgba(r, g, b, a)` → components 0…1.
+    static func parse(_ s: String?) -> (r: Double, g: Double, b: Double, a: Double)? {
+        guard var t = s?.trimmingCharacters(in: .whitespaces).lowercased(), !t.isEmpty else { return nil }
+        if t.hasPrefix("#") {
+            t.removeFirst()
+            if t.count == 3 || t.count == 4 { t = t.map { "\($0)\($0)" }.joined() }
+            guard t.count == 6 || t.count == 8, let v = UInt64(t, radix: 16) else { return nil }
+            let rgba = t.count == 6 ? (v << 8 | 0xff) : v
+            return (Double((rgba >> 24) & 0xff) / 255, Double((rgba >> 16) & 0xff) / 255, Double((rgba >> 8) & 0xff) / 255, Double(rgba & 0xff) / 255)
+        }
+        guard t.hasPrefix("rgb"), let open = t.firstIndex(of: "("), let close = t.lastIndex(of: ")") else { return nil }
+        let nums = t[t.index(after: open)..<close].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard nums.count >= 3 else { return nil }
+        func channel(_ s: String) -> Double? {
+            s.hasSuffix("%") ? Double(s.dropLast()).map { $0 / 100 } : Double(s).map { $0 / 255 }
+        }
+        guard let r = channel(nums[0]), let g = channel(nums[1]), let b = channel(nums[2]) else { return nil }
+        let a = nums.count > 3 ? (nums[3].hasSuffix("%") ? Double(nums[3].dropLast()).map { $0 / 100 } : Double(nums[3])) ?? 1 : 1
+        return (min(1, r), min(1, g), min(1, b), min(1, max(0, a)))
+    }
+
+    static func luminance(_ c: (r: Double, g: Double, b: Double, a: Double)) -> Double { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+    /// A text color that stays readable: authors' near-black text becomes the primary color (white in dark mode).
+    static func text(_ s: String?) -> Color? {
+        guard let c = parse(s) else { return nil }
+        if luminance(c) < 0.25 && abs(c.r - c.g) < 0.08 && abs(c.g - c.b) < 0.08 { return nil }
+        let ui = UIColor(red: c.r, green: c.g, blue: c.b, alpha: c.a)
+        return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? ui.withAlphaComponent(c.a).lighter : ui })
+    }
+
+    /// A surface tint: the author's pastel in light mode, the same hue dimmed in dark mode.
+    static func background(_ s: String?) -> Color? {
+        guard let c = parse(s), c.a > 0.01 else { return nil }
+        let ui = UIColor(red: c.r, green: c.g, blue: c.b, alpha: c.a)
+        return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? ui.withAlphaComponent(min(c.a, 1) * 0.28) : ui })
+    }
+}
+
+private extension UIColor {
+    var lighter: UIColor {
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard getHue(&h, saturation: &s, brightness: &b, alpha: &a) else { return self }
+        return UIColor(hue: h, saturation: s * 0.85, brightness: max(b, 0.82), alpha: a)
+    }
+}
+
+// MARK: - Inline
+
+/// Scheme of the links a user mention carries: `feishu-user://<id>?name=…` (the reader opens the profile card).
+nonisolated let feishuDocUserScheme = "feishu-user"
+
+nonisolated enum FeishuDocInline {
+    /// Text runs, mentions, equations and line breaks of one block as an attributed string (marks become attributes).
+    static func attributed(_ nodes: [FeishuDocNode], monospaced: Bool = false) -> AttributedString {
+        var out = AttributedString()
+        for n in nodes { out += piece(n, monospaced: monospaced) }
+        return out
+    }
+
+    static func piece(_ n: FeishuDocNode, monospaced: Bool) -> AttributedString {
+        switch n.type {
+        case "text":
+            var s = AttributedString(n.text ?? "")
+            if monospaced { s.font = .system(.body, design: .monospaced) }
+            apply(n.marks ?? [], to: &s)
+            return s
+        case "hardBreak":
+            return AttributedString("\n")
+        case "mention":
+            let kind = n.attr("kind") ?? ""
+            let label = n.attr("label") ?? ""
+            var s: AttributedString
+            switch kind {
+            case "user":
+                s = AttributedString("@" + label)
+                if let id = n.attr("userId"), var c = URLComponents(string: "\(feishuDocUserScheme)://\(id)") {
+                    c.queryItems = [URLQueryItem(name: "name", value: label)]
+                    s.link = c.url
+                }
+                s.foregroundColor = LarkColor.blue
+            case "reminder":
+                let d = JSON.parseDate(label)
+                s = AttributedString("⏰ " + (d.map { n.flag("wholeDay") ? $0.formatted(.dateTime.month().day()) : $0.formatted(.dateTime.month().day().hour().minute()) } ?? label))
+                s.foregroundColor = LarkColor.hue("orange")
+            default:
+                // doc / preview / button: a link titled by the target.
+                s = AttributedString((kind == "doc" ? "📄 " : "") + label)
+                if let href = n.attr("href") { s.link = URL(string: href) }
+                s.foregroundColor = LarkColor.blue
+            }
+            apply(n.marks ?? [], to: &s)
+            return s
+        case "equation":
+            var s = AttributedString(n.attr("latex") ?? "")
+            s.font = .system(.callout, design: .serif).italic()
+            return s
+        case "statusTag":
+            var s = AttributedString(" \(n.attr("text") ?? "") ")
+            s.foregroundColor = LarkColor.hue(n.attr("color"))
+            s.backgroundColor = LarkColor.hue(n.attr("color")).opacity(0.15)
+            s.font = .footnote.weight(.medium)
+            return s
+        default:
+            return attributed(n.children, monospaced: monospaced)
+        }
+    }
+
+    static func apply(_ marks: [FeishuDocMark], to s: inout AttributedString) {
+        var bold = false, italic = false, code = false
+        for m in marks {
+            switch m.type {
+            case "bold": bold = true
+            case "italic": italic = true
+            case "underline": s.underlineStyle = .single
+            case "strike": s.strikethroughStyle = .single
+            case "code": code = true
+            case "link":
+                if let href = m.attrs?["href"]?.string, let u = URL(string: href) {
+                    s.link = u
+                    s.foregroundColor = LarkColor.blue
+                }
+            case "textStyle":
+                if let c = FeishuDocColor.text(m.attrs?["color"]?.string) { s.foregroundColor = c }
+                if let b = FeishuDocColor.background(m.attrs?["backgroundColor"]?.string) { s.backgroundColor = b }
+            default: break
+            }
+        }
+        if code {
+            s.font = .system(.callout, design: .monospaced)
+            if s.backgroundColor == nil { s.backgroundColor = Theme.codeBackground }
+        } else if bold || italic {
+            var f = Font.body
+            if bold { f = f.weight(.semibold) }
+            if italic { f = f.italic() }
+            s.font = f
+        }
+    }
+}
+
+// MARK: - Blocks
+
+/// What the blocks around need to know: the gallery's images, whether text may be copied.
+struct FeishuDocRenderContext {
+    var images: [String] = []
+    var selectable = true
+    var openImage: (String) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    @Entry var feishuDocContext = FeishuDocRenderContext()
+}
+
+/// A stack of blocks (the children of a quote, callout, column, list item, table cell…).
+struct FeishuDocBlocks: View {
+    var nodes: [FeishuDocNode]
+    var spacing: CGFloat = 8
+
+    var body: some View {
+        let numbers = FeishuDocTree.orderedNumbers(nodes)
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(Array(nodes.enumerated()), id: \.offset) { i, n in
+                FeishuDocBlock(node: n, number: numbers[i])
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct FeishuDocBlock: View {
+    var node: FeishuDocNode
+    /// The number an ordered list item shows (counted across sibling one-item lists).
+    var number: Int?
+    @Environment(\.feishuDocContext) private var context
+
+    var body: some View {
+        switch node.type {
+        case "paragraph":
+            paragraph
+        case "heading":
+            heading
+        case "bulletList", "orderedList", "taskList":
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(node.children.enumerated()), id: \.offset) { i, item in
+                    FeishuDocListItem(item: item, marker: node.type == "orderedList" ? "\((number ?? 1) + i)." : nil)
+                }
+            }
+        case "listItem":
+            FeishuDocListItem(item: node, marker: nil)
+        case "blockquote":
+            FeishuDocBlocks(nodes: node.children, spacing: 6)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Capsule().fill(Color.secondary.opacity(0.35)).frame(width: 3) }
+                .foregroundStyle(.secondary)
+        case "callout":
+            callout
+        case "columns":
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(node.children.enumerated()), id: \.offset) { _, col in FeishuDocBlocks(nodes: col.children) }
+            }
+        case "column", "synced", "agenda", "agendaContent", "doc", "mindnote", "slideNotes":
+            FeishuDocBlocks(nodes: node.children)
+        case "agendaItem":
+            FeishuDocBlocks(nodes: node.children)
+                .padding(12)
+                .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 12, style: .continuous))
+        case "agendaTitle":
+            inline(node.children).font(.headline)
+        case "horizontalRule":
+            Divider().padding(.vertical, 6)
+        case "codeBlock":
+            FeishuDocCodeBlock(node: node)
+        case "table":
+            FeishuDocTable(table: node)
+        case "image":
+            FeishuDocImage(node: node)
+        case "missingImage":
+            placeholder("photo", node.attr("caption").flatMap { $0.isEmpty ? nil : $0 } ?? "图片无法显示")
+        case "bookmark":
+            card(symbol: "link", hue: "blue", title: node.attr("title") ?? node.attr("href") ?? "", subtitle: node.attr("summary"), href: node.attr("href"))
+        case "embedLink":
+            embed
+        case "file":
+            FeishuDocFileBlock(node: node)
+        case "docTask":
+            docTask
+        case "mermaid", "plantuml":
+            VStack(alignment: .leading, spacing: 4) {
+                Text(node.type == "mermaid" ? "Mermaid 图" : "PlantUML 图").font(.caption).foregroundStyle(.secondary)
+                FeishuDocCodeBlock(node: node)
+            }
+        case "mindnoteItem":
+            FeishuDocListItem(item: node, marker: nil)
+        case "mindnoteLabel":
+            inline(node.children)
+        case "slide":
+            VStack(alignment: .leading, spacing: 8) {
+                Text("第 \(Int(node.number("index") ?? 0)) 页").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                FeishuDocBlocks(nodes: node.children)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 14, style: .continuous))
+        case "toc", "readReceipt", "widgetEmpty":
+            EmptyView()
+        case "unsupported":
+            placeholder("square.dashed", node.attr("kind") == "isv" ? "第三方小组件，在飞书中查看" : "这个内容块暂不支持，在飞书中查看",
+                        href: node.attr("sourceUrl"))
+        default:
+            if node.children.isEmpty {
+                placeholder("square.dashed", "这个内容块暂不支持，在飞书中查看", href: node.attr("sourceUrl") ?? node.attr("href"))
+            } else if node.children.allSatisfy({ ["text", "mention", "hardBreak", "equation"].contains($0.type) }) {
+                inline(node.children)
+            } else {
+                FeishuDocBlocks(nodes: node.children)
+            }
+        }
+    }
+
+    // MARK: Text
+
+    private func inline(_ nodes: [FeishuDocNode]) -> some View {
+        FeishuDocText(text: FeishuDocInline.attributed(nodes))
+    }
+
+    @ViewBuilder private var paragraph: some View {
+        if node.children.isEmpty {
+            Color.clear.frame(height: 4)
+        } else {
+            inline(node.children)
+                .frame(maxWidth: .infinity, alignment: alignment)
+                .multilineTextAlignment(textAlignment)
+                .padding(.horizontal, background == nil ? 0 : 6)
+                .background(background ?? .clear, in: .rect(cornerRadius: 4))
+        }
+    }
+
+    private var heading: some View {
+        let level = Int(node.number("level") ?? 1)
+        let font: Font = switch level {
+        case 1: .title2.weight(.bold)
+        case 2: .title3.weight(.bold)
+        case 3: .headline
+        default: .subheadline.weight(.semibold)
+        }
+        return FeishuDocText(text: FeishuDocInline.attributed(node.children))
+            .font(font)
+            .frame(maxWidth: .infinity, alignment: alignment)
+            .padding(.top, level <= 2 ? 10 : 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var alignment: Alignment {
+        switch node.attr("align") {
+        case "center": .center
+        case "right": .trailing
+        default: .leading
+        }
+    }
+
+    private var textAlignment: TextAlignment {
+        switch node.attr("align") {
+        case "center": .center
+        case "right": .trailing
+        default: .leading
+        }
+    }
+
+    private var background: Color? { FeishuDocColor.background(node.attr("backgroundColor")) }
+
+    // MARK: Containers
+
+    private var callout: some View {
+        let tint = FeishuDocColor.background(node.attr("backgroundColor")) ?? LarkColor.hue("blue").opacity(0.08)
+        let stroke = FeishuDocColor.background(node.attr("borderColor")) ?? .clear
+        return HStack(alignment: .top, spacing: 10) {
+            if let e = node.attr("emoji"), !e.isEmpty { Text(e).font(.title3) }
+            FeishuDocBlocks(nodes: node.children, spacing: 6)
+                .foregroundStyle(FeishuDocColor.text(node.attr("color")) ?? .primary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint, in: .rect(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(stroke, lineWidth: 1))
+    }
+
+    private var docTask: some View {
+        let done = node.flag("checked")
+        let assignees = node.attr("assignees").flatMap { try? JSON.decoder.decode([FeishuDocPerson].self, from: Data($0.utf8)) } ?? []
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(done ? LarkColor.hue("green") : .secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(node.attr("summary").flatMap { $0.isEmpty ? nil : $0 } ?? node.plainText)
+                    .strikethrough(done)
+                    .foregroundStyle(done ? .secondary : .primary)
+                if !assignees.isEmpty || node.attr("due") != nil {
+                    HStack(spacing: 6) {
+                        ForEach(Array(assignees.prefix(3).enumerated()), id: \.offset) { _, p in
+                            LarkAvatarImage(name: p.name, url: p.avatarUrl, size: 16)
+                        }
+                        if let d = node.attr("due").flatMap(JSON.parseDate) {
+                            Text("截止 " + d.formatted(.dateTime.month().day())).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder private var embed: some View {
+        let kind = node.attr("kind") ?? ""
+        let (symbol, hue, label): (String, String, String) = switch kind {
+        case "sheet": ("tablecells.fill", "green", "电子表格")
+        case "bitable", "base": ("square.grid.3x2.fill", "purple", "多维表格")
+        case "mindnote": ("point.3.connected.trianglepath.dotted", "wathet", "思维笔记")
+        case "chat": ("bubble.left.and.bubble.right.fill", "blue", "群聊")
+        case "calendarEvent": ("calendar", "orange", "日程")
+        default: ("link", "blue", "链接")
+        }
+        let title = node.attr("title").flatMap { $0.isEmpty ? nil : $0 } ?? label
+        let href = node.attr("href").flatMap { $0.hasPrefix("http") ? $0 : nil }
+        card(symbol: symbol, hue: hue, title: title, subtitle: title == label ? nil : label, href: href)
+    }
+
+    private func card(symbol: String, hue: String, title: String, subtitle: String?, href: String?) -> some View {
+        FeishuDocLinkCard(symbol: symbol, hue: hue, title: title, subtitle: subtitle, href: href)
+    }
+
+    private func placeholder(_ symbol: String, _ text: String, href: String? = nil) -> some View {
+        FeishuDocLinkCard(symbol: symbol, hue: "grey", title: text, subtitle: nil, href: href, quiet: true)
+    }
+}
+
+/// Selectable text when the document allows copying.
+struct FeishuDocText: View {
+    var text: AttributedString
+    @Environment(\.feishuDocContext) private var context
+
+    var body: some View {
+        let t = Text(text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+        if context.selectable { t.textSelection(.enabled) } else { t }
+    }
+}
+
+struct FeishuDocListItem: View {
+    var item: FeishuDocNode
+    var marker: String?
+
+    var body: some View {
+        let todo = item.flag("todo")
+        let done = item.flag("checked")
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Group {
+                if todo {
+                    Image(systemName: done ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(done ? LarkColor.blue : .secondary)
+                } else if let marker {
+                    Text(marker).monospacedDigit().foregroundStyle(.secondary)
+                } else {
+                    Text("•").foregroundStyle(.secondary)
+                }
+            }
+            .frame(minWidth: 16, alignment: .trailing)
+            FeishuDocBlocks(nodes: item.children, spacing: 4)
+                .opacity(todo && done ? 0.55 : 1)
+        }
+    }
+}
+
+struct FeishuDocCodeBlock: View {
+    var node: FeishuDocNode
+
+    var body: some View {
+        let text = node.plainText
+        VStack(alignment: .leading, spacing: 6) {
+            if let lang = node.attr("language"), !lang.isEmpty, lang.lowercased() != "plaintext" {
+                Text(lang).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(text).font(.system(.footnote, design: .monospaced)).fixedSize().textSelection(.enabled)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.codeBackground, in: .rect(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// A table as a horizontally scrolling grid; columns keep the author's widths, merged cells span.
+struct FeishuDocTable: View {
+    var table: FeishuDocNode
+
+    var body: some View {
+        let layout = FeishuDocTableLayout(table)
+        let rows = table.children.filter { $0.type == "tableRow" }
+        ScrollView(.horizontal, showsIndicators: false) {
+            // Rows of fixed-width cells; `fixedSize` makes every cell of a row as tall as the tallest one.
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(layout.rows.enumerated()), id: \.offset) { r, slots in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(Array(slots.enumerated()), id: \.offset) { _, slot in
+                            cell(slot.cell.map { rows[r].children[$0] }, slot: slot, width: layout.width(of: slot))
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .overlay(Rectangle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+        }
+        .clipShape(.rect(cornerRadius: 6))
+    }
+
+    private func cell(_ node: FeishuDocNode?, slot: FeishuDocTableLayout.Slot, width: Double) -> some View {
+        let header = slot.header
+        let bg = node.flatMap { FeishuDocColor.background($0.attr("backgroundColor")) } ?? (header ? Color.primary.opacity(0.05) : .clear)
+        return Group {
+            if let node {
+                FeishuDocBlocks(nodes: node.children, spacing: 4)
+                    .font(.subheadline.weight(header ? .semibold : .regular))
+            } else {
+                Color.clear.frame(height: 1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(width: width, alignment: .topLeading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(bg)
+        .overlay(Rectangle().strokeBorder(Color.primary.opacity(node == nil ? 0.06 : 0.12), lineWidth: 0.5))
+    }
+}
+
+struct FeishuDocImage: View {
+    var node: FeishuDocNode
+    @Environment(\.feishuDocContext) private var context
+
+    var body: some View {
+        let src = node.attr("src") ?? ""
+        let w = node.number("width") ?? node.number("displayWidth") ?? 0
+        let h = node.number("height") ?? 0
+        let ratio = (w > 0 && h > 0) ? w / h : nil
+        VStack(spacing: 6) {
+            Button { context.openImage(src) } label: {
+                LarkRemoteImage(url: src, maxPixel: 1600, contentMode: .fit)
+                    .aspectRatio(ratio.map { CGFloat($0) }, contentMode: .fit)
+                    .frame(maxWidth: w > 0 ? CGFloat(w) : .infinity, minHeight: ratio == nil ? 120 : nil)
+                    .clipShape(.rect(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(node.attr("alt").flatMap { $0.isEmpty ? nil : $0 } ?? "图片")
+            if let c = node.attr("caption"), !c.isEmpty {
+                Text(c).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct FeishuDocFileBlock: View {
+    var node: FeishuDocNode
+    @State private var request: (url: String, name: String)?
+
+    var body: some View {
+        let name = node.attr("name") ?? "文件"
+        let icon = FeishuFileKind.symbol(ext: node.attr("extension"), title: name)
+        let size = node.number("size").flatMap { $0 > 0 ? ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) : nil }
+        Button {
+            if let token = node.attr("token") {
+                request = ("/api/v1/lark/raw/documents/drive/files/\(token)/download", name)
+            } else if let s = node.attr("sourceUrl") {
+                FeishuDocLinks.openInFeishu(s)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                FeishuAppIcon(symbol: icon.symbol, hue: icon.hue, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
+                    Text(size ?? "附件").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.down.circle").foregroundStyle(LarkColor.blue)
+            }
+            .padding(10)
+            .background(LarkColor.cardBackground, in: .rect(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LarkColor.cardStroke, lineWidth: 0.5))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .modifier(LarkFileOpener(request: $request))
+    }
+}
+
+/// A link card (bookmark, embedded sheet / Base / chat, unsupported block with its source).
+struct FeishuDocLinkCard: View {
+    var symbol: String
+    var hue: String
+    var title: String
+    var subtitle: String?
+    var href: String?
+    var quiet = false
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button {
+            if let href, let u = URL(string: href) { openURL(u) }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(quiet ? Color.secondary : LarkColor.hue(hue))
+                    .frame(width: 28, height: 28)
+                    .background((quiet ? Color.secondary : LarkColor.hue(hue)).opacity(0.12), in: .rect(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(quiet ? .footnote : .subheadline.weight(.medium))
+                        .foregroundStyle(quiet ? .secondary : .primary).lineLimit(2).multilineTextAlignment(.leading)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                }
+                Spacer(minLength: 0)
+                if href != nil { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary) }
+            }
+            .padding(10)
+            .background(quiet ? Color.primary.opacity(0.035) : LarkColor.cardBackground, in: .rect(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(quiet ? .clear : LarkColor.cardStroke, lineWidth: 0.5))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(href == nil)
+    }
+}
