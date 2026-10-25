@@ -184,6 +184,9 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 		Hash            string          `json:"hash"`
 		Skip            int             `json:"skip"`
 		Turns           int             `json:"turns"`
+		Name            string          `json:"name"`
+		TabName         *string         `json:"tab_name"`
+		Title           *string         `json:"title"`
 		Raw             json.RawMessage `json:"-"`
 	}
 	if len(params) > 0 {
@@ -265,6 +268,10 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 		return map[string]any{"settings": list}, err
 	case "file.read":
 		return n.readFile(p.Path, p.Cwd)
+	case "space.rename":
+		return ok(n.renameSpace(ctx, p.WorkspaceID, p.Name))
+	case "session.rename":
+		return ok(n.renameSession(ctx, p.SessionID, p.TabName, p.Title))
 	case "fs.list":
 		return n.listDir(p.Path, p.Cwd)
 	case "git.status":

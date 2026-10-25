@@ -37,6 +37,7 @@ struct ChatView: View {
     /// while it is on — a lone jump into rows the lazy stack never laid out lands on an earlier message.
     @State private var followsEnd = true
     @State private var entered = false
+    @State private var renaming: Session?
 
     init(key: SessionKey, style: ChatStyle = .dev) {
         _key = State(initialValue: key)
@@ -94,6 +95,9 @@ struct ChatView: View {
                     if status.isActive {
                         Button { Task { await model.interrupt(key) } } label: { Label("中断", systemImage: "stop.circle") }
                     }
+                    if style == .dev, let s = session {
+                        Button { renaming = s } label: { Label("重命名…", systemImage: "pencil") }
+                    }
                     if style == .dev {
                         Button { model.toggleMute(key) } label: {
                             Label(model.isMuted(key) ? "开启通知" : "屏蔽通知", systemImage: model.isMuted(key) ? "bell" : "bell.slash")
@@ -139,6 +143,7 @@ struct ChatView: View {
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
         .toolbar(style == .dev ? .hidden : .automatic, for: .tabBar)
         .fullScreenCover(isPresented: $showTerminal) { TerminalSheet(key: key) }
+        .renameSessionAlert($renaming)
         .sheet(item: $file) { ref in FileViewer(ref: ref) }
         #if DEBUG
         // Simulator automation: `-openFirstImage YES` opens the viewer on the first image once it loads.

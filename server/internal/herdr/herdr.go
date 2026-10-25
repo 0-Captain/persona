@@ -192,6 +192,14 @@ func (c *Client) TabCreate(ctx context.Context, workspace, cwd, label string) (*
 	return &res, err
 }
 
+func (c *Client) TabRename(ctx context.Context, tab, label string) error {
+	return c.run(ctx, nil, "tab", "rename", tab, label)
+}
+
+func (c *Client) WorkspaceRename(ctx context.Context, workspace, label string) error {
+	return c.run(ctx, nil, "workspace", "rename", workspace, label)
+}
+
 func (c *Client) TabClose(ctx context.Context, tab string) error {
 	return c.run(ctx, nil, "tab", "close", tab)
 }
