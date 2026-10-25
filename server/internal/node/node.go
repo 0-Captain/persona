@@ -42,6 +42,7 @@ type Node struct {
 	lastList string                    // serialized last sessions.changed payload
 	metas    map[string]quickMeta      // transcript path -> cached meta
 	bgScans  map[string]*bgScan        // transcript path -> incremental background-task scan
+	panePIDs map[string]panePID        // pane -> its claude pid (no herdr integration: devbox)
 }
 
 func New(version string) (*Node, error) {
@@ -64,20 +65,21 @@ func New(version string) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		Version: version,
-		home:    home,
-		dir:     dir,
-		bin:     bin,
-		herdr:   herdr.New(),
-		logger:  log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:   map[string]*transcript.File{},
-		paths:   map[string]string{},
-		watches: map[string]*watch{},
-		agents:  map[string]herdr.Agent{},
-		panes:   map[string]string{},
-		procs:   map[string]*assistantProc{},
-		metas:   map[string]quickMeta{},
-		bgScans: map[string]*bgScan{},
+		Version:  version,
+		home:     home,
+		dir:      dir,
+		bin:      bin,
+		herdr:    herdr.New(),
+		logger:   log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		files:    map[string]*transcript.File{},
+		paths:    map[string]string{},
+		watches:  map[string]*watch{},
+		agents:   map[string]herdr.Agent{},
+		panes:    map[string]string{},
+		procs:    map[string]*assistantProc{},
+		metas:    map[string]quickMeta{},
+		bgScans:  map[string]*bgScan{},
+		panePIDs: map[string]panePID{},
 	}
 	n.state = newState()
 	return n, nil
