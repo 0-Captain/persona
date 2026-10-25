@@ -47,6 +47,26 @@
 - 妙记：`minutes?scope=all&cursor`；`minutes/:token`（摘要、关键词、章节、待办）；`minutes/:token/transcript`（段落 + 说话人）；
   `minutes/:token/summary-items`；`minutes/:token/media`（可流式播放）。
 
+#### 实现说明（日历）
+
+- 文件：`CalendarModels.swift`（线上类型 + 纯逻辑，单测 `JarvisTests/FeishuCalendarTests.swift`）、`CalendarShared.swift`（卡片、三态、
+  路由兜底）、`FeishuCalendar.swift`（日历首页）、`FeishuEventDetail.swift`（日程详情）。
+- `calendar/week` 的 `start` / `end` 用 UTC（`…Z`）：带 `+08:00` 时 `+` 在查询串里被当成空格，直接 400。按周（周一起）取、按周缓存，
+  预取前后一周（周条的圆点立刻有）。
+- 重复日程的实例 id 是 `<sourceId>:<开始秒>`，`calendar/event/<实例id>` 回 400 `WEB_MGET_EVENTS_WITH_IDS`：详情一律用 sourceId 取，
+  再把开始 / 结束改成实例的（路由 `.event(id:)` 直接传实例 id，详情页自己拆）。
+- 参与者：`attendees` 里 category 1 人、2 **群**（不是会议室，`groupMemberCount`）、3 会议室（status 2 已订 / 4 预定失败 / 5 已释放）。
+  经群邀请的人只在 `calendar/event/:id/guests`（分页 `nextCursor`，含 `groups`）和 `…/guests/groups/:chatId?calendarId=` 里，没有头像。
+  `attendeeSummary` 只算本账号可见的人，可能远小于实际名单（见过 total 1、名单 60 人），名单更多时按名单计数。
+- 头像：`avatarKey` 走 `/api/v1/lark/media/<key>`（hub 已支持）；会议 / 妙记接口给的是 CDN 完整 URL。
+- `description` 常带一行 `AI-translated Title` 前缀，显示前去掉。会议室名形如 `Beijing-Dinghao DH3(鼎好DH3)-F17-04🎦 (12)`，
+  拆成「F17-04 · 12 人」+ 楼宇。
+- 只读：不做 RSVP / 编辑；「加入会议」只是打开 `meetingUrl`。
+- **共享代码的坑**：工作台 NavigationStack 把 `feishuOpen` 设在根视图上（栈内），push 出来的页面拿到的是 nil。本目录用
+  `FCRouter`（`.fcRoutes()`）兜底：环境里没有时本页自己 `navigationDestination(item:)`。正确修法是把
+  `.environment(\.feishuOpen)` 挪到 `NavigationStack` 外面（leader 改）。
+- DEBUG：`-calendarDate 2026-10-22`（打开那天）、`-calendarEvent <id>`（直接推日程详情，可用实例 id）、`-fcBottom YES`（详情页停在底部，截下半页）。
+
 ### 任务 / 审批 / OKR（`Work/`）
 - 任务：`todos?count`（我的未完成）、`todos/completed`、`todos/search?q`、`todos/:guid/detail`、`/subtasks`、`/comments`、`task-list-nav/sidebar`。
 - 审批：`approvals/counts`、`approvals?tab=todo|done|initiated|cc…&cursor`、`approvals/detail?instanceId`（表单、流程、时间线）。
