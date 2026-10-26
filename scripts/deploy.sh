@@ -1,27 +1,35 @@
 #!/bin/bash
-# Build jarvisd and install it on every machine; (re)start the hub on devbox.
+# Build jarvisd and install it on every machine of the config (docs/config.md); (re)start the hub on its machine.
 #   ./scripts/deploy.sh                 # all machines
-#   ./scripts/deploy.sh devbox          # only the hub
-#   ./scripts/deploy.sh mac-office      # only one Mac (node binary; the hub restarts its connection)
+#   ./scripts/deploy.sh <hub machine>   # only the hub
+#   ./scripts/deploy.sh <machine id>    # only one machine (node binary; the hub restarts its connection)
 set -euo pipefail
-cd "$(dirname "$0")/../server"
+cd "$(dirname "$0")/.."
+eval "$(python3 scripts/jarvis_config.py env)"
+cd server
 VERSION="$(git describe --always --dirty 2>/dev/null || echo dev)-$(date +%Y%m%d%H%M)"
 TARGETS=("$@")
-[ ${#TARGETS[@]} -eq 0 ] && TARGETS=(devbox mac-office mac-homework mac-home)
-# Macs first, devbox (hub restart) last: the hub only picks up a new node binary when it reconnects.
+[ ${#TARGETS[@]} -eq 0 ] && read -ra TARGETS <<< "$JARVIS_MACHINES"
+HUB="$JARVIS_HUB_MACHINE"
+# Other machines first, the hub (restart) last: the hub only picks up a new node binary when it reconnects.
 ORDERED=()
-for t in "${TARGETS[@]}"; do [ "$t" != devbox ] && ORDERED+=("$t"); done
-for t in "${TARGETS[@]}"; do [ "$t" = devbox ] && ORDERED+=("$t"); done
+for t in "${TARGETS[@]}"; do [ "$t" != "$HUB" ] && ORDERED+=("$t"); done
+for t in "${TARGETS[@]}"; do [ "$t" = "$HUB" ] && ORDERED+=("$t"); done
 TARGETS=("${ORDERED[@]}")
+# machine <id> <field>: a field of a machine in the config (ssh host, os, hostnames).
+field() { python3 ../scripts/jarvis_config.py machine "$1" | python3 -c "import json,sys;v=json.load(sys.stdin).get('$2','');print(' '.join(v) if isinstance(v,list) else v)"; }
 mkdir -p bin
 LDFLAGS="-s -w -X main.version=$VERSION"
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o bin/jarvisd-linux-amd64 ./cmd/jarvisd
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o bin/jarvisd-darwin-arm64 ./cmd/jarvisd
 echo "built $VERSION"
 
-install_bin() { # host binary
-  local host=$1 bin=$2
-  if [ "$host" = "$(scutil --get LocalHostName 2>/dev/null)" ] || { [ "$host" = mac-office ] && [ "$(hostname -s)" = my-macbook ]; }; then
+install_bin() { # machine-id binary
+  local id=$1 bin=$2 host here
+  host=$(field "$id" ssh); host=${host:-$id}
+  here=" $(field "$id" hostnames) "
+  # This machine (listed by host name in the config): copy instead of going through ssh.
+  if [[ "$here" == *" $(hostname -s) "* || "$here" == *" $(scutil --get LocalHostName 2>/dev/null) "* ]]; then
     mkdir -p ~/.jarvis/bin && cp "$bin" ~/.jarvis/bin/jarvisd.new && mv ~/.jarvis/bin/jarvisd.new ~/.jarvis/bin/jarvisd
   else
     ssh -o ConnectTimeout=10 "$host" 'mkdir -p ~/.jarvis/bin' &&
@@ -32,10 +40,10 @@ install_bin() { # host binary
 
 for t in "${TARGETS[@]}"; do
   case "$t" in
-    devbox)
-      ssh devbox 'bash -s' < ../scripts/db.sh
-      install_bin devbox bin/jarvisd-linux-amd64
-      ssh devbox 'bash -s' <<'EOF'
+    "$HUB")
+      ssh "$JARVIS_HUB_SSH" 'bash -s' < ../scripts/db.sh
+      install_bin "$t" "bin/jarvisd-$(field "$t" os)-$( [ "$(field "$t" os)" = darwin ] && echo arm64 || echo amd64)"
+      ssh "$JARVIS_HUB_SSH" 'bash -s' <<'EOF'
 set -e
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/jarvisd.service <<'UNIT'
@@ -58,9 +66,11 @@ systemctl --user restart jarvisd
 sleep 1
 systemctl --user is-active jarvisd
 EOF
-      echo "devbox: hub restarted" ;;
-    mac-*)
-      if install_bin "$t" bin/jarvisd-darwin-arm64; then echo "$t: installed"; else echo "$t: unreachable, skipped"; fi ;;
-    *) echo "unknown target $t" >&2; exit 2 ;;
+      echo "$t: hub restarted" ;;
+    *)
+      [[ " $JARVIS_MACHINES " == *" $t "* ]] || { echo "unknown machine $t (not in the config)" >&2; exit 2; }
+      os=$(field "$t" os); os=${os:-darwin}
+      bin="bin/jarvisd-$os-$( [ "$os" = darwin ] && echo arm64 || echo amd64)"
+      if install_bin "$t" "$bin"; then echo "$t: installed"; else echo "$t: unreachable, skipped"; fi ;;
   esac
 done
