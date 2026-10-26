@@ -110,6 +110,9 @@ func (h *Hub) runAssistantTool(ctx context.Context, m *Machine, sessionID, name 
 			return "", fmt.Errorf("title and body are required")
 		}
 		h.push.notifyDone(m.cfg.ID, "Jarvis", sessionID, a.Title, a.Body)
+		h.mu.Lock()
+		h.notified[sessionID] = time.Now()
+		h.mu.Unlock()
 		return "Notification sent.", nil
 	case "schedule_followup":
 		return h.toolScheduleFollowup(ctx, m, sessionID, args)

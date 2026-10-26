@@ -425,6 +425,12 @@ func (m *Machine) notifyFinished(id string) {
 	if s.WokeByTask { // a background task's report and what the agent said about it: no ping
 		return
 	}
+	m.hub.mu.Lock()
+	pushed := time.Since(m.hub.notified[id]) < 3*time.Minute
+	m.hub.mu.Unlock()
+	if pushed { // the assistant already pushed what matters this turn (notify_user)
+		return
+	}
 	title := s.Title
 	if title == "" || title == "Claude Code" {
 		title = path.Base(s.Cwd)

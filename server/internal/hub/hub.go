@@ -43,7 +43,8 @@ type Hub struct {
 	userTZ       string                  // the phone's time zone (assistant settings)
 	snap         string                  // the assistant's last live snapshot (assistant_snapshot.go)
 	snapAt       time.Time
-	wokeAt       time.Time // last silent push to wake the phone for a tool call
+	wokeAt       time.Time            // last silent push to wake the phone for a tool call
+	notified     map[string]time.Time // assistant conversation -> when it last pushed with notify_user
 
 	sched schedule // the assistant's routines and follow-ups (assistant_schedule.go)
 }
@@ -93,7 +94,7 @@ func Run(ctx context.Context, version string) error {
 	h := &Hub{
 		cfg: cfg, version: version, logger: log.New(os.Stderr, "", log.LstdFlags),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, interactions: map[string]*pending{},
-		calls: map[string]chan proto.ToolResult{},
+		calls: map[string]chan proto.ToolResult{}, notified: map[string]time.Time{},
 	}
 	database, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
