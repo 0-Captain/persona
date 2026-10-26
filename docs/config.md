@@ -10,6 +10,68 @@
 配置放在仓库外面：发布在干净的 worktree 里跑（`docs/release.md`），worktree 里没有仓库外的东西就会缺；也避免误提交。
 `ios/Config.xcconfig` 和 `CLAUDE.local.md` 在 `.gitignore` 里。
 
+## 快速开始：接入多台机器
+
+一台常开的 Linux 机器跑 hub，其他电脑都由 hub 通过 SSH 接入。其他电脑上不用常驻服务：hub 连上时执行
+`ssh <主机> ~/.jarvis/bin/jarvisd node --stdio`，在 SSH 的标准输入输出上跑 node 协议，断了自动重连（`server/internal/hub/machine.go`）。
+
+### 准备
+
+| 机器 | 要有 |
+| --- | --- |
+| hub 机器（Linux） | docker（Postgres 容器）、systemd 用户服务、herdr；手机能访问它的 18660 端口（同一个网络或 VPN） |
+| 每台要接入的电脑 | herdr，以及 Claude Code（或 Codex）；`~/.jarvis/bin/jarvisd`（第 2 步部署脚本会拷过去） |
+| SSH | hub 机器能**免密码**登录每台电脑（hub 用 `BatchMode=yes`，只能用密钥），在 hub 机器的 `~/.ssh/config` 里给每台起个别名；开发机也要能 SSH 到每台（部署用） |
+
+在 NAT 后面、hub 连不进去的电脑（比如家里的 Mac），从它那边建一条到 hub 机器的反向隧道（`ssh -R 2222:localhost:22 hub机器`，
+用 launchd / autossh 保活），hub 机器的 `~/.ssh/config` 里把别名指到 `localhost:2222`。
+
+### 步骤
+
+1. **开发机：写构建 / 部署配置** `~/.config/jarvis/config.json`（从 `config.example.json` 复制，字段见下一节）。
+   和接入机器有关的是这两段：
+
+   ```json
+   "hub": { "machine": "server", "url": "http://server.example.com:18660" },
+   "machines": [
+     { "id": "server", "ssh": "server", "os": "linux" },
+     { "id": "laptop", "ssh": "laptop", "os": "darwin", "hostnames": ["MyMacBook"] }
+   ]
+   ```
+
+   `ssh` 是**开发机** SSH 到这台的主机名；`os` 决定装哪个二进制；`hostnames` 只在部署脚本就跑在这台上时有用（直接本地拷贝，不走 SSH）。
+
+2. **部署**：`./scripts/deploy.sh`。编译 Linux / macOS 两份 `jarvisd`，按 `os` 装到每台电脑的 `~/.jarvis/bin/`；在 hub 机器上
+   起 Postgres 容器、把 `jarvisd hub` 装成 systemd 用户服务并启动。
+
+3. **hub 机器：告诉 hub 接入哪些电脑**。第一次启动会生成 `~/.jarvis/hub.json`（0600），里面只有它自己。补上其他电脑和手机访问的地址：
+
+   ```json
+   "public_url": "http://server.example.com:18660",
+   "machines": [
+     { "id": "server", "name": "服务器", "kind": "local", "icon": "server" },
+     { "id": "laptop", "name": "笔记本", "kind": "ssh", "ssh_host": "laptop", "icon": "laptop" }
+   ]
+   ```
+
+   `ssh_host` 是 **hub 机器** SSH 到这台的主机名（两边各自的 `~/.ssh/config`，可以和第 1 步的 `ssh` 不同）；`id` 最好和第 1 步一致；
+   `name` 是 App 里显示的名字；`icon` 取 `server` / `laptop` / `desktop`。`jarvisd` 不在 `~/.jarvis/bin/jarvisd` 时用 `remote_bin` 指定。
+   顺便可以填 `assistant`（见下文 hub.json 一节）。
+
+4. **重启 hub 让它读到新配置**：`./scripts/deploy.sh <hub 机器 id>`（或在 hub 机器上 `systemctl --user restart jarvisd`）。
+
+5. **配对手机**：在 hub 机器上跑 `~/.jarvis/bin/jarvisd hub pair`，用 App 扫二维码（或手动填地址和 token）。
+
+6. **检查**：App「设置 › 机器」每台显示在线；「Agents」tab 里能看到每台电脑上 herdr 里的会话。某台不在线时先在 hub 机器上手动跑
+   `ssh -o BatchMode=yes <ssh_host> '~/.jarvis/bin/jarvisd node --stdio'`，看是 SSH 不通还是二进制不在。
+
+之后加一台电脑：两份配置的 `machines` 各加一行，跑 `./scripts/deploy.sh <新机器 id> <hub 机器 id>`。
+
+### 目前的限制
+
+- 部署脚本只会把 hub 装在 Linux 上（systemd + docker），hub 暂时不能放在 Mac 上。
+- 机器列表要写两处：开发机的 `config.json` 管「部署到哪」，hub 的 `hub.json` 管「hub 接入哪些」。
+
 ## 构建 / 部署配置（config.json）
 
 ```json
