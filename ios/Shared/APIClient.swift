@@ -165,6 +165,19 @@ nonisolated struct APIClient: Sendable {
         return data
     }
 
+    struct NewerResponse: Decodable, Sendable {
+        var items: [Item]
+        /// The hub stopped at its cap: more came after these, so a gap would remain (take the latest page instead).
+        var moreAfter: Bool?
+        enum CodingKeys: String, CodingKey { case items; case moreAfter = "more_after" }
+    }
+
+    /// Everything after `afterSeq` (background sync of a session the app has not opened).
+    func items(_ k: SessionKey, afterSeq: Int) async throws -> NewerResponse {
+        let data = try await request("GET", sp(k) + "/items", query: ["after_seq": String(afterSeq), "lazy_images": "1"])
+        return try await Task.detached(priority: .utility) { try JSON.decoder.decode(NewerResponse.self, from: data) }.value
+    }
+
     struct SendBody: Encodable { var text: String; var images: [ImagePayload]?; var launcher: String? }
     /// launcher switches the model of a headless (assistant) conversation from this message on.
     func send(_ k: SessionKey, text: String, images: [ImagePayload] = [], launcher: String? = nil) async throws {

@@ -228,11 +228,15 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	q := r.URL.Query()
 	params := map[string]any{"session_id": r.PathValue("sid"), "before_seq": atoi(q.Get("before_seq")), "limit": atoi(q.Get("limit")),
 		"turns": atoi(q.Get("turns"))}
+	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
+		params["after_seq"] = atoi(q.Get("after_seq"))
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	var res struct {
-		Items   []proto.Item `json:"items"`
-		HasMore bool         `json:"has_more"`
+		Items     []proto.Item `json:"items"`
+		HasMore   bool         `json:"has_more"`
+		MoreAfter bool         `json:"more_after,omitempty"`
 	}
 	if err := m.call(ctx, "session.items", params, &res); err != nil {
 		callErr(w, err)
