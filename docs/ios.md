@@ -11,7 +11,7 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
 右上角随时切换启动器 / 模型，下一条消息起用 `--resume` 换过去；首页模型标签决定新对话用哪个，默认在设置里改），CLAUDE.md 由 hub 生成，告诉它怎么访问各台电脑（ssh）、飞书等公司数据（lark-* / bytedance-* skills）、iPhone（phone_*）和邮件（mail_*）。首页是问候 + 可用设备 + 6 个建议；发出第一句立即显示气泡和「正在准备」，后台起会话。对话里隐藏思考，工具调用折成一行「工具 N · 电脑、iPhone…」。左上角历史对话，右上角新对话；首次启动自动接上最近一段 |
 | 开发 | 左上角菜单选分组方式（`DevGrouping`，记住）：按项目（默认，下面描述的样子）/ 按状态（需要你 → 完成未看 → 工作中 → 待唤醒 → 已屏蔽 → 已看，已看一段默认折叠；「待唤醒」是没有新消息要看、但 `/loop` 还没到点或后台命令 / 子代理还在跑的 Agent，过几分钟可能有新消息）/
 按机器（每台机器一段，标题有在线状态和状态计数，段内按状态排、同状态按最后更新时间、空闲折叠）；不按项目时每行前面带「空间 ›」（按状态时还带机器名）；三种分组用同一个顺序（`ChatsView.rank`）：需要你 → 完成未看 → 工作中 → 待唤醒 → 已屏蔽 → 已看，同一状态按最后更新时间排（新的在上）；屏蔽了的工作中 / 完成未看 / 待唤醒的 Agent 算「已屏蔽」（需要你的照旧排第一）。按项目时：原来的会话列表（不含助手对话）：「需要你处理」卡片 → 置顶的 Agent（置顶的 Agent 只在这里出现一次、行上不写「工作中」之类的状态字（颜色已经表达），不再出现在空间 / 状态 / 机器分组里；空间内的 Agent 按上面的状态顺序排（空间页 `SpaceView` 仍按 tab 顺序，和 herdr 一致）；手表仍按 `AgentState.priority`） → 置顶的空间 → 进行中 → 刚完成 → 屏蔽但有 Agent 在跑的空间（弱显示）→ 空闲的空间（折叠，屏蔽的空闲空间也在这里）；搜索、按机器筛选、左滑置顶 / 中断、右滑关闭（长按菜单、对话页「…」也有「关闭 Agent…」，herdr 里的任何 Agent 都能关，先从底部弹出确认卡片 `CloseAgentSheet`：哪个 Agent、在哪台机器哪个标签页、关了会怎样，「关闭 Agent」/「取消」）；长按空间标题置顶空间。置顶存在 hub（`/api/v1/pins`）。`/loop` 驱动的 Agent 带「⟳ 下次 12:20」标记、不折进空闲；轮次结束但还有后台命令 / 子代理在跑的 Agent 带琥珀色「⚙ 后台 N」，同样不折进空闲，它所在的空间也不算空闲空间，长按可停止循环。改名（空间：标题 ⋯ / 空间页菜单「重命名空间」，同步改 herdr workspace；Agent：长按 / 对话页「…」「重命名…」，一次改 herdr tab 名和 Claude 会话名，Mac 上 herdr 和 claude --resume 看到的一致）。屏蔽（Agent：长按或对话页「…」菜单；空间：标题右侧的 ⋯，或空间页右上角菜单——列表分组标题上的长按菜单触发不了）：不再推送通知（空间屏蔽时，其中的 Agent 可以单独「开启通知」，反之亦然——每个 Agent 的开关叠在空间的设置上，`Pins.togglingMute`）；列表里弱化（状态色变灰、🔕、不透明度 0.8——比工作中的弱，不比空闲的空间淡），在跑的照常显示不折叠，屏蔽且没在跑的空间就是普通的空闲空间；Agents tab 角标不计（`/api/v1/mutes`） |
-| 信息 | 照飞书手机端「消息」页：顶部置顶栏（头像 + 未读角标，一行 6 个 + 展开）、消息 / 未读 N / 标记 三个视图；左上角「分组」抽屉：消息、已完成、标记、全部标签，最后是邮件。行样式同飞书：头像右上角角标（免打扰灰色、99+）、名字后的外部 / 公开 / 机器人标签、群聊预览带发送者、[有人@我]、免打扰铃铛。消息列表不重复显示置顶会话、不显示已完成；带标签的会话按标签显示规则（读完即隐去，飞书服务端规则）。右滑「完成」，左滑 标为未读 / 置顶 / 免打扰，长按 置顶、标为未读、标记、标签、免打扰、完成。聊天页同 Open Lark：所有人（包括自己）的消息都在左侧带头像，群聊里连续消息的第一条显示名字，自己的气泡蓝色（#D1E3FF / 深色 #133063）；点头像或名字看资料卡（封面、签名、状态、发消息、部门 / 上级 / 邮箱等，上级可继续点开）；点表情回应切换自己的回应，「☺︎」或长按「表情回复」打开常用 + 全部表情；字节圈分享链接渲染成卡片，点开看帖子全文、图片和评论。进群从最早一条未读开始（「以下为新消息」分隔线），往下滚加载更新的，只把上过屏的消息上报为已读；「N 条新消息 / 回到最新」「有人@你」跳转。卡片渲染等见下文「飞书消息渲染」；邮件：合并收件箱 / 单账号、详情、回复、写信、「让 Claude 处理」、邮箱管理（右上角菜单），「AI 一键添加」邮箱 |
+| 收件箱 | 飞书消息和邮件在一个列表里，一行一件事（一个会话的新消息、一个邮件线程），AI 分拣，左滑已处理；筛选来源 / 账号 / 类型（`docs/inbox.md`）。点开飞书是会话页，同 Open Lark：所有人（包括自己）的消息都在左侧带头像，群聊里连续消息的第一条显示名字，自己的气泡蓝色（#D1E3FF / 深色 #133063）；点头像或名字看资料卡；点表情回应切换自己的回应，「☺︎」或长按「表情回复」打开常用 + 全部表情；字节圈分享链接渲染成卡片，点开看帖子全文、图片和评论。打开时停在这件事的第一条新消息，只把上过屏的消息上报为已读。卡片渲染等见下文「飞书消息渲染」；邮件：详情、回复、写信、「让 Claude 处理」、邮箱管理（右上角菜单），「AI 一键添加」邮箱 |
 | 设置 | 助手（默认启动器 / 模型；「主动做事和记忆」四页，`AssistantProactiveViews.swift`：定时任务——列表行尾开关直接启停，编辑已有的离开页面即保存，新建（＋，可选会前准备 / 周报 / 下班前盘点模板）是带「取消 / 添加」的浮层，避免试一下模板就建出来；立即运行 / 查看上次结果切到「对话」打开那段对话；已安排的跟进——按时间排，左滑取消，继续对话的点进去打开；记忆——解析 frontmatter，标题优先取 MEMORY.md 索引里的中文标题，类型标签，详情 Markdown 渲染，「编辑」改整个文件，左滑删除，索引单独一行只读；关于我——编辑 notes，离开即保存）、Claude Code 设置（各机器 `~/.claude/settings.json` 的白名单项：离开回顾 recap、思考强度、总是思考、回复语言等，可一键应用到所有机器）、机器（二级页：在线状态、会话数、版本、启动器、重连）、手机数据开关和授权、通知、重新配对 |
 
 对话页：
@@ -24,7 +24,7 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
 - 后台同步（推拉结合，照 IM 的做法；只在 App 前台且连着 hub 时）：hub 推「哪个会话变了」，App 自己按游标拉增量。
   Agents（`AgentSync`）：会话列表 / `revs` 事件里的 `rev` 和本地记下的不同，就按 `after_seq` 拉新内容，内存里有这个对话就合并进去，
   没有就写进磁盘缓存（`chats-v2`），打开时直接就是最新的；范围是活着的 Agent + 24 小时内用过的会话（最多 40 个，最近的先拉，并发 3），
-  正在看的对话靠自己的订阅，不重复拉。飞书（`LarkSync`）：hub 转发 Open Lark 的实时事件（`lark`），信息列表和打开的会话收到就刷新
+  正在看的对话靠自己的订阅，不重复拉。飞书（`LarkSync`）：hub 转发 Open Lark 的实时事件（`lark`），收件箱里的飞书会话和打开的会话收到就刷新
   （轮询只作兜底：列表 90 秒、会话 60 秒）；收件箱里有变化的会话在后台取最新一页写进 `lark-chat-<id>` 缓存，连上 hub 时把最近 20 个
   补一遍；未读会话的缓存覆盖到第一条未读时也直接用缓存打开。
 - 设置 › 存储空间（`StorageView`）：App 在这台手机上占用的空间，按类别（Agent 对话、对话图片、飞书图片和文件、列表和飞书会话、网页、
@@ -80,8 +80,8 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
   列表（`frozenAt`），回到最新再出现，所以不会把正在看的内容挤走。不要用 `defaultScrollAnchor(…, for: .sizeChanges)`：翻转后它锚在远端，
   一变高就把视图带进没渲染的区域（白屏）。倒置后安全区会落错端：滚动视图忽略纵向安全区，用 `contentMargins` 按实际 inset 补留白；
   iOS 26 的边缘模糊会按未翻转的视图算区域、把整页蒙住，所以关掉（`scrollEdgeEffectHidden`）。
-- 本地缓存（`StateCache`，Caches/state）：机器 / 会话 / 待处理交互 / 助手设置（`dev`）、信息页各列表 + 置顶 + 标签 + 标记 + 邮件（`inbox`，
-  `InboxCache`）、每个飞书会话最近 80 条（`lark-chat-<id>`）。冷启动、断网、切 tab 都先画缓存，后台静默刷新；有缓存就不显示转圈。
+- 本地缓存（`StateCache`，Caches/state）：机器 / 会话 / 待处理交互 / 助手设置（`dev`）、收件箱（`inbox-items`，`InboxStore`）、
+  邮箱账号（`mail-accounts`）、每个飞书会话最近 80 条（`lark-chat-<id>`）。冷启动、断网、切 tab 都先画缓存，后台静默刷新；有缓存就不显示转圈。
 - 历史：按轮次分页，首次进入和每次滑到最上面都取两轮完整的「用户输入 + 回答」（`turns=2`），不按条数切；顶部转圈自动加载，
   没有「加载更早」按钮。每个会话的最后两轮存在本机（`ChatCache`，Caches/chats，超过 6 MB 去掉图片），打开 / 切换会话先画缓存再合并服务器数据，
   不出现空白。轮次开始 / 结束、自己发了消息、切回「对话」选项卡时都回到底部（一轮结束会收起，内容骤短，不跳会停在空白处）。
@@ -186,7 +186,7 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
 ## DEBUG 启动参数（仅 Debug，Release 检查不含这些字符串）
 
 `-pairURL jarvis://pair?...`（免扫码配对、不弹通知授权）、`-openSession <machine>/<session>`、
-`-showNewChat YES`、`-tab dev|mail|settings`、`-openAssistant <machine>/<session>`、`-newAssistant YES`、`-openFirstImage YES`（打开会话里第一张图的查看器）、`-openTerminal YES`、`-showPad YES`、`-openLark <feedId>`（直接打开飞书会话，`-openLarkName` 标题，`-openLarkTopic YES` 话题群，`-openLarkAt <position>` 打开到某条消息）、`-larkFocus <messageId>`（滚到该条消息）、`-inboxDrawer YES`（打开信息页的分组抽屉）、`-larkProfile <userId>`（会话里弹出此人资料卡）、`-larkPicker YES`（对最后一条消息弹表情回复）、`-larkMoments <postId>`（打开字节圈帖子）；信息页的分组 / 视图可用 `-inbox.group done|flagged|mail|label:<id>:<名字>`、`-inbox.tab 未读` 直接指定（@AppStorage 读启动参数）、`-larkTop YES`（飞书会话从最早一条开始显示，截长卡片用）、`-addMail YES`（打开管理邮箱 › 添加邮箱）、`-tab settings -openAssistantPage assistant|routines|routine|newRoutine|followups|memory|memoryFile|memoryEdit|about`（设置 › 助手的各页；`routine` 打开第一个定时任务，`newRoutine` 弹出「下班前盘点」模板的新建浮层，`memoryFile` / `memoryEdit` 打开第一条记忆 / 它的编辑器）。`scripts/sim.sh` 封装了编译、安装、配对、启动（`SIM=<udid>` 换模拟器；多个 agent 同时开发时各用各的模拟器，否则会互相覆盖安装）。
+`-showNewChat YES`、`-tab dev|mail|settings`、`-openAssistant <machine>/<session>`、`-newAssistant YES`、`-openFirstImage YES`（打开会话里第一张图的查看器）、`-openTerminal YES`、`-showPad YES`、`-openLark <feedId>`（直接打开飞书会话，`-openLarkName` 标题，`-openLarkTopic YES` 话题群，`-openLarkAt <position>` 打开到某条消息）、`-larkFocus <messageId>`（滚到该条消息）、`-larkProfile <userId>`（会话里弹出此人资料卡）、`-larkPicker YES`（对最后一条消息弹表情回复）、`-larkMoments <postId>`（打开字节圈帖子）、`-openInboxFirst YES`（收件箱打开第一件未处理的）、`-larkTop YES`（飞书会话从最早一条开始显示，截长卡片用）、`-addMail YES`（打开管理邮箱 › 添加邮箱）、`-tab settings -openAssistantPage assistant|routines|routine|newRoutine|followups|memory|memoryFile|memoryEdit|about`（设置 › 助手的各页；`routine` 打开第一个定时任务，`newRoutine` 弹出「下班前盘点」模板的新建浮层，`memoryFile` / `memoryEdit` 打开第一条记忆 / 它的编辑器）。`scripts/sim.sh` 封装了编译、安装、配对、启动（`SIM=<udid>` 换模拟器；多个 agent 同时开发时各用各的模拟器，否则会互相覆盖安装）。
 检查历史渲染：`-loadAll YES`（加载全部历史并滚到顶）、`-fromSeq <seq>`（从包含这条用户消息的那一轮开始显示，长历史里滚动定位会漂）、
 `-dropUsers YES`（隐藏那一轮的用户气泡，一屏看全过程行和答复）。`-openPane terminal|git|files` 打开会话页的某个选项卡；
 `-simulateTap <machine>/<session>` 启动 4 秒后走一遍「点通知」的处理；`-showMenu YES` 在最后一条回复（配合 `-fromSeq` 是那一轮的回复）上打开长按操作条。
