@@ -27,6 +27,13 @@ final class AgentSync {
         synced = (UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: Int64]) ?? [:]
     }
 
+    /// The disk cache was cleared: pull everything recent again.
+    func forget() {
+        synced = [:]
+        save()
+        schedule()
+    }
+
     /// A machine's full session list arrived.
     func sessions(_ list: [Session]) {
         for s in list { if let r = s.rev { known[s.key] = r } }

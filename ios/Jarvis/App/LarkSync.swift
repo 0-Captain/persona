@@ -39,6 +39,12 @@ final class LarkSync {
         }
     }
 
+    /// The chat caches were cleared: fetch the recent conversations again.
+    func forget() {
+        fetched = [:]
+        reconnected()
+    }
+
     /// The inbox learned its conversations.
     func know(_ convs: [LarkConversation]) {
         for c in convs { known[c.id] = c }

@@ -153,3 +153,5 @@ Jarvis：给自己用的 iPhone + Apple Watch 助手。「对话」tab 是能访
   hub 只推每个会话的 `rev`（transcript 字节数），App 按 `after_seq` 拉增量（`docs/ios.md` 后台同步）。整个会话列表约 130 KB，
   别为 rev 变化重发列表，用单独的 `revs` 事件。Open Lark 有实时事件 WebSocket（`/agent/v1/events`，`message.upserted` /
   `conversation.upserted`），飞书的推送从这里来。
+- hub 的 API 默认回 `Cache-Control: no-store`：不加的话 iOS 的 URLCache 会把每个 JSON 分页存一份（后台同步十几 MB，从来不读）。
+  App 自己做磁盘缓存的东西（对话图片、飞书媒体）用 `APIClient.uncachedSession` 取，否则同一份字节存两遍。

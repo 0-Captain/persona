@@ -137,6 +137,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, errors.New("invalid token"))
 			return
 		}
+		// API answers are live data: without this the phone's URLCache kept a copy of every page it pulled (megabytes,
+		// never read again). Images and media that may be cached set their own Cache-Control.
+		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
 }
