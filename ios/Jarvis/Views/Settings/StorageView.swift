@@ -218,10 +218,10 @@ struct StorageView: View {
                         kind.color.frame(width: max(2, geo.size.width * CGFloat(bytes) / CGFloat(total)))
                     }
                 }
-                if total == 0 { Color.primary.opacity(0.08) }
+                if total == 0 { Theme.Fill.chip }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.08))
+            .background(Theme.Fill.chip)
             .clipShape(.rect(cornerRadius: Theme.Radius.badge, style: .continuous))
         }
         .frame(height: 12)

@@ -40,7 +40,7 @@ struct SiblingMenu: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .frame(height: 36)
-                .background(Color.primary.opacity(0.05), in: .capsule)
+                .background(Theme.Fill.well, in: .capsule)
                 .overlay(alignment: .topTrailing) {
                     if waiting { StatusDot(state: .needsYou, size: 8).offset(x: 1, y: -1) }
                 }

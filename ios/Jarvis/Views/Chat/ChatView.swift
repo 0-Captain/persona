@@ -1076,7 +1076,7 @@ struct ChatView: View {
                 .font(.footnote.weight(.semibold))
                 .padding(.horizontal, 12)
                 .frame(height: 28)
-                .background(Color.primary.opacity(0.06), in: .capsule)
+                .background(Theme.Fill.chip, in: .capsule)
                 .contentShape(.capsule)
             }
             .buttonStyle(.plain)
@@ -1613,7 +1613,7 @@ struct ChatSkeleton: View {
         VStack(alignment: .leading, spacing: 14) {
             ForEach(0..<5, id: \.self) { i in
                 RoundedRectangle(cornerRadius: Theme.Radius.control)
-                    .fill(Color.primary.opacity(on ? 0.08 : 0.04))
+                    .fill(on ? Theme.Fill.chip : Theme.Fill.well)
                     .frame(width: [220, 300, 180, 260, 140][i], height: 14)
                     .frame(maxWidth: .infinity, alignment: i == 0 ? .trailing : .leading)
             }
@@ -1947,7 +1947,7 @@ struct QueueStrip: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                    .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
                 }
                 .disabled(busy)
             }
@@ -2207,7 +2207,7 @@ struct WorkCardSlice: View {
         let r = Self.radius
         UnevenRoundedRectangle(topLeadingRadius: top ? r : 0, bottomLeadingRadius: bottom ? r : 0,
                                bottomTrailingRadius: bottom ? r : 0, topTrailingRadius: top ? r : 0, style: .continuous)
-            .fill(Color.primary.opacity(0.04))
+            .fill(Theme.Fill.well)
             .overlay { WorkCardEdges(top: top, bottom: bottom, radius: r).stroke(Theme.cardStroke, lineWidth: 0.5) }
             .padding(.top, top ? 0 : -Self.bridge)
             .padding(.bottom, bottom ? 0 : -Self.bridge)

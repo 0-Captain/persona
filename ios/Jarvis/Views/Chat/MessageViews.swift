@@ -186,7 +186,7 @@ struct PeerMessage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
-        .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
         .padding(.trailing, 32)
         .messageLongPress(id: item.id)
@@ -208,7 +208,7 @@ struct PendingBubble: View {
                 HStack(spacing: 6) {
                     Spacer(minLength: 48)
                     ForEach(Array(msg.images.enumerated()), id: \.offset) { _, p in
-                        Color.primary.opacity(0.06)
+                        Theme.Fill.chip
                             .frame(width: msg.images.count == 1 ? 120 : 76, height: msg.images.count == 1 ? 120 : 76)
                             .overlay { ChatThumbnail(payload: p) }
                             .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -299,7 +299,7 @@ struct SentPhotos: View {
             ForEach(Array(images.enumerated()), id: \.offset) { i, p in
                 let side: CGFloat = images.count == 1 ? 140 : 84
                 Button { viewer = i } label: {
-                    Color.primary.opacity(0.06)
+                    Theme.Fill.chip
                         .frame(width: side, height: side)
                         .overlay { ChatThumbnail(payload: p) }
                         .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -352,7 +352,7 @@ struct AttachedImages: View {
 
     private func thumb(_ path: String) -> some View {
         let side: CGFloat = paths.count == 1 ? 120 : 76
-        return Color.primary.opacity(0.06)
+        return Theme.Fill.chip
             .frame(width: side, height: side)
             .overlay { // the square sets the size; the photo fills and is cropped to it
                 if let p = loaded[path] {
@@ -460,7 +460,7 @@ struct NoticeRow: View {
             .multilineTextAlignment(.center)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: .capsule)
+            .background(Theme.Fill.well, in: .capsule)
             .frame(maxWidth: .infinity)
     }
 
@@ -475,7 +475,7 @@ struct NoticeRow: View {
         .font(.caption)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.05), in: .capsule)
+        .background(Theme.Fill.well, in: .capsule)
         .frame(maxWidth: .infinity)
     }
 
@@ -527,7 +527,7 @@ struct WakeChip: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: .capsule)
+            .background(Theme.Fill.well, in: .capsule)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
@@ -581,7 +581,7 @@ struct RecapCard: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: .capsule)
+            .background(Theme.Fill.well, in: .capsule)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)

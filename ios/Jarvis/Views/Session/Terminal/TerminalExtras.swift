@@ -329,7 +329,7 @@ struct SuggestionStrip: View {
                     Button { Haptics.tap(); pick(s) } label: {
                         Text(s).font(.system(.footnote, design: .monospaced)).lineLimit(1)
                             .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.07), in: .capsule)
+                            .background(Theme.Fill.chip, in: .capsule)
                     }
                     .buttonStyle(.plain)
                 }

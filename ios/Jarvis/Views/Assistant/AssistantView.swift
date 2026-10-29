@@ -376,7 +376,7 @@ struct AssistantToolsRow: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.04), in: .capsule)
+                .background(Theme.Fill.well, in: .capsule)
             }
             .buttonStyle(.plain)
             if open {

@@ -50,7 +50,7 @@ struct SessionPaneBar: View {
             }
         }
         .padding(3)
-        .background(Color.primary.opacity(0.05), in: .capsule)
+        .background(Theme.Fill.well, in: .capsule)
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
     }
@@ -81,7 +81,7 @@ private struct PaneSegment: View {
             .font(.system(size: 10, weight: .bold).monospacedDigit())
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(on ? Theme.accent.opacity(0.18) : Color.primary.opacity(0.08), in: .capsule)
+            .background(on ? Theme.accent.opacity(0.18) : Theme.Fill.chip, in: .capsule)
     }
 }
 
@@ -261,7 +261,7 @@ struct TerminalPanel: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(10)
-                .background(Color.primary.opacity(0.08), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                .background(Theme.Fill.chip, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .stroke(mods.active ? Theme.accent.opacity(0.6) : .clear, lineWidth: 1.5))
                 .onSubmit(sendInput)
@@ -834,7 +834,7 @@ struct BackgroundTasksStrip: View {
                 }
             }
             .padding(10)
-            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+            .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -1019,7 +1019,7 @@ struct LoopTickRow: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.04), in: .capsule)
+        .background(Theme.Fill.well, in: .capsule)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
@@ -1077,7 +1077,7 @@ struct AgentStrip: View {
             .font(.caption.weight(on ? .semibold : .medium))
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(on ? Theme.accent.opacity(0.15) : Color.primary.opacity(0.05), in: .capsule)
+            .background(on ? Theme.accent.opacity(0.15) : Theme.Fill.well, in: .capsule)
             .overlay(Capsule().stroke(on ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
             .foregroundStyle(on ? Theme.accent : Color.primary)
         }

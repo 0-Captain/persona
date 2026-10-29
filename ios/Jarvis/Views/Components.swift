@@ -104,7 +104,7 @@ struct Chip: View {
 
     private var fill: Color {
         switch look {
-        case .neutral: Color.primary.opacity(0.06)
+        case .neutral: Theme.Fill.chip
         case .tint(let c, let text): text == nil ? c.opacity(0.12) : c // a tone's tint is already soft
         case .outline: .clear
         }
@@ -266,7 +266,7 @@ struct CloseAgentSheet: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+            .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
             .padding(.horizontal, 20)
             .padding(.top, 20)
 
