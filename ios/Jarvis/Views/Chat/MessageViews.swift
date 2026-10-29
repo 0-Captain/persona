@@ -32,7 +32,7 @@ extension MarkdownUI.Theme {
                     .markdownTextStyle { FontFamilyVariant(.monospaced); FontSize(.em(0.8)) }
                     .padding(12)
             }
-            .background(Theme.codeBackground, in: .rect(cornerRadius: 12, style: .continuous))
+            .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
             .markdownMargin(top: 4, bottom: 12)
         }
         .blockquote { config in
@@ -118,7 +118,7 @@ struct UserBubble: View {
                         .foregroundStyle(Theme.userBubbleText)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(Theme.userBubbleFill, in: .rect(cornerRadius: 20, style: .continuous))
+                        .background(Theme.userBubbleFill, in: .rect(cornerRadius: Theme.Radius.bubble, style: .continuous))
                         .messageLongPress(id: item.id)
                 }
             }
@@ -186,8 +186,8 @@ struct PeerMessage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
-        .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
         .padding(.trailing, 32)
         .messageLongPress(id: item.id)
         .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts)
@@ -211,7 +211,7 @@ struct PendingBubble: View {
                         Color.primary.opacity(0.06)
                             .frame(width: msg.images.count == 1 ? 120 : 76, height: msg.images.count == 1 ? 120 : 76)
                             .overlay { ChatThumbnail(payload: p) }
-                            .clipShape(.rect(cornerRadius: 12, style: .continuous))
+                            .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
                 }
             }
@@ -244,7 +244,7 @@ struct PendingBubble: View {
                     .foregroundStyle(Theme.userBubbleText)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(Theme.userBubbleFill, in: .rect(cornerRadius: 20, style: .continuous))
+                    .background(Theme.userBubbleFill, in: .rect(cornerRadius: Theme.Radius.bubble, style: .continuous))
                     .opacity(msg.state == .failed || msg.state == .waiting ? 0.6 : 1)
             }
             if msg.state == .waiting {
@@ -276,7 +276,7 @@ struct MergedUserBubble: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Theme.userBubbleFill, in: .rect(cornerRadius: 20, style: .continuous))
+            .background(Theme.userBubbleFill, in: .rect(cornerRadius: Theme.Radius.bubble, style: .continuous))
             .messageLongPress(id: items.first?.id ?? "")
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -302,8 +302,8 @@ struct SentPhotos: View {
                     Color.primary.opacity(0.06)
                         .frame(width: side, height: side)
                         .overlay { ChatThumbnail(payload: p) }
-                        .clipShape(.rect(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+                        .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("图片 \(i + 1)，点按查看大图")
@@ -361,8 +361,8 @@ struct AttachedImages: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            .clipShape(.rect(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+            .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
             .contentShape(.rect)
     }
 }
@@ -606,7 +606,7 @@ struct RecapStrip: View {
             close()
         } label: {
             HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5).fill(Theme.accent).frame(width: 3)
+                Capsule().fill(Theme.accent).frame(width: 3)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.uturn.backward.circle.fill").foregroundStyle(Theme.accent)
@@ -628,8 +628,8 @@ struct RecapStrip: View {
             .fixedSize(horizontal: false, vertical: true) // as tall as the text: the bar would take all the room
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(Theme.accent.opacity(0.08), in: .rect(cornerRadius: 14, style: .continuous))
-            .contentShape(.rect(cornerRadius: 14))
+            .background(Theme.accent.opacity(0.08), in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+            .contentShape(.rect(cornerRadius: Theme.Radius.card))
         }
         .buttonStyle(.plain)
         .contextMenu { CopyButton(text: item.text ?? "") }
