@@ -142,7 +142,12 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
     按键栏（`TerminalKeyBar`）：ctrl / alt / ⇧ 三个修饰键照搬 Moshi——单击粘滞（只作用于下一个键）、快速双击锁定（再点一下解锁，键上填满色并带一道横线）、
     按住期间一直按着（松手时没按别的键就变成粘滞）；修饰键也作用于下面输入框里打的字：按下修饰键时打的下一个字符立刻作为组合键发出
     （ctrl、c → `ctrl+c`；只有 shift 时发大写字符），输入框描边变色、占位文字提示；发送按钮的回车也带上修饰键（shift+enter 在 Claude 里换行）。
-    然后是 esc、tab、直达的 ⌃C 和游戏手柄图标（点开浮出方向键 + 回车十字键盘，方向键也带修饰键）。键名就是 herdr `send-keys` 的写法，
+    然后是 esc、tab、直达的 ⌃C 和游戏手柄图标（点开浮出方向键 + 回车十字键盘，方向键也带修饰键）。
+    操作层：捏合调字号（7–20，存 `terminalFontSize`）；双指左右滑切到同一空间的上 / 下一个 Agent（herdr 的 tab），上下滑切到同一台电脑的相邻空间；
+    双击终端粘贴剪贴板（不带回车，多行先确认）；输入框左边的闪电是快捷命令（单击填入、双击直接发送，`terminalShortcuts`）；
+    终端右上角的调节按钮打开「终端设置」：编辑快捷命令、键栏显示哪些键（ctrl 一直在）、「不打字时收起键栏」、配色、字号、换行。
+    打字时输入框上方出补全：之前在提示符（`$ ` `❯ ` `➜ ` …）后敲过的命令、屏幕上出现过的路径 / 名字，**只用窗格里的内容，不读电脑的 shell 历史**。
+    听写用系统键盘的麦克风（App 里没有单独的语音输入）。键名就是 herdr `send-keys` 的写法，
     组合顺序 ctrl+alt+shift+键，herdr 会编码（ctrl+shift+a 发 CSI u），不认识的键名整组拒绝（`invalid_key`）。终端里的按键按按下的顺序串行发送。
     实时状态条上的终端图标打开同一个面板的全屏版。
   - Git（`GitPane`）：分支、上游 ↑↓、暂存数；改动列表（状态字母、+/− 行数、已暂存 / 部分暂存），点开看 diff（新旧行号、红绿底、不换行横滑，
@@ -225,7 +230,7 @@ Bundle ID 来自配置（`app.bundle_id`，手表 `<id>.watchkitapp`，`docs/con
 ## DEBUG 启动参数（仅 Debug，Release 检查不含这些字符串）
 
 `-pairURL jarvis://pair?...`（免扫码配对、不弹通知授权）、`-openSession <machine>/<session>`、
-`-showNewChat YES`、`-tab dev|mail|settings`、`-openAssistant <machine>/<session>`、`-newAssistant YES`、`-openFirstImage YES`（打开会话里第一张图的查看器）、`-openTerminal YES`、`-showPad YES`、`-showKeyMods locked,once,held`（终端键栏的 ctrl / alt / shift 置成这些状态）、`-terminalWrap NO`、`-terminalTheme solarized|midnight`、`-openLark <feedId>`（直接打开飞书会话，`-openLarkName` 标题，`-openLarkTopic YES` 话题群，`-openLarkAt <position>` 打开到某条消息）、`-larkFocus <messageId>`（滚到该条消息）、`-larkProfile <userId>`（会话里弹出此人资料卡）、`-larkPicker YES`（对最后一条消息弹表情回复）、`-larkMoments <postId>`（打开字节圈帖子）、`-openInboxFirst YES`（收件箱打开第一件未处理的）、`-larkTop YES`（飞书会话从最早一条开始显示，截长卡片用）、`-addMail YES`（打开管理邮箱 › 添加邮箱）、`-tab settings -openAssistantPage assistant|routines|routine|newRoutine|followups|memory|memoryFile|memoryEdit|about`（设置 › 助手的各页；`routine` 打开第一个定时任务，`newRoutine` 弹出「下班前盘点」模板的新建浮层，`memoryFile` / `memoryEdit` 打开第一条记忆 / 它的编辑器）。`scripts/sim.sh` 封装了编译、安装、配对、启动（`SIM=<udid>` 换模拟器；多个 agent 同时开发时各用各的模拟器，否则会互相覆盖安装）。
+`-showNewChat YES`、`-tab dev|mail|settings`、`-openAssistant <machine>/<session>`、`-newAssistant YES`、`-openFirstImage YES`（打开会话里第一张图的查看器）、`-openTerminal YES`、`-showPad YES`、`-showKeyMods locked,once,held`（终端键栏的 ctrl / alt / shift 置成这些状态）、`-terminalWrap NO`、`-terminalTheme solarized|midnight`、`-focusTerminalInput YES`、`-openShortcutsPanel YES`、`-openTerminalSettings YES`、`-openLark <feedId>`（直接打开飞书会话，`-openLarkName` 标题，`-openLarkTopic YES` 话题群，`-openLarkAt <position>` 打开到某条消息）、`-larkFocus <messageId>`（滚到该条消息）、`-larkProfile <userId>`（会话里弹出此人资料卡）、`-larkPicker YES`（对最后一条消息弹表情回复）、`-larkMoments <postId>`（打开字节圈帖子）、`-openInboxFirst YES`（收件箱打开第一件未处理的）、`-larkTop YES`（飞书会话从最早一条开始显示，截长卡片用）、`-addMail YES`（打开管理邮箱 › 添加邮箱）、`-tab settings -openAssistantPage assistant|routines|routine|newRoutine|followups|memory|memoryFile|memoryEdit|about`（设置 › 助手的各页；`routine` 打开第一个定时任务，`newRoutine` 弹出「下班前盘点」模板的新建浮层，`memoryFile` / `memoryEdit` 打开第一条记忆 / 它的编辑器）。`scripts/sim.sh` 封装了编译、安装、配对、启动（`SIM=<udid>` 换模拟器；多个 agent 同时开发时各用各的模拟器，否则会互相覆盖安装）。
 检查历史渲染：`-loadAll YES`（加载全部历史并滚到顶）、`-fromSeq <seq>`（从包含这条用户消息的那一轮开始显示，长历史里滚动定位会漂）、
 `-dropUsers YES`（隐藏那一轮的用户气泡，一屏看全过程行和答复）。`-openPane terminal|git|files` 打开会话页的某个选项卡；
 `-simulateTap <machine>/<session>` 启动 4 秒后走一遍「点通知」的处理；`-tab settings -openNotificationSettings YES`（设置 › 通知）；`-showFleetSample needsYou|working|done`（`-fleetDetails YES`）用编造的数据开实时活动；`-showTestNotification permission|plan` 进后台 3 秒后弹一条和交互推送一样的本地通知（UI 测试用它试按钮）；`-showMenu YES` 在最后一条回复（配合 `-fromSeq` 是那一轮的回复）上打开长按操作条。
