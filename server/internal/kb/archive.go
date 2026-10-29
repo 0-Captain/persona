@@ -1,0 +1,256 @@
+package kb
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// SourceChat is a chat as a source lists it, newest activity first.
+type SourceChat struct {
+	ID        string
+	Name      string
+	Kind      string // dm | group | bot
+	Topic     bool
+	UpdatedAt time.Time
+}
+
+// SourceMessage is one message as a source returns it.
+type SourceMessage struct {
+	ID         string
+	Position   string
+	SenderID   string
+	SenderName string
+	Mine       bool
+	Type       string // TEXT, POST, IMAGE, FILE, CARD, SYSTEM…
+	Text       string
+	At         time.Time
+	Media      []string // source paths of images / files, for Download
+}
+
+// Source is where chats come from (Feishu through Open Lark).
+type Source interface {
+	Name() string // "lark"
+	Chats(ctx context.Context, limit int) ([]SourceChat, error)
+	// Messages returns messages newer than after (the latest page when after is ""), oldest first,
+	// with the cursor to continue from.
+	Messages(ctx context.Context, chat SourceChat, after string, limit int) (msgs []SourceMessage, newer string, more bool, err error)
+	// Download saves one media path to dst.
+	Download(ctx context.Context, media, dst string) error
+}
+
+// Engine runs the pipeline: archive, compress, evolve, tag, prune (docs/knowledge.md).
+type Engine struct {
+	Store   *Store
+	Sources []Source
+	Model   Model
+	Owner   string // how the owner is called (the AI writes "我" for them)
+	Logf    func(string, ...any)
+	// Index mirrors an entity into the hub's Postgres index (optional).
+	Index func(kind, id, name string, t Tagging, oneLine string, updated time.Time)
+
+	// Limits (zero: defaults).
+	ChatsPerRun     int // how many recently active chats an archive run looks at (100)
+	FirstPage       int // how many messages a chat seen for the first time starts with (100)
+	PagesPerChat    int // pages read per chat and run (10)
+	AttachmentBytes int64
+}
+
+func (e *Engine) logf(f string, a ...any) {
+	if e.Logf != nil {
+		e.Logf("kb: "+f, a...)
+	}
+}
+
+func (e *Engine) index(kind, id, name string, t Tagging, one string, updated time.Time) {
+	if e.Index != nil {
+		e.Index(kind, id, name, t, one, updated)
+	}
+}
+
+func or(n, d int) int {
+	if n <= 0 {
+		return d
+	}
+	return n
+}
+
+// ChatID is the knowledge-base id of a source chat.
+func ChatID(source, id string) string { return SafeID(source + "-" + id) }
+
+// PersonID is the knowledge-base id of a sender.
+func PersonID(source, id string) string { return SafeID(source + "-" + id) }
+
+// Archive reads what is new in the recently active chats of every source and appends it to the day files.
+// It returns the ids of chats that got new messages.
+func (e *Engine) Archive(ctx context.Context) ([]string, error) {
+	var changed []string
+	for _, src := range e.Sources {
+		chats, err := src.Chats(ctx, or(e.ChatsPerRun, 100))
+		if err != nil {
+			return changed, fmt.Errorf("%s chats: %w", src.Name(), err)
+		}
+		for _, sc := range chats {
+			if ctx.Err() != nil {
+				return changed, ctx.Err()
+			}
+			n, err := e.archiveChat(ctx, src, sc)
+			if err != nil {
+				e.logf("archive %s %s: %v", src.Name(), sc.ID, err)
+				continue
+			}
+			if n > 0 {
+				changed = append(changed, ChatID(src.Name(), sc.ID))
+			}
+		}
+	}
+	return changed, nil
+}
+
+func (e *Engine) archiveChat(ctx context.Context, src Source, sc SourceChat) (int, error) {
+	id := ChatID(src.Name(), sc.ID)
+	c, ok := e.Store.Chat(id)
+	if !ok {
+		c = &Chat{ID: id, Source: src.Name(), SourceID: sc.ID, Kind: sc.Kind, Name: sc.Name, Created: time.Now().UTC()}
+	}
+	if sc.Name != "" {
+		c.Name = sc.Name
+	}
+	if sc.Kind != "" {
+		c.Kind = sc.Kind
+	}
+	// Nothing new since the last run (the list's time is the last message's).
+	if ok && !sc.UpdatedAt.IsZero() && !sc.UpdatedAt.After(c.LastAt) {
+		return 0, nil
+	}
+	cursor := c.Cursor
+	limit := 100
+	if cursor == "" {
+		limit = or(e.FirstPage, 100)
+	}
+	total := 0
+	for page := 0; page < or(e.PagesPerChat, 10); page++ {
+		msgs, newer, more, err := src.Messages(ctx, sc, cursor, limit)
+		if err != nil {
+			return total, err
+		}
+		var lines []Line
+		for _, m := range msgs {
+			if m.Position != "" && m.Position == cursor {
+				continue // the cursor's own message, if the source includes it
+			}
+			l := e.line(ctx, src, c, m)
+			if l.Text == "" {
+				continue
+			}
+			lines = append(lines, l)
+			e.notePerson(c, src.Name(), m)
+			if m.At.After(c.LastAt) {
+				c.LastAt = m.At
+			}
+		}
+		if err := e.Store.AppendMessages(c, lines); err != nil {
+			return total, err
+		}
+		total += len(lines)
+		if newer != "" {
+			cursor = newer
+		}
+		// Topic groups only page backwards: one page per run, the newest.
+		if !more || sc.Topic || newer == "" {
+			break
+		}
+	}
+	c.Cursor = cursor
+	c.Messages += total
+	c.Pending += total
+	if c.LastAt.IsZero() {
+		c.LastAt = sc.UpdatedAt
+	}
+	if err := e.Store.PutChat(c); err != nil {
+		return total, err
+	}
+	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	return total, nil
+}
+
+var docLink = regexp.MustCompile(`https?://[\w.-]+\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:docx|docs|wiki|sheets|base|mindnotes|slides)/[A-Za-z0-9]+`)
+
+// line turns a message into an archive line; images and files are saved under attachments/<day>/.
+func (e *Engine) line(ctx context.Context, src Source, c *Chat, m SourceMessage) Line {
+	sender := m.SenderName
+	if m.Mine {
+		sender = "我"
+	}
+	if sender == "" {
+		sender = "?"
+	}
+	text := strings.TrimSpace(m.Text)
+	if m.Type == "SYSTEM" && text == "" {
+		return Line{}
+	}
+	day := m.At.Local().Format("2006-01-02")
+	for i, media := range m.Media {
+		name := fmt.Sprintf("%s-%d%s", SafeID(m.ID), i, extOf(media, m.Type))
+		dst := e.Store.path(KindChat, c.ID, "attachments", day, name)
+		if err := src.Download(ctx, media, dst); err != nil {
+			e.logf("attachment %s: %v", m.ID, err)
+			continue
+		}
+		rel, _ := filepath.Rel(e.Store.path(KindChat, c.ID), dst)
+		text += fmt.Sprintf(" [附件](%s)", rel)
+	}
+	for _, u := range docLink.FindAllString(text, 5) {
+		e.noteDoc(u, c.ID, m.At)
+	}
+	return Line{At: m.At, Sender: sender, Text: text}
+}
+
+func extOf(media, typ string) string {
+	if ext := filepath.Ext(strings.SplitN(media, "?", 2)[0]); ext != "" && len(ext) <= 6 {
+		return ext
+	}
+	if typ == "IMAGE" || typ == "POST" {
+		return ".jpg"
+	}
+	return ""
+}
+
+// notePerson links the sender and the chat both ways.
+func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
+	if m.Mine || m.SenderID == "" {
+		return
+	}
+	pid := PersonID(source, m.SenderID)
+	p, ok := e.Store.Person(pid)
+	if !ok {
+		p = &Person{ID: pid, Source: source, SourceID: m.SenderID, Name: m.SenderName}
+	}
+	if m.SenderName != "" {
+		p.Name = m.SenderName
+	}
+	before, seen := len(p.Chats), p.LastSeen
+	p.Chats = addUnique(p.Chats, c.ID)
+	if m.At.After(p.LastSeen) {
+		p.LastSeen = m.At
+	}
+	c.People = addUnique(c.People, pid)
+	// Only write when something a reader cares about changed (not on every message of a busy group).
+	if !ok || len(p.Chats) != before || p.LastSeen.Sub(seen) > time.Hour {
+		if err := e.Store.PutPerson(p); err == nil {
+			e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		}
+	}
+}
+
+// noteDoc remembers a document link seen in a chat.
+func (e *Engine) noteDoc(u, chatID string, at time.Time) {
+	id := SafeID(u[strings.LastIndex(u, "/")+1:])
+	if _, ok := e.Store.Item(KindDoc, id); ok {
+		return
+	}
+	_ = e.Store.PutItem(&Item{Kind: KindDoc, ID: id, URL: u, At: at, Where: chatID, Seen: time.Now().UTC()})
+}
