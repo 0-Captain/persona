@@ -6,7 +6,7 @@ func TestSecretPrompt(t *testing.T) {
 	for _, s := range []string{
 		"$ sudo make install\n[sudo] password for me: ",
 		"Password:",
-		"me@example.host's password: \n",
+		"me@build.example's password: \n",
 		"Enter passphrase for key '/home/me/.ssh/id_ed25519':",
 		"Password for 'https://me@git.example.com':",
 		"Enter PIN for token:",
