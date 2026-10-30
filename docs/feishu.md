@@ -20,10 +20,13 @@
 ## 数据通道
 
 - `GET /api/v1/lark/raw/<path>` = Open Lark `GET /agent/v1/<path>`（只读；JSON 里的 `/api/...` 媒体路径已改写回 hub）。
-  `POST` 只放行 `search/page`、`search/mention-history`（只读搜索，POST 是因为 body 大）。助手的 `lark_api` 工具走同一套白名单（`lark.Read`）。
+  `POST` 只放行 `search/page`、`search/mention-history`（只读搜索，POST 是因为 body 大）。助手的 `lark_*` MCP 工具走同一套白名单（`lark.Read`）。
+- **助手自己调 Open Lark**（2026-10-30）：用 Open Lark 自带的 open-lark skill（仓库里的副本 `server/internal/assistantskills/open-lark`），
+  `ol METHOD PATH [JSON]` 直连 Open Lark 的 agent API，读写都能做；写操作先过 node 的闸门（会被别人看到的在手机上确认）。
+  详见 `docs/assistant.md`「飞书：Open Lark skill」。下面的接口速查是这边实测的补充，Open Lark 的 references 更全，以它和 `ol GET /` 为准。
 - 会话、消息、已读、发消息、表情回复、卡片按钮走 hub 的专用路由（`docs/protocol.md` 飞书 API）。
 
-## 接口速查（AI 调 `lark_api` 时有用，全部在 hub 机器上实测过）
+## 接口速查（hub 机器上实测过；助手现在用 open-lark skill，Open Lark 的 references 为准）
 
 ### 搜索
 - `search/page`（POST）body `{tab,query,cursor,limit,senderIds,chatIds,feedId,startTime,endTime,attachmentTypes,chatType,docTypes,ownerIds,sortType}`
