@@ -10,14 +10,14 @@
 <body>
 <main>
   <h1>隐私政策</h1>
-  <p class="muted">更新于 2026 年 10 月 25 日</p>
+  <p class="muted">更新于 2026 年 10 月 30 日</p>
 
-  <p>Jarvis 是开发者自用的 App，唯一的用户是开发者本人。它没有账号体系，不收集、不出售、不与任何第三方共享用户数据，也不含广告或统计 SDK。</p>
+  <p>Jarvis 是个人项目：开发者自用，也通过 TestFlight 给少数受邀的朋友测试。App 只连接你自己部署的服务器（hub），没有账号体系，也没有开发者运营的服务器，开发者收不到你的任何数据。Jarvis 不收集、不出售、不与任何第三方共享用户数据，也不含广告或统计 SDK。</p>
 
   <h2>Gmail 数据</h2>
   <ul>
     <li>添加 Gmail 时，你在 Google 的授权页面同意 Jarvis 访问邮箱（<code>https://mail.google.com/</code>）以及邮箱地址（<code>openid</code>、<code>email</code>）。Jarvis 不会看到你的 Google 密码。</li>
-    <li>授权得到的 refresh token 经 AES-256-GCM 加密后，只保存在开发者自己的服务器上，用于通过 IMAP / SMTP 收信、发信。</li>
+    <li>授权得到的 refresh token 经 AES-256-GCM 加密后，只保存在你自己部署的 hub 上，用于通过 IMAP / SMTP 收信、发信。</li>
     <li>邮件内容在你打开、搜索时实时从 Gmail 读取，服务器不保存邮件副本；App 可能在本机缓存最近看过的列表，以便离线显示。</li>
     <li>只有在你让 Jarvis 里的 AI 助手（Claude）处理邮件时，相关邮件内容才会作为对话内容发送给模型服务。发信前一定先在手机上由你确认。</li>
     <li>Jarvis 对 Google 用户数据的使用遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 服务用户数据政策</a>，包括其中的「有限使用」要求：数据只用于为你提供邮件功能，不用于广告，不转让给他人，也不用于训练通用模型。</li>
@@ -28,7 +28,10 @@
     <a href="https://myaccount.google.com/connections">「第三方应用和服务」</a>里撤销 Jarvis 的访问权限。</p>
 
   <h2>其他数据</h2>
-  <p>你授权后，Jarvis 可以读写 iPhone 上的通讯录、日历、提醒事项、照片、健康、位置等数据，仅在你主动使用相关功能时访问，数据只在你的设备和开发者自己的服务器之间传输。</p>
+  <p>你授权后，Jarvis 可以读写 iPhone 上的通讯录、日历、提醒事项、照片、健康、位置等数据，仅在你主动使用相关功能时访问，数据只在你的设备和你自己部署的 hub 之间传输；只有在你让 AI 助手（Claude）使用这些数据时，相关内容才会作为对话内容发送给模型服务。</p>
+
+  <h2>TestFlight</h2>
+  <p>通过 TestFlight 测试时，Apple 会按它自己的规则把你的邀请邮箱、安装情况、崩溃报告和你主动提交的反馈提供给开发者，开发者只用来改进 Jarvis。</p>
 
   <h2>联系</h2>
   <p><a href="mailto:jarvis@chirpet.com">jarvis@chirpet.com</a></p>
