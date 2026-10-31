@@ -604,6 +604,10 @@ Markdown 的情况再说两点：
 
 照搬 Open Lark（github.com/Eric-2369/open-lark，`src/ui/message-renderers/`）的消息渲染，数据是 hub 原样转发的 `parts`：
 
+发消息不等飞书（`LarkOutbox.swift`）：点发送就清空输入框、把消息画在会话最下面（半透明 +「发送中」），后台按写的顺序一条条发；
+发出去后等飞书自己的那条（同样文字、我发的、不早于发送时间）出现就换掉，最多等 20 秒。没发出去的留在原处，点「没发出去，点按重发」可以重发、放回输入框或删除。
+收件箱里回复 AI 分身的草稿也一样：点发送就关掉、标为已处理，失败了放回未处理，再打开回复页时是刚才那段文字（`InboxStore.unsentReplies`）。
+
 | 文件 | 对应 Open Lark | 内容 |
 | --- | --- | --- |
 | `LarkModels.swift` | contracts `MessageView` / `MessagePart` | 线上类型、API |
