@@ -7,17 +7,12 @@ import UIKit
 nonisolated enum LarkColor {
     /// Chrome color (links, selection, the "new messages" line): Feishu blue in the 飞书 style, else the style's accent.
     /// Card content keeps Feishu's own palette (`text(_:)` / `hue(_:)`).
-    static var blue: Color { AppStyle.current == .lark ? Color(light: 0x3370FF, dark: 0x4C88FF) : Theme.accent }
+    static var blue: Color { StyleSpec.current.lark.blue }
     /// Open Lark's --message-outgoing / --message-incoming, tinted with the style's accent elsewhere.
-    static var myBubble: Color { AppStyle.current == .lark ? Color(light: 0xD1E3FF, dark: 0x133063) : Theme.accent.opacity(0.16) }
-    static var otherBubble: Color {
-        switch AppStyle.current {
-        case .lark, .glass, .claude: Color(light: 0xEBECED, dark: 0x262626)
-        default: Theme.card
-        }
-    }
-    static var cardBackground: Color { AppStyle.current == .lark ? Color(light: 0xFFFFFF, dark: 0x1E1F23) : Theme.card }
-    static var cardStroke: Color { AppStyle.current == .lark ? Color(light: 0xDEE0E3, dark: 0x373A40) : Theme.cardStroke }
+    static var myBubble: Color { StyleSpec.current.lark.myBubble }
+    static var otherBubble: Color { StyleSpec.current.lark.otherBubble }
+    static var cardBackground: Color { StyleSpec.current.lark.cardBackground }
+    static var cardStroke: Color { StyleSpec.current.lark.cardStroke }
 
     private static let named: [String: (UInt32, UInt32)] = [
         "blue": (0x3370FF, 0x4C88FF), "wathet": (0x049FD7, 0x26B5E8), "turquoise": (0x04B49C, 0x23C4AE),
