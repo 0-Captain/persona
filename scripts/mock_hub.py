@@ -376,9 +376,14 @@ KB_DETAIL = {
                                           "- 2026-10-30 10:15 · 飞书 · 韩梅梅 · 周五前要一版能装的",
                                           "- 2026-10-30 21:05 · Agent · 小组件 · MacBook · 时间线按小时刷新",
                                           "- 2026-10-31 09:30 · Agent · 小组件 · MacBook · 降雨概率格式化的测试过了"],
-                                  "links": [{"kind": "people", "id": "p_han", "name": "韩梅梅", "one_line": "产品经理，周五约了午饭", "importance": "P1"},
-                                            {"kind": "chats", "id": "oc_team", "name": "天气 App 项目群", "one_line": "今天在讨论降雨条的样式", "importance": "P1"},
-                                            {"kind": "docs", "id": "doc_widget", "name": "小组件设计稿 v3", "one_line": "小号、中号两种布局", "importance": "P2"}],
+                                  "links": [{"kind": "people", "id": "p_han", "name": "韩梅梅", "one_line": "产品经理，周五约了午饭", "importance": "P1", "relevance": 70},
+                                            {"kind": "chats", "id": "oc_team", "name": "天气 App 项目群", "one_line": "今天在讨论降雨条的样式", "importance": "P1", "relevance": 64},
+                                            {"kind": "docs", "id": "doc_widget", "name": "小组件设计稿 v3", "one_line": "小号、中号两种布局", "importance": "P2", "relevance": 60}],
+                                  "moments": [{"id": "mo1", "author": "王五", "text": "有人在用天气小组件吗？中号的降雨条看不太清", "at": ago(hours=30), "comments": 12, "note": "用户反馈降雨条看不清"},
+                                              {"id": "mo2", "author": "匿名", "text": "推荐一个天气 App，小组件逐小时刷新", "at": ago(days=3), "comments": 3, "note": "同事推荐"},
+                                              {"id": "mo3", "author": "赵六", "text": "小组件设计分享：信息密度和可读性", "at": ago(days=9), "comments": 0, "note": "设计讨论"},
+                                              {"id": "mo4", "author": "孙七", "text": "iOS 小组件时间线刷新踩坑", "at": ago(days=20), "comments": 7, "note": "技术讨论"},
+                                              {"id": "mo5", "author": "周八", "text": "天气数据源对比", "at": ago(days=40), "comments": 1, "note": "数据源"}],
                                   "meta": {"name": "天气 App", "importance": "P0", "relevance": 92, "tags": ["iOS", "小组件"], "kind": "short",
                                            "status": "active", "dirs": ["macbook:/Users/me/code/weather"]}},
 }
@@ -1804,6 +1809,8 @@ class H(BaseHTTPRequestHandler):
                 tag = (q.get("tag") or [""])[0]
                 items = [e for e in KB.get(kind, []) if not tag or tag in (e.get("tags") or [])]
                 return self.send_json({"items": items, "tags": KB_TAGS.get(kind, [])})
+            if kind == "moments" and len(parts) == 2:  # one archived 字节圈 post
+                return self.send_json({"post": {"id": parts[1]}, "markdown": "# 字节圈 · 帖子\n\n王五 · 2026-10-30 10:00 · 评论 2\n\n有人在用天气小组件吗？中号的降雨条看不太清\n\n## 评论（2）\n\n- 赵六: 同感，颜色太浅\n- 我: 在改了"})
             if kind == "chats" and len(parts) == 4 and parts[2] == "days":
                 days = sorted(KB_DAYS.get(parts[1], {}))
                 if parts[3] not in days: return self.send_json({"error": "not found"}, 404)
