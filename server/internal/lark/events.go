@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,28 +22,44 @@ type Event struct {
 
 // Events follows Open Lark's realtime stream (GET /agent/v1/events, a WebSocket of {"type":…} events) until ctx ends,
 // reconnecting with backoff, and hands each event that concerns conversations or their messages to fn.
+//
+// While Open Lark is logged out of Feishu (ErrNotLoggedIn) the loop keeps retrying at the capped backoff with the
+// same token, so it reconnects by itself within a minute of the user logging in again; the same failure is
+// logged once, not on every retry.
 func (c *Client) Events(ctx context.Context, fn func(Event), logf func(string, ...any)) {
-	backoff := time.Second
+	backoff := eventsBackoff
+	lastErr := ""
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := c.followEvents(ctx, fn)
+		err := c.followEvents(ctx, fn, func() {
+			if lastErr != "" {
+				logf("lark events: connected")
+				lastErr = ""
+			}
+		})
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > time.Minute {
-			backoff = time.Second
+			backoff = eventsBackoff
 		}
-		logf("lark events: %v; reconnecting in %s", err, backoff)
+		if msg := err.Error(); msg != lastErr {
+			logf("lark events: %v; retrying (backoff up to %s)", err, eventsMaxBackoff)
+			lastErr = msg
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		backoff = min(backoff*2, time.Minute)
+		backoff = min(backoff*2, eventsMaxBackoff)
 	}
 }
 
-func (c *Client) followEvents(ctx context.Context, fn func(Event)) error {
+// Reconnect backoff of the realtime stream (variables so tests can shorten them).
+var eventsBackoff, eventsMaxBackoff = time.Second, time.Minute
+
+func (c *Client) followEvents(ctx context.Context, fn func(Event), connected func()) error {
 	tok, err := c.agentToken(ctx)
 	if err != nil {
 		return err
@@ -50,14 +67,22 @@ func (c *Client) followEvents(ctx context.Context, fn func(Event)) error {
 	u := strings.TrimSuffix(c.cfg.BaseURL, "/") + "/events"
 	u = "ws" + strings.TrimPrefix(u, "http") // http → ws, https → wss
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	conn, _, err := websocket.Dial(dctx, u, &websocket.DialOptions{HTTPHeader: http.Header{
+	conn, resp, err := websocket.Dial(dctx, u, &websocket.DialOptions{HTTPHeader: http.Header{
 		"Authorization": {"Bearer " + tok}, "X-Open-Lark-Account": {strconv.Itoa(c.Account())},
 	}})
 	cancel()
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			var raw []byte
+			if resp.Body != nil { // the library keeps the first KB of a failed handshake's body
+				raw, _ = io.ReadAll(resp.Body)
+			}
+			return c.unauthorized(raw)
+		}
 		return err
 	}
 	defer conn.CloseNow()
+	connected()
 	conn.SetReadLimit(32 << 20) // a message event carries the whole message
 	for {
 		_, data, err := conn.Read(ctx)
