@@ -526,6 +526,9 @@ func (n *Node) assistantLarkEnv(cwd string) []string {
 	defer cancel()
 	if cfg := n.assistantLark(ctx); cfg.Base != "" && cfg.Token != "" {
 		env = append(env, "OPEN_LARK_AGENT_BASE="+cfg.Base, "OPEN_LARK_AGENT_TOKEN="+cfg.Token)
+		if cfg.Account > 0 {
+			env = append(env, fmt.Sprintf("OPEN_LARK_ACCOUNT=%d", cfg.Account))
+		}
 	}
 	return env
 }
