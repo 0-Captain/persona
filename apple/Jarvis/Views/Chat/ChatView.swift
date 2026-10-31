@@ -914,7 +914,8 @@ struct ChatView: View {
                     RecapStrip(item: recap) { dismissRecap(recap) }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                if viewing == nil, session?.isCodex != true, session?.isTraex != true {
+                // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals).
+                if viewing == nil, session?.assistant == true || (session?.isCodex != true && session?.isTraex != true) {
                     SessionModeBar(key: key, session: session).padding(.leading, Theme.Space.xs)
                 }
                 Composer(key: key, status: status, placeholder: style == .assistant ? "问 \(model.persona.name)…" : "给 \(session?.agentLabel ?? "Claude") 发消息",
