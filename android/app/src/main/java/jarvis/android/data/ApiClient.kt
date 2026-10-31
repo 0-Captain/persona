@@ -288,6 +288,24 @@ class ApiClient(val baseUrl: String, val token: String) {
     }
     suspend fun deleteMemory(name: String) { raw("DELETE", "/api/v1/assistant/memory/" + name.replace("/", "_")) }
 
+    // --- Inbox (docs/inbox.md) ---
+
+    @Serializable private data class InboxList(val items: List<InboxItem> = emptyList())
+    suspend fun inbox(): List<InboxItem> = get<InboxList>("/api/v1/inbox").items
+    /** One item with its `context` (the conversation / mail as text). */
+    suspend fun inboxItem(id: String): InboxItem = get("/api/v1/inbox/$id")
+    @Serializable private data class Done(val done: Boolean) // no default: always on the wire, false included
+    suspend fun setInboxDone(id: String, done: Boolean): InboxItem = JsonCodec.decodeFromString(post("/api/v1/inbox/$id/done", Done(done)))
+    @Serializable private data class Instruction(val instruction: String = "")
+    @Serializable private data class DraftText(val text: String = "")
+    /** A reply drafted in the user's voice; not sent. */
+    suspend fun inboxDraft(id: String, instruction: String = ""): String =
+        JsonCodec.decodeFromString<DraftText>(post("/api/v1/inbox/$id/draft", Instruction(instruction))).text
+    @Serializable private data class ReplyText(val text: String)
+    /** Sends: Feishu in the original chat, mail as a reply; the hub then marks it done (done_by=replied). */
+    suspend fun inboxReply(id: String, text: String): InboxItem = JsonCodec.decodeFromString(post("/api/v1/inbox/$id/reply", ReplyText(text)))
+    suspend fun refreshInbox(): List<InboxItem> = JsonCodec.decodeFromString<InboxList>(raw("POST", "/api/v1/inbox/refresh", "{}")).items
+
     @Serializable private data class NewConversation(val prompt: String, val main: Boolean? = null)
     /** Starts a conversation with `prompt` as its first message; the first one becomes the main conversation. */
     suspend fun startConversation(prompt: String, main: Boolean): Session =
