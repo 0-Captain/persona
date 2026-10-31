@@ -1949,6 +1949,11 @@ class H(BaseHTTPRequestHandler):
             t = next((t for t in SCHEDULE if t["id"] == tid), {})
             if t.get("repeat") == "once": SCHEDULE[:] = [x for x in SCHEDULE if x["id"] != tid]
             return self.send_json({"session_id": t.get("session_id") or ASK2, "machine_id": "server"})
+        if p.startswith("/api/v1/launchers/") and (self.command == "DELETE" or p.endswith("/restore")):  # hide / bring back
+            l = next((l for l in LAUNCHERS if l["name"] == p.split("/")[4]), None)
+            if l is None: return self.send_json({"error": "没有这个启动器"}, 404)
+            l["hidden"] = self.command == "DELETE"
+            return self.send_json({"ok": True})
         if p.startswith("/api/v1/assistant/tasks/"):
             tid = p.split("/")[5]
             i = next((i for i, t in enumerate(SCHEDULE) if t["id"] == tid), None)
