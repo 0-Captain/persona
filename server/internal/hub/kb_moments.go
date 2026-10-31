@@ -19,6 +19,23 @@ type momentsSource struct {
 
 	mu    sync.Mutex
 	posts map[string]lark.MomentPost // what Chats saw, for the post's own text in Messages
+	me    string                     // my user id, read once: my post and comments are written as 我
+}
+
+func (s *momentsSource) myID(ctx context.Context) string {
+	s.mu.Lock()
+	id := s.me
+	s.mu.Unlock()
+	if id != "" {
+		return id
+	}
+	if me, err := s.c.Me(ctx); err == nil && me.UserID != "" {
+		s.mu.Lock()
+		s.me = me.UserID
+		s.mu.Unlock()
+		return me.UserID
+	}
+	return ""
 }
 
 func (s *momentsSource) Name() string { return "moments" }
@@ -64,6 +81,7 @@ func (s *momentsSource) Chats(ctx context.Context, limit int) ([]kb.SourceChat, 
 // Messages: the post (when it is new to the archive) and its comments newer than after (milliseconds), oldest first.
 func (s *momentsSource) Messages(ctx context.Context, c kb.SourceChat, after string, limit int) ([]kb.SourceMessage, string, bool, error) {
 	since, _ := strconv.ParseInt(after, 10, 64)
+	me := s.myID(ctx)
 	var out []kb.SourceMessage
 	s.mu.Lock()
 	p, ok := s.posts[c.ID]
@@ -74,7 +92,7 @@ func (s *momentsSource) Messages(ctx context.Context, c kb.SourceChat, after str
 			name = "帖子"
 		}
 		out = append(out, kb.SourceMessage{ID: "post-" + p.ID, Position: strconv.FormatInt(p.At.UnixMilli(), 10), SenderID: p.UserID,
-			SenderName: name, Type: "TEXT", Text: "（发帖）" + p.Text, At: p.At})
+			SenderName: name, Mine: me != "" && p.UserID == me, Type: "TEXT", Text: "（发帖）" + p.Text, At: p.At})
 	}
 	cs, err := s.c.MomentCommentList(ctx, c.ID, max(limit, momentComments))
 	if err != nil {
@@ -93,7 +111,7 @@ func (s *momentsSource) Messages(ctx context.Context, c kb.SourceChat, after str
 			text = "（回复 " + cm.ReplyUserName + "）" + text
 		}
 		out = append(out, kb.SourceMessage{ID: cm.ID, Position: strconv.FormatInt(cm.At.UnixMilli(), 10), SenderID: cm.UserID,
-			SenderName: name, Type: "TEXT", Text: text, At: cm.At})
+			SenderName: name, Mine: me != "" && cm.UserID == me, Type: "TEXT", Text: text, At: cm.At})
 	}
 	newer := ""
 	if len(out) > 0 {
