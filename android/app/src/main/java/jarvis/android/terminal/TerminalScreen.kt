@@ -92,7 +92,13 @@ import jarvis.android.data.SessionKey
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
-private const val FONT_SP = 13f
+/** The terminal's font size (sp), kept on the phone; the range and step are the iOS app's (设置 › 终端). */
+internal const val FONT_DEFAULT = 13f
+internal const val FONT_MIN = 7f
+internal const val FONT_MAX = 20f
+internal fun nextFontSize(now: Float, up: Boolean): Float = (now + if (up) 0.5f else -0.5f).coerceIn(FONT_MIN, FONT_MAX)
+private fun fontSize(c: Context) = c.getSharedPreferences("terminal", Context.MODE_PRIVATE).getFloat("font_size", FONT_DEFAULT)
+private fun setFontSize(c: Context, v: Float) = c.getSharedPreferences("terminal", Context.MODE_PRIVATE).edit().putFloat("font_size", v).apply()
 private val BG = Color(TerminalPalette.BACKGROUND)
 private val FG = Color(TerminalPalette.FOREGROUND)
 
@@ -124,10 +130,13 @@ fun TerminalScreen(hub: Hub, key: SessionKey, title: String, onClose: () -> Unit
             onDispose { lifecycle.removeObserver(obs); link.stop() }
         }
         BackHandler(onBack = onClose)
+        // A new size is a new grid: when the phone drives the terminal, the programs in it lay themselves out again.
+        var font by remember { mutableStateOf(fontSize(context)) }
+        val onFont = { up: Boolean -> font = nextFontSize(font, up); setFontSize(context, font) }
         Surface(color = BG, contentColor = FG, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-                TopStrip(link, title, onClose)
-                TerminalBody(link, Modifier.weight(1f))
+                TopStrip(link, title, font, onFont, onClose)
+                TerminalBody(link, font, Modifier.weight(1f))
                 KeyBar(link)
             }
         }
@@ -136,7 +145,7 @@ fun TerminalScreen(hub: Hub, key: SessionKey, title: String, onClose: () -> Unit
 }
 
 @Composable
-private fun TopStrip(link: TerminalLink, title: String, onClose: () -> Unit) {
+private fun TopStrip(link: TerminalLink, title: String, font: Float, onFont: (Boolean) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val control by link.feed.control.collectAsState()
     val note by link.feed.note.collectAsState()
@@ -169,6 +178,13 @@ private fun TopStrip(link: TerminalLink, title: String, onClose: () -> Unit) {
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("手机尺寸（接管终端）") }, onClick = { menu = false; setPhoneSize(context, true); link.setWantsControl(true) })
                 DropdownMenuItem(text = { Text("电脑尺寸（只看）") }, onClick = { menu = false; setPhoneSize(context, false); link.setWantsControl(false) })
+                androidx.compose.material3.HorizontalDivider()
+                // The menu stays open so a few taps get there.
+                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("字号 ${"%.1f".format(font)}", Modifier.weight(1f, fill = false).padding(end = 8.dp))
+                    TextButton(onClick = { onFont(false) }, enabled = font > FONT_MIN) { Text("A−", maxLines = 1) }
+                    TextButton(onClick = { onFont(true) }, enabled = font < FONT_MAX) { Text("A＋", maxLines = 1) }
+                }
             }
         }
     }
@@ -215,12 +231,12 @@ private class Cells(px: Float) {
 }
 
 @Composable
-private fun TerminalBody(link: TerminalLink, modifier: Modifier) {
+private fun TerminalBody(link: TerminalLink, font: Float, modifier: Modifier) {
     val content by link.feed.content.collectAsState()
     val control by link.feed.control.collectAsState()
     val loaded by link.loaded.collectAsState()
     val density = LocalDensity.current
-    val cells = remember(density) { Cells(with(density) { FONT_SP.sp.toPx() }) }
+    val cells = remember(density, font) { Cells(with(density) { font.sp.toPx() }) }
     val list = rememberLazyListState()
     val driving = control == TerminalFeed.Control.Active
 

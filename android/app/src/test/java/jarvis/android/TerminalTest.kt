@@ -162,6 +162,13 @@ class TerminalTest {
         assertEquals("$ ls\n中文 ok", jarvis.android.terminal.screenText(f.content.value))
     }
 
+    @Test fun fontSizeStepsInTheIosRange() {
+        assertEquals(13.5f, jarvis.android.terminal.nextFontSize(13f, true))
+        assertEquals(12.5f, jarvis.android.terminal.nextFontSize(13f, false))
+        assertEquals(20f, jarvis.android.terminal.nextFontSize(20f, true))
+        assertEquals(7f, jarvis.android.terminal.nextFontSize(7f, false))
+    }
+
     @Test fun keyBytesMatchIos() {
         assertEquals("\r", TerminalKeys.encode("enter"))
         assertEquals("\u001B\r", TerminalKeys.encode("shift+enter"))
