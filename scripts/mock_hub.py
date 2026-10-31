@@ -773,6 +773,38 @@ LARK_MESSAGES = {"f2": [
     _lm("203", "我", "Sounds good, thanks!", mine=True, mins=55),
 ]}
 
+# 设置 › 模型: two ~/.zshrc launchers, one through AsterGate and one through FAKEMODEL, with their quota.
+LAUNCHERS = [
+    {"name": "cc_kiro", "source": "zshrc", "base_url": "http://gateway.example.com:18000", "model": "kiro/claude-opus-5-5", "machines": ["macbook"]},
+    {"name": "cc_sol", "source": "zshrc", "base_url": "http://fakemodel.example.com", "model": "gpt-6.1-sol", "machines": ["macbook"]},
+    {"name": "cc_glm", "source": "zshrc", "base_url": "https://open.bigmodel.example.com/api/anthropic", "model": "glm-5.3", "machines": ["macbook"]},
+]
+def _w(label, ratio=None, used=None, limit=None, unit="percent", resets=None, exhausted=False):
+    w = {"label": label, "unit": unit}
+    if ratio is not None: w["used_ratio"] = ratio
+    if used is not None: w["used"] = used
+    if limit is not None: w["limit"] = limit
+    if resets: w["resets_at"] = resets
+    if exhausted: w["exhausted"] = True
+    return w
+LAUNCHER_QUOTAS = {
+    "cc_kiro": {"gateway": "astergate", "key_name": "cc_kiro",
+        "budget": [_w("每周预算", 0.62, 496, 800, "usd", later(hours=60))],
+        "pools": [
+            {"name": "kiro #2328da", "state": "available", "detail": "可用", "windows": [_w("每月", 0.64, 6401, 10000, "credits", later(hours=11))]},
+            {"name": "claude · max", "state": "cooldown", "detail": "冷却中，23:00 恢复",
+             "windows": [_w("5 小时", 1.0, resets=later(hours=2), exhausted=True), _w("每周", 0.77, resets=later(hours=70))]}],
+        "usage": [{"label": "今日", "requests": 287, "tokens": 210552323, "cost_usd": 123.12},
+                  {"label": "本周", "requests": 10432, "tokens": 3359748900, "cost_usd": 1109.02},
+                  {"label": "本月", "requests": 20004, "tokens": 6012000000, "cost_usd": 2190.4}]},
+    "cc_sol": {"gateway": "fakemodel",
+        "pools": [
+            {"name": "火山 · Agent Plan", "state": "ok", "windows": [_w("5 小时额度", 0.42, 42, 100, "percent", later(hours=3)),
+                                                                   _w("每周额度", 0.86, 86, 100, "percent", later(hours=50))],
+             "models": [{"model": "deepseek-v4.1-flash", "windows": [_w("TPM", 0.02, 8400, 500000, "tokens")]}]},
+            {"name": "modelhub", "state": "unsupported", "detail": "上游没有额度接口，只有网关统计"}]},
+}
+
 MAIL_ACCOUNTS = [{"id": "acc1", "name": "个人邮箱", "email": "me@example.com", "provider": "imap", "auth": "password",
                   "imap_host": "imap.example.com", "imap_port": 993, "smtp_host": "smtp.example.com", "smtp_port": 465}]
 
@@ -1662,6 +1694,16 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"error": "%s: machine is offline" % p.split("/")[4]}, 503)
         if p.startswith("/api/v1/machines/") and p.endswith("/dirs"):
             return self.send_json(mock_dirs(p.split("/")[4], (q.get("path") or [""])[0]))
+        if p == "/api/v1/launchers": return self.send_json({"launchers": [dict(l) for l in LAUNCHERS]})
+        if p.startswith("/api/v1/launchers/") and p.endswith("/quota"):
+            n = p.split("/")[4]
+            q = LAUNCHER_QUOTAS.get(n)
+            return self.send_json({"machine": "macbook", "checked_at": ago(minutes=0), **({"quota": q} if q else
+                {"error": "这个网关没有能查的额度（只支持 AsterGate 和 FAKEMODEL）", "unsupported": True})})
+        if p.startswith("/api/v1/launchers/"):
+            n = p.split("/")[4]
+            l = next((x for x in LAUNCHERS if x["name"] == n), None)
+            if l: return self.send_json({"launcher": l})
         if p.startswith("/api/v1/machines/") and p.endswith("/launchers"):
             return self.send_json({"launchers": [{"name": "claude", "model": "opus"}, {"name": "codex", "model": "gpt-5.5"}]})
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-settings"):
