@@ -1,5 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 // Native rendering of `documents/read?format=json` (ProseMirror-style nodes, see Open Lark
 // src/server/lark/domains/documents-content.ts for what each docx block becomes). Used when the owner forbids
