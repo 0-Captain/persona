@@ -2,23 +2,309 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>Jarvis</title>
-<link rel="stylesheet" href="/style.css">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jarvis · 你的每台电脑，都在口袋里</title>
+<meta name="description" content="Jarvis 是一个自建 hub 的 iPhone、Apple Watch 与网页助手：在手机上驱动各台电脑上的 Claude Code / Codex，回答提问、审批计划；一个能读你的日程、飞书、邮件和知识库的 AI 助手；收件箱和 AI 分身替你分拣、起草回复。">
+<meta property="og:title" content="Jarvis · 你的每台电脑，都在口袋里">
+<meta property="og:description" content="在手机上驱动各台电脑上的 Claude Code / Codex，一个懂你工作的 AI 助手，数据只在你自己的机器上。">
+<meta property="og:image" content="https://jarvis.chirpet.com/img/agents-dark.webp">
+<meta name="theme-color" content="#0c0b0a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f2ec" media="(prefers-color-scheme: light)">
+<link rel="icon" href="/favicon.png">
+<link rel="apple-touch-icon" href="/img/icon.png">
+<link rel="stylesheet" href="/home.css">
 </head>
 <body>
-<main>
-  <h1>Jarvis</h1>
-  <p class="muted">一个配合自建服务器（hub）使用的 iPhone 与 Apple Watch 助手：开发者自用，也通过 TestFlight 公开链接给朋友测试，不在 App Store 上架。</p>
-  <p>Jarvis 让你在手机上驱动自己电脑上的 Claude Code，并查看、回复自己的邮件和工作消息。手机只连接你自己部署的 hub，开发者收不到你的任何数据。
-     添加 Gmail 时使用「使用 Google 账号登录」授权，不需要提供 Google 账号密码。</p>
-  <p class="muted">Jarvis is a personal iPhone and Apple Watch assistant that connects to a server (hub) each user runs themselves. It is used by its developer and tested by friends through a TestFlight link; it is not on the App Store.</p>
-  <nav>
-    <a href="/privacy/">隐私政策 Privacy</a>
-    <a href="/terms/">服务条款 Terms</a>
-    <a href="mailto:jarvis@chirpet.com">jarvis@chirpet.com</a>
+<div class="grain" aria-hidden="true"></div>
+
+<header class="top">
+  <a class="brand" href="/"><img src="/img/icon.png" alt="" width="28" height="28"><span>Jarvis</span></a>
+  <nav aria-label="页面导航">
+    <a href="#agents">Agents</a>
+    <a href="#assistant">助手</a>
+    <a href="#inbox">收件箱</a>
+    <a href="#how">工作原理</a>
+    <a href="#privacy">隐私</a>
   </nav>
+  <a class="btn btn-small" href="https://testflight.apple.com/join/vsjfy3hE">加入测试</a>
+</header>
+
+<main>
+<!-- ───────── hero ───────── -->
+<section class="hero">
+  <div class="hero-copy">
+    <p class="eyebrow reveal"><span class="pulse"></span>hub 在线 · 3 台电脑 · 23 个 Agent</p>
+    <h1 class="reveal"><span>你的每台电脑，</span><br><em>都在口袋里。</em></h1>
+    <p class="lede reveal">Jarvis 把散在公司、家里、服务器上的 Claude Code 和 Codex 收进一部 iPhone。
+      看它们实时干活，替它们回答问题、批准计划；再配一个读得懂你日程、消息、邮件和项目的 AI 助手。</p>
+    <div class="cta reveal">
+      <a class="btn" href="https://testflight.apple.com/join/vsjfy3hE">通过 TestFlight 加入测试</a>
+      <a class="btn btn-ghost" href="#how">看看它怎么工作 →</a>
+    </div>
+    <p class="fine reveal">iPhone · Apple Watch · 网页 · Android　|　自建 hub，数据不经过任何第三方服务器</p>
+  </div>
+  <div class="hero-stage" aria-label="App 截图">
+    <figure class="phone p-left reveal"><picture><source srcset="/img/chat-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/chat.webp" alt="一个 Agent 的对话页：实时显示工作过程和回复" loading="eager"></picture></figure>
+    <figure class="phone p-center reveal"><picture><source srcset="/img/agents-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/agents.webp" alt="Agents 列表：需要你处理的排在最前" loading="eager"></picture></figure>
+    <figure class="phone p-right reveal"><picture><source srcset="/img/plan-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/plan.webp" alt="在手机上审批 Claude 写好的计划" loading="eager"></picture></figure>
+  </div>
+</section>
+
+<!-- ───────── ticker ───────── -->
+<div class="ticker" aria-hidden="true">
+  <div class="ticker-track">
+    <span><b>MacBook</b> 天气 › widget · 工具 5 · 正在工作 15 分</span>
+    <span class="hot"><b>Mac Studio</b> photo-sync · 计划等你审批</span>
+    <span><b>server</b> 排查 /orders 接口变慢 · 读日志</span>
+    <span class="hot"><b>MacBook</b> weather › tests · Claude 在问你</span>
+    <span><b>Jarvis</b> 今天有 3 件事需要你</span>
+    <span><b>收件箱</b> AI 分身起草了 2 条回复</span>
+    <span><b>MacBook</b> 天气 › widget · 工具 5 · 正在工作 15 分</span>
+    <span class="hot"><b>Mac Studio</b> photo-sync · 计划等你审批</span>
+    <span><b>server</b> 排查 /orders 接口变慢 · 读日志</span>
+    <span class="hot"><b>MacBook</b> weather › tests · Claude 在问你</span>
+    <span><b>Jarvis</b> 今天有 3 件事需要你</span>
+    <span><b>收件箱</b> AI 分身起草了 2 条回复</span>
+  </div>
+</div>
+
+<!-- ───────── agents ───────── -->
+<section class="chapter" id="agents">
+  <div class="chapter-head reveal">
+    <span class="num">01</span>
+    <h2>Agents<small>离开电脑，工作不停</small></h2>
+  </div>
+  <div class="split">
+    <div class="copy reveal">
+      <h3>所有电脑上的 Agent，一个列表。</h3>
+      <p>Jarvis 经 SSH 接入你的每台电脑，读取 herdr 里正在跑的 Claude Code、Codex 和 TRAEX。谁在工作、谁卡住了、谁做完了还没看，一眼分清：需要你的排在最前，并且推到锁屏和灵动岛。</p>
+      <ul class="ticks">
+        <li><b>实时流式</b>每一次读文件、跑命令、改代码都在对话里展开，思考和工具调用折叠成一行，点开才看细节。</li>
+        <li><b>从手机开工</b>选机器、目录和启动器，发一句话就在那台电脑上新开一个 Agent；带图、带文件、带链接都行。</li>
+        <li><b>真终端</b>不改窗格尺寸就能看 Agent 的屏幕，需要时接管键盘，滑动就是滚轮。</li>
+        <li><b>排队与续聊</b>Agent 工作时发的话会排队，等它这一轮做完自动送进去。</li>
+      </ul>
+    </div>
+    <figure class="phone solo reveal"><picture><source srcset="/img/agents-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/agents.webp" alt="Agents 列表" loading="lazy"></picture></figure>
+  </div>
+</section>
+
+<!-- ───────── approvals ───────── -->
+<section class="chapter alt">
+  <div class="split reverse">
+    <div class="pair reveal">
+      <figure class="phone"><picture><source srcset="/img/question-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/question.webp" alt="Claude 在问你：选择测试框架" loading="lazy"></picture></figure>
+      <figure class="phone lower"><picture><source srcset="/img/plan-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/plan.webp" alt="计划等你审批" loading="lazy"></picture></figure>
+    </div>
+    <div class="copy reveal">
+      <h3>它问你，你在地铁上就能答。</h3>
+      <p>Claude 用 AskUserQuestion 提问、写好计划等批准、要跑一条有风险的命令：这些原本只能坐回电脑前处理的时刻，现在变成手机上的一张卡片。</p>
+      <ul class="ticks">
+        <li><b>回答提问</b>点选项，或者写自己的答案，Agent 立刻接着干。</li>
+        <li><b>审批计划</b>批准并自动执行、只自动接受编辑，或者带着修改意见打回。</li>
+        <li><b>批准工具</b>Bash、写文件、外部操作，逐个放行或拒绝。</li>
+        <li><b>不打开 App</b>在通知、Apple Watch 和 Siri 里也能批准第一个待处理。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── assistant ───────── -->
+<section class="chapter" id="assistant">
+  <div class="chapter-head reveal">
+    <span class="num">02</span>
+    <h2>Jarvis<small>一个真正了解你工作的助手</small></h2>
+  </div>
+  <div class="split">
+    <div class="copy reveal">
+      <h3>“今天有什么需要我处理的？”</h3>
+      <p>「Jarvis」是跑在 hub 机器上的一个 Claude，有一个常驻的主对话。它能看到你的 Agents、日程、飞书消息、邮件和知识库，也能读写这部 iPhone 上的数据，所以它的回答从你真实的一天出发。</p>
+      <div class="chips">
+        <span>日历</span><span>提醒事项</span><span>通讯录</span><span>照片</span><span>健康</span><span>位置</span>
+        <span>飞书</span><span>Gmail</span><span>IMAP / SMTP</span><span>知识库</span><span>Agents</span>
+      </div>
+      <ul class="ticks">
+        <li><b>定时任务</b>“每天早上九点看一眼线上告警”，重复的事交给它，到点在手机上汇报。</li>
+        <li><b>会问你</b>需要你拍板时它在手机上提问，替你出面的操作（发消息、发邮件）一律先确认。</li>
+        <li><b>有记忆</b>你的习惯、项目、常打交道的人，它会记住并越用越准。</li>
+      </ul>
+    </div>
+    <figure class="phone solo reveal"><picture><source srcset="/img/jarvis-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/jarvis.webp" alt="Jarvis 助手汇总今天需要处理的事" loading="lazy"></picture></figure>
+  </div>
+</section>
+
+<!-- ───────── inbox ───────── -->
+<section class="chapter alt" id="inbox">
+  <div class="chapter-head reveal">
+    <span class="num">03</span>
+    <h2>收件箱<small>一行一件事</small></h2>
+  </div>
+  <div class="split reverse">
+    <figure class="phone solo reveal"><picture><source srcset="/img/inbox-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/inbox.webp" alt="收件箱：AI 分身起草的回复，点一下发送" loading="lazy"></picture></figure>
+    <div class="copy reveal">
+      <h3>飞书、邮件、Agent 的待办，合成一个列表。</h3>
+      <p>Jarvis 不做第二个飞书，也不做第二个邮件客户端。它把各处找你的事收到一起，让 AI 先分拣：要你处理的在上面，通知和群聊归到一边。</p>
+      <ul class="ticks">
+        <li><b>AI 分身</b>读完上下文，判断这件事该怎么回，必要时派一个 Agent 去查，再起草一条回复。你改一改，点一下发送。</li>
+        <li><b>交给 AI</b>任何一条消息都能一键交给助手处理，处理完自动标记。</li>
+        <li><b>文档里的 @我</b>飞书表格、文档里提及你、评论你的地方也会进来，并直接定位到那一行。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── /agent ───────── -->
+<section class="chapter">
+  <div class="chapter-head reveal">
+    <span class="num">04</span>
+    <h2>/agent<small>在飞书任何地方召唤</small></h2>
+  </div>
+  <div class="split">
+    <div class="copy reveal">
+      <h3>在群里打一行字，Agent 就开始干活。</h3>
+      <p>在群聊、私聊、话题或文档评论里以 <code>/agent</code> 开头说一句话，hub 会收集所在会话的上下文：前后的消息、引用、话题、提到的文档和知识库，用你配置的最强模型起一个 Agent 处理，再以你的身份回复。</p>
+      <p class="muted">上下文感知是关键：它不是一个只看到一句话的机器人，而是知道这句话在什么场合说的。</p>
+    </div>
+    <div class="lark reveal" aria-label="示意：在飞书群里使用 /agent">
+      <div class="lark-head"><span class="dot"></span>发布筹备群 · 话题</div>
+      <div class="msg"><span class="av a1">产</span><div><b>产品</b><p>周五的发布清单还差哪些？上次评审的结论在这个文档里 <u>发布评审纪要</u></p></div></div>
+      <div class="msg me"><span class="av a2">我</span><div><b>我</b><p><code>/agent</code> 对照纪要和仓库的 milestone，列一下还没完成的项和负责人</p></div></div>
+      <div class="msg me bot"><span class="av a2">我</span><div><b>我</b>
+        <p>还剩 3 项没完成：</p>
+        <ol><li>离线缓存的迁移脚本：后端，PR 已提，待评审</li><li>新版图标导出：设计，周四交付</li><li>灰度开关的回滚预案：还没有负责人</li></ol>
+        <blockquote>🤖</blockquote></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── knowledge ───────── -->
+<section class="chapter alt">
+  <div class="chapter-head reveal">
+    <span class="num">05</span>
+    <h2>知识库<small>让 AI 认识你的世界</small></h2>
+  </div>
+  <div class="split reverse">
+    <figure class="phone solo reveal"><picture><source srcset="/img/kb-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/kb.webp" alt="知识库：项目、会话、人和文档" loading="lazy"></picture></figure>
+    <div class="copy reveal">
+      <h3>聊天、人、群、项目，自动沉淀。</h3>
+      <p>Jarvis 把各处的会话全量归档到 hub 机器上的一个目录：文件为主，数据库做索引。AI 会给项目打标、整理压缩后的上下文、记下每个人和每个群在做什么。</p>
+      <p>助手、AI 分身和你的 Agents 共用这份知识，所以它们回答“这个项目进行到哪了”“上次和谁聊过这件事”时，有据可查。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── everywhere ───────── -->
+<section class="chapter">
+  <div class="chapter-head reveal">
+    <span class="num">06</span>
+    <h2>随处可见<small>不用打开 App 的那些时刻</small></h2>
+  </div>
+  <div class="bento">
+    <article class="cell tall reveal">
+      <figure class="phone mini"><picture><source srcset="/img/machines-dark.webp" media="(prefers-color-scheme: dark)"><img src="/img/machines.webp" alt="机器监控" loading="lazy"></picture></figure>
+      <h4>机器监控</h4>
+      <p>每台电脑的 CPU、内存、网络、磁盘和 24 小时历史，以及上面跑着几个 Agent。</p>
+    </article>
+    <article class="cell reveal">
+      <div class="island" aria-hidden="true"><span class="i-dot"></span><span>2 工作中</span><span class="i-sep"></span><span class="i-hot">1 需要你</span></div>
+      <h4>灵动岛与锁屏</h4>
+      <p>实时活动显示各台电脑的状态，有事需要你时亮起；点一下回到离开时的那一页、那个位置。</p>
+    </article>
+    <article class="cell reveal">
+      <div class="watch" aria-hidden="true"><div class="w-face"><span class="w-t">需要你</span><b>计划等你审批</b><span class="w-s">photo-sync</span><span class="w-btn">批准</span></div></div>
+      <h4>Apple Watch</h4>
+      <p>抬腕看谁在等你，直接批准或回答。</p>
+    </article>
+    <article class="cell reveal">
+      <div class="siri" aria-hidden="true">“嘿 Siri，问 Jarvis 服务器怎么样了”</div>
+      <h4>Siri 与快捷指令</h4>
+      <p>问 Claude、查状态、批准第一个待处理，都能用一句话完成。</p>
+    </article>
+    <article class="cell reveal">
+      <div class="browser" aria-hidden="true"><span></span><span></span><span></span><i>&lt;hub 地址&gt;</i></div>
+      <h4>网页版与 Android</h4>
+      <p>hub 自己托管一个网页版，坐在别人的电脑前也能接着聊；Android App 用同一套协议，后台通知不依赖推送服务。</p>
+    </article>
+  </div>
+</section>
+
+<!-- ───────── how ───────── -->
+<section class="chapter alt" id="how">
+  <div class="chapter-head reveal">
+    <span class="num">07</span>
+    <h2>工作原理<small>一台常开的机器就够了</small></h2>
+  </div>
+  <div class="arch reveal" role="img" aria-label="架构：手机、手表和网页连接 hub，hub 经 SSH 连接各台电脑上的 node，node 驱动 herdr 里的 Claude Code 和 Codex">
+    <div class="tier">
+      <div class="node-card"><b>iPhone</b><span>Jarvis App</span></div>
+      <div class="node-card"><b>Apple Watch</b><span>手表 App</span></div>
+      <div class="node-card"><b>浏览器</b><span>网页版</span></div>
+      <div class="node-card"><b>Android</b><span>App</span></div>
+    </div>
+    <div class="link"><span>HTTPS · WebSocket · APNs</span></div>
+    <div class="tier hub">
+      <div class="node-card big"><b>hub</b><span>jarvisd · 你那台常开的机器</span>
+        <em>Postgres　助手 Claude　知识库　收件箱　飞书 / 邮件</em></div>
+    </div>
+    <div class="link"><span>SSH</span></div>
+    <div class="tier">
+      <div class="node-card"><b>公司的 Mac</b><span>node · herdr</span><em>Claude Code ×6</em></div>
+      <div class="node-card"><b>家里的 Mac</b><span>node · herdr</span><em>Codex ×2</em></div>
+      <div class="node-card"><b>Linux 服务器</b><span>node · herdr</span><em>Claude Code ×4</em></div>
+    </div>
+  </div>
+  <div class="steps">
+    <div class="step reveal"><span>1</span><h4>部署 hub</h4><p>在一台常开的机器上运行 <code>jarvisd hub</code>，配好要接入的电脑。</p></div>
+    <div class="step reveal"><span>2</span><h4>接入电脑</h4><p>hub 经 SSH 在每台电脑上起一个 node，读 herdr 和 transcript，挂上 hook。</p></div>
+    <div class="step reveal"><span>3</span><h4>手机配对</h4><p>扫码或输入 hub 地址，设备拿到自己的 token，之后一切在你自己的网络里。</p></div>
+  </div>
+</section>
+
+<!-- ───────── privacy ───────── -->
+<section class="chapter" id="privacy">
+  <div class="chapter-head reveal">
+    <span class="num">08</span>
+    <h2>隐私<small>数据只在你自己的机器上</small></h2>
+  </div>
+  <div class="trust">
+    <div class="t reveal"><h4>没有我们的服务器</h4><p>App 只连接你自己部署的 hub。开发者收不到你的代码、消息、邮件或任何使用数据。</p></div>
+    <div class="t reveal"><h4>凭据加密存储</h4><p>邮箱凭据和模型 Key 用 AES-GCM 加密后存进 hub 的数据库，密钥文件留在机器上、不进数据库。</p></div>
+    <div class="t reveal"><h4>替你出面先问你</h4><p>发消息、发邮件、写手机数据、在飞书里写东西，这些操作都要你在手机上确认。</p></div>
+    <div class="t reveal"><h4>Google 登录授权</h4><p>添加 Gmail 走 Google 官方的 OAuth 登录，不需要也不会保存你的 Google 密码。</p></div>
+  </div>
+</section>
+
+<!-- ───────── cta ───────── -->
+<section class="final reveal">
+  <img src="/img/icon.png" alt="" width="88" height="88">
+  <h2>把电脑留在桌上，<br>把工作带在身边。</h2>
+  <p>Jarvis 通过 TestFlight 分发，不在 App Store 上架。需要一台常开的机器跑 hub。</p>
+  <div class="cta">
+    <a class="btn" href="https://testflight.apple.com/join/vsjfy3hE">通过 TestFlight 加入测试</a>
+    <a class="btn btn-ghost" href="mailto:jarvis@chirpet.com">jarvis@chirpet.com</a>
+  </div>
+</section>
 </main>
+
+<footer>
+  <span>© 2026 chirpet.com</span>
+  <nav><a href="/privacy/">隐私政策</a><a href="/terms/">服务条款</a><a href="mailto:jarvis@chirpet.com">联系我们</a></nav>
+  <span class="muted">截图均为体验模式的演示数据</span>
+</footer>
+
+<script>
+  // Reveal sections as they scroll into view; everything is visible without JS or with reduced motion.
+  (() => {
+    const els = document.querySelectorAll('.reveal');
+    if (!('IntersectionObserver' in window) || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      els.forEach(e => e.classList.add('in')); return;
+    }
+    document.documentElement.classList.add('js');
+    const io = new IntersectionObserver(entries => entries.forEach(e => {
+      if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+    }), { rootMargin: '0px 0px -8% 0px' });
+    els.forEach(e => io.observe(e));
+  })();
+</script>
 </body>
 </html>
