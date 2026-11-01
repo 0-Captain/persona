@@ -32,12 +32,21 @@ const fmSample = `{"data":[
             {"model_id":"other","limits":[{"key":"rpm","label":"RPM","unit":"requests","limit":null,"used":1,"source":"gateway"}]}]},
  {"provider_name":"modelhub","provider_type":"bytedance-ark","status":"unsupported","limits":[{"key":"5h","label":"近 5 小时","unit":"tokens","limit":null,"used":320000,"source":"gateway"}],"models":[]}]}`
 
+// userZone: the report gives times in the user's zone, whatever the machine running the test is in.
+var userZone = func() *time.Location {
+	l, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		panic(err)
+	}
+	return l
+}()
+
 func TestAstergateReport(t *testing.T) {
 	var a asterReport
 	if err := json.Unmarshal([]byte(asterSample), &a); err != nil {
 		t.Fatal(err)
 	}
-	r := AstergateReport(a, time.Now())
+	r := AstergateReport(a, time.Now(), userZone)
 	if r.Gateway != "astergate" || r.KeyName != "cc_demo" || len(r.Usage) != 3 || r.Usage[0].Label != "今日" || r.Usage[0].Tokens != 210552323 {
 		t.Fatalf("usage: %+v", r)
 	}
@@ -62,7 +71,7 @@ func TestAstergateReport(t *testing.T) {
 	}
 
 	hidden := asterReport{Service: "astergate", AccountQuotaShared: new(bool)}
-	if r := AstergateReport(hidden, time.Now()); r.Note == "" || len(r.Pools) != 0 {
+	if r := AstergateReport(hidden, time.Now(), userZone); r.Note == "" || len(r.Pools) != 0 {
 		t.Fatalf("not shared: %+v", r)
 	}
 }
@@ -91,6 +100,7 @@ func TestFakemodelReport(t *testing.T) {
 
 func TestFetchTalksToBoth(t *testing.T) {
 	var loggedIn bool
+	var asked string // the timezone the usage request carried
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/me/usage":
@@ -98,6 +108,7 @@ func TestFetchTalksToBoth(t *testing.T) {
 				w.WriteHeader(401)
 				return
 			}
+			asked = r.URL.Query().Get("timezone")
 			_, _ = w.Write([]byte(asterSample))
 		case "/auth/key-login":
 			var in struct{ Key string }
@@ -123,18 +134,22 @@ func TestFetchTalksToBoth(t *testing.T) {
 	}))
 	defer srv.Close()
 	ctx := context.Background()
-	if r, err := Fetch(ctx, nil, srv.URL+"/v1", "sk-aster"); err != nil || r.Gateway != "astergate" {
-		t.Fatalf("astergate: %+v %v", r, err)
+	// The gateway counts its daily windows in the user's zone, and is not told one it does not know.
+	if r, err := Fetch(ctx, nil, srv.URL+"/v1", "sk-aster", "America/Los_Angeles"); err != nil || r.Gateway != "astergate" || asked != "America/Los_Angeles" {
+		t.Fatalf("astergate: %+v %v, timezone %q", r, err, asked)
 	}
-	if r, err := Fetch(ctx, nil, srv.URL, "fm_key"); err != nil || r.Gateway != "fakemodel" || !loggedIn {
+	if _, err := Fetch(ctx, nil, srv.URL+"/v1", "sk-aster", ""); err != nil || asked != "" {
+		t.Fatalf("astergate without a zone: %v, timezone %q", err, asked)
+	}
+	if r, err := Fetch(ctx, nil, srv.URL, "fm_key", ""); err != nil || r.Gateway != "fakemodel" || !loggedIn {
 		t.Fatalf("fakemodel: %+v %v", r, err)
 	}
-	if _, err := Fetch(ctx, nil, srv.URL, "fm_wrong"); err == nil || !strings.Contains(err.Error(), "invalid_api_key") {
+	if _, err := Fetch(ctx, nil, srv.URL, "fm_wrong", ""); err == nil || !strings.Contains(err.Error(), "invalid_api_key") {
 		t.Fatalf("bad fakemodel key: %v", err)
 	}
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) }))
 	defer other.Close()
-	if _, err := Fetch(ctx, nil, other.URL, "sk-x"); err != ErrUnsupported {
+	if _, err := Fetch(ctx, nil, other.URL, "sk-x", ""); err != ErrUnsupported {
 		t.Fatalf("other gateway: %v", err)
 	}
 }
@@ -161,7 +176,7 @@ func TestQuotaLive(t *testing.T) {
 		if key == "" {
 			key = env["ANTHROPIC_API_KEY"]
 		}
-		r, err := Fetch(context.Background(), nil, env["ANTHROPIC_BASE_URL"], key)
+		r, err := Fetch(context.Background(), nil, env["ANTHROPIC_BASE_URL"], key, "")
 		if err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
@@ -176,7 +191,7 @@ func TestQuotaLive(t *testing.T) {
 func TestSameNamedAccountsGetTheirIDs(t *testing.T) {
 	var a asterReport
 	_ = json.Unmarshal([]byte(`{"service":"astergate","accounts":[{"account_id":"x-2328da","provider":"kiro"},{"account_id":"y-d975aa","provider":"kiro"},{"account_id":"z-1","provider":"claude"}]}`), &a)
-	r := AstergateReport(a, time.Now())
+	r := AstergateReport(a, time.Now(), userZone)
 	if r.Pools[0].Name != "kiro #2328da" || r.Pools[1].Name != "kiro #d975aa" || r.Pools[2].Name != "claude" {
 		t.Fatalf("%+v", r.Pools)
 	}
@@ -188,7 +203,7 @@ func TestWindowsDedupedAndNamed(t *testing.T) {
 	  {"kind":"five_hour","scope":"account"},{"kind":"five_hour","scope":"account","used_ratio":0.2},
 	  {"kind":"weekly","scope":"account","used_ratio":0.77},{"kind":"weekly","scope":"account","used_ratio":0.77},
 	  {"kind":"traex_weekly","scope":"account","used_ratio":0.01},{"kind":"monthly","scope":"account"}]}]}`), &a)
-	ws := AstergateReport(a, time.Now()).Pools[0].Windows
+	ws := AstergateReport(a, time.Now(), userZone).Pools[0].Windows
 	if len(ws) != 2 || ws[0].Label != "5 小时" || *ws[0].UsedRatio != 0.2 || ws[1].Label != "每周" {
 		t.Fatalf("%+v", ws)
 	}
