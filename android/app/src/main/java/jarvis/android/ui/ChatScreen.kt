@@ -136,6 +136,8 @@ private sealed interface ChatLine {
     data class Working(val label: String) : ChatLine { override val key get() = "working" }
     data class Queued(val items: List<String>) : ChatLine { override val key get() = "queued" }
     data class Line(val row: FoldedRow) : ChatLine { override val key get() = row.key }
+    /** An API error answer or notice (and its repeats), drawn as a card. */
+    data class Error(val e: jarvis.android.ui.chat.ApiErrorLine, val latest: Boolean) : ChatLine { override val key get() = "e:" + e.row.key }
     data object Older : ChatLine { override val key get() = "older" }
 }
 
@@ -229,7 +231,11 @@ fun ChatScreen(
             }
             for (i in outbox.indices.reversed()) add(ChatLine.Pending(outbox[i]))
             session?.queued?.takeIf { it.isNotEmpty() }?.let { add(ChatLine.Queued(it)) }
-            for (i in folded.indices.reversed()) add(ChatLine.Line(folded[i]))
+            val items = jarvis.android.ui.chat.foldApiErrors(folded)
+            for (i in items.indices.reversed()) when (val it = items[i]) {
+                is jarvis.android.ui.chat.ChatItem.Row -> add(ChatLine.Line(it.row))
+                is jarvis.android.ui.chat.ChatItem.Error -> add(ChatLine.Error(it.error, latest = i == items.lastIndex))
+            }
             if (state.loadingOlder) add(ChatLine.Older)
         }
     }
@@ -451,6 +457,14 @@ fun ChatScreen(
                                         }
                                     }
                                     is ChatLine.Line -> FoldedRowView(line.row, key, working, toggleWork, openTerminal)
+                                    // 重试 only when the error is the last thing, the agent is not working (someone may have
+                                    // retried already) and trying again can help (not a login or a bad request), as iOS.
+                                    is ChatLine.Error -> jarvis.android.ui.chat.ApiErrorCard(
+                                        line.e,
+                                        retry = if (line.latest && !working && line.e.info.transient != false) {
+                                            { jarvis.android.chat.Outbox.send(hub, key, "继续") }
+                                        } else null,
+                                    )
                                     ChatLine.Older -> Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                                         CircularProgressIndicator(Modifier.size(20.dp))
                                     }
