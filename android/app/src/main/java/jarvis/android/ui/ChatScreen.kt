@@ -134,7 +134,7 @@ private sealed interface ChatLine {
     data class Pending(val p: PendingMessage) : ChatLine { override val key get() = "p:" + p.clientMsgId }
     data class Live(val text: String) : ChatLine { override val key get() = "live" }
     data class Working(val label: String) : ChatLine { override val key get() = "working" }
-    data class Queued(val text: String) : ChatLine { override val key get() = "queued" }
+    data class Queued(val items: List<String>) : ChatLine { override val key get() = "queued" }
     data class Line(val row: FoldedRow) : ChatLine { override val key get() = row.key }
     data object Older : ChatLine { override val key get() = "older" }
 }
@@ -228,7 +228,7 @@ fun ChatScreen(
                 working && !runningWork -> add(ChatLine.Working(if (assistant) "Jarvis 正在思考…" else "${session?.agentLabel ?: "Claude"} 正在工作…"))
             }
             for (i in outbox.indices.reversed()) add(ChatLine.Pending(outbox[i]))
-            session?.queued?.takeIf { it.isNotEmpty() }?.let { add(ChatLine.Queued("排队中：" + it.joinToString(" / "))) }
+            session?.queued?.takeIf { it.isNotEmpty() }?.let { add(ChatLine.Queued(it)) }
             for (i in folded.indices.reversed()) add(ChatLine.Line(folded[i]))
             if (state.loadingOlder) add(ChatLine.Older)
         }
@@ -439,7 +439,17 @@ fun ChatScreen(
                                     is ChatLine.Pending -> PendingBubble(line.p, key)
                                     is ChatLine.Live -> Markdown(line.text, Modifier.fillMaxWidth().padding(vertical = 2.dp))
                                     is ChatLine.Working -> WorkingIndicator(line.label)
-                                    is ChatLine.Queued -> Text(line.text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    is ChatLine.Queued -> QueueStrip(line.items) { i, delete ->
+                                        scope.launch {
+                                            // Pull everything back and re-queue the rest, as iOS (session.queue.edit).
+                                            runCatching { hub.api.editQueue(key, line.items.indices.filter { it != i }) }
+                                                .onSuccess { pulled ->
+                                                    if (!delete && i in pulled.indices) draft = if (draft.isEmpty()) pulled[i] else draft + "\n" + pulled[i]
+                                                    Toasts.show(if (delete) "已从队列删除" else "已撤回到输入框，改好再发送", ToastStyle.SUCCESS)
+                                                }
+                                                .onFailure { notice = "没改成：${it.message}" }
+                                        }
+                                    }
                                     is ChatLine.Line -> FoldedRowView(line.row, key, working, toggleWork, openTerminal)
                                     ChatLine.Older -> Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                                         CircularProgressIndicator(Modifier.size(20.dp))
@@ -650,5 +660,41 @@ internal fun StartingNote(error: String?, agent: String) {
             if (error == null) "正在启动 $agent，消息会在它就绪后发出" else "没有启动起来：$error",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3,
         )
+    }
+}
+
+/**
+ * Messages typed while Claude works and not taken yet (iOS QueueStrip): numbered, each with 撤回编辑 (back into the
+ * box), 拷贝 and 删除. Editing goes through session.queue.edit, which pulls the queue out of claude and puts the rest back.
+ */
+@Composable
+internal fun QueueStrip(items: List<String>, onAct: (index: Int, delete: Boolean) -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(14.dp)).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("排队中 ${items.size} 条 · Claude 忙完会依次处理", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        items.forEachIndexed { i, q ->
+            var open by remember { mutableStateOf(false) }
+            Box {
+                Row(
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                        .clickable { open = true }.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("${i + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(q, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                }
+                androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false }) {
+                    androidx.compose.material3.DropdownMenuItem(text = { Text("撤回编辑") }, onClick = { open = false; onAct(i, false) })
+                    androidx.compose.material3.DropdownMenuItem(text = { Text("拷贝") }, onClick = {
+                        open = false; jarvis.android.ui.media.MediaShare.copyText(ctx, q, "消息"); Toasts.show("已拷贝", ToastStyle.SUCCESS)
+                    })
+                    androidx.compose.material3.DropdownMenuItem(text = { Text("删除", color = MaterialTheme.colorScheme.error) }, onClick = { open = false; onAct(i, true) })
+                }
+            }
+        }
     }
 }
