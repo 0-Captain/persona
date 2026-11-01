@@ -960,6 +960,7 @@ func (h *Hub) runTask(t Task, due, now time.Time, manual bool) (proto.Session, e
 	run.MachineID, run.SessionID = sess.MachineID, sess.SessionID
 	h.logf("task %s ran %s after its time (new conversation %s, kept for the next runs)", t.ID, lateness(due, time.Now()), short(sess.SessionID))
 	h.adoptConversation(t.ID, sess.MachineID, sess.SessionID, sess.Launcher)
+	h.titleNew(sess.MachineID, sess.SessionID, time.Now(), t.label()) // 「MMDD | 定时 | 任务名」, the same for every run in it
 	h.recordRun(run)
 	return *sess, nil
 }
