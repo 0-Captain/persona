@@ -46,6 +46,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -161,6 +162,8 @@ fun ChatScreen(
     onHandToJarvis: ((String) -> Unit)? = null,
     /** Put the cursor in the composer once (the 「问 Jarvis」 shortcut), then [onFocusTaken]. */
     focusComposer: Boolean = false, onFocusTaken: () -> Unit = {},
+    /** /clear made a new session in the same pane: open it (null: stay; the list shows it). */
+    onCleared: ((SessionKey) -> Unit)? = null,
 ) {
     val store = remember(key) { hub.chat(key) }
     DisposableEffect(key) {
@@ -328,6 +331,27 @@ fun ChatScreen(
 
     // The message leaves the input box at once: the outbox draws it, sends it (or keeps it until connected) with one
     // client_msg_id, and puts a refusal or failure on the bubble (重发 / 删除 there).
+    // /clear only for Claude in a herdr pane (iOS canClear): not Jarvis, not Codex / TRAEX.
+    val canClear = !assistant && session?.paneId != null && (session.agent == null || session.agent == "claude")
+    var confirmClear by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
+    if (confirmClear) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("清空上下文？") },
+        text = { Text("${session?.agentLabel ?: "Claude"} 会开一个新会话，这段对话留在历史里，页面会跳到新会话。") },
+        confirmButton = {
+            TextButton({
+                confirmClear = false; clearing = true
+                scope.launch {
+                    val next = hub.clearContext(key)
+                    clearing = false
+                    if (next != null) onCleared?.invoke(next) else Toasts.show("已发送 /clear，新会话出现后在列表里打开")
+                }
+            }) { Text("清空", color = MaterialTheme.colorScheme.error, maxLines = 1) }
+        },
+        dismissButton = { TextButton({ confirmClear = false }) { Text("取消", maxLines = 1) } },
+    )
+
     fun send() {
         val sentContexts = contexts
         val text = composeMessage(draft, images.isNotEmpty(), sentContexts) ?: return
@@ -522,6 +546,25 @@ fun ChatScreen(
                         Text("  正在传「$name」到电脑上…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                // Typed "/": the quick messages over the box; picking one puts its message in (/clear asks first).
+                jarvis.android.ui.chat.SlashCommand.matching(draft, canClear && !working && !clearing).takeIf { it.isNotEmpty() }?.let { cmds ->
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp)).padding(vertical = 4.dp),
+                    ) {
+                        cmds.forEach { cmd ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    if (cmd.word == jarvis.android.ui.chat.SlashCommand.CLEAR) { draft = ""; confirmClear = true } else draft = cmd.text
+                                }.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(cmd.word, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.widthIn(min = 88.dp))
+                                Text(cmd.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
                 Row(Modifier.fillMaxWidth().then(if (embedded) Modifier else Modifier.navigationBarsPadding()).padding(8.dp), verticalAlignment = Alignment.Bottom) {
                     Box {
                         IconButton({ attachMenu = true }, enabled = uploading == null) { Icon(Icons.Default.Add, "添加照片或文件") }
@@ -531,6 +574,14 @@ fun ChatScreen(
                                 pickPhotos.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
                             }, enabled = images.size < jarvis.android.data.MAX_IMAGES)
                             DropdownMenuItem({ Text("文件（传到电脑上）") }, { attachMenu = false; pickFiles.launch(arrayOf("*/*")) })
+                            HorizontalDivider()
+                            jarvis.android.ui.chat.SlashCommand.all.forEach { cmd ->
+                                DropdownMenuItem({ Text(cmd.title) }, { attachMenu = false; Outbox.send(hub, key, cmd.text) })
+                            }
+                            if (canClear) DropdownMenuItem(
+                                { Text("清空上下文 /clear", color = MaterialTheme.colorScheme.error) },
+                                { attachMenu = false; confirmClear = true }, enabled = !working && !clearing,
+                            )
                         }
                     }
                     OutlinedTextField(
