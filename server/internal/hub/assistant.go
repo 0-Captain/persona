@@ -100,8 +100,14 @@ func isAssistant(cwd, dir string) bool {
 // assistantClaudeMD is the assistant directory's CLAUDE.md (prompts/assistant/claude_md.md); openLark: the assistant's
 // machine has the open-lark skill (assistantSkills).
 func (h *Hub) assistantClaudeMD(ctx context.Context, openLark bool) string {
+	lc := h.cfg.Lark
+	if lc.CLI != nil && !lc.OpenLarkConfigured() {
+		// lark-cli only: an open-lark skill left on the machine (an older jarvisd copied it in) has no Open Lark to talk
+		// to, so ol is not offered.
+		openLark = false
+	}
 	d := prompts.AssistantClaudeMD{Owner: strings.TrimSpace(h.cfg.Assistant.Owner), Notes: h.assistantNotes(ctx), ExtraDirs: h.kb.cfg.ExtraDirs,
-		OpenLark: openLark, LarkCLI: h.cfg.Lark.CLI != nil, OpenLarkConfigured: h.cfg.Lark.OpenLarkConfigured(), LarkPrefer: h.cfg.Lark.Prefer}
+		OpenLark: openLark, LarkCLI: lc.CLI != nil, OpenLarkConfigured: lc.OpenLarkConfigured(), LarkPrefer: lc.Prefer}
 	for _, m := range h.machines {
 		d.Machines = append(d.Machines, prompts.AssistantMachine{Name: m.cfg.Name, ID: m.cfg.ID, Local: m.cfg.Kind == "local", SSHHost: m.cfg.SSHHost})
 	}
