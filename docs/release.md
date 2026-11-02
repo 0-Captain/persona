@@ -9,7 +9,7 @@ TestFlight 内部测试（测试员在配置的 `app_store.testers`），以及�
 
 | 项目 | 说明 |
 | --- | --- |
-| Bundle ID | iOS `<bundle_id>`、手表 `<bundle_id>.watchkitapp`、Live Activity `<bundle_id>.liveactivity`、通知服务扩展 `<bundle_id>.notify`（推送中继，`docs/push-relay.md`），用 `scripts/asc_signing.py` 注册 |
+| Bundle ID | iOS `<bundle_id>`、手表 `<bundle_id>.watchkitapp`、Live Activity `<bundle_id>.liveactivity`、通知服务扩展 `<bundle_id>.notify`（推送中继，`docs/push-relay.md`），用 `scripts/release/asc_signing.py` 注册 |
 | App ID 能力 | iOS：`PUSH_NOTIFICATIONS`、`HEALTHKIT`、`APP_GROUPS`；Live Activity：`APP_GROUPS`；手表：无。App Group 本身只能在网站上建、挂到 App ID 上（下面「App Group」） |
 | 描述文件 | 「Jarvis App Store」「Jarvis Watch App Store」（`IOS_APP_STORE`）；`asc_signing.py` 会删了重建并装到 `~/Library/MobileDevice/Provisioning Profiles/` |
 | 签名身份 | 登录钥匙串里的 `Apple Distribution: …（team_id）` |
@@ -21,25 +21,25 @@ API key 的角色是 App Manager，用不了 cloud-managed signing（`-allowProv
 ## 首次准备（顺序）
 
 1. 填好 `~/.config/jarvis/config.json`（`app`、`app_store` 的 key 部分）。
-2. `python3 scripts/asc_signing.py`：注册两个 Bundle ID、给 iOS 打开推送和 HealthKit、建两个 App Store 描述文件并装到本机。幂等，能力变了随时重跑。
+2. `python3 scripts/release/asc_signing.py`：注册两个 Bundle ID、给 iOS 打开推送和 HealthKit、建两个 App Store 描述文件并装到本机。幂等，能力变了随时重跑。
 3. **网页创建 App 记录**（API 不能建）：App Store Connect › App › 新建 App：iOS、名称、主要语言、Bundle ID、SKU、完全访问权限。
    把 App ID 填进配置的 `app_store.app_id`。
-4. `python3 scripts/asc_testflight.py setup`：建内部群组 `Internal`（`hasAccessToAllBuilds`）并把配置里的测试员加进去。
-5. `NO_UPLOAD=1 ./scripts/release.sh` 验证归档 + 导出（不需要 App 记录就能跑）。
-6. `./scripts/release.sh` 上传第一个构建 → `python3 scripts/asc_testflight.py wait` 等处理完并自动加入 Internal。
+4. `python3 scripts/release/asc_testflight.py setup`：建内部群组 `Internal`（`hasAccessToAllBuilds`）并把配置里的测试员加进去。
+5. `NO_UPLOAD=1 ./scripts/release/release.sh` 验证归档 + 导出（不需要 App 记录就能跑）。
+6. `./scripts/release/release.sh` 上传第一个构建 → `python3 scripts/release/asc_testflight.py wait` 等处理完并自动加入 Internal。
 
-没填 `app_store.app_id` 时 `scripts/asc_testflight.py` 会直接报错提示。
+没填 `app_store.app_id` 时 `scripts/release/asc_testflight.py` 会直接报错提示。
 
 ## 每次发版
 
 ```sh
-./scripts/release.sh                      # 构建号 = yyyymmddHHMM；归档、检查、上传、打 testflight/<构建号> 标签
-python3 scripts/asc_testflight.py status  # 最近几个构建和处理状态
-python3 scripts/asc_testflight.py info "这次的 What to Test"
+./scripts/release/release.sh                      # 构建号 = yyyymmddHHMM；归档、检查、上传、打 testflight/<构建号> 标签
+python3 scripts/release/asc_testflight.py status  # 最近几个构建和处理状态
+python3 scripts/release/asc_testflight.py info "这次的 What to Test"
 git push --tags
 ```
 
-构建号也可以手动给：`./scripts/release.sh 42`。
+构建号也可以手动给：`./scripts/release/release.sh 42`。
 
 `release.sh` 做的事：
 
@@ -54,7 +54,7 @@ git push --tags
    归档用的是自动签名的开发描述文件（所以归档里 `aps-environment` 是 `development`），导出时按 App Store 描述文件重签成
    `production`。`NO_UPLOAD=1` 时把 `destination` 从 `upload` 改成 `export`，并额外校验导出的 ipa 里 `aps-environment`
    确实是 `production`。
-6. `scripts/entitlements.py check`：归档里（`NO_UPLOAD=1` 时再加导出的 ipa）每个 bundle 都带着它 target 的钥匙串组，Info.plist 里的组名也在其中，见下面「entitlements」。
+6. `scripts/release/entitlements.py check`：归档里（`NO_UPLOAD=1` 时再加导出的 ipa）每个 bundle 都带着它 target 的钥匙串组，Info.plist 里的组名也在其中，见下面「entitlements」。
 7. `git tag -f testflight/<构建号>`。
 
 归档之后大约 10–30 分钟构建才会出现在 TestFlight。`asc_testflight.py wait [分钟数] [构建号]` 会每 30 秒查一次，等到
@@ -70,7 +70,7 @@ git push --tags
 | 导出 `xcodebuild -exportArchive` | 手动（`signingStyle=manual`、`signingCertificate=Apple Distribution`） | 「Jarvis App Store」/「Jarvis Watch App Store」 |
 
 App Store Connect 的 API key 只能做 App Manager 能做的事，cloud-managed signing 需要 Admin；手动签名绕开这个限制。
-改 Bundle ID 能力（比如再加一个 capability）会让旧描述文件失效，重跑 `scripts/asc_signing.py` 即可。
+改 Bundle ID 能力（比如再加一个 capability）会让旧描述文件失效，重跑 `scripts/release/asc_signing.py` 即可。
 
 ## entitlements（2026-11-02）
 
@@ -80,10 +80,10 @@ App Group 的 ID 本身不带团队前缀，Info.plist 里直接写 `$(JARVIS_AP
 
 - **Info.plist 的组名用 `$(DEVELOPMENT_TEAM).`，不用 `$(AppIdentifierPrefix)`**：后者只在 Xcode 签名时才有值，无签名归档里是空的。entitlements 文件里照旧写 `$(AppIdentifierPrefix)`。
 - **无签名归档（`CODE_SIGNING_ALLOWED=NO`，这台 Mac 没有发布证书、导出时云签名）**：归档里的 bundle 没有 entitlements，导出按 bundle 里有什么来签。
-  导出前用 `python3 scripts/entitlements.py sign <归档>` 由内到外 ad hoc 签名，每个 bundle 带上它 target 的 entitlements（从 `xcodebuild -showBuildSettings` 找，
+  导出前用 `python3 scripts/release/entitlements.py sign <归档>` 由内到外 ad hoc 签名，每个 bundle 带上它 target 的 entitlements（从 `xcodebuild -showBuildSettings` 找，
   构建变量展开，`$(AppIdentifierPrefix)` 是团队的；展不开就报错，不留空）。只对 App 用 `codesign --entitlements <原始文件>`、扩展不带的话，
   导出会把 App 的 `$(JARVIS_BUNDLE_ID)` 展成空、扩展一个组都没有（build 92 就是这样，灵动岛的形象不跟随设置，`docs/live-activity.md`）。
-- **导出后查**：`python3 scripts/entitlements.py check <ipa>`，有问题逐条列出并非零退出；对 build 92 的 ipa 报 9 处。
+- **导出后查**：`python3 scripts/release/entitlements.py check <ipa>`，有问题逐条列出并非零退出；对 build 92 的 ipa 报 9 处。
   App Group 同样查：每个 bundle 的签名里有它 target 的组，Info.plist 的 `JarvisAppGroup` 是其中之一。
   导出的 ipa / pkg 里推送 entitlement（`aps-environment`，Mac 是 `com.apple.developer.aps-environment`）必须是 `production`。Mac 的 .pkg 同样能查。
 
@@ -104,9 +104,9 @@ App 和灵动岛扩展（JarvisWidgets）靠 App Group 容器里的文件交形�
 2. Identifiers › 右上角的筛选换回 App IDs › 点 `<bundle id>` › Capabilities 里勾 **App Groups** › 点它旁边的 Configure（已经勾过的是 Edit）›
    勾上 `group.<bundle id>` › Continue › Save › 弹窗里 Confirm（改了能力，这个 App ID 现有的描述文件会失效）。
 3. 对灵动岛扩展的 App ID `<bundle id>.liveactivity` 同样做第 2 步。手表和通知扩展不用。
-4. 描述文件：云签名的导出（自动签名）会自己重新生成；`release.sh` 的手动签名要重跑 `python3 scripts/asc_signing.py`，
+4. 描述文件：云签名的导出（自动签名）会自己重新生成；`release.sh` 的手动签名要重跑 `python3 scripts/release/asc_signing.py`，
    它检查每个描述文件里有没有这个组，没有就打印上面的步骤并非零退出。
-5. 发版导出后 `scripts/entitlements.py check` 查 ipa 里 App 和 JarvisWidgets 的签名都带着这个组。
+5. 发版导出后 `scripts/release/entitlements.py check` 查 ipa 里 App 和 JarvisWidgets 的签名都带着这个组。
 
 ## 踩坑
 
@@ -141,11 +141,11 @@ iPhone 和 Mac 是同一个链接（同一个 Friends 组），在 Mac 上用 Te
 不用收集邮箱；`app_store.external.testers` 仍然可以写，列出的邮箱另外收到邀请邮件。`public_link: false` 时只有这些邮箱能加入。
 
 ```sh
-python3 scripts/asc_testflight.py external   # 建群组、按配置开 / 关公开链接、写测试信息、挂最新构建、提交审核；打印公开链接
+python3 scripts/release/asc_testflight.py external   # 建群组、按配置开 / 关公开链接、写测试信息、挂最新构建、提交审核；打印公开链接
 ```
 
 - **公开链接 = 任何拿到链接的人都能装**：构建里不能有任何个人的东西（hub 地址、主机名、邮箱、路径……）。`release.sh` 在上传前跑
-  `scripts/check_bundle_privacy.py <Jarvis.app>`（用 `privacy_check.py` 的同一份敏感词，查二进制的字符串、plist、lzfse 元数据；
+  `scripts/release/check_bundle_privacy.py <Jarvis.app>`（用 `privacy_check.py` 的同一份敏感词，查二进制的字符串、plist、lzfse 元数据；
   bundle id、team id、签名数据本来就在每个构建里，不算）。自己写的发版脚本也要在上传前跑它。
 - **每次发版不用另跑命令**：配置里有 `app_store.external` 时，`wait`、`info` 在挂好 Internal 之后会顺带把这个构建挂到 Friends、
   提交审核（有列出的测试员就补邀请）。这一步出错只打印一行（附重试命令 `external`），不会让发版失败。
@@ -168,11 +168,11 @@ Mac App（`JarvisMac`）和 iPhone 用同一个 bundle id，所以是 App Store 
 
 - **构建号**：一个号在每个平台里只能用一次，不同平台可以重号。规则：**一次发布的 Mac 构建和这次的 iPhone 构建用同一个号**
   （同一个号 = 同一个提交，查问题时一眼对上）；iPhone 的号、单独发的 Mac 都取**两个平台里最大的号加一**
-  （`python3 scripts/asc_testflight.py next-build`），这样不会有一个号在两个平台上指两个不同的提交。
+  （`python3 scripts/release/asc_testflight.py next-build`），这样不会有一个号在两个平台上指两个不同的提交。
 - **`asc_testflight.py --platform mac`**：`status` / `wait` / `info` / `external` 都只看 Mac 的构建；不带时只看 iPhone 的。
   以前不分平台，有了 Mac 构建以后「最新的 VALID 构建」可能是另一个平台的，「测试什么」会写错地方。
 - **图标**：系统不给 Mac 图标切圆角，图标自己带圆角方块和阴影（macOS 的网格：1024 里居中 824）。`AppIcon` 图标集里 iOS 的单尺寸图之外
-  另有 `idiom: mac` 的 16–512（1x / 2x），由 `python3 scripts/make_icon.py mac` 从 iPhone 的图生成（全部重画时也会一起写）。
+  另有 `idiom: mac` 的 16–512（1x / 2x），由 `python3 scripts/assets/make_icon.py mac` 从 iPhone 的图生成（全部重画时也会一起写）。
   缺了它 Mac 包里没有图标，Mac App Store 拒收。Xcode 26 编出来的 `AppIcon.icns` 只有 16 和 128 两档，完整的各档在 `Assets.car` 里
   （系统按 `CFBundleIconName` 去那里取），所以检查看的是 `Assets.car`（`xcrun assetutil --info`）里有没有 512 和 512@2x。
 - **Info.plist**：`LSApplicationCategoryType`（效率）、各项权限说明都在 `apple/project.yml` 的 JarvisMac 里。
@@ -195,7 +195,7 @@ Mac App（`JarvisMac`）和 iPhone 用同一个 bundle id，所以是 App Store 
 - **自动发布**：发完 iPhone 构建后，这次的提交里有 Mac App 用到的改动（`apple/Mac`、`apple/Shared`、`apple/Jarvis` 除了只属于 iOS 的
   几个文件、`apple/Packages`、`project.yml`、`Package.resolved`）就用同一个号接着发 Mac；Mac 的结果另外报，失败不影响 iPhone 那次。
 
-## 发布 jarvisd（`scripts/publish.sh`，2026-10-31）
+## 发布 jarvisd（`scripts/release/publish.sh`，2026-10-31）
 
 让别人不拿源代码也能装服务端：编好的 `jarvisd` 和安装脚本放在 `site/` 那个 worker 上（配置的 `publish.site_url`）。
 
@@ -205,10 +205,10 @@ curl -fsSL <publish.site_url>/install.sh | sh   # 装到 ~/.jarvis/bin/jarvisd�
 
 - 装好 `jarvisd` 后，这台电脑上找不到 herdr（PATH 和 node 会找的 `~/.local/bin` 等目录）就用 herdr 官方安装器（`https://herdr.dev/install.sh`）
   一起装上：首次安装完 Agents 里就能看到会话。装不上只打一行警告，不影响 `jarvisd`；用 Orca / Herdr App 的电脑 `JARVIS_SKIP_HERDR=1` 跳过。
-  `deploy.sh` 往每台电脑装 `jarvisd` 时做同样的事（`scripts/ensure-herdr.sh`，两处的步骤保持一致）。
+  `deploy.sh` 往每台电脑装 `jarvisd` 时做同样的事（`scripts/deploy/ensure-herdr.sh`，两处的步骤保持一致）。
 
 - `release.sh` 传完 TestFlight 后接着跑它，版本号是 `<提交>-<构建号>`，和这一版 TestFlight 对得上；`NO_PUBLISH=1` 只发 TestFlight，
-  配置里没有 `publish.site_url` 也不发。单独跑：`./scripts/publish.sh`，`NO_DEPLOY=1` 只编译和检查（产物在 `build-publish/`）。
+  配置里没有 `publish.site_url` 也不发。单独跑：`./scripts/release/publish.sh`，`NO_DEPLOY=1` 只编译和检查（产物在 `build-publish/`）。
 - 编四个平台（linux / darwin × amd64 / arm64），`-tags public -trimpath -s -w`，写进 `channel=release`、build 号（UTC `YYYYMMDDHHMM`）和 `updateURL`：
   - **网页打进二进制**（`server/internal/hub/webdist`，`go:embed`）：hub 机器上没有 `~/.jarvis/web` 时就用二进制里的；有就照旧用目录里的。
   - **不带任何 skill**：open-lark 是从私有的上游仓库拷来的（GPL-3.0），不能再分发；skill 放在各台机器的 `~/.jarvis/skills/`，
@@ -222,7 +222,7 @@ curl -fsSL <publish.site_url>/install.sh | sh   # 装到 ~/.jarvis/bin/jarvisd�
     要求二进制的 `public` 标记、未 replace 的依赖及 checksum 与 `server/go.sum` 一致，构建前 `go mod verify`。已登记的个人值始终优先拦截，见 `docs/lessons/testing.md`。
 - 下载包是 `jarvisd-<os>-<arch>.gz`：原始二进制先过隐私扫描，再用 `gzip -n -9` 压缩，`SHA256SUMS` 校验压缩包；安装脚本校验通过后解压安装，校验失败 / 解压失败不覆盖旧版本。
   Workers 静态资源每个文件最多 25 MiB（[官方限制](https://developers.cloudflare.com/workers/platform/limits/#static-assets)），上传前 `check_asset_sizes.py` 检查整个发布目录；本地 `build-publish/bin` 保留未压缩二进制供排查，但不上传。
-  回归：`python3 -B -m unittest discover -s scripts -p 'test_compressed_publish.py'`。
+  回归：`python3 -B -m unittest discover -s scripts/deploy -p 'test_compressed_publish.py'`。
 - 只托管最新一版：每次部署整个替换 `dl/`。部署用配置的 `publish.wrangler`（没有就 `npx wrangler`）；cf 的 OAuth 一小时过期，
   报鉴权错就 `cf auth login` 再跑。部署后会读回 `dl/VERSION`、`dl/SHA256SUMS`、`dl/latest.json` 确认上去的就是刚编的。
   推送中继在同一个 Worker 里（`/relay/*`），每次发布会把它一起重新部署。
