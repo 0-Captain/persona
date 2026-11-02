@@ -241,6 +241,10 @@ type fakeSMTPServer struct {
 	user    string
 	pass    string
 	backend *smtp.Server
+	// XOAUTH2: the access token accepted, who authenticated with it, and an error to refuse with instead.
+	token    string
+	authUser string
+	authErr  *smtp.SMTPError
 }
 
 type fakeSession struct {
@@ -271,8 +275,22 @@ func (s *fakeSession) Data(r io.Reader) error {
 	s.srv.mu.Unlock()
 	return nil
 }
-func (s *fakeSession) AuthMechanisms() []string { return []string{"PLAIN"} }
+func (s *fakeSession) AuthMechanisms() []string { return []string{"PLAIN", "XOAUTH2"} }
 func (s *fakeSession) Auth(mech string) (sasl.Server, error) {
+	if mech == "XOAUTH2" {
+		return xoauth2Server(func(user, token string) error {
+			s.srv.mu.Lock()
+			defer s.srv.mu.Unlock()
+			if s.srv.authErr != nil {
+				return s.srv.authErr
+			}
+			if token != s.srv.token {
+				return smtp.ErrAuthFailed
+			}
+			s.srv.authUser = user
+			return nil
+		}), nil
+	}
 	return sasl.NewPlainServer(func(identity, username, password string) error {
 		if username != s.srv.user || password != s.srv.pass {
 			return smtp.ErrAuthFailed
@@ -477,3 +495,19 @@ func gomailHeaderSubject(raw []byte) (string, error) {
 
 // silence unused-import churn when only parts of the file compile.
 var _ = gomessage.Header{}
+
+// xoauth2Server reads a SASL XOAUTH2 initial response ("user=…^Aauth=Bearer …^A^A") and checks it.
+type xoauth2Server func(user, token string) error
+
+func (f xoauth2Server) Next(response []byte) ([]byte, bool, error) {
+	var user, token string
+	for _, part := range strings.Split(string(response), "\x01") {
+		if v, ok := strings.CutPrefix(part, "user="); ok {
+			user = v
+		}
+		if v, ok := strings.CutPrefix(part, "auth=Bearer "); ok {
+			token = v
+		}
+	}
+	return nil, true, f(user, token)
+}
