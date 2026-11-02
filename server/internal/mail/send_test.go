@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/mail"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -510,4 +511,21 @@ func (f xoauth2Server) Next(response []byte) ([]byte, bool, error) {
 		}
 	}
 	return nil, true, f(user, token)
+}
+
+// useFakeSMTP points the test account's SMTP settings at fs.
+func useFakeSMTP(t *testing.T, s *Service, srv *testIMAP, fs *fakeSMTPServer) {
+	t.Helper()
+	host, portStr, _ := net.SplitHostPort(fs.addr)
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("smtp port %q: %v", portStr, err)
+	}
+	a := srv.testAccount()
+	a.SMTPHost = host
+	a.SMTPPort = port
+	a.SMTPSecurity = "none"
+	s.mu.Lock()
+	s.accts[a.ID] = a
+	s.mu.Unlock()
 }
