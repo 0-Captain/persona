@@ -1882,9 +1882,10 @@ def net_control(path, q):
 # half of them in a new order): the working agents' last line alternates between one line and two (the row's height),
 # and one of them finishes and starts again every three rounds (its space changes rank). ScrollUnderPushTests.
 # MOCK_CHURN=1 also puts a screenshot (a tool result image) in the middle of the first conversation's work.
-# MOCK_HUB_UPDATE=available|waiting|notice|docker: the hub's version and its updating itself (docs/hub-update.md):
-# a newer release to install (auto-update off), an update waiting for two busy agents, 「自动更新已开启」 told for the first
-# time, or a Docker hub with a newer image. Unset: GET /api/v1/hub/update is 404 (a hub from before), no line anywhere.
+# MOCK_HUB_UPDATE=available|waiting|notice|docker|docker-pinned: the hub's version and its updating itself
+# (docs/hub-update.md): a newer release to install (auto-update off), an update waiting for two busy agents, 「自动更新已开启」
+# told for the first time, or a Docker hub with a newer image (on :latest, or on a pinned version tag). Unset:
+# GET /api/v1/hub/update is 404 (a hub from before), no line anywhere.
 HUB_UPDATE_MODE = os.environ.get("MOCK_HUB_UPDATE", "")
 HUB_UPDATE = {}
 
@@ -1903,10 +1904,12 @@ def hub_update_state():
         elif HUB_UPDATE_MODE == "notice":
             HUB_UPDATE.update(state="idle", auto=True, auto_notice=True)
             HUB_UPDATE["latest"] = dict(latest, version=HUB_UPDATE["version"], build=HUB_UPDATE["build"], newer=False)
-        elif HUB_UPDATE_MODE == "docker":
-            HUB_UPDATE.update(version="0.3.0", channel="docker", can_update=False, auto=False,
-                              why_not="Docker 里的 hub 由新镜像更新（docker compose pull && docker compose up -d）")
-            HUB_UPDATE["latest"] = dict(latest, version="0.3.1")
+        elif HUB_UPDATE_MODE in ("docker", "docker-pinned"):
+            pinned = HUB_UPDATE_MODE == "docker-pinned"
+            HUB_UPDATE.update(version="0.3.0", build=0, channel="docker", can_update=False, auto=False,
+                              why_not="Docker 里的 hub 由新镜像更新（docker compose pull && docker compose up -d）",
+                              image={"name": "ghcr.io/owner/jarvis", "tag": "0.3.0" if pinned else "latest", "pinned": pinned})
+            HUB_UPDATE["latest"] = {"version": "0.3.1", "build": 0, "newer": True, "bad": False}
     return HUB_UPDATE
 
 
@@ -2229,7 +2232,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/auth/tokens": return self.send_json({"tokens": TOKENS, "current": "dev_phone"})
         if p == "/mock/sent": return self.send_json({"sent": SENT})
         if p == "/mock/hits": return self.send_json({"hits": HITS})
-        if p == "/mock/hub_update":  # HubNoticeUITests: ?mode=available|waiting|notice|docker, from the start
+        if p == "/mock/hub_update":  # HubNoticeUITests: ?mode=<a MOCK_HUB_UPDATE mode>, from the start
             set_hub_update_mode((q.get("mode") or [""])[0])
             return self.send_json({"ok": True})
         if p == "/mock/reset":  # MachinePagesTests: each test starts from the same machines
