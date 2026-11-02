@@ -1,0 +1,146 @@
+package assistantskills
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func skill(t *testing.T, dir, name, desc string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, name, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n# " + name + "\n"
+	if err := os.WriteFile(filepath.Join(dir, name, "SKILL.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func quiet(string, ...any) {}
+
+// The user's skills are linked in, follow their space, and a skill gone from it is unlinked; a directory the user put
+// in the assistant's skills themselves is never touched.
+func TestSyncLinksTheUsersSkills(t *testing.T) {
+	user, dir := t.TempDir(), filepath.Join(t.TempDir(), ".claude", "skills")
+	skill(t, user, "alpha", "first")
+	skill(t, user, "beta", "second")
+	if err := os.MkdirAll(filepath.Join(dir, "beta"), 0o755); err != nil { // the user's own, in place
+		t.Fatal(err)
+	}
+	if err := Sync(dir, user, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "alpha")); err != nil || target != filepath.Join(user, "alpha") {
+		t.Fatalf("alpha: %q %v", target, err)
+	}
+	if !Has(dir, "alpha") {
+		t.Fatal("alpha is not usable through the link")
+	}
+	if st, err := os.Lstat(filepath.Join(dir, "beta")); err != nil || st.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("beta, a directory of the user's own, was replaced: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(user, "alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Sync(dir, user, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("a link to a skill gone from the user's space stayed: %v", err)
+	}
+}
+
+// What an older jarvisd copied in (open-lark, with its stamp) moves to the user's space once and is linked back.
+func TestSyncMovesTheOldCopy(t *testing.T) {
+	user, dir := filepath.Join(t.TempDir(), "skills"), t.TempDir()
+	skill(t, dir, "open-lark", "Feishu through Open Lark")
+	if err := os.WriteFile(filepath.Join(dir, "open-lark", "scripts", "ol.sh"), []byte("#!/bin/bash\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, legacyStamp), []byte("abc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var said []string
+	if err := Sync(dir, user, func(f string, a ...any) { said = append(said, f) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(user, "open-lark", "scripts", "ol.sh")); err != nil {
+		t.Fatalf("not moved: %v", err)
+	}
+	if st, err := os.Lstat(filepath.Join(dir, "open-lark")); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("not linked back: %v", err)
+	}
+	if _, err := os.Stat(OlScript(dir)); err != nil {
+		t.Fatalf("ol.sh is not reachable where the node looks: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, legacyStamp)); !os.IsNotExist(err) {
+		t.Fatal("the old stamp stayed: the move would be tried again")
+	}
+	if len(said) == 0 {
+		t.Fatal("the move is not logged")
+	}
+}
+
+// The user already has open-lark in their space: the old copy goes, theirs is linked.
+func TestSyncOldCopyGivesWayToTheUsers(t *testing.T) {
+	user, dir := t.TempDir(), t.TempDir()
+	skill(t, user, "open-lark", "mine")
+	skill(t, dir, "open-lark", "old copy")
+	if err := os.WriteFile(filepath.Join(dir, legacyStamp), []byte("abc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Sync(dir, user, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "open-lark")); target != filepath.Join(user, "open-lark") {
+		t.Fatalf("open-lark points at %q", target)
+	}
+}
+
+// Without the stamp nothing moves: a directory the user put there is theirs.
+func TestNoStampNoMove(t *testing.T) {
+	user, dir := t.TempDir(), t.TempDir()
+	skill(t, dir, "open-lark", "placed by hand")
+	if err := Sync(dir, user, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(user, "open-lark")); !os.IsNotExist(err) {
+		t.Fatal("moved a directory jarvisd never put there")
+	}
+}
+
+// A built-in skill is one Jarvis may redistribute: anything else goes in the user's space.
+func TestBuiltinsAreRedistributable(t *testing.T) {
+	for _, n := range builtinNames() {
+		if Redistributable[n] == "" {
+			t.Errorf("built-in skill %s is not registered as redistributable (embed.go)", n)
+		}
+	}
+	for _, n := range legacyBundled {
+		for _, b := range builtinNames() {
+			if b == n {
+				t.Errorf("%s is copied from elsewhere: it belongs in the user's space, not in jarvisd", n)
+			}
+		}
+	}
+}
+
+func TestListAndDescriptions(t *testing.T) {
+	user := t.TempDir()
+	skill(t, user, "alpha", `"quoted one"`)
+	if err := os.MkdirAll(filepath.Join(user, "folded"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "---\nname: folded\ndescription: >\n  first line\n  second line\nlicense: MIT\n---\n"
+	if err := os.WriteFile(filepath.Join(user, "folded", "SKILL.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(user, "no-skill-md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := List(user)
+	if len(got) != 2 || got[0] != (Skill{"alpha", "quoted one", "user"}) || got[1] != (Skill{"folded", "first line second line", "user"}) {
+		t.Fatalf("%+v", got)
+	}
+}

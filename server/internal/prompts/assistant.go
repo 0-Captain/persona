@@ -15,6 +15,7 @@ type AssistantClaudeMD struct {
 	Machines  []AssistantMachine
 	Notes     string // 设置 › 助手 › 关于我, trimmed
 	ExtraDirs []string
+	OpenLark  bool // the assistant's machine has the open-lark skill (~/.jarvis/skills/open-lark): ol is on its PATH
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string { return render("assistant/claude_md", d) }
