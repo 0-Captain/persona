@@ -1,0 +1,741 @@
+=== README.md
+# Jarvis 知识库
+
+hub 自动维护的数据（说明见仓库 docs/knowledge.md）。可以直接读、grep；改 summary.md 也可以，下次压缩会接着用。
+
+- chats/<id>/messages/YYYY-MM-DD.md  每个会话每天的全量文字（保留 365 天）
+- chats/<id>/attachments/            附件（保留 30 天）
+- chats/<id>/summary.md              压缩后的上下文；meta.json 里是名称、成员、关联项目、打标
+- people/<id>/                       人：summary.md（是谁、和我的关系）、meta.json
+- projects/<slug>/                   项目：summary.md（目标、现状、下一步）、log.md（时间线）、meta.json
+- docs/ meetings/ events/            文档、会议、日程，各一个 json，带打标和关联项目
+
+打标：importance P0–P3（重要级），relevance 0–100（与我相关性），tags（自动生成的标签）。
+=== chats/lark-f_bot/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_bot/messages/<D0>.md
+# 构建机器人 · <D0>
+
+- 10:50 构建机器人: 构建失败：示例服务 #128
+=== chats/lark-f_bot/meta.json
+{
+  "id": "lark-f_bot",
+  "source": "lark",
+  "source_id": "f_bot",
+  "kind": "bot",
+  "name": "构建机器人",
+  "people": [
+    "lark-b_build"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "601",
+  "last_at": "<base+50m@+08:00>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_dm/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_dm/messages/<D0>.md
+# 张三 · <D0>
+
+- 09:00 我: 上次的方案我看了
+- 10:00 张三: 方案在 https://example.feishu.cn/docx/DocA1 里，帮忙看下
+- 10:05 张三: 今天能给反馈吗？
+=== chats/lark-f_dm/meta.json
+{
+  "id": "lark-f_dm",
+  "source": "lark",
+  "source_id": "f_dm",
+  "kind": "dm",
+  "name": "张三",
+  "people": [
+    "lark-u_zs"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "203",
+  "last_at": "<base+5m@+08:00>",
+  "messages": 3,
+  "mine": true,
+  "pending": 3,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_grp/attachments/<D0>/m302-0.jpg
+fake image img_k1
+=== chats/lark-f_grp/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_grp/messages/<D0>.md
+# 示例项目群 · <D0>
+
+- 07:00 李四: 大家好，评审材料已经发了
+- 09:30 王五: [图片] [附件](attachments/<D0>/m302-0.jpg)
+- 09:40 我: 收到
+- 10:10 李四: （回复 王五：[图片]）这张图是最新的吗
+- 10:15 李四: @示例用户 明天的评审你能来吗？
+=== chats/lark-f_grp/meta.json
+{
+  "id": "lark-f_grp",
+  "source": "lark",
+  "source_id": "f_grp",
+  "kind": "group",
+  "name": "示例项目群",
+  "people": [
+    "lark-u_ls",
+    "lark-u_ww"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "305",
+  "last_at": "<base+15m@+08:00>",
+  "messages": 5,
+  "mine": true,
+  "pending": 5,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_muted/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_muted/messages/<D0>.md
+# 闲聊群 · <D0>
+
+- 09:00 孙八: 中午吃什么
+=== chats/lark-f_muted/meta.json
+{
+  "id": "lark-f_muted",
+  "source": "lark",
+  "source_id": "f_muted",
+  "kind": "group",
+  "name": "闲聊群",
+  "people": [
+    "lark-u_sb"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "401",
+  "last_at": "<base-1h@+08:00>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_mutedat/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_mutedat/messages/<D0>.md
+# 兴趣小组 · <D0>
+
+- 10:45 周九: @示例用户 周末活动报名了吗
+=== chats/lark-f_mutedat/meta.json
+{
+  "id": "lark-f_mutedat",
+  "source": "lark",
+  "source_id": "f_mutedat",
+  "kind": "group",
+  "name": "兴趣小组",
+  "people": [
+    "lark-u_zj"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "501",
+  "last_at": "<base+45m@+08:00>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_read/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_read/messages/<D0>.md
+# 已读的群 · <D0>
+
+- 05:00 郑一: 会议纪要见 https://example.feishu.cn/wiki/WikiD4
+=== chats/lark-f_read/meta.json
+{
+  "id": "lark-f_read",
+  "source": "lark",
+  "source_id": "f_read",
+  "kind": "group",
+  "name": "已读的群",
+  "people": [
+    "lark-u_zy"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "801",
+  "last_at": "<base-5h@+08:00>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/lark-f_topic/messages/.zone
+Asia/Shanghai
+=== chats/lark-f_topic/messages/<D0>.md
+# 话题讨论 · <D0>
+
+- 10:25 吴十: 新话题：示例工具怎么用？
+=== chats/lark-f_topic/meta.json
+{
+  "id": "lark-f_topic",
+  "source": "lark",
+  "source_id": "f_topic",
+  "kind": "group",
+  "name": "话题讨论",
+  "people": [
+    "lark-u_ws"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base+25m@+08:00>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc1-lisi@example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc1-lisi@example.com/messages/<D-2>.md
+# 李四 · 邮件 · <D-2>
+
+- 08:00 李四: 【会议改到下午】会议改到下午三点。
+=== chats/mail-acc1-lisi@example.com/meta.json
+{
+  "id": "mail-acc1-lisi@example.com",
+  "source": "mail",
+  "source_id": "acc1-lisi@example.com",
+  "kind": "mail",
+  "name": "李四 · 邮件",
+  "people": [
+    "mail-lisi@example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base-2d2h@Z>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc1-no-reply@notify.example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc1-no-reply@notify.example.com/messages/<D0>.md
+# no-reply@notify.example.com · 邮件 · <D0>
+
+- 07:00 no-reply@notify.example.com: 【您的账单已生成】本月账单 123.45 元。
+=== chats/mail-acc1-no-reply@notify.example.com/meta.json
+{
+  "id": "mail-acc1-no-reply@notify.example.com",
+  "source": "mail",
+  "source_id": "acc1-no-reply@notify.example.com",
+  "kind": "mail",
+  "name": "no-reply@notify.example.com · 邮件",
+  "people": [
+    "mail-no-reply@notify.example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base-3h@Z>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc1-weekly@lists.example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc1-weekly@lists.example.com/messages/<D0>.md
+# 团队周报 · 邮件 · <D0>
+
+- 09:30 团队周报: 【[团队] 本周周报】<style>body{font:14px sans-serif}</style>
+=== chats/mail-acc1-weekly@lists.example.com/meta.json
+{
+  "id": "mail-acc1-weekly@lists.example.com",
+  "source": "mail",
+  "source_id": "acc1-weekly@lists.example.com",
+  "kind": "mail",
+  "name": "团队周报 · 邮件",
+  "people": [
+    "mail-weekly@lists.example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base-30m@Z>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc1-zhangsan@example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc1-zhangsan@example.com/messages/<D0>.md
+# 张三 · 邮件 · <D0>
+
+- 10:20 张三: 【请确认季度预算】你好，请在周五前确认季度预算。
+- 10:40 张三: 【Re: 请确认季度预算】补充一下：附件是最新版本。
+=== chats/mail-acc1-zhangsan@example.com/meta.json
+{
+  "id": "mail-acc1-zhangsan@example.com",
+  "source": "mail",
+  "source_id": "acc1-zhangsan@example.com",
+  "kind": "mail",
+  "name": "张三 · 邮件",
+  "people": [
+    "mail-zhangsan@example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base+40m@Z>",
+  "messages": 2,
+  "pending": 2,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc2-alice@example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc2-alice@example.com/messages/<D0>.md
+# Alice Example · 邮件 · <D0>
+
+- 11:00 Alice Example: 【Can we move the design review?】Hi, I'm travelling on Thursday, so I won't make the review. Could we do Tuesday?
+=== chats/mail-acc2-alice@example.com/meta.json
+{
+  "id": "mail-acc2-alice@example.com",
+  "source": "mail",
+  "source_id": "acc2-alice@example.com",
+  "kind": "mail",
+  "name": "Alice Example · 邮件",
+  "people": [
+    "mail-alice@example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base+1h@Z>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc2-me.home@example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc2-me.home@example.com/messages/<D0>.md
+# me.home@example.com · 邮件 · <D0>
+
+- 04:00 我: 【备忘：续签合同】记得下周续签合同。
+=== chats/mail-acc2-me.home@example.com/meta.json
+{
+  "id": "mail-acc2-me.home@example.com",
+  "source": "mail",
+  "source_id": "acc2-me.home@example.com",
+  "kind": "mail",
+  "name": "me.home@example.com · 邮件",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base-6h@Z>",
+  "messages": 1,
+  "mine": true,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/mail-acc2-wangwu@example.com/messages/.zone
+Asia/Shanghai
+=== chats/mail-acc2-wangwu@example.com/messages/<D-8>.md
+# 王五 · 邮件 · <D-8>
+
+- 10:00 王五: 【老照片】翻到几张老照片。
+=== chats/mail-acc2-wangwu@example.com/meta.json
+{
+  "id": "mail-acc2-wangwu@example.com",
+  "source": "mail",
+  "source_id": "acc2-wangwu@example.com",
+  "kind": "mail",
+  "name": "王五 · 邮件",
+  "people": [
+    "mail-wangwu@example.com"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "last_at": "<base-8d@Z>",
+  "messages": 1,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/moments-p_mine/messages/.zone
+Asia/Shanghai
+=== chats/moments-p_mine/messages/<D0>.md
+# 字节圈 · 周末去爬山了，风景很好。 · <D0>
+
+- 08:00 我: （发帖）周末去爬山了，风景很好。
+- 11:00 钱二: 写得好，下次叫上我
+- 11:10 我: （回复 钱二）好的
+=== chats/moments-p_mine/meta.json
+{
+  "id": "moments-p_mine",
+  "source": "moments",
+  "source_id": "p_mine",
+  "kind": "moment",
+  "name": "字节圈 · 周末去爬山了，风景很好。",
+  "people": [
+    "moments-u_ww2"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "<ms:base+1h10m>",
+  "last_at": "<base+1h10m@Z>",
+  "messages": 3,
+  "mine": true,
+  "pending": 3,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/moments-p_other/messages/.zone
+Asia/Shanghai
+=== chats/moments-p_other/messages/<D0>.md
+# 字节圈 · 关于示例工具的一点想法：上手快，文档少。 · <D0>
+
+- 12:00 帖子: （发帖）关于示例工具的一点想法：上手快，文档少。
+- 11:40 褚三: 这个工具挺好用
+- 12:00 赵六: @示例用户 你怎么看
+=== chats/moments-p_other/meta.json
+{
+  "id": "moments-p_other",
+  "source": "moments",
+  "source_id": "p_other",
+  "kind": "moment",
+  "name": "字节圈 · 关于示例工具的一点想法：上手快，文档少。",
+  "people": [
+    "moments-u_ys",
+    "moments-u_zl"
+  ],
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "<ms:base+2h>",
+  "last_at": "<base+2h@Z>",
+  "messages": 3,
+  "pending": 3,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== chats/moments-p_quiet/messages/.zone
+Asia/Shanghai
+=== chats/moments-p_quiet/messages/<D-1>.md
+# 字节圈 · 新工位到了。 · <D-1>
+
+- 04:00 我: （发帖）新工位到了。
+=== chats/moments-p_quiet/meta.json
+{
+  "id": "moments-p_quiet",
+  "source": "moments",
+  "source_id": "p_quiet",
+  "kind": "moment",
+  "name": "字节圈 · 新工位到了。",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z",
+  "cursor": "<ms:base-1d6h>",
+  "last_at": "<base-1d6h@Z>",
+  "messages": 1,
+  "mine": true,
+  "pending": 1,
+  "compressed_at": "0001-01-01T00:00:00Z",
+  "covered_until": "0001-01-01T00:00:00Z",
+  "created": "<now@Z>"
+}
+=== docs/DocA1.json
+{
+  "kind": "docs",
+  "id": "DocA1",
+  "title": "接入方案",
+  "url": "https://example.feishu.cn/docx/DocA1",
+  "at": "<base@+08:00>",
+  "where": "lark-f_dm",
+  "seen": "<now@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== docs/WikiD4.json
+{
+  "kind": "docs",
+  "id": "WikiD4",
+  "title": "会议纪要 · 示例项目",
+  "url": "https://example.feishu.cn/wiki/WikiD4",
+  "at": "<base-5h@+08:00>",
+  "where": "lark-f_read",
+  "seen": "<now@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== events/ev2.json
+{
+  "kind": "events",
+  "id": "ev2",
+  "title": "一对一",
+  "at": "<base+2h@+08:00>",
+  "where": "calendar",
+  "seen": "<now@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== events/src_ev1.json
+{
+  "kind": "events",
+  "id": "src_ev1",
+  "title": "接入评审",
+  "at": "<base+3d4h@+08:00>",
+  "where": "calendar",
+  "seen": "<now@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== mail-cursors.json
+{"acc1":13,"acc2":3}
+=== meetings/mh1.json
+{
+  "kind": "meetings",
+  "id": "mh1",
+  "title": "示例项目周会",
+  "at": "<base-1h@+08:00>",
+  "where": "meetings",
+  "seen": "<now@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-b_build/meta.json
+{
+  "id": "lark-b_build",
+  "source": "lark",
+  "source_id": "b_build",
+  "name": "构建机器人",
+  "chats": [
+    "lark-f_bot"
+  ],
+  "last_seen": "<base+50m@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_ls/meta.json
+{
+  "id": "lark-u_ls",
+  "source": "lark",
+  "source_id": "u_ls",
+  "name": "李四",
+  "chats": [
+    "lark-f_grp"
+  ],
+  "last_seen": "<base+10m@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_sb/meta.json
+{
+  "id": "lark-u_sb",
+  "source": "lark",
+  "source_id": "u_sb",
+  "name": "孙八",
+  "chats": [
+    "lark-f_muted"
+  ],
+  "last_seen": "<base-1h@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_ws/meta.json
+{
+  "id": "lark-u_ws",
+  "source": "lark",
+  "source_id": "u_ws",
+  "name": "吴十",
+  "chats": [
+    "lark-f_topic"
+  ],
+  "last_seen": "<base+25m@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_ww/meta.json
+{
+  "id": "lark-u_ww",
+  "source": "lark",
+  "source_id": "u_ww",
+  "name": "王五",
+  "chats": [
+    "lark-f_grp"
+  ],
+  "last_seen": "<base-30m@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_zj/meta.json
+{
+  "id": "lark-u_zj",
+  "source": "lark",
+  "source_id": "u_zj",
+  "name": "周九",
+  "chats": [
+    "lark-f_mutedat"
+  ],
+  "last_seen": "<base+45m@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_zs/meta.json
+{
+  "id": "lark-u_zs",
+  "source": "lark",
+  "source_id": "u_zs",
+  "name": "张三",
+  "chats": [
+    "lark-f_dm"
+  ],
+  "last_seen": "<base@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/lark-u_zy/meta.json
+{
+  "id": "lark-u_zy",
+  "source": "lark",
+  "source_id": "u_zy",
+  "name": "郑一",
+  "chats": [
+    "lark-f_read"
+  ],
+  "last_seen": "<base-5h@+08:00>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-alice@example.com/meta.json
+{
+  "id": "mail-alice@example.com",
+  "source": "mail",
+  "source_id": "alice@example.com",
+  "name": "Alice Example",
+  "chats": [
+    "mail-acc2-alice@example.com"
+  ],
+  "last_seen": "<base+1h@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-lisi@example.com/meta.json
+{
+  "id": "mail-lisi@example.com",
+  "source": "mail",
+  "source_id": "lisi@example.com",
+  "name": "李四",
+  "chats": [
+    "mail-acc1-lisi@example.com"
+  ],
+  "last_seen": "<base-2d2h@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-no-reply@notify.example.com/meta.json
+{
+  "id": "mail-no-reply@notify.example.com",
+  "source": "mail",
+  "source_id": "no-reply@notify.example.com",
+  "name": "no-reply@notify.example.com",
+  "chats": [
+    "mail-acc1-no-reply@notify.example.com"
+  ],
+  "last_seen": "<base-3h@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-wangwu@example.com/meta.json
+{
+  "id": "mail-wangwu@example.com",
+  "source": "mail",
+  "source_id": "wangwu@example.com",
+  "name": "王五",
+  "chats": [
+    "mail-acc2-wangwu@example.com"
+  ],
+  "last_seen": "<base-8d@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-weekly@lists.example.com/meta.json
+{
+  "id": "mail-weekly@lists.example.com",
+  "source": "mail",
+  "source_id": "weekly@lists.example.com",
+  "name": "团队周报",
+  "chats": [
+    "mail-acc1-weekly@lists.example.com"
+  ],
+  "last_seen": "<base-30m@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/mail-zhangsan@example.com/meta.json
+{
+  "id": "mail-zhangsan@example.com",
+  "source": "mail",
+  "source_id": "zhangsan@example.com",
+  "name": "张三",
+  "chats": [
+    "mail-acc1-zhangsan@example.com"
+  ],
+  "last_seen": "<base+20m@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/moments-u_ww2/meta.json
+{
+  "id": "moments-u_ww2",
+  "source": "moments",
+  "source_id": "u_ww2",
+  "name": "钱二",
+  "chats": [
+    "moments-p_mine"
+  ],
+  "last_seen": "<base+1h@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/moments-u_ys/meta.json
+{
+  "id": "moments-u_ys",
+  "source": "moments",
+  "source_id": "u_ys",
+  "name": "褚三",
+  "chats": [
+    "moments-p_other"
+  ],
+  "last_seen": "<base+1h40m@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
+=== people/moments-u_zl/meta.json
+{
+  "id": "moments-u_zl",
+  "source": "moments",
+  "source_id": "u_zl",
+  "name": "赵六",
+  "chats": [
+    "moments-p_other"
+  ],
+  "last_seen": "<base+2h@Z>",
+  "relevance": 0,
+  "tagged_at": "0001-01-01T00:00:00Z"
+}
