@@ -608,7 +608,7 @@ hub 后台采集飞书和邮件，聚合成「件」（`docs/inbox.md`，`server
 `InboxItem`：`id`、`source`（lark / mail）、`kind`（dm / mention / group / bot / mail）、`account`（`feishu` 或邮箱账号 id）、
 `account_name`、`title`（会话名 / 邮件主题）、`sender`、`avatar`、`preview`（最新一条）、`count`、`started_at`、`updated_at`、
 `tier`（action / fyi / noise，分拣前为空）、`summary`、`reason`、`read`（在别处看过）、`done_at`、`done_by`（user / read / replied）、
-`lark{feed_id,is_group,is_topic,start_position,mention_position,at_all}`、`mail{account_id,mailbox,uids,message_id,from,direct,thread}`、
+`lark{feed_id,is_group,is_topic,start_position,read_position,mention_position,at_all}`（`read_position`：这个会话在飞书里的已读位置，每次采集都刷新）、`mail{account_id,mailbox,uids,message_id,from,direct,thread}`、
 `translations{<目标语言>:{subject,preview}}`（hub 提前翻好的外文邮件，`docs/ios.md`「翻译」）、`doc{url,link,type(docx/doc/sheet/base/other),notice(mention/comment/reply),notice_id,rows:[{ref,table,title,fields:[{name,value}],status:[{field,name,value,options:[{name,color}]}]}],reply{kind(thread/record/cell/doc),label,…},error}`
 （`kind=doc`，`docs/inbox.md`「云文档」）；`agent.changes:[{ref,field,value}]` 是 AI 分身随草稿提议的改状态。
 列表变化时 WebSocket 推 `{"type":"inbox"}`（不带内容，App 自己拉）。
