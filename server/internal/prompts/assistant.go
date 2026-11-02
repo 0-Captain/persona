@@ -16,6 +16,11 @@ type AssistantClaudeMD struct {
 	Notes     string // 设置 › 助手 › 关于我, trimmed
 	ExtraDirs []string
 	OpenLark  bool // the assistant's machine has the open-lark skill (~/.jarvis/skills/open-lark): ol is on its PATH
+	// LarkCLI: hub.json configures lark-cli (docs/plan-lark-cli.md), on the assistant's PATH; OpenLarkConfigured: Open
+	// Lark is configured too (lark.token / lark.container); LarkPrefer: "cli" when lark-cli is the primary source.
+	LarkCLI            bool
+	OpenLarkConfigured bool
+	LarkPrefer         string
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string { return render("assistant/claude_md", d) }
