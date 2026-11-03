@@ -22,7 +22,7 @@
   hub 只推每个会话的 `rev`（transcript 字节数），App 按 `after_seq` 拉增量（`docs/ios.md` 后台同步）。整个会话列表约 130 KB，
   别为 rev 变化重发列表，用单独的 `revs` 事件。Open Lark 有实时事件 WebSocket（`/agent/v1/events`，`message.upserted` /
   `conversation.upserted`），飞书的推送从这里来。
-- 改 transcript 解析或同步协议，用真实语料验证（`docs/lanes/msg-render-verification.md`）：`corpus_test.go` 让新旧解析器逐文件对比，
+- 改 transcript 解析或同步协议，用真实语料验证（`docs/archive/lanes/msg-render-verification.md`）：`corpus_test.go` 让新旧解析器逐文件对比，
   `continuity_corpus_test.go` 按 App 的规则模拟丢推送 / 补洞 / 重写。语料只放 `~/jarvis-corpus`；活跃会话的文件会一边读一边长，对比前先拷一份快照。
   模拟器里的 App 看真实会话用本机的测试 hub（假 HOME、不连 herdr、独立数据库），别连线上 hub。
 - 大 transcript 冷打开只解析末尾窗口（`transcript/window.go`）。一行解析成什么只通过三样东西依赖前面的行：已显示过的后台任务通知
