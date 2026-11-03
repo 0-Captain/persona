@@ -218,7 +218,7 @@ func (h *Hub) startInboxAgent(ctx context.Context, cfg InboxAgentConfig, prompt 
 	var prep struct {
 		Cwd string `json:"cwd"`
 	}
-	if err := m.call(ctx, "assistant.prepare", map[string]any{"dir": assistantDir, "claude_md": h.assistantClaudeMD(ctx, h.hasSkill(ctx, m, "open-lark"))}, &prep); err != nil {
+	if err := m.call(ctx, "assistant.prepare", h.assistantPrepare(ctx, m), &prep); err != nil {
 		return "", "", err
 	}
 	var res struct {
