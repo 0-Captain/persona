@@ -22,8 +22,8 @@
 
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1.1 | 四个 Tab + 角标 | Jarvis / Agents / 收件箱 / 设置；角标：Jarvis = 助手的待处理交互数，Agents = 非助手且未屏蔽的待处理交互数，收件箱 = 「需要你」件数；记住上次的 tab 和打开的 Agent 对话（冷启动回到原处） | `Jarvis/Views/RootView.swift`、`Jarvis/App/AppModel.swift`（selectedTab、rememberChat） | SwiftUI `TabView` + `.badge`（iOS 26 液态玻璃 tab bar） | M3 `NavigationBar` + `BadgedBox`（或 `NavigationSuiteScaffold`）；DataStore 记住 tab / 打开的会话 | S | P0 |
-| 1.2 | 欢迎页 + 配对 | 未配对时：功能介绍 4 条 +「连接 hub」；扫 `jarvisd hub pair` 的二维码（`jarvis://pair?url=…&token=…`）或手动填地址 + token；连接失败给出原因 | `Jarvis/Views/Settings/SettingsView.swift`（WelcomeView、PairView、QRScanner）、`Jarvis/App/JarvisApp.swift`（onOpenURL） | VisionKit `DataScannerViewController`；自定义 URL scheme `jarvis://` | Google Code Scanner（`play-services-code-scanner`，不需要相机权限）或 CameraX + ML Kit；intent-filter 处理 `jarvis://pair` | S | P0 |
+| 1.1 | 四个 Tab + 角标 | Persona / Agents / 收件箱 / 设置；角标：Persona = 助手的待处理交互数，Agents = 非助手且未屏蔽的待处理交互数，收件箱 = 「需要你」件数；记住上次的 tab 和打开的 Agent 对话（冷启动回到原处） | `Jarvis/Views/RootView.swift`、`Jarvis/App/AppModel.swift`（selectedTab、rememberChat） | SwiftUI `TabView` + `.badge`（iOS 26 液态玻璃 tab bar） | M3 `NavigationBar` + `BadgedBox`（或 `NavigationSuiteScaffold`）；DataStore 记住 tab / 打开的会话 | S | P0 |
+| 1.2 | 欢迎页 + 配对 | 未配对时：功能介绍 4 条 +「连接 hub」；扫 `personad hub pair` 的二维码（`jarvis://pair?url=…&token=…`）或手动填地址 + token；连接失败给出原因 | `Jarvis/Views/Settings/SettingsView.swift`（WelcomeView、PairView、QRScanner）、`Jarvis/App/JarvisApp.swift`（onOpenURL） | VisionKit `DataScannerViewController`；自定义 URL scheme `jarvis://` | Google Code Scanner（`play-services-code-scanner`，不需要相机权限）或 CameraX + ML Kit；intent-filter 处理 `jarvis://pair` | S | P0 |
 | 1.3 | 设备凭据 | 配对后用配对 token 换本机专属 token（`/api/v1/auth/tokens`），并给手表换一个「只能回答」的 token；旧 hub 不支持就沿用配对 token；设置 › 设备 可逐台撤销（见 13.6） | `Jarvis/App/DeviceCredentials.swift` | Keychain；WatchConnectivity 推给手表 | Android Keystore + Tink 加密的 DataStore（`androidx.security:security-crypto` 已弃用，不要再用） | S | P0 |
 | 1.4 | WebSocket 实时连接 | 指数退避重连，重连后按 `since_seq` 重新订阅打开的对话；hello 里带 hub 的 features（`terminal_stream` / `terminal_control` / `terminal_scroll` / `terminal_click` / `file_upload`），按 feature 决定界面能力；**进后台主动断开**（否则 hub 以为手机在线，phone_* 调用干等） | `Shared/LiveConnection.swift`、`Jarvis/App/AppModel.swift`（handle、didConnect）、`Jarvis/App/JarvisApp.swift`（scenePhase） | `URLSessionWebSocketTask`（ping 回调要求 pong 原样带负载 + 有挂着的 receive）；`scenePhase` | OkHttp WebSocket + 协程；`ProcessLifecycleOwner` 判断前后台；可选「常驻连接」前台服务（见 25 节） | M | P0 |
 | 1.5 | 全局状态与对话存储 | `AppModel`：机器、按机器分的会话、待处理交互、每个会话一个 `ChatStore`（按 id 去重、按 seq 排序、补洞 fill / 从最新页 reload、内存里最多常驻 8 个对话）；WS 事件：`hello / machines / sessions / revs / items / delta / screen / interaction / interaction_resolved / tool_call / lark / inbox / fleet / terminal / error` | `Jarvis/App/AppModel.swift`、`Shared/ChatStore.swift`、`Shared/Models.swift` | Observation（`@Observable`）、Swift Concurrency | ViewModel + `StateFlow`（或 Compose snapshot state）+ kotlinx.serialization + 协程；`ChatStore` 的补洞 / 去重算法和 `ChatStoreTests` 用例建议 1:1 移植 | L | P0 |
@@ -31,44 +31,44 @@
 | 1.7 | 后台同步（推拉结合） | 只在前台且连着 hub 时：hub 推 `revs`（各会话 transcript 字节数），App 按 `after_seq` 拉增量，内存里有就合并、没有写磁盘缓存（活着的 Agent + 24 小时内用过的，最多 40 个、并发 3）；飞书：hub 转发 Open Lark 实时事件，轮询兜底（列表 90 秒、会话 60 秒），连上时预取最近 20 个会话 | `Jarvis/App/AgentSync.swift`、`Jarvis/App/LarkSync.swift`、`docs/ios.md`「后台同步」 | — | 同样的逻辑：协程 + Room，`repeatOnLifecycle(STARTED)` 期间运行 | M | P1 |
 | 1.8 | Toast 与错误策略 | 顶部胶囊 toast（info / success / error，2.5 / 4 秒）；被取消、超时、离线的错误一律不弹（`Error.shown` / `isQuiet`）；断网时用户操作失败只给一条蓝色「连不上 hub / 没有网络，刚才的操作没有生效」（4 秒内最多一条） | `Jarvis/Views/RootView.swift`（ToastOverlay）、`AppModel.show / notDone` | — | 自绘顶部 toast 或 Snackbar；统一的错误分类函数（cancel / timeout / offline / 业务错误） | S | P0 |
 | 1.9 | 触感 | tap / success / error / warning 四种：发出、回答成功、新交互、出错 | `AppModel.swift`（Haptics） | `UIFeedbackGenerator` | `LocalHapticFeedback` / `View.performHapticFeedback(CONFIRM / REJECT)`（API 30+） | S | P1 |
-| 1.10 | 深链接 / 打开路由 | `jarvis://open?machine=…&session=…`（点实时活动）、点通知、Siri 结果卡片：`AppModel.open` 按是否助手对话分流到 Jarvis tab 或 Agents tab；冷启动时只设状态，界面出现后再导航 | `JarvisApp.swift`、`AppModel.open` | `onOpenURL` | intent-filter + `onNewIntent` → 导航状态 | S | P0 |
+| 1.10 | 深链接 / 打开路由 | `jarvis://open?machine=…&session=…`（点实时活动）、点通知、Siri 结果卡片：`AppModel.open` 按是否助手对话分流到 Persona tab 或 Agents tab；冷启动时只设状态，界面出现后再导航 | `JarvisApp.swift`、`AppModel.open` | `onOpenURL` | intent-filter + `onNewIntent` → 导航状态 | S | P0 |
 | 1.11 | 手机写操作确认 | Claude 调 phone_* 写操作（建日程 / 提醒、完成提醒）时弹「Claude 想在 iPhone 上执行」+ 摘要，允许 / 拒绝；拒绝返回 `The user declined on the phone.` | `RootView.swift`、`AppModel.confirm`、`docs/phone-tools.md`「确认流程」 | `.alert` | 前台：AlertDialog；后台被唤醒时：高优先级通知 + 允许 / 拒绝动作按钮 | S | P1 |
 | 1.12 | 发送安全 | 电脑上 Claude 输入框里有草稿或有对话框占着键盘时，node 拒绝发送：弹「电脑上的输入框里有字」→「清空并发送 / 先不发」；每条消息带 `client_msg_id`，丢响应后重发不会打两遍；「可能已经送到」时提醒先看对话 | `Jarvis/App/SendSafety.swift` | — | 同逻辑 + AlertDialog | S | P0 |
 | 1.13 | 草稿持久化 | 每个对话没发出的输入框文字跨启动保留（也是排队消息「撤回编辑」的落点） | `SendSafety.swift`（drafts）、`AppModel.drafts` | — | DataStore / Room | S | P0 |
 | 1.14 | 明文 HTTP | hub 在内网走明文 HTTP（Info.plist `NSAllowsArbitraryLoads`） | `ios/Jarvis/Resources/Info.plist` | ATS 例外 | `network_security_config` 允许 cleartext（最好只放行配置里的 hub 域名） | S | P0 |
 
-## 2. 「Jarvis」助手 tab
+## 2. 「Persona」助手 tab
 
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2.1 | 首页 | 头像 + 按时段问候 + 一句能力说明（还没有主对话时说明「这是你的主对话」）+ 在线机器和 iPhone 小标签 + 6 个建议卡片（今天的安排、要处理的邮件、电脑在忙什么、飞书消息、会前准备、这周的健康），点一下直接发出 | `Jarvis/Views/Assistant/AssistantView.swift`（AssistantHome） | — | `LazyVerticalGrid` 两列卡片 | S | P0 |
-| 2.2 | 新对话输入 | 底部 `StarterComposer`：照片（≤ 4 张，压到 1600px JPEG）、文件（上传到助手所在机器的临时目录，路径插入光标处）；发出第一句立即显示气泡 +「Jarvis 正在准备…」，后台起会话 | `AssistantView.swift`（StarterComposer、start）、`Jarvis/Views/Chat/ComposerParts.swift`、`Jarvis/Views/Chat/FileAttach.swift` | PhotosPicker、`fileImporter` | Photo Picker（`PickMultipleVisualMedia(4)`）、SAF `OpenMultipleDocuments`、OkHttp 带进度上传 | M | P0 |
+| 2.2 | 新对话输入 | 底部 `StarterComposer`：照片（≤ 4 张，压到 1600px JPEG）、文件（上传到助手所在机器的临时目录，路径插入光标处）；发出第一句立即显示气泡 +「Persona 正在准备…」，后台起会话 | `AssistantView.swift`（StarterComposer、start）、`Jarvis/Views/Chat/ComposerParts.swift`、`Jarvis/Views/Chat/FileAttach.swift` | PhotosPicker、`fileImporter` | Photo Picker（`PickMultipleVisualMedia(4)`）、SAF `OpenMultipleDocuments`、OkHttp 带进度上传 | M | P0 |
 | 2.3 | 首页的启动器 / 模式 / 强度 | 输入框上方三个芯片：启动器（launcher · 模型）、权限模式、思考强度（不选 = 跟随启动器，记住选择） | `AssistantView.swift`（StarterModelChip、NewSessionModePicker） | `Menu` | DropdownMenu / ModalBottomSheet 单选 | S | P1 |
 | 2.4 | 预热 | 显示新对话页时 `POST /api/v1/assistant/warm`，hub 先起备用 claude 进程（3 分钟内不重复请求） | `AppModel.warmAssistant`、`docs/assistant.md`「更快」 | — | 同 | S | P1 |
-| 2.5 | 主对话 / 旁支对话 | 第一段对话自动成为主对话（hub `assistant.main`），首次启动打开它；右上 🏠 回主对话、✎ 新对话；其他页面的「交给 Jarvis」「问 Jarvis」都发进主对话（没有就新建） | `AssistantView.swift`、`AppModel.askJarvis`、`docs/assistant.md`「主对话」 | — | 同 | S | P0 |
+| 2.5 | 主对话 / 旁支对话 | 第一段对话自动成为主对话（hub `assistant.main`），首次启动打开它；右上 🏠 回主对话、✎ 新对话；其他页面的「交给 Persona」「问 Persona」都发进主对话（没有就新建） | `AssistantView.swift`、`AppModel.askJarvis`、`docs/assistant.md`「主对话」 | — | 同 | S | P0 |
 | 2.6 | 历史对话 | 左上 🕘：半屏列表（主对话标记、标题、工作中 / 需要你 / 完成未看的状态或相对时间、最后一句），左滑「结束」还活着的对话 | `AssistantView.swift`（AssistantHistory） | `.presentationDetents([.medium, .large])`、swipeActions | ModalBottomSheet + 滑动结束 | S | P0 |
 | 2.7 | 助手对话页 | 复用对话页（7 节）的助手样式：系统导航栏、隐藏思考、工具调用折成一行「工具 4 · 电脑、iPhone…」可展开；逐字流式（delta + 闪烁光标）；没有终端 / 文件 / Git / 模式栏里的「全部放行」 | `Jarvis/Views/Chat/ChatView.swift`（style `.assistant`）、`AssistantView.swift`（AssistantToolsRow）、`Jarvis/Views/Chat/MessageViews.swift`（StreamingText） | — | 复用 Android 对话组件 + 样式参数 | M（在 7 节之上） | P0 |
 | 2.8 | 标题菜单 | 标题下一行「启动器 · 模型 ⌄」：选下一条消息起用的启动器（hub `--resume` 换过去）；「会话信息」卡片 | `AssistantView.swift`（AssistantTitleMenu）、`ChatView.swift`（DevInfoCard） | `Menu` 当标题 | TopAppBar 标题可点 → DropdownMenu | S | P1 |
 | 2.9 | 头像 | SwiftUI 画的面罩头像（强调色圆盘 + 两只发光眼睛 + 火花），颜色跟主题主色，工作中眼睛左右看；点开资料页 | `Jarvis/Views/Assistant/JarvisAvatar.swift`、`docs/assistant.md`「资料页和头像」 | SwiftUI 形状动画 | Compose `Canvas` + `rememberInfiniteTransition` | S | P2 |
 | 2.10 | 知识库入口 | 左上 📚 进知识库（3 节） | `AssistantView.swift` | — | 同 | S | P1 |
-| 2.11 | ask_user / 通知 | 助手用 MCP `ask_user` 在手机上问（原生提问卡片，标题「Jarvis 在问你」，推送标题同）；`notify_user` 走推送，点开就是这段对话 | `Jarvis/Views/Interactions/InteractionViews.swift`、`docs/assistant.md`「现在的结构」 | APNs | 复用交互面板（7.30）+ 常驻连接的通知（17 节） | — | P0 |
+| 2.11 | ask_user / 通知 | 助手用 MCP `ask_user` 在手机上问（原生提问卡片，标题「Persona 在问你」，推送标题同）；`notify_user` 走推送，点开就是这段对话 | `Jarvis/Views/Interactions/InteractionViews.swift`、`docs/assistant.md`「现在的结构」 | APNs | 复用交互面板（7.30）+ 常驻连接的通知（17 节） | — | P0 |
 
-## 3. 知识库（Jarvis tab 左上 📚）
+## 3. 知识库（Persona tab 左上 📚）
 
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 3.1 | 列表 | 分段选 6 类（项目 / 会话 / 人 / 文档 / 会议 / 日程）；常用标签横排筛选；行：重要级徽章 P0–P3、名称、项目类型（长期 / 短期）、一句话、与我相关性短条 + 数字、前 3 个标签、更新时间；项目分「进行中 / 已完成 / 不是项目（折叠）」 | `Jarvis/Views/Knowledge/KnowledgeView.swift`、`Shared/Knowledge.swift`、`docs/knowledge.md`「App 接口」 | `Picker(.segmented)`、DisclosureGroup | `SingleChoiceSegmentedButtonRow` 或 ScrollableTabRow、FilterChip、LazyColumn | M | P1 |
 | 3.2 | 全文搜索 | 300ms 防抖调 `kb-search`，结果显示命中行 + 路径 | 同上 | `.searchable` | M3 `SearchBar` | S | P1 |
-| 3.3 | 详情 | 头部（重要级、类型、相关性、标签）；「问 Jarvis」（档案 + 最近时间线 + 目录作为 `<jarvis-context>` 发主对话并给出提问）、「开 Agent」（项目：新建对话预填档案）；在做这个项目的 Agent（点开对话）；档案（Markdown，可选）；时间线；关联（实体 + 代码目录）；最近 7 天的消息（折叠，等宽）；知识库路径 | `KnowledgeView.swift`（KnowledgeDetailView） | MarkdownUI、`textSelection` | Markdown 渲染 + `SelectionContainer` | M | P1 |
+| 3.3 | 详情 | 头部（重要级、类型、相关性、标签）；「问 Persona」（档案 + 最近时间线 + 目录作为 `<jarvis-context>` 发主对话并给出提问）、「开 Agent」（项目：新建对话预填档案）；在做这个项目的 Agent（点开对话）；档案（Markdown，可选）；时间线；关联（实体 + 代码目录）；最近 7 天的消息（折叠，等宽）；知识库路径 | `KnowledgeView.swift`（KnowledgeDetailView） | MarkdownUI、`textSelection` | Markdown 渲染 + `SelectionContainer` | M | P1 |
 | 3.4 | 打标 | 右上「打标」半屏表单：重要级、相关性滑杆（步长 5）、标签（空格分隔）、项目类型（短期需求 / 长期使命）和状态（进行中 / 暂停 / 已完成 / 不是项目）；手动值在 hub 锁住不被覆盖 | `KnowledgeView.swift`（KBTagEditor） | Form + Slider | ModalBottomSheet 表单 | S | P2 |
 
-## 4. 助手资料页 / 主动做事 / 记忆（Jarvis 头像或 设置 › 助手）
+## 4. 助手资料页 / 主动做事 / 记忆（Persona 头像或 设置 › 助手）
 
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.1 | 资料页 | 头像、「运行在 <机器>」、在线 / 工作中 / 下一件；「接下来」3 件；主动做事（定时任务、已安排的跟进、运行记录）；了解你（关于我、记忆）；设置（启动器、运行在、工作目录）；能访问清单 | `Jarvis/Views/Assistant/AssistantProfileView.swift`、`docs/assistant.md`「资料页和头像」 | List(.insetGrouped) | LazyColumn 分组卡片 | S | P1 |
-| 4.2 | 定时任务列表 | 「接下来」时间线（左边大号时刻，像「提醒事项」）；每个任务：图标（按标题推断）、「Jarvis 建的」标签、规则人话（「每个工作日 早上 9:00」）、下次、上次结果、行尾开关直接启停；跟进前 5 条（更多进全部）；最近运行 3 条；＋ 菜单：模板（会前准备 / 周报 / 下班前盘点）+ 空白 | `Jarvis/Views/Settings/AssistantProactiveViews.swift`（AssistantRoutinesView、AssistantRoutineTemplate、AssistantScheduleText） | Toggle、Menu | Switch、DropdownMenu；中文时间文案函数直接移植（注意 24 小时制） | M | P1 |
-| 4.3 | 定时任务编辑 | 标题、开启、时间（时 : 分）、星期（7 个圆钮 + 每天 / 工作日 / 周末快捷）、提示词；立即运行（跳到 Jarvis tab 打开这次的对话）、查看上次结果、历史记录（前 5 条 + 全部）、删除确认；已有的离开页面即保存，新建是「取消 / 添加」浮层（试模板不会误建） | 同上（AssistantRoutineEditor、AssistantWeekdayPicker） | DatePicker(.hourAndMinute)、sheet | M3 `TimePicker`、自绘星期芯片；离开保存用返回拦截 / `DisposableEffect` | M | P1 |
+| 4.2 | 定时任务列表 | 「接下来」时间线（左边大号时刻，像「提醒事项」）；每个任务：图标（按标题推断）、「Persona 建的」标签、规则人话（「每个工作日 早上 9:00」）、下次、上次结果、行尾开关直接启停；跟进前 5 条（更多进全部）；最近运行 3 条；＋ 菜单：模板（会前准备 / 周报 / 下班前盘点）+ 空白 | `Jarvis/Views/Settings/AssistantProactiveViews.swift`（AssistantRoutinesView、AssistantRoutineTemplate、AssistantScheduleText） | Toggle、Menu | Switch、DropdownMenu；中文时间文案函数直接移植（注意 24 小时制） | M | P1 |
+| 4.3 | 定时任务编辑 | 标题、开启、时间（时 : 分）、星期（7 个圆钮 + 每天 / 工作日 / 周末快捷）、提示词；立即运行（跳到 Persona tab 打开这次的对话）、查看上次结果、历史记录（前 5 条 + 全部）、删除确认；已有的离开页面即保存，新建是「取消 / 添加」浮层（试模板不会误建） | 同上（AssistantRoutineEditor、AssistantWeekdayPicker） | DatePicker(.hourAndMinute)、sheet | M3 `TimePicker`、自绘星期芯片；离开保存用返回拦截 / `DisposableEffect` | M | P1 |
 | 4.4 | 已安排的跟进 | 按时间排；左滑取消、右滑或长按立即运行；「跟进 · 新对话 / 接着原来的对话」 | 同上（AssistantFollowupsView、AssistantFollowupRow） | 双向 swipeActions、contextMenu | 自定义双向滑动行 + 长按菜单 | S | P1 |
 | 4.5 | 运行记录 | 按天分组；成功 / 跳过 / 失败图标，「准时 / 晚了 N 秒 / 手动运行 / 错误原因」；点开打开那次的对话 | `AssistantProfileView.swift`（AssistantRunsView、AssistantRunRow） | — | LazyColumn + stickyHeader | S | P2 |
 | 4.6 | 记忆 | Claude Code auto memory 文件列表：解析 frontmatter、标题优先取 MEMORY.md 索引里的中文标题、类型标签（按类别配色）；详情 Markdown；「编辑」改整个文件；左滑删除（确认）；索引单独一行只读 | `AssistantProactiveViews.swift`（AssistantMemoryView、AssistantMemoryDetail、AssistantMemoryEditor、AssistantMemoryTag） | — | 同 | M | P2 |
@@ -85,7 +85,7 @@
 | 5.5 | 按项目：空间分段 | 有动静的空间一段：段头（空间名、📌 / 🔕、机器名、各状态彩点计数、› 进空间页、可见的 ⋯ 菜单：重命名 / 置顶 / 屏蔽）；段内忙的在前，空闲的折成「还有 N 个空闲」+ tab 名芯片；屏蔽但在跑的空间排在后面弱显示；全空闲的空间收进「空闲的空间」（每个一行，可展开） | `ChatsView.swift`（SpaceGroup、SpaceHeader、StateCounts、IdleFoldRow、QuietSpaceRow、SpaceMenuItems） | List Section header（长按菜单触发不了，所以放可见 ⋯） | LazyColumn `stickyHeader` + 可见 ⋯ 按钮 | M | P0 |
 | 5.6 | Agent 行 | 状态点（需要你呼吸）+ 标题（完成未看加粗）+ 相对时间（30 秒刷新）；最新一句（2 行）；元信息「需要你 · Claude · 空间 › tab · 机器」（只有「需要你」写成红字）；屏蔽的 🔕 + 0.8 不透明度；行带 `/loop`「⟳ 下次 12:20」、琥珀「⚙ 后台 N」、「👥 子 Agent N」时不折进空闲 | `ChatsView.swift`（SlotRow）、`Jarvis/Views/Components.swift`（StatusDot、Chip） | `TimelineView` | `LaunchedEffect` 定时刷新；`Modifier.alpha` | S | P0 |
 | 5.7 | 滑动操作 | 右滑：置顶 / 取消置顶、中断（工作中 / 需要你）、标为已看（完成未看）；左滑：关闭 | `ChatsView.swift`（swipeActions） | 多按钮 `swipeActions` | Compose 没有原生多按钮滑动行：自定义 `AnchoredDraggable` 行或三方库；或首版只做长按菜单 | M | P1 |
-| 5.8 | 长按菜单 | 置顶、重命名…、屏蔽 / 开启通知、停止循环（有 /loop 时）、交给 Jarvis（Agent 的机器 / 会话 / 目录 / 状态 / 最后一句作为上下文发主对话）、拷贝目录、拷贝恢复命令、关闭 Agent… | `ChatsView.swift`（contextMenu）、`KnowledgeView.swift`（AgentHandoff） | `contextMenu` | `combinedClickable(onLongClick)` + DropdownMenu / 底部菜单 | S | P0 |
+| 5.8 | 长按菜单 | 置顶、重命名…、屏蔽 / 开启通知、停止循环（有 /loop 时）、交给 Persona（Agent 的机器 / 会话 / 目录 / 状态 / 最后一句作为上下文发主对话）、拷贝目录、拷贝恢复命令、关闭 Agent… | `ChatsView.swift`（contextMenu）、`KnowledgeView.swift`（AgentHandoff） | `contextMenu` | `combinedClickable(onLongClick)` + DropdownMenu / 底部菜单 | S | P0 |
 | 5.9 | 重命名 | 空间：同时改 herdr workspace 名；Agent：一次改 herdr tab 名和 Claude 会话名（`/rename`，Mac 上 `claude --resume` 看到的一致） | `ChatsView.swift`（RenameSpaceAlert、RenameSessionAlert）、`AppModel.renameSpace / renameSession` | `.alert` + TextField | AlertDialog + OutlinedTextField | S | P1 |
 | 5.10 | 屏蔽 | 空间 / Agent 两级开关叠加（空间屏蔽时单个 Agent 可「开启通知」，反之亦然）；不推送、列表弱化、tab 角标不计；存 hub（`/api/v1/mutes`） | `AppModel.toggleMute`、`Shared/DevModels.swift`（Pins.togglingMute） | — | 同 | S | P1 |
 | 5.11 | 关闭 Agent | 底部确认卡片：哪个 Agent、在哪台机器哪个标签页、关了会怎样，「关闭 Agent / 取消」（herdr 里任何 Agent 都能关） | `Components.swift`（CloseAgentSheet、confirmClose） | sheet | ModalBottomSheet | S | P0 |
@@ -125,7 +125,7 @@
 | 7.16 | 全屏图片查看器 | 左右滑整个会话的所有图片，顶部「n / m」和关闭，点图或下拉退出，双指 / 双击缩放；底部：保存（只要「添加」权限）、编辑、分享、拷贝 | `Jarvis/Views/Chat/ImageViewer.swift` | UIScrollView 缩放；PhotoKit add-only | `HorizontalPager` + 缩放手势库（如 Telephoto）；MediaStore 保存（API 29+ 不需权限）；Sharesheet | M | P1 |
 | 7.17 | 图片编辑 | 框选 / 画笔、6 种颜色、撤销 / 清除，完成「加到输入框」作为下一条消息的附件；输入框里待发的图也能点开先编辑 | `Jarvis/Views/Chat/ImageEditor.swift`、`AppModel.composerInbox` | — | Compose `Canvas` + 手势 | M | P2 |
 | 7.18 | 长按消息操作条 | 像微信：在按下位置上方弹深色条（复制 / 选择 / 引用 / 分享，自己的消息多「编辑」），靠近顶部时放下方；点任意处或拖动列表关闭；「选择」打开纯文本页任意选；「引用」以 `> ` 放到输入框前面；「编辑」把旧消息放回输入框 | `Jarvis/Views/Chat/MessageMenu.swift`（MessageMenu、MessageActionBar、SelectableTextSheet） | UIKit 长按拿坐标 + 自绘浮层（SwiftUI Text 不能原地选一段） | `pointerInput` 拿坐标 + `Popup`；Android 用 `SelectionContainer` 可直接原地选择，「选择」页可省 | M | P1 |
-| 7.19 | 分享卡片 | 把一条消息排成图片（渐变底 + 卡片：Claude / Codex / 我、来源「app › tab」、时间、正文、Jarvis 标记），浅 / 深可切；保存图片、分享图片、分享文字；超过 3000 字截断 | `Jarvis/Views/Chat/ShareCard.swift` | `ImageRenderer`（画不出 ScrollView，要专门的卡片 Markdown 主题） | `rememberGraphicsLayer()` + `toImageBitmap()`；MediaStore + Sharesheet | M | P2 |
+| 7.19 | 分享卡片 | 把一条消息排成图片（渐变底 + 卡片：Claude / Codex / 我、来源「app › tab」、时间、正文、Persona 标记），浅 / 深可切；保存图片、分享图片、分享文字；超过 3000 字截断 | `Jarvis/Views/Chat/ShareCard.swift` | `ImageRenderer`（画不出 ScrollView，要专门的卡片 Markdown 主题） | `rememberGraphicsLayer()` + `toImageBitmap()`；MediaStore + Sharesheet | M | P2 |
 | 7.20 | 发送中气泡 / 离线发送 | 点发送立即清空输入框、以「发送中」气泡上屏，请求在后台发；transcript 里出现同样的话（或进了排队）就换成真消息；失败变红可重发 / 删除；离线时带时钟「连上后自动发送」（点时钟「现在重试 / 不发了」），存盘、App 被杀不丢 | `MessageViews.swift`（PendingBubble）、`Jarvis/App/Outbox.swift`、`AppModel.sendNow / deliver` | — | Room 持久化 outbox + 协程按序发出 | M | P0 |
 | 7.21 | 输入框 | 一行三件同高（约 44pt）：`[+]` 菜单（照片 ≤ 4、拍照、文件；快捷指令：继续、/compact、/context、提交并推送、汇报进展；清空上下文 /clear）、玻璃胶囊输入框、发送；没东西可发时发送键变淡；Agent 工作中且没打字时换成红色中断键；工作中占位「补充说明（会排队发送）」 | `ChatView.swift`（Composer、SlashCommand）、`Jarvis/Views/Chat/ComposerParts.swift`（ComposerRow、ComposerImages） | PhotosPicker、`UIImagePickerController`（相机）、`fileImporter` | Photo Picker、`TakePicture`、SAF；按钮状态机 | M | P0 |
 | 7.22 | 文件上传 | 选任意文件（可多选）→ 上传到会话所在机器的临时目录（≤ 200 MB、排队、进度条、可取消）→ 机器上的路径插到光标处（不自动发送）；hub / node 太旧时给明确提示 | `Jarvis/Views/Chat/FileAttach.swift`（FileUploads、UploadsBar、PathInsert） | `NSFileCoordinator`（iCloud 占位文件） | SAF + `ContentResolver.openInputStream` + OkHttp 带进度的 RequestBody | M | P1 |
@@ -162,7 +162,7 @@
 | 8.11 | 手势 | 点终端 = 在那一格左键单击（`terminal_click`，如 Claude 的「Jump to bottom」）；上下拖 = 滚轮（`terminal_scroll`，落在手指按下那格、每滑过一行一个事件，惯性也算）；捏合调字号 7–20；双指左右切同空间的上 / 下一个 Agent、上下切同机器的相邻空间；双击粘贴剪贴板（多行先确认）；长按选词 + 拖动扩选 + 系统样式把手 + 拷贝 / 全选菜单（摆在选区旁）；点 OSC 8 链接或网址在 App 内打开 | `TerminalView.swift`（TerminalScrollView、SelectionHandle）、`SessionPanes.swift`、`docs/terminal.md` 十二、十五、十六 | `UIEditMenuInteraction`、多个 UIGestureRecognizer 协作 | `pointerInput` + `detectTransformGestures` + 自绘选区把手 + 自定义浮动菜单 | L | P1 |
 | 8.12 | 历史 | 镜像时往上滑到顶附近自动加载前 200 行（`POST …/screen/before`，按「最上面 20 行 + 已加载行数」定位，herdr 约 1000 行封顶，到头提示「更早的过程在『对话』里」）；看历史时屏幕停住、「回到最新」恢复；接管时手指滑动交给 herdr 的滚轮 | `TerminalFeed.swift`、`SessionPanes.swift`（historyStatus、bottomOverlay） | — | 同 | M | P2 |
 | 8.13 | 链路状态条 | 连不上 / 流停 / 读屏失败 / 超过 4 秒没新屏幕时顶部状态条：「上次更新 N 秒前」+「N 秒后重试 · 原因」+「重试」；退避 1 / 2 / 4 / 8 秒后每 15 秒；恢复后消失（旧内容不能看起来像还在刷新） | `SessionPanes.swift`（TerminalLinkStatus、TerminalFeedLink） | — | 同 | S | P1 |
-| 8.14 | 终端设置 | 尺寸（手机 / 电脑）、配色（墨黑 / 深夜 / Jarvis / Solarized，带预览）、字体、字号、换行、输入方式（直接打字 / 输入框）、快捷命令编辑、键栏显示哪些键、不打字时收起键栏、手势说明；首次打开出「终端小技巧」 | `TerminalExtras.swift`（TerminalSettingsView、TerminalPreview、ThemeRow）、`Terminal/TerminalTheme.swift`、`SessionPanes.swift`（TerminalTips） | Form、`@AppStorage` | 设置页 + DataStore | S | P2 |
+| 8.14 | 终端设置 | 尺寸（手机 / 电脑）、配色（墨黑 / 深夜 / Persona / Solarized，带预览）、字体、字号、换行、输入方式（直接打字 / 输入框）、快捷命令编辑、键栏显示哪些键、不打字时收起键栏、手势说明；首次打开出「终端小技巧」 | `TerminalExtras.swift`（TerminalSettingsView、TerminalPreview、ThemeRow）、`Terminal/TerminalTheme.swift`、`SessionPanes.swift`（TerminalTips） | Form、`@AppStorage` | 设置页 + DataStore | S | P2 |
 | 8.15 | 无终端 | 会话不在 herdr 里运行时显示「没有终端：恢复会话后就能看到」 | `SessionPanes.swift`（screen） | — | 同 | S | P1 |
 
 ## 9. 「收件箱」tab（飞书 + 邮件 + 等你的 Agent）
@@ -171,14 +171,14 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 9.1 | 统一列表 | 飞书消息和各邮箱邮件在一个列表，一行一件事（一个飞书会话的新消息 / 一个邮件线程的未读）；hub 采集 + AI 分拣，`inbox` 事件到了再拉；本地缓存冷启动先画；下拉刷新 = 立即采集 | `Jarvis/Views/Inbox/InboxView.swift`、`Jarvis/App/InboxStore.swift`、`Shared/InboxModels.swift`、`docs/inbox.md` | — | LazyColumn + Room 缓存 + `PullToRefreshBox` | M | P0 |
 | 9.2 | 分段 | 需要你（展开）/ 知悉即可（展开，段头「全部看过」）/ 已折叠（噪音，收起，「全部清除」）/ 已处理（收起，可「移回」，保留 3 天）；段标题点一下展开 / 收起；分拣前的事算「需要你」；tab 角标 = 未处理的「需要你」件数 | `InboxView.swift`（list、sectionHeader） | — | LazyColumn + 可折叠段头 | S | P0 |
-| 9.3 | 等你的 Agent 并入「需要你」 | 待处理交互（提问 / 计划 / 授权 / 终端等你，含助手的 ask_user；屏蔽的除外）排在「需要你」最前（圆角方块红底类型图标 + 哪个 Agent + 问什么 + 红字「Claude 在问你 · 机器」），点开跳到那个对话（助手的去 Jarvis tab）；只在 App 端合并 | `InboxView.swift`（waitingAgents、agentRow、InboxAgentRow） | — | 同 | S | P0 |
+| 9.3 | 等你的 Agent 并入「需要你」 | 待处理交互（提问 / 计划 / 授权 / 终端等你，含助手的 ask_user；屏蔽的除外）排在「需要你」最前（圆角方块红底类型图标 + 哪个 Agent + 问什么 + 红字「Claude 在问你 · 机器」），点开跳到那个对话（助手的去 Persona tab）；只在 App 端合并 | `InboxView.swift`（waitingAgents、agentRow、InboxAgentRow） | — | 同 | S | P0 |
 | 9.4 | 筛选 + 搜索 | 一行芯片：全部 / 飞书 / 每个邮箱 ｜ @我 / 私聊 / 群聊 / 邮件 / Agent（记住）；搜标题、发件人、内容、摘要 | `InboxView.swift`（filters、matches） | `.searchable`、`@AppStorage` | FilterChip 横排 + SearchBar + DataStore | S | P0 |
 | 9.5 | 行 | 头像 40（右下角 18pt 来源小标：飞书蓝 / 邮件灰）、标题 + 类型标签（@我 红）、时间；有摘要时「✦ 摘要」+ 小字「发件人：内容」；件数徽章（@我 主色）；多邮箱时显示账号；分隔线从文字列开始；飞书头像色板不用红橙 | `InboxView.swift`（InboxRow） | — | 同 | S | P0 |
-| 9.6 | 已处理 | 左滑到底 = 已处理（已处理的左滑 = 移回）；先改本地再发请求，失败恢复；只记在 Jarvis，不回写飞书已读 / 邮件已读 | `InboxView.swift`（swipeActions）、`InboxStore.setDone` | `swipeActions(allowsFullSwipe)` | `SwipeToDismissBox`（单向满滑正好对得上） | S | P0 |
+| 9.6 | 已处理 | 左滑到底 = 已处理（已处理的左滑 = 移回）；先改本地再发请求，失败恢复；只记在 Persona，不回写飞书已读 / 邮件已读 | `InboxView.swift`（swipeActions）、`InboxStore.setDone` | `swipeActions(allowsFullSwipe)` | `SwipeToDismissBox`（单向满滑正好对得上） | S | P0 |
 | 9.7 | AI 分身草稿卡 | 行下「AI 分身草拟的回复」卡片：一键「发送」（hub 在原会话发飞书 / 按回复发邮件，并标已处理）、「修改」打开草拟浮层；处理中显示「AI 分身正在处理：<任务>」/「排队中」 | `InboxView.swift`（InboxDraftCard）、`docs/inbox.md`「AI 分身」 | — | 同 | S | P1 |
 | 9.8 | 详情页 | 飞书：会话页停在这件事的第一条新消息（10 节）；邮件：打开最新一封（12.1）；导航栏下操作条「✦ 摘要 + AI 草拟回复（有草稿时『查看草稿』）+ 交给 AI」；右上「已处理」（处理后返回）/「移回」 | `InboxView.swift`（InboxDetailView）、`Jarvis/Views/Inbox/InboxActions.swift`（InboxActionBar） | `safeAreaInset(.top)` | 顶部吸附操作条 | S | P0 |
 | 9.9 | AI 草拟回复 | 半屏浮层：hub 小模型按你的口吻起草（不知道的事实用【】标出）；可直接改；「让 AI 改：语气、要点…」+「重写」；有 AI 分身草稿时上方显示它的依据和「查看 AI 分身的处理过程」（打开那段助手对话）；「发送」走 `/inbox/{id}/reply` 并标已处理 | `InboxActions.swift`（InboxDraftSheet） | `TextEditor`、detents | ModalBottomSheet + 多行 TextField | S | P1 |
-| 9.10 | 交给 AI | 浮层：要它做什么（默认「总结一下，告诉我要做什么，给出建议的回复」+ 3 个预设）；交给谁（Jarvis 新对话 / 最近 8 个 Agent）；「同时标为已处理」；把这件事作为 `<jarvis-context>`（飞书 feedId / 邮件 uid，便于工具读更多）发出并跳过去 | `InboxActions.swift`（InboxHandOffSheet） | inline Picker | ModalBottomSheet + RadioButton 列表 | S | P1 |
+| 9.10 | 交给 AI | 浮层：要它做什么（默认「总结一下，告诉我要做什么，给出建议的回复」+ 3 个预设）；交给谁（Persona 新对话 / 最近 8 个 Agent）；「同时标为已处理」；把这件事作为 `<jarvis-context>`（飞书 feedId / 邮件 uid，便于工具读更多）发出并跳过去 | `InboxActions.swift`（InboxHandOffSheet） | inline Picker | ModalBottomSheet + RadioButton 列表 | S | P1 |
 | 9.11 | 写邮件 / 管理邮箱入口 | 右上 ⋯：写邮件、管理邮箱（12 节） | `InboxView.swift` toolbar | — | 同 | S | P1 |
 
 ## 10. 飞书会话页与消息 / 卡片渲染（照搬 Open Lark）
@@ -188,7 +188,7 @@
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10.1 | 会话页 | 像飞书：有未读时停在第一条未读上方的「以下为新消息」线，否则在最新；上翻「加载更早的消息」，下翻自动加载更新的；同人 5 分钟内合并头像 / 名字；日期分隔；「N 条新消息」回到最新按钮；「有人@你」跳转；只把上过屏的消息上报已读（离开时 flush）；缓存先画（覆盖到第一条未读时直接用缓存）+ 实时事件刷新 + 60 秒轮询兜底；导航副标题「飞书 / 飞书话题群」 | `Jarvis/Views/Inbox/Lark/LarkChatView.swift`、`docs/ios.md`「收件箱」、`CLAUDE.md` 经验（aroundPosition 规则） | `defaultScrollAnchor`、`onScrollGeometryChange` | LazyColumn + 自定义锚定（打开到某条用 `scrollToItem(index)`）；可见项上报已读 | L | P0 |
-| 10.2 | 回复 / 总结 | 底部输入框直接回复这个飞书会话（发送按钮）；右上「让 Jarvis 总结」（发主对话） | `LarkChatView.swift`（composer、askJarvis） | — | 同 | S | P0 |
+| 10.2 | 回复 / 总结 | 底部输入框直接回复这个飞书会话（发送按钮）；右上「让 Persona 总结」（发主对话） | `LarkChatView.swift`（composer、askJarvis） | — | 同 | S | P0 |
 | 10.3 | 气泡与布局 | 所有人（包括自己）的消息都在左侧带头像；群聊里连续消息第一条显示名字 + 机器人标；自己的气泡蓝色（跟风格走）；回复引用条；已编辑标记；卡片 / 图片 / 文件无气泡；系统消息 | `LarkChatView.swift`（LarkMessageRow、LarkReplyQuote）、`docs/ios.md`「飞书消息渲染」 | — | 同 | M | P0 |
 | 10.4 | 富文本与行内 | 富文本块树（段落、有序 / 无序列表、引用、标题、代码块轻量高亮）；行内 run（粗 / 斜 / 删除线 / 行内代码 / 链接 / 术语虚线 / 内嵌表情图）拼成一个 Text，表情图未加载时先显示 `[标签]`；卡片 `plain_text` 解 `&nbsp;`、`<br>`、`<a>`、`<font color>` | `Lark/LarkMessageContent.swift`、`Lark/LarkInline.swift`、`Lark/LarkModels.swift` | `Text(Image(...))` 行内图片拼接 | `AnnotatedString` + `InlineTextContent`（`appendInlineContent`）放表情图 | L | P1 |
 | 10.5 | 媒体 | 带鉴权的图片加载（内存 + 磁盘、ImageIO 降采样、hub 缩略图 24px 一档）；全屏图集（缩放、滑动、保存、分享、拷贝）；视频 / 语音播放（经 hub、带 bearer、转发 Range）；文件下载后 Quick Look 预览（可分享 / 存到文件）；贴纸 | `Lark/LarkMedia.swift`（LarkMedia、LarkRemoteImage、LarkImageGallery、LarkPlayerView、LarkFileOpener） | ImageIO、AVPlayer、Quick Look | Coil（OkHttp 鉴权拦截器）；Media3 ExoPlayer（`DefaultHttpDataSource` 带 header）；下载 + FileProvider + `ACTION_VIEW`（或内置 PDF / 图片预览） | M | P1 |
@@ -232,7 +232,7 @@
 | 13.6 | 设备 | 每台设备一条凭据（iPhone / 手表 / 其他）：名称、「本机」、「只能回答」、最近使用；逐台撤销（撤销本机 = 退出配对）；已撤销列表 | `Jarvis/App/DeviceCredentials.swift`（DevicesView） | — | 同 | S | P1 |
 | 13.7 | 手机数据 | 9 个数据源（通讯录 / 日历 / 提醒 / 位置 / 健康 / 照片 / 设备 / 剪贴板 / 通知）各一行：图标、说明、授权状态（点此授权 / 已授权 / 部分授权 / 已拒绝 · 去设置）、开关；关掉的源不再注册给 hub（模型看不到） | `SettingsView.swift`（PhoneDataView）、`Jarvis/PhoneTools/PhoneAccess.swift`、`PhoneToolRegistry.swift` | 各框架授权 API | 运行时权限 + `ActivityResultContracts.RequestPermission`；「去设置」跳 `ACTION_APPLICATION_DETAILS_SETTINGS` | S | P1 |
 | 13.8 | 通知 | 系统没开通知时的提示 + 跳系统设置；「需要你处理时」开关；「Agent 做完时」不推送 / 只推长任务 / 每次都推（说明等多久、长任务多长，来自 hub）；实时活动：锁屏和灵动岛、锁屏显示详情、灵动岛两侧（13.9）；系统里关了实时活动时提示；全部按设备存在 hub（`/devices/{id}/prefs`），乐观更新失败回滚 | `Jarvis/Views/Settings/NotificationSettingsView.swift` | ActivityKit 授权状态 | 通知渠道（NotificationChannel）+ hub 偏好；实时活动项换成「常驻通知 / Live Updates」开关 | S | P0 |
-| 13.9 | 灵动岛设置 | 顶部两张预览（平时 / 有 Agent 需要你时）；预设 A（状态数量）/ B（每分钟 token）/ C（今日 token）/ 自定义（左右各选：状态数量 / 每分钟 token / 今日 token / 今日请求数 / Jarvis 助手 / 机器负载 / 最久那一轮的计时 / 不显示）；负载可选机器（默认最忙那台） | `Jarvis/Views/Settings/IslandSettingsView.swift`、`Shared/FleetState.swift`（IslandSlot、IslandCell）、`docs/live-activity.md`「灵动岛」 | Dynamic Island | 无灵动岛：换成「常驻通知 / 状态栏胶囊显示什么」的设置（18 节） | S | P2 |
+| 13.9 | 灵动岛设置 | 顶部两张预览（平时 / 有 Agent 需要你时）；预设 A（状态数量）/ B（每分钟 token）/ C（今日 token）/ 自定义（左右各选：状态数量 / 每分钟 token / 今日 token / 今日请求数 / Persona 助手 / 机器负载 / 最久那一轮的计时 / 不显示）；负载可选机器（默认最忙那台） | `Jarvis/Views/Settings/IslandSettingsView.swift`、`Shared/FleetState.swift`（IslandSlot、IslandCell）、`docs/live-activity.md`「灵动岛」 | Dynamic Island | 无灵动岛：换成「常驻通知 / 状态栏胶囊显示什么」的设置（18 节） | S | P2 |
 | 13.10 | 同步到 Apple Watch | 手动把配对信息和摘要推给手表 | `SettingsView.swift`、`Shared/WatchSync.swift` | WatchConnectivity | Wear OS 才需要（20 节） | — | ✕ |
 | 13.11 | 存储空间 | 显示 App 在本机占用（15 节） | `Jarvis/Views/Settings/StorageView.swift` | — | 见 15 节 | — | P2 |
 | 13.12 | 服务器 | 重新配对（扫码 / 手动）、断开并忘记服务器（确认；同时结束实时活动、清凭据） | `SettingsView.swift`、`AppModel.unpair` | — | 同 | S | P0 |
@@ -242,7 +242,7 @@
 
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 14.1 | 机器卡片 | 系统图标（`OSBadge`：macOS 苹果标，Ubuntu 画出来的「朋友圈」，Arch / Alpine / NixOS 相近符号，Debian / Fedora 等发行版颜色字母，按 `ID_LIKE` 兜底，不用位图）、名称、主机名、在线 / 离线；在线时「运行中 / 工作中 / 需要你」三个数、系统 / herdr / claude 版本标签、「这台电脑上的 Jarvis 和 hub 不是同一次部署」警告；离线时显示错误 | `Jarvis/Views/Machines/MachinesView.swift`（MachineCard）、`Jarvis/Views/Machines/OSBadge.swift`、`docs/machines.md`「系统信息」 | SF Symbols + 自绘 | Compose Canvas / VectorDrawable 画系统图标 | S | P1 |
+| 14.1 | 机器卡片 | 系统图标（`OSBadge`：macOS 苹果标，Ubuntu 画出来的「朋友圈」，Arch / Alpine / NixOS 相近符号，Debian / Fedora 等发行版颜色字母，按 `ID_LIKE` 兜底，不用位图）、名称、主机名、在线 / 离线；在线时「运行中 / 工作中 / 需要你」三个数、系统 / herdr / claude 版本标签、「这台电脑上的 Persona 和 hub 不是同一次部署」警告；离线时显示错误 | `Jarvis/Views/Machines/MachinesView.swift`（MachineCard）、`Jarvis/Views/Machines/OSBadge.swift`、`docs/machines.md`「系统信息」 | SF Symbols + 自绘 | Compose Canvas / VectorDrawable 画系统图标 | S | P1 |
 | 14.2 | 机器详情 | 卡片做段头；运行中的 Claude（不含助手对话，点开对话）；「系统与监控」；启动器列表（函数名 + 模型）；「重新连接」（请求 hub 重连后最多等 15 秒看是否上线，没连上给原因）；脚注说明是 hub 本机还是经 ssh 接入 | `MachinesView.swift`（MachineDetailView） | — | 同 | S | P1 |
 | 14.3 | 监控 Dashboard | 「N/M 台在线 · K 台需要注意」；每台一卡：系统图标、名字、系统 · 核数 · 内存、在线（离线显示最后在线时间）、CPU / 内存 / 网络当前值 + 最近 1 小时迷你曲线；异常卡片加状态色边、标签用图标 + 文字（不单靠颜色）；入口：Agents 机器菜单、设置 › 机器 右上、机器详情 | `Jarvis/Views/Machines/MachineDashboardView.swift`、`Shared/MachineMetrics.swift`、`docs/machines.md`「App」 | Swift Charts | Vico（Compose 图表库）或 Canvas 自绘迷你图 | M | P2 |
 | 14.4 | 机器曲线页 | 系统、在线和已运行时长；现在的 CPU / 内存 / 网络 / 负载 / 磁盘 / 交换；1 / 6 / 24 小时切换；CPU、内存、网络（下行 + 上行）、负载（虚线标核数）四张图，Linux 另有每核柱状；按住任一张图拖动看某一时刻，四张图共享选中时间、标题行显示那一刻的值；空档处断线（`gap` 点）；系统信息表；VoiceOver 描述 | `Jarvis/Views/Machines/MachineMonitorView.swift`、`Jarvis/Views/Machines/MetricCharts.swift`、`docs/machines.md`「图」 | Swift Charts（`series:` 分段、`chartXSelection`） | Vico 多段线 + 自定义 marker，或 Canvas 自绘 + `pointerInput` 共享选中时间 | L | P2 |
@@ -276,8 +276,8 @@
 | 17.1 | 注册推送 | 配对后申请通知权限（含 time-sensitive）并注册 APNs，`POST /api/v1/devices`（设备 id、名称、kind=iphone、token、sandbox / production、topic）；模拟器自动化不注册 | `Jarvis/App/JarvisApp.swift`（PushRegistrar）、`docs/ios.md`「数据流 · 推送」 | APNs | 不注册推送令牌（D8）：Android 13+ 申请 `POST_NOTIFICATIONS`、建通知渠道、启动前台服务常驻 WS；hub 不用改 | S | P0 |
 | 17.2 | 交互推送 + 按钮 | 类别 `INTERACTION_<KIND>`：授权「允许 / 拒绝」，计划「批准 / 打回修改」（打回可直接输入意见）；说「是」的按钮要先解锁，「拒绝」不用；从通知批准计划用 `acceptEdits`（没看全计划）；提问、终端没有按钮，点开处理 | `Jarvis/App/NotificationActions.swift` | `UNNotificationCategory`、`.authenticationRequired`、`UNTextInputNotificationAction` | `NotificationCompat.Action` + `setAuthenticationRequired(true)`（API 31+）+ `RemoteInput` 直接回复；建议 hub 发 data 消息、由 App 自己组通知（才能带按钮、做前台抑制） | M | P0 |
 | 17.3 | 后台处理按钮 | 按钮在后台直接调 resolve、不打开 App；失败（已被处理 410、连不上 hub）发一条本地通知说明原因 | `JarvisApp.swift`（resolveFromNotification）、`NotificationActions.reportFailure` | `beginBackgroundTask` | `BroadcastReceiver` + `goAsync()` 或 WorkManager 加急任务；失败再发一条通知 | S | P0 |
-| 17.4 | 完成推送 | Agent 一轮做完（hub 判定：等 1 分钟、电脑或 App 里看过就不推、后台任务结束才推）推「✅ 标题」，副标题「机器 · 空间 › 标签」，正文是最后一条回复；偏好：需要你时开关、做完时（不推 / 长任务 / 每次） | `docs/ios.md`「推送」、`docs/server.md` 推送策略、`NotificationSettingsView.swift` | — | 同；按类型分 NotificationChannel（需要你 / 做完了 / Jarvis / 实时状态），用户可在系统里单独调 | S | P0 |
-| 17.5 | 点通知打开 | 打开对应会话（助手的去 Jarvis tab）；冷启动时先设状态；前台且正在看该会话时不弹 | `JarvisApp.swift`（AppDelegate）、`AppModel.visibleSession` | `UNUserNotificationCenterDelegate`（必须用 completion handler 版本，否则冷启动崩） | `PendingIntent` → MainActivity extras → 导航；前台抑制在 App 组通知时判断 | S | P0 |
+| 17.4 | 完成推送 | Agent 一轮做完（hub 判定：等 1 分钟、电脑或 App 里看过就不推、后台任务结束才推）推「✅ 标题」，副标题「机器 · 空间 › 标签」，正文是最后一条回复；偏好：需要你时开关、做完时（不推 / 长任务 / 每次） | `docs/ios.md`「推送」、`docs/server.md` 推送策略、`NotificationSettingsView.swift` | — | 同；按类型分 NotificationChannel（需要你 / 做完了 / Persona / 实时状态），用户可在系统里单独调 | S | P0 |
+| 17.5 | 点通知打开 | 打开对应会话（助手的去 Persona tab）；冷启动时先设状态；前台且正在看该会话时不弹 | `JarvisApp.swift`（AppDelegate）、`AppModel.visibleSession` | `UNUserNotificationCenterDelegate`（必须用 completion handler 版本，否则冷启动崩） | `PendingIntent` → MainActivity extras → 导航；前台抑制在 App 组通知时判断 | S | P0 |
 | 17.6 | 静默唤醒（手机工具） | 助手调 phone_* 而手机不在线：hub 发静默推送（`jarvis_wake`），App 在后台连上 WS 执行工具，25 秒后断开 | `JarvisApp.swift`（didReceiveRemoteNotification）、`docs/assistant.md`「手机不在前台」 | `content-available` 静默推送（会被限流，强退的 App 收不到） | 不需要唤醒：常驻连接直接收到工具调用（D8）；连接断了时 hub 照现有逻辑报「手机不在线」 | S | P1 |
 | 17.7 | 助手推送 / 本地通知 | 助手 `notify_user` 推送（点开那段对话）；`phone_notify` 本地通知（可延迟 ≤ 24 小时） | `docs/assistant.md`、`Jarvis/PhoneTools/NotificationsTool.swift` | `UNNotificationRequest` 定时 | 助手的 `notify_user` 经 WS `notify` 事件（`kind=assistant`，hub-changes 3.9）发通知；`phone_notify` 的延迟通知用 AlarmManager（精确要 `SCHEDULE_EXACT_ALARM`）或 WorkManager（不精确） | S | P1 |
 
@@ -300,8 +300,8 @@
 | # | 功能 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 19.1 | 问 Claude | 给某台机器上最近的活会话发一句话，或按记住的目录 / 启动器新开一个（「新会话」）；机器参数可选（默认新建页记住的那台 → 第一台在线的）；Siri 再问「要跟 Claude 说什么？」；结果卡片带「打开会话」 | `Jarvis/Intents/AskClaudeIntent.swift`、`MachineEntity.swift`、`OpenSessionIntent.swift`、`IntentSupport.swift`、`docs/intents.md` | App Intents、AppEntity、Siri 对话 | 启动器长按快捷方式（`ShortcutManager`）+ 分享 / 输入页；语音入口可走 Google 助手 App Actions 或 Android 16 App Functions（实验性），首版不做 | M | P2 |
-| 19.2 | Jarvis 状态 | 「N 个在工作，M 个等你处理」+ 第一个待处理的内容（后台，不开 App） | `Jarvis/Intents/JarvisStatusIntent.swift` | App Intents | 快速设置磁贴（`TileService`）显示需要你数量；或桌面小组件（Glance） | S | P2 |
-| 19.3 | 批准第一个待处理 | 允许最早的一条授权，或批准计划（`bypassPermissions`）；提问 / 终端只回「需要打开 Jarvis 处理」 | `Jarvis/Intents/ApproveFirstIntent.swift` | App Intents | 磁贴点击 / 通知按钮已覆盖；单独做价值不大 | S | P2 |
+| 19.2 | Persona 状态 | 「N 个在工作，M 个等你处理」+ 第一个待处理的内容（后台，不开 App） | `Jarvis/Intents/JarvisStatusIntent.swift` | App Intents | 快速设置磁贴（`TileService`）显示需要你数量；或桌面小组件（Glance） | S | P2 |
+| 19.3 | 批准第一个待处理 | 允许最早的一条授权，或批准计划（`bypassPermissions`）；提问 / 终端只回「需要打开 Persona 处理」 | `Jarvis/Intents/ApproveFirstIntent.swift` | App Intents | 磁贴点击 / 通知按钮已覆盖；单独做价值不大 | S | P2 |
 | 19.4 | 短语与错误文案 | 3 条中文短语（Spotlight / Siri / 快捷指令 App 都能看到）；中文错误句子（没配对、配对失效、已处理过、连不上 hub、没有在线机器、该机器没活会话、没有待处理） | `Jarvis/Intents/JarvisShortcuts.swift`、`IntentSupport.swift`（IntentFailure） | `AppShortcutsProvider` | 错误文案可复用到磁贴 / 快捷方式 | S | P2 |
 
 ## 20. Apple Watch
@@ -315,7 +315,7 @@
 
 ## 21. 手机数据工具（phone_*，给 Claude 用）
 
-链路：Claude 调 `phone_*` → `jarvisd mcp` → hub → 在线手机（WS `tool_call`）→ 本地执行 → `tool_result`。连上 hub 就 `register_phone` 声明打开的工具；写操作先在手机上确认；关掉的数据源模型看不到也调不了。
+链路：Claude 调 `phone_*` → `personad mcp` → hub → 在线手机（WS `tool_call`）→ 本地执行 → `tool_result`。连上 hub 就 `register_phone` 声明打开的工具；写操作先在手机上确认；关掉的数据源模型看不到也调不了。
 
 | # | 工具 | 一句话描述 | 关键文件 / 出处 | iOS 专有能力 | Android 对应做法 | 复杂度 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -345,7 +345,7 @@
 | 22.7 | 状态色 | 一张表（App、手表、实时活动共用）：需要你红、工作中琥珀、完成未看绿、已看灰、未运行浅灰；每种 dot / text / tint 三个值；不随风格变；交互都算需要你用红 | `Shared/StatusPalette.swift`、`docs/agent-states.md` | — | Kotlin 常量直接移植 | S | P0 |
 | 22.8 | Token 与组件 | 圆角 5 档、背景灰阶 3 档、按角色的动态字体、间距；`Chip`（中性 / 着色 / 描边）、`CountBadge`、`StatusDot`（需要你呼吸、工作中静止外环）；`.surface` / `.themedButton` / `.themedPage` / `.themedRow` 统一出口 | `Shared/Theme.swift`、`Jarvis/Views/Components.swift`、`Styling.swift` | Dynamic Type | M3 `Shapes` / `Typography`（sp 跟随字体缩放）/ 自定义 `CompositionLocal` token | M | P0 |
 | 22.9 | 动效 | 状态切换 `.snappy` 0.25、布局 `.smooth` 0.3；一直在动的只有需要你圆点呼吸和系统转圈；「减少动态效果」时都停；计数 `.numericText` 过渡 | `Theme.swift`（Theme.Motion） | `accessibilityReduceMotion` | Compose 动画 spec；减少动效读 `Settings.Global.ANIMATOR_DURATION_SCALE == 0`；`AnimatedContent` 数字过渡 | S | P1 |
-| 22.10 | 图标 / 品牌 | 夜色背景 + 珊瑚光环 + 四角星（含 dark / tinted 变体）；珊瑚品牌色只给 Jarvis 自己的标志；能点的东西一律用当前风格主色 | `ios/Jarvis/Resources/Assets.xcassets/AppIcon.appiconset`、`scripts/make_icon.py` | iOS 18+ dark / tinted 图标 | 自适应图标 + 单色主题图标（Android 13+） | S | P0 |
+| 22.10 | 图标 / 品牌 | 夜色背景 + 珊瑚光环 + 四角星（含 dark / tinted 变体）；珊瑚品牌色只给 Persona 自己的标志；能点的东西一律用当前风格主色 | `ios/Jarvis/Resources/Assets.xcassets/AppIcon.appiconset`、`scripts/make_icon.py` | iOS 18+ dark / tinted 图标 | 自适应图标 + 单色主题图标（Android 13+） | S | P0 |
 | 22.11 | 字体 | 终端打包 JetBrains Mono；其余系统字体 | `ios/Jarvis/Resources/Fonts` | — | `res/font` | S | P1 |
 
 ## 23. DEBUG 启动参数体系与开发工具
@@ -364,7 +364,7 @@
 | 分区 | 条目 | P0 | P1 | P2 | ✕ |
 | --- | --- | --- | --- | --- | --- |
 | 1 全局框架与基础设施 | 14 | 11 | 3 | 0 | 0 |
-| 2 Jarvis 助手 tab | 11 | 6 | 4 | 1 | 0 |
+| 2 Persona 助手 tab | 11 | 6 | 4 | 1 | 0 |
 | 3 知识库 | 4 | 0 | 3 | 1 | 0 |
 | 4 资料页 / 主动做事 / 记忆 | 7 | 0 | 4 | 3 | 0 |
 | 5 Agents 列表 | 14 | 10 | 4 | 0 | 0 |
@@ -463,7 +463,7 @@ P0 的 76 项按复杂度：S 41、M 29、L 5（L：1.5 状态与对话存储、
 | N46 | 配对说明和准备清单 | 「配对会保存什么」；配对后检查各机器、版本、权限 | U 3.7 | — | P1 | P1 |
 | N47 | 二维码改发短时临时 token | 二维码格式不变，token 换成 10 分钟内有效、只能用一次的临时 token，附加 `hub` / `fp` / `tls` / `alt`；不再印永久有效的主 token（`--legacy` 保留） | U 3.7 | H 1.3 | P2（读附加参数） | P0 |
 | N48 | 本地网络权限 | Android 17 的 `ACCESS_LOCAL_NETWORK`：配对时申请，被拒时显示专门的状态 | android.md 5.1 | — | — | P0 |
-| N49 | 分享到 Jarvis | 任何 App 的文字、链接、图片、文件发进主对话或某个 Agent | android.md 6.3 | — | P2（分享扩展） | P0 |
+| N49 | 分享到 Persona | 任何 App 的文字、链接、图片、文件发进主对话或某个 Agent | android.md 6.3 | — | P2（分享扩展） | P0 |
 | N50 | 通知里输入原因和意见 | 授权「拒绝」带原因、计划「打回」带意见，都能在通知里直接输入 | U 3.4、9 | — | P2 | P0 |
 | N51 | 处理后撤回通知 | 交互在别处处理了，手机上的通知自动消失 | U 9 | H 4.3 | — | P1 |
 | N52 | 锁屏常驻通知 / Live Updates | 代替实时活动和灵动岛 | android.md 5.10 | H 3.6 | — | P1 |
@@ -481,7 +481,7 @@ P0 的 76 项按复杂度：S 41、M 29、L 5（L：1.5 状态与对话存储、
 | N64 | 心跳按连接协商 | 后台心跳由 hub 发、从 4 分钟起按网络调整；前台 20 秒 + 应用层 ping；旧连接保持 20 秒 | android.md 5.9 | H 1.6 | — | P0 |
 | N65 | `hub_id` 和本地数据作用域 | hub 生成实例 id，在 health / hello / 二维码里下发；手机按 `hub_id + 配对代次` 分区存数据 | R D6 | H 1.5 | P2 | P0 |
 | N66 | 公网加固 | 公网来源拒绝明文（`allow_public_plaintext` 开关）；鉴权失败按 IPv6 /64 限流；主 token 只收回环和内网；新设备配对时通知已有设备 | — | H 1.4 | — | — |
-| N67 | `jarvisd hub doctor` | 自检监听端口、防火墙、TUN 代理、候选地址、证书；请外部点测可达性，给出照做的结论 | — | H 1.8 | — | — |
+| N67 | `personad hub doctor` | 自检监听端口、防火墙、TUN 代理、候选地址、证书；请外部点测可达性，给出照做的结论 | — | H 1.8 | — | — |
 | N68 | DDNS（可选） | Cloudflare / 阿里云 DNS / DNSPod / 回调 URL，只发布稳定地址 | — | H 1.7 | — | — |
 | N69 | 收到 401 停止重连 | 提示「配对已失效」+ 重新扫码，不再无限重连刷 hub 的鉴权失败 | U 5.5 | — | P2 | P0 |
 | N70 | 国产系统适配 | 读系统属性识别澎湃 OS / ColorOS / OriginOS / MagicOS / 鸿蒙 4；能查的（通知、渠道、电池优化、后台限制）显示真实状态，查不了的（自启动、无限制、加锁、华为静默通知和休眠断网、荣耀智能省流量）按系统给步骤和跳转；跳转写成数据，失败退到应用详情页 | android.md 5.18 | H 3.3（`os`） | — | P0 |
@@ -501,10 +501,10 @@ P0 的 76 项按复杂度：S 41、M 29、L 5（L：1.5 状态与对话存储、
 | --- | --- | --- | --- | --- | --- | --- |
 | 26.1 | 长会话折叠（`fold_work`） | 长会话首页把一长串工作折成 fold item，显示成工作行；点开时用 `from_seq` / `through_seq` 取回步骤替换（「正在载入 N 步…」，失败可重试）；实时推送和补发不折叠 | 提交 d264477（服务端）、cfe4818（iOS）；`server/internal/proto` 的 `Fold` | `:core:domain` 处理 fold item，进 `spec/fixtures`；页请求和订阅都带 `fold_work` | M | P0 |
 | 26.2 | 体验模式 | 没配对时可以「先体验一下」：App 内的假 hub（`DemoHub`）回 `Demo.json` 里的数据（由 `scripts/make_demo_data.py` 从 mock hub 导出），页面里没有体验模式分支；发往电脑、飞书、邮件的操作提示「体验模式下不会真的发送」 | 提交 3a736a4 | 复用同一份 `Demo.json`，在 `:core:hub` 下接一个 `DemoHub`（android.md 5.16） | M | P1 |
-| 26.3 | 宽屏双栏 | 按宽度布局：窄屏单栏；宽屏时 Agents、收件箱、设置是列表 + 详情双栏，折叠展开时保留打开的页面；对话和 Jarvis 首页最大宽度 760 | 提交 5e91691、4060522 等 | Navigation 3 的列表-详情布局（android.md 5.17） | M | P2 |
+| 26.3 | 宽屏双栏 | 按宽度布局：窄屏单栏；宽屏时 Agents、收件箱、设置是列表 + 详情双栏，折叠展开时保留打开的页面；对话和 Persona 首页最大宽度 760 | 提交 5e91691、4060522 等 | Navigation 3 的列表-详情布局（android.md 5.17） | M | P2 |
 | 26.4 | Agents 列表：快速筛选 | 搜索框下「全部 / 需要你 / 未读 / 工作中」带计数；筛选下看过的行留在原位；「未读」可全部标为已读 | 提交 c3c6b4d | 同 | S | P0 |
 | 26.5 | Agents 列表：细列表、折叠空间 | 一行一个 Agent 的细列表（记住选择）；点空间标题折叠，「全部折叠 / 全部展开」，状态和机器分组也能折叠；空间页入口挪到标题的 ⋯ | 提交 c3c6b4d | 同 | S | P1 |
-| 26.6 | Jarvis tab 的顶栏和侧边栏 | 浮在对话上的顶栏：左边历史（侧边栏），中间 Jarvis 的头像和名字（点开菜单：知识库、资料页、拷贝目录和会话信息、启动器），右边新对话；断网时名字胶囊显示连接状态；侧边栏可从按钮或整页右划拉出，列出 Jarvis、定时任务、知识库、置顶和最近的对话（可搜索），底部新对话和设置 | 提交 794f17c | `ModalNavigationDrawer` + 自绘顶栏；宽屏时侧边栏是常驻的一列 | M | P0（替代原来的历史浮层，2.6） |
+| 26.6 | Persona tab 的顶栏和侧边栏 | 浮在对话上的顶栏：左边历史（侧边栏），中间 Persona 的头像和名字（点开菜单：知识库、资料页、拷贝目录和会话信息、启动器），右边新对话；断网时名字胶囊显示连接状态；侧边栏可从按钮或整页右划拉出，列出 Persona、定时任务、知识库、置顶和最近的对话（可搜索），底部新对话和设置 | 提交 794f17c | `ModalNavigationDrawer` + 自绘顶栏；宽屏时侧边栏是常驻的一列 | M | P0（替代原来的历史浮层，2.6） |
 | 26.7 | 助手写飞书前的确认卡 | 助手用 Open Lark 的 skill 操作飞书，写操作（发消息、回应、日程、文档…）先在手机上确认：一张 `permission` 卡，`tool_name` 是「飞书」，`summary` 写明做什么、在哪个会话、方法、路径和内容 | 提交 d6c9d62 | 授权卡要能完整显示多行的 `summary`（PR #84 的授权卡已能显示）；通知上同样带「允许 / 拒绝」 | S | P0 |
 | 26.8 | 后台任务通知一行显示 | 后台任务的通知用工具行的样子，一行显示 | 提交 7922481 | 属于 `chatLines` 的规则，进夹具 | S | P1 |
 | 26.9 | 链接识别和表格适配 | 链接在中文和全角括号处结束；表格适配屏宽 | 提交 3f472c2 | 链接识别规则进夹具，两端一致 | S | P1 |
