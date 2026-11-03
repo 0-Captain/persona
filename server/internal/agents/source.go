@@ -1,5 +1,5 @@
-// Package agents is Jarvis' single view of the agents it can reach: Open Lark's paired personal agents
-// (agent-bridge, source "olk-bridge") now; Jarvis' own /agent and OLAP may join as further Sources.
+// Package agents is Persona' single view of the agents it can reach: Open Lark's paired personal agents
+// (agent-bridge, source "olk-bridge") now; Persona' own /agent and OLAP may join as further Sources.
 // A session's public id is "<source>:<sessionKey>" (Open Lark's own keys already start with "agent:").
 package agents
 
