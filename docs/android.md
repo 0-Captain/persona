@@ -837,11 +837,13 @@ Agent 对话页 ⋯「文件」「Git · N」打开会话目录的文件和 Git�
 
 ## 主线旧 App 新增、待移植到新架构
 
-主线（`origin/master`）在 `81dc6928` 之后给旧单模块 App 加的功能和改动。本分支已经用多模块新架构重做了 Android，下面这些新架构还没有对应实现，逐项待移植，不混进上面的新架构描述。PR 号来自 `git log 81dc6928..origin/master --format='%h %s' -- android docs/android.md`。
+主线在 `81dc6928` 之后给旧单模块 App 加的功能和改动（PR 号来自 `git log 81dc6928..origin/master --format='%h %s' -- android docs/android.md`）。port 车道读的是 `81dc6928`，这些没有一起移植。2026-11-03 对照新架构的代码逐项核对了一遍：已经有的写明在哪，缺的各开了 issue，做完一项就从这里删掉。
 
-- 待办（todos，#427）：侧边栏「待办」（带未完成数）、待办列表和详情、「交给 Agent」（新开或交给已有的，带 `todo_id`）、Agents 的「按待办」分组和关联 / 解除关联、对话和会话信息里显示关联的待办；hub 没有待办接口时入口隐藏。
-- 邮件阅读和写信、设置 › 连接器（#320）：邮件详情（线程、锁住的 WebView 渲染 HTML、显示图片后才放行、打开即已读、加星标）、写信（回复 / 回复全部 / 转发、收件人校验、有内容返回要确认）、「交给 AI」和 AI 草拟回复；设置 › 连接器（这台手机、邮箱的添加 / 测试 / 删除、飞书的 Open Lark 状态）；Gmail 用 Google 账号登录，要 `config.json` 的 `android.google_oauth_scheme`（`OAuthRedirectActivity`），没配时提示改用应用专用密码。
-- 飞书会话和字节圈，收件箱里点开进页面（#365）：飞书会话页（富文本、卡片、合并转发、回复、表情回应、话题、`start_position` 分页、已读上报、缓存最后一页）、字节圈帖子页、图片和表情缓存（`LarkMedia`）、飞书自己的色板和尺寸。
-- 手机数据：Health Connect 的 `phone_health_summary`（#278）：读每日汇总（七种指标，按本地自然日切分），权限走 Health Connect 授权框，缺的指标列在结果的 `not_granted` 里；依赖 `connect-client:1.1.0-alpha08`，Android 8–13 要装 Health Connect App。
-- 收件箱：在别处已经读过的事项不再标成 @all / 未读（#246）。
-- 脚本目录调整（#505）：`scripts/` 按用途分了子目录，本文档统一写成 `scripts/app/android.sh`、`scripts/mock/mock_hub.py`。
+- 待办（旧 App #427）：**没有**，`android/` 下没有任何待办的接口、页面或分组。→ #815（侧边栏入口、列表和详情、交给 Agent、Agents 按待办分组、对话里的关联待办）。
+- 邮件阅读和写信（旧 App #320）：**读信已有**，`feature/inbox/MailScreen.kt`：线程按「第 N 封 / 最新一封」切换、锁住的 WebView + jsoup 清洗渲染 HTML（`MailHtml.kt`）、附件下载、手动标已读 / 未读、AI 摘要、AI 草拟回复、交给 AI、已处理。**缺**写信（新邮件、回复全部、转发、抄送 / 密送、信里的 `mailto:`）、「显示图片」（现在远程图片一律屏蔽）、打开即已读、星标 → #816。
+- 设置 › 连接器（旧 App #320）：**没有**，设置里只有单独的「手机数据」页；邮箱的添加 / 测试 / 删除、Gmail 登录（`android.google_oauth_scheme`、`OAuthRedirectActivity`）、飞书 Open Lark 状态都没有 → #817（按 iOS 当前的连接器分组做，hub 后来还加了通用的 `/api/v1/connectors` 和 Microsoft 登录）。
+- 飞书会话（旧 App #365）：**会话页已有**，`feature/inbox/LarkScreen.kt` 等：按 `start_position` 打开、上下翻页、可见即上报已读、`lark` 事件刷新、窗口缓存、跳到 @我、引用、撤回 / 系统消息、话题浮层（`feature/inbox/LARK_THREAD.md`）、图片和文件、卡片的静态展示、发送。**缺**表情回应、富文本（现在按纯文本 + 链接）、合并转发 / 语音 / 视频 / 表情包（现在是「在飞书中打开」）、卡片按钮回调（现在禁用）、名片、媒体的磁盘缓存、飞书色板的设计 token → #818。
+- 字节圈（旧 App #365）：**没有**，`InboxItem` 不解析 `moment`，收件箱里字节圈那件打不开帖子 → #819。
+- 手机数据：Health Connect 的 `phone_health_summary`（旧 App #278）：**没有**，`platform/phonetools` 没有健康，`PhoneToolRegistryTest` 还断言没有 `phone_health_*` → #820（新架构 compileSdk 37，可以用 `connect-client` 1.1.0 正式版）。
+- 收件箱：别处已读的 @我 / @所有人 不再显示 @ 标签（旧 App #246）：**没有**，hub 那一半（清零 `Count`）已经生效，客户端的 `kindLabel(record)` 不看 `read`，`RealInboxRepository` 也没把 `read` 带进 `InboxRecord` → #821。
+- 脚本目录调整（#505）：已经跟上，本文档统一写成 `scripts/app/android.sh`、`scripts/mock/mock_hub.py`。
