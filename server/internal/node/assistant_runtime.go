@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/identity"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,7 +65,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		cwd = st.Cwd
 	}
 	if cwd == "" {
-		cwd = filepath.Join(n.home, ".jarvis", "assistant")
+		cwd = identity.AssistantDir(n.home)
 	}
 	if launcher == "" {
 		launcher = st.Launcher
@@ -189,7 +190,7 @@ func (n *Node) openLarkScript(cwd string) string {
 
 // openLarkAvailable: the open-lark skill is on this machine (the user's skills, or already in the assistant's directory).
 func (n *Node) openLarkAvailable() bool {
-	return fileExists(assistantskills.OlScript(assistantskills.UserDir())) || n.openLarkScript(filepath.Join(n.home, ".jarvis", "assistant")) != ""
+	return fileExists(assistantskills.OlScript(assistantskills.UserDir())) || n.openLarkScript(identity.AssistantDir(n.home)) != ""
 }
 
 func fileExists(p string) bool {
@@ -216,7 +217,7 @@ func (n *Node) assistantOpenLark(ctx context.Context, session string, raw json.R
 	st, _ := n.state.get(session)
 	cwd := st.Cwd
 	if cwd == "" {
-		cwd = filepath.Join(n.home, ".jarvis", "assistant")
+		cwd = identity.AssistantDir(n.home)
 	}
 	env := n.assistantLarkEnv(cwd) // also syncs the skills into .claude/skills
 	script := n.openLarkScript(cwd)
