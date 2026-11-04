@@ -48,10 +48,10 @@ type KBProjectInput struct {
 	Summary    string
 	Log        []string
 	Chats      []KBProjectChat
-	Moments    []KBMoment // 字节圈 posts judged to be about it
+	Moments    []KBMoment // 公司圈 posts judged to be about it
 }
 
-// KBMoment is a 字节圈 post put before a model: who, when, how many comments, its text clipped, and (when judged
+// KBMoment is a 公司圈 post put before a model: who, when, how many comments, its text clipped, and (when judged
 // before) how it bears on the project.
 type KBMoment struct {
 	ID, Author, At, Text, Note string
@@ -76,7 +76,7 @@ type KBDedupeInput struct {
 func RenderKBDedupe(o KBOwner) string             { return render("kb/dedupe", o) }
 func RenderKBDedupeInput(in KBDedupeInput) string { return render("kb/dedupe_input", in) }
 
-// KBMomentsLinkInput is a project and 字节圈 posts its keywords found (kb/moments_link_input).
+// KBMomentsLinkInput is a project and 公司圈 posts its keywords found (kb/moments_link_input).
 type KBMomentsLinkInput struct {
 	Name, OneLine, Goal, Summary string
 	Aliases, Keywords            []string
@@ -121,3 +121,14 @@ type KBDigest struct {
 }
 
 func RenderKBDigest(d KBDigest) string { return render("kb/digest", d) }
+
+// KBProject and KBContext are what the knowledge base knows about a chat and its projects (shared/kb_blocks.md).
+type KBProject struct {
+	Name, Summary string
+}
+
+type KBContext struct {
+	ChatID, ChatName string
+	Summary          string // "" leaves the chat's block out
+	Projects         []KBProject
+}

@@ -4,7 +4,6 @@ package node
 // intended change with UPDATE_GOLDEN=1 go test ./internal/node -run Golden, and read the diff.
 
 import (
-	"github.com/nwverse/persona/server/internal/lark"
 	"github.com/nwverse/persona/server/internal/proto"
 	"io"
 	"log"
@@ -42,22 +41,22 @@ func TestGoldenCodexMemory(t *testing.T) {
 }
 
 // What an assistant on an agent runtime gets with a new conversation's first message (assistant_runtime.go): the
-// memory, without and with the open-lark skill on the machine.
+// memory, without and with a gated command's skill on the machine.
 func TestGoldenRuntimeInstructions(t *testing.T) {
 	n, home := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	g := lark.AssistantGate("", "", 0, nil)
-	g.Tool = &proto.GateTool{Name: "open_lark", Description: "Open Lark's ol"}
+	g := exampleGate("")
+	g.Tool = &proto.GateTool{Name: "example_api", Description: "Run ex."}
 	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour)
 	cwd := filepath.Join(home, ".jarvis", "assistant")
 	mem := t.TempDir()
 	_ = os.WriteFile(filepath.Join(mem, "MEMORY.md"), []byte("- [习惯](habits.md) — 回复先给结论\n"), 0o600)
 	clean := func(s string) string { return strings.ReplaceAll(s, mem, "<dir>") }
 	goldenNode(t, "runtime_instructions", clean(n.runtimeInstructions(cwd, mem)))
-	script := filepath.Join(cwd, ".agents", "skills", "open-lark", "scripts", "ol.sh")
+	script := filepath.Join(cwd, ".agents", "skills", "example", "scripts", "ex.sh")
 	_ = os.MkdirAll(filepath.Dir(script), 0o755)
 	_ = os.WriteFile(script, []byte("#!/bin/bash\n"), 0o755)
-	goldenNode(t, "runtime_instructions.open_lark", clean(n.runtimeInstructions(cwd, mem)))
+	goldenNode(t, "runtime_instructions.gate", clean(n.runtimeInstructions(cwd, mem)))
 }
 
 func TestGoldenLostTasksNotice(t *testing.T) {

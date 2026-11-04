@@ -23,9 +23,8 @@
 当前的索引（`MEMORY.md`）：
 - [习惯](habits.md) — 回复先给结论
 
-## 飞书
+## 示例
 
-open-lark skill 讲的 `ol` 命令，在这里用 `open_lark` 工具来跑：`args` 就是 `ol` 后面的那些参数（比如 `["GET", "/me"]`、
-`["POST", "/conversations/FEED_ID/messages", "{\"text\":\"hi\"}"]`）。在 shell 里直接跑 `ol` 或 `ol.sh` 拿不到 token；
-会被别人看到的写操作，工具会先在手机上请用户确认。
+技能里讲的 `ex` 命令，在这里用 `example_api` 工具来跑：`args` 就是 `ex` 后面的那些参数（比如 `["GET", "/me"]`）。
+在 shell 里直接跑 `ex` 拿不到凭据；会被别人看到的写操作，工具会先在手机上请用户确认。
 </jarvis-context>
