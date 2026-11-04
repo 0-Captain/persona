@@ -116,6 +116,8 @@ SwiftUI List 默认行 inset 会叠加内容自己的 padding。#957 在 iOS 27 
 
 - When merging message-display controls with interactive quotes, keep the shared `QuoteCard` and `larkJump` action. Apply recall visibility to the card summary before rendering; UI tests should query the quote button, not the former static text.
 
+- 原生消息新能力必须在入口核验当前会话所用 Hub 的接口，并给出明确的升级对象。客户端更新早于 Hub 时，普通 404 不能直接展示成 not found；上游接口缺失须由 Hub 区分为 Open Lark 需要升级，未授权不能误报旧版本。保留加密草稿和重新检查入口，避免失败后隐式改成普通发送。
+
 ## 采集读消息时条目被标处理（#1105）
 
 - `applyLark` 先在锁里找到这个会话打开的那件，放开锁去读消息，再上锁写进去。中间用户把这件标成已处理（左滑、全部标为已处理），
