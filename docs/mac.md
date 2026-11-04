@@ -1,7 +1,7 @@
 # macOS App
 
 原生 macOS 版 Persona（`apple/` 里的 `PersonaMac` target，旧 `JarvisMac` scheme 指向它）：和 iOS App 同一套逻辑层（`Shared/`、`Persona/App`）和内容视图，
-外面是 Mac 自己的壳（`apple/Mac/`）：窗口、侧边栏、工具栏、菜单、快捷键、设置窗口、菜单栏。目标是 iOS App 的全部功能一个不少，
+外面是 Mac 自己的壳（`apple/Mac/`）：窗口、侧边栏、工具栏、菜单、快捷键、菜单栏。目标是 iOS App 的全部功能一个不少，
 交互按 macOS 原生的方式做，滚动和动画 60 fps 起（ProMotion 屏 120 fps）。
 
 ## 做法
@@ -184,7 +184,7 @@ open ../../build/DerivedDataMac/Build/Products/Debug/Persona.app   # 或直接�
   三栏分栏收不起内容栏，设成 `.detailOnly` 会被系统马上改回 `.all`，空的侧栏那一栏冒出来、列表还在（#856）。
   窗口最小 920×560（#1200）：分区列 210 + 列表最窄 340 + 旁边的页面最窄 360（`macDetailMin`）。窗口变窄时列表先让：Persona 的 `MacListBeside`、收件箱的列表收到各自的最小宽度，
   分栏的详情栏有最小宽度。原来最小是 820，旁边的页面只剩约 200，对话、收件箱详情被窗口右边裁掉。收件箱多一列筛选，最窄时详情只有约 220，排得开但挤（要更宽得把筛选列收起，见 #1169 的清单）。
-  ⌘1…⌘7 切换；`Settings` 场景（⌘,）放设置；`onOpenURL` 处理 `jarvis://pair`；App 变成活跃时 `ensureConnected` + `refresh`。
+  ⌘1…⌘7 切换；Persona › 设置… ⌘, 把主窗口带到前面、选中侧栏的「设置」（#1222，2026-11-04 用户定：原来是一个单独的设置窗口，内容和侧栏的「设置」完全一样，两个入口；没配对时不可用）；`onOpenURL` 处理 `jarvis://pair`；App 变成活跃时 `ensureConnected` + `refresh`。
   App 在后台不断开 WebSocket（Mac 应用常驻，hub 靠这条连接找到它）。
 - 兼容层（`Mac/Compat/`）：`UIKitTypes.swift`（UIColor / UIImage / UIFont / UIEdgeInsets 的别名，UIPasteboard、UIApplication.open、UIDevice（含电池）、
   UIGraphicsImageRenderer、haptics 空操作、UIKit 语义色）、`SwiftUICompat.swift`（iOS 专用修饰符的同名 Mac 版本：`navigationBarTitleDisplayMode` 什么都不做、
