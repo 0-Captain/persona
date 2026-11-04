@@ -283,6 +283,9 @@ token 存在 `localStorage`；`<img>` 带不了请求头，图片走 `?token=`�
   - **隔离**：渲染结果放进 `srcdoc` 的 iframe，`sandbox` 只给弹出窗口（网页链接在新标签打开），没有 `allow-scripts` 和 `allow-same-origin`，再加 CSP `default-src 'none'; img-src data:`：文件里的东西不能跑脚本、拿不到网页的 token、也不能联网（外链图片、跟踪像素都加载不了）。
     图片用 data URL（docx-preview 的 `useBase64URL`），因为 iframe 读不了本页的 blob URL；非 http(s) 链接去掉。页宽按文档自己的宽度排，再把整个 iframe 缩小到面板宽（只缩不放）。
   - **为什么不用 pptx-preview**：npm 包是 ISC，但源码不公开、README 另加了源码使用限制，而且它在页面里直接写 `innerHTML`，审不了。自己写的只输出转义过的文字和校验过的颜色、数字、自己生成的 data URL。
+- **Mermaid**（#1376，`ui/Mermaid.tsx`、`lib/mermaid.ts`；iOS / Mac 是 #1295）：对话和文件查看器的 Markdown 里 ```mermaid 代码块画成图，Mermaid 支持的图都行（流程、时序、类、状态、甘特、饼、ER、思维导图……）。
+  Mermaid（MIT）第一次画图时才加载（约 670 KB），`securityLevel: "strict"`（自带 DOMPurify 清洗，没有点击回调、标签里的 HTML 不执行）；一次只画一张（它画的时候有全局状态），按主题缓存 60 张，滚回去不重画。
+  跟随深浅色（换主题重画）；饼图换成 App 的图表色（Mermaid 自带的深色饼几乎是黑的、浅色是粉彩）；最高 460px，大图点「放大」全屏看。流式输出时代码停下 350ms 再画，画出来之前显示源码；语法错误显示源码和「这张图有语法错误（第 N 行）」，Mermaid 的英文原文收在可展开的详情里。悬停有看源码 / 看图、放大、拷贝。
 - **链接**：见下面「链接在页面里打开」。
 
 ### 链接在页面里打开
