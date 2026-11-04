@@ -8,6 +8,7 @@ import { api, enc, errorText } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { Button, cx, Dialog, EASE, IconButton, Loading, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { LarkHomeSwitch } from "./LarkHomeSwitch";
 import { Group, Pill } from "./SettingsParts";
 import { FeishuBot } from "./FeishuBot";
 
@@ -323,6 +324,7 @@ function Feishu() {
         </div>
       )}
       {(st?.error || error) && <p className="px-4 py-2.5 text-[12px] break-words text-red">{st?.error || `读不到飞书的状态：${error}`}</p>}
+      <LarkHomeSwitch />
       <div className="px-4 pt-2.5 pb-1 text-[11.5px] font-medium text-ink-3">Persona 用飞书做什么</div>
       {USES.map((u) => (
         <div key={u.title} className="flex items-start gap-3 px-4 py-2.5">

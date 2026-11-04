@@ -408,6 +408,16 @@ export interface LarkMessage {
   sending?: boolean;
   failed?: boolean;
   client_id?: string;
+  /** Open Lark's capabilities as the hub passes them on: whether a Pin may be added / removed (lark-pins.ts). */
+  can_pin?: boolean;
+  can_unpin?: boolean;
+  deleted?: boolean;
+  local_state?: string;
+  /** The thread a message is in; "root", "reply" or "" (a plain message). */
+  thread_id?: string;
+  thread_kind?: string;
+  /** An encrypted message's public face is in text / parts already; its presence marks it encrypted. */
+  olk?: unknown;
 }
 
 export interface LarkPage {

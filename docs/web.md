@@ -10,7 +10,7 @@
 
 - **由 hub 自己托管**：hub 把 `<hub 数据目录>/web`（默认 `~/.persona/web`）当静态站，和 API 同一个端口（hub 的 `listen`，默认 `:18660`，即所有网卡）。
   同源，所以没有 CORS，WebSocket 和图片也用同一个 token。没有这个目录时非 `/api/` 路径照旧 404。
-  不是文件的路径都回 `index.html`（前端路由：`/`（Persona 主对话）、`/overview`（总览）、`/s/<机器>/<会话>`、`/j`、`/j/<会话>`、`/j/new`、`/history`、`/inbox`、`/inbox/<件>`、`/routines`、
+  不是文件的路径都回 `index.html`（前端路由：`/`（Persona 主对话）、`/overview`（总览）、`/s/<机器>/<会话>`、`/j`、`/j/<会话>`、`/j/new`、`/history`、`/inbox`、`/inbox/<件>`、`/messages`、`/messages/<会话>`、`/routines`、
   `/kb`、`/kb/<类型>/<条目>`、`/machines`、`/machines/<机器>`、`/assistant`（助手资料页）、`/settings`）；
   `/assets/` 下是带内容哈希的文件，永久缓存，`index.html` 不缓存（`server/internal/hub/web.go`）。
 - 部署：`./scripts/deploy/deploy.sh web`（只构建、传网页，不重启 hub）；部署 hub 时也会顺带部署网页。
@@ -134,6 +134,17 @@ token 存在 `localStorage`；`<img>` 带不了请求头，图片走 `?token=`�
   - **打开邮件标已读**：没处理、没读过的邮件打开时 `POST /mail/messages/{aid}/{uid}/flags {seen:true}`，失败忽略（同 iOS）。
   - **翻译**（`lib/translate.ts`）：开了翻译时，不是目标语言的邮件打开时 `POST /translate/mail`，正文换成译文、上面「已翻译成… · 显示原文」；hub 预翻好的（`translations[目标]`）直接用在列表行和标题上。
     设置里选中的飞书会话，别人发的外语消息下面一行译文（`POST /translate`，攒批）。语言判断按书写系统 + 常用词（浏览器没有 iOS 的 NaturalLanguage），拉丁语系之间可能判错。
+  - **飞书聊天的 Pin**（#1327，`lib/lark-pins.ts`、`inbox/LarkPins.tsx`，照 iOS `LarkChatPins`，`docs/open-lark-migration.md`「聊天内 Pin 消息」）：飞书详情头部的图钉按钮打开 Pin 列表（对话框），
+    `GET /lark/conversations/{id}/pins` 按游标翻页、接近底部自动加载；Open Lark 读列表会把 Pin 标为已读，所以只在打开列表、改了 Pin、列表开着时收到这个会话的 `lark` 推送才读，不预取，只放页面内存。
+    点一条先 `GET …/pin-messages/{消息}` 确认能定位，再关列表：普通消息把聊天换成它周围那一页、滚到它并闪一下；话题里的回复在「话题」对话框里打开（话题首条 + 回复，高亮那条）；找不到时留在列表、聊天位置不动。
+    消息悬停条的「Pin」（hub 给的 `can_pin`，撤回 / 删除 / 发送中的不给）先确认再 `POST …/pins`，带当前飞书账号；列表里有 `can_unpin` 的可移除（行内确认）。
+    写入结果不明（超时、`lark_pin_result_unknown`）不重试，先重新读列表；换号 / 退出登录清空并停住。旧 hub（没有这个路由的 404 / 405）提示升级 Hub，旧 Open Lark 的 426 提示升级 Open Lark，原消息不存在不误报。
+- **消息**（`/messages`、`/messages/<会话>`，`src/views/messages/`，`src/lib/lark-chats.ts`，`docs/open-lark-migration.md`「入口」）：#392 的窄例外，
+  只在这个浏览器打开了「设置 › 连接器 › 飞书 › 首页显示消息」（默认关，存 `localStorage` 的 `lark.homeMessages`，和 iOS 存在本机一样，不同步到 hub）时侧边栏才有「消息」。
+  浏览全部私聊和群聊：`GET /lark/conversations?scope=chats&account_bound=1`（60 条一页，滚到底加载更多）和 `GET /lark/pinned?account_bound=1`（置顶一排头像，顺序和未读跟服务端）；
+  点进去复用收件箱的飞书聊天页（`LarkThread`：消息流、回复、可见即读、Pin）。搜索只搜已加载的会话。`lark` 推送后重读已加载的分页窗口，整批成功才替换（退出的会话这时消失），失败保留原列表；
+  hub 说账号换了就立刻丢掉旧账号的行、迟到的回复不合并。列表只在这个标签页的内存里，不落盘。宽窄同收件箱；右上角进飞书设置。关着时打开这个地址只提示去设置里打开。
+  不做通讯录、工作台等页面（不做第二个飞书）。
 - **知识库**（`/kb`、`/kb/<类型>`、`/kb/<类型>/<条目>`，`src/views/knowledge/`，`src/lib/kb.ts`，`docs/knowledge.md`）：类型胶囊、按标签筛选、项目分重点 / 其他进行中 / 已完成 / 不是项目，
   全文搜索按条目合并（最多两处命中、加粗）；条目页：在做它的 Agent、时间线、档案、关联、代码目录、最近 7 天消息（某一天在弹窗里看）、目录路径，
   「打标」改重要级 / 相关性 / 标签 / 项目类型和状态，「问 Persona」发进主对话（没有就新开）。宽窄同收件箱，条目页盖住列表时列表不卸载，滚动和搜索都留着。
@@ -357,6 +368,8 @@ hello 的 `features`、`hub_name`、`mesh` 存在 store 里。
 | 等你的 Agent 并进「需要你」 | 有 | #297 | |
 | AI 草拟回复、交给 AI、AI 分身的草稿卡片 | 有 | #297 | |
 | 飞书会话页：消息流与直接回复 | 有 | #297, #950 | 支持直接打字回复、引用某条消息、拷贝、让 Persona 总结；乐观上屏与重试；表情回应、资料卡、群设置不做（不做第二个飞书） |
+| 飞书「消息」页（首页显示消息，#392） | 有 | #1327 | 开关存在当前浏览器；列表和置顶只在标签页内存（iOS 按 hub 和设备凭据缓存到本机）；置顶一排横滑，没有 iOS 的下拉展开 |
+| 飞书聊天的 Pin：列表、定位、添加 / 移除、升级提示 | 有 | #1327 | 话题里的回复在对话框里打开；撤回的 Pin 只写「消息已撤回」，不按防撤回设置显示原文；加密消息只显示 hub 给的对外展示 |
 | 飞书可见即读上报 | 有 | #433 | 首屏也报（按 `docs/inbox.md` 的决定，iOS 代码还是旧行为）；话题群不报（同 iOS） |
 | 邮件详情、AI 回复 | 有 | #297 | |
 | 写新邮件、手动回复、打开后标已读 | 有 | #433 | 纯文本、不带附件、草稿只在页面内存（同 iOS） |
@@ -384,6 +397,7 @@ hello 的 `features`、`hub_name`、`mesh` 存在 store 里。
 | Claude Code 设置、Codex 设置 | 有 | #297 | |
 | 连接器：邮箱 | 有 | #297 | Gmail 只能在手机上加（Google 授权客户端是 iOS 类型） |
 | 连接器：飞书 | 有 | #297 | 只读状态 |
+| 连接器：飞书 › 首页显示消息 | 有 | #1327 | 只对当前浏览器生效 |
 | 连接器：飞书机器人（状态、凭证、配对、能做什么） | 有 | #1325 | 设置 › 连接器，点开是弹窗；拷贝配对码用剪贴板（http 下退回 execCommand） |
 | hub 版本和更新（检查、更新、现在就更新、自动更新、记录、Docker 的命令） | 有 | #1325 | 设置 › hub；Agents 列表上方那行 hub 提示没做，提示在设置 › hub 顶部 |
 | 助手的 Skills | 有 | #1325 | 设置 › 助手，只读（同 iOS） |
