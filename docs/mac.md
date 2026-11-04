@@ -747,12 +747,16 @@ Agent › 在新窗口打开终端：那个 Agent 的终端单独一个窗口（
 - [x] Kind pills (项目/会话/人/文档/会议/日程 with counts), tag filter, project sections (重点/其他进行中/已完成/不是项目) — Views/Knowledge/KnowledgeView.swift (KnowledgeView, KBKindBar, KBRow, KBAvatar, ImportanceBadge, KBPill)
 - [x] Full-text search, merged per entry, highlighted hits — KnowledgeView.swift (KBHitRow)
   - Mac（2026-11-01 核对）截图（`-showKnowledgeSearch 小组件`）：按 项目 1 / 会话 1 / 人 1 分组，一条一行带命中数（4 处、6 处），每行命中里「小组件」都加粗。
-- [ ] Detail: header, 问 Persona / 开 Agent, agents, timeline, profile, relations, code dirs, last 7 days messages, path; search matches — KnowledgeView.swift (KnowledgeDetailView, KBMatchRow, KBTimelineRow, KBLinkRow, KBMessageText)
+- [x] Detail: header, 问 Persona / 开 Agent, agents, timeline, profile, relations, code dirs, last 7 days messages, path; search matches — KnowledgeView.swift (KnowledgeDetailView, KBMatchRow, KBTimelineRow, KBLinkRow, KBMessageText)
   - Mac（2026-11-01 核对）：截图里 P0 / 短期项目 / 相关 92、标签、开 Agent、在做的 Agent、时间线、档案、相关字节圈、搜索匹配行、目录路径都对；「问 Persona」按钮的位置是空白（白字加醒目玻璃底，离屏画不出），没看到，要到 Mac 前看一眼。
-- [ ] Day view of chat messages with prev/next — KnowledgeView.swift (KBDayView)
+  - Mac 真窗口（2026-11-04，执行者跑）：天气 App 的详情顶部「问 Persona」（主题色底白字）和「开 Agent」（浅主题色底、主题色字）两个按钮都画出来了、看得清；头部 P0 / 短期项目 / 相关 92。
+- [x] Day view of chat messages with prev/next — KnowledgeView.swift (KBDayView)
   - 要到 Mac 前看：点底部「‹ 前一天」，前一天加载出来、再能翻回来。`-showKnowledgeDay YES` 截图里当天 8 条消息、命中的那条高亮、前一天链接都对。
-- [ ] 打标 editor (importance, relevance, tags, project type/status) — KnowledgeView.swift (KBTagEditor)
+  - Mac 真窗口（2026-11-04，执行者跑）：搜「灰度」→ 会话「天气 App 项目群」→ 搜索匹配的第一行，进到 10 月 30 日（3 条，命中的那条高亮）；底部「‹ 10月29日 周四」翻到前一天（3 条），再点「10月30日 周五 ›」回来。
+    假 hub 归档的聊天只有 `oc_team` 两天，搜的词要在里面（「灰度」「降雨条」「设计稿」）：搜「小组件」「发布」不出会话。
+- [x] 打标 editor (importance, relevance, tags, project type/status) — KnowledgeView.swift (KBTagEditor)
   - 要到 Mac 前看：打开一个项目等详情加载完，点工具栏的打标按钮，看重要级 / 相关度 / 标签 / 类型状态的预填对不对，改一项保存后头部更新。`-showKBEditor` 在详情加载前就弹 sheet，预填的是占位条目（P2 / 0），只是 DEBUG 的先后问题。
+  - Mac 真窗口（2026-11-04，执行者跑）：天气 App 详情加载完点工具栏「打标」，预填 重要级 P0、相关度「与我相关 92」、标签「iOS 小组件」、类型「短期（需求）」、状态「进行中」，和头部一致；改成 P1 保存，2 秒内头部变成 P1。
 - [x] Models — Shared/Knowledge.swift
   - Mac（2026-11-01 核对）：`KnowledgeTests` 编进 JarvisMacTests 通过；列表、详情、搜索的响应在 Mac 上解出来并画出来了（截图）。
   Mac（2026-11-01 截图）：侧栏「知识库」整页，类型胶囊、项目分组、人列表、条目详情（问 Persona / 开 Agent、档案、目录）都对；体验模式的搜索固定回空（DemoHub），搜索命中、日视图还没在 Mac 上看过；打标 sheet 截图看过（见上面「表单」那段的 `-showKBEditor`）。
@@ -921,8 +925,9 @@ Agent › 在新窗口打开终端：那个 Agent 的终端单独一个窗口（
 - [x] Assistant sidebar search — AssistantSidebar.swift
   - Mac（2026-11-03 Mac mini 真窗口，执行者跑）：点放大镜出「搜索对话」框和「取消」；输「第 3 周」只剩一条、没有分节，输「火星」显示「没有找到「火星」」；取消后回到完整列表。
 - [x] Inbox search — InboxView.swift
-- [ ] Knowledge search — KnowledgeView.swift
+- [x] Knowledge search — KnowledgeView.swift
   - Mac（2026-11-01 核对）截图（`-showKnowledgeSearch 发布`）按 项目 / 会话 / 人 分组对；高亮只在「人」那条里看到加粗，项目和会话露出的片段里没有这个词（§12 用「小组件」搜时每条都加粗了）。
+  - Mac 真窗口（2026-11-04，执行者跑）：在搜索框里打「灰度」，出「会话」一组（天气 App 项目群），露出的两段聊天里「灰度」都加粗。
 - [x] Launcher search, directory search, translation chat picker search — ModelLaunchersView.swift, NewChatView.swift, TranslationSettingsView.swift
   - Mac（2026-11-03 Mac mini 真窗口：执行者跑，开发会话复核了两项「不通过」）：⌘N › 启动器（本次覆盖）› 「函数名或模型」输「s」，codex 被筛掉；设置 › 翻译 › 飞书会话（「要翻译的会话」sheet）输「徒步」只剩「周末徒步群」。执行者用后台的辅助功能插入打字，字显示在框里但不触发搜索，报了不通过；改用前台真按键就筛了（`docs/lessons/testing.md`）。翻译那一项原来是 mock 的飞书会话缺 `is_mine` 等字段，App 解不开（「未能读取数据，因为数据丢失。」），mock 已补上（`scripts/mock/test_lark_mock.py`）。设置 › 模型供应商的启动器搜索（`ModelLaunchersView`）：`-showModelSearch <词>` 预填后截图看到列表筛选（2026-11-01）。清单里的「directory search」是旧描述：目录选择（`DirectoryBrowser`）没有搜索框，iOS 也一样，是逐级点进去。
 
