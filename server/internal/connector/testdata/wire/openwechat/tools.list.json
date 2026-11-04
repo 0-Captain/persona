@@ -2,12 +2,12 @@
   "tools": [
     {
       "name": "openwechat_status",
-      "description": "Say how OpenWechat is doing for each account: whether the WeChat account is signed in and its messages are being collected.",
+      "description": "Say how OpenWechat is doing for each account: whether the WeChat account is signed in and OpenWechat pushes its events.",
       "input_schema": {"type": "object", "properties": {}}
     },
     {
       "name": "openwechat_chats",
-      "description": "List the latest chats the platform has seen (an observed cache, not WeChat's own history).",
+      "description": "List the latest chats OpenWechat has messages for (only what it received, not WeChat's full history).",
       "input_schema": {
         "type": "object",
         "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}, "query": {"type": "string"}}

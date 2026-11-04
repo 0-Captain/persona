@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "description": "Synthetic manifest for the wire fixtures: personal WeChat through OpenWechat, as a connector plugin.",
   "engines": {"plugin_protocol": 1},
-  "runtime": {"command": "bin/openwechat-persona"},
+  "runtime": {"command": "bin/connector"},
   "contributes": {
     "connectors": [
       {

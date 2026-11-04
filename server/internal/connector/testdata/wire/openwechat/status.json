@@ -1,8 +1,8 @@
 {
   "state": "ok",
   "account": "primary",
-  "via": "OpenWechat · ready",
-  "guide": ["中间有一段消息没有采集到。"],
+  "via": "OpenWechat · https://openwechat.example.com",
+  "guide": ["中间有一段时间的消息 OpenWechat 未能提供。"],
   "last_sync": "2026-11-04T08:01:00Z",
   "last_event": "2026-11-04T08:00:30Z"
 }
