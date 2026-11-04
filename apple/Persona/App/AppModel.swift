@@ -1764,6 +1764,8 @@ final class AppModel {
     var composerInbox: [SessionKey: [UIImage]] = [:]
     /// Page excerpts picked as context for a chat's next message (`<jarvis-context>`).
     var composerContexts: [SessionKey: [ContextRef]] = [:]
+    /// A chat asked for its composer's keyboard (a message just quoted, #1058); the composer takes it and clears it.
+    var composerFocus: SessionKey?
 
     // MARK: Renames
 
