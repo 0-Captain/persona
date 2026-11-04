@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/lark"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -239,6 +241,12 @@ func TestOpenLarkToolGoesThroughTheGate(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(skills, "open-lark", "SKILL.md"), []byte("---\nname: open-lark\n---\n"), 0o644)
 	ran := filepath.Join(n.home, "ran")
 	_ = os.WriteFile(script, []byte("#!/bin/bash\necho \"$*\" >> "+shellQuote(ran)+"\necho done \"$*\"\n"), 0o755)
+	g := lark.AssistantGate("", "", 0, nil)
+	g.Tool = &proto.GateTool{Name: "open_lark", Description: "Open Lark's ol"}
+	n.mu.Lock()
+	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour)
+	n.mu.Unlock()
+	const openLarkTool = "open_lark"
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
 
