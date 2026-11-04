@@ -9,21 +9,32 @@ import (
 	"github.com/nwverse/persona/server/internal/quota"
 )
 
-// launcherQuota reads a ~/.zshrc launcher's quota at its gateway (AsterGate, FAKEMODEL): the probe gives the base URL
-// and the key it sets, this machine asks the gateway (the address is the one this machine reaches it by), and only
-// the report leaves the machine, never the key.
-// tz: the user's time zone, from the hub ("" when it does not know it).
-func (n *Node) launcherQuota(ctx context.Context, name, tz string) (quota.Report, error) {
+// launcherHTTP is how a quota plugin on the hub reads a ~/.zshrc launcher's quota (docs/plugins.md「额度」): the probe
+// gives the gateway and the key the launcher sets; this machine sends the plugin's request to that gateway only (the
+// address is the one this machine reaches it by) with the key put in for ${launcher_key}, and answers with the key
+// taken out. The key never leaves the machine and the plugin never sees it. Without a request: the gateway's address,
+// for the plugin to know which gateway it is asked about.
+func (n *Node) launcherHTTP(ctx context.Context, name string, req *quota.Request) (any, error) {
 	p, err := n.launcherProbe(ctx, name)
 	if err != nil {
-		return quota.Report{}, err
+		return nil, err
 	}
 	base := firstNonEmpty(p.Env["ANTHROPIC_BASE_URL"], p.Env["OPENAI_BASE_URL"])
 	key := firstNonEmpty(p.Env["ANTHROPIC_AUTH_TOKEN"], p.Env["ANTHROPIC_API_KEY"], p.Env["OPENAI_API_KEY"])
 	if base == "" {
-		return quota.Report{}, errors.New("这个启动器没有设网关地址（用的是默认的官方接口）")
+		return nil, errors.New("这个启动器没有设网关地址（用的是默认的官方接口）")
+	}
+	if req == nil {
+		root, err := quota.Root(base)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"base_url": root.String(), "has_key": key != ""}, nil
+	}
+	if key == "" {
+		return nil, errors.New("这个启动器没有 Key")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return quota.Fetch(ctx, &http.Client{Timeout: 25 * time.Second}, base, key, tz)
+	return quota.Do(ctx, &http.Client{Timeout: 25 * time.Second}, base, key, *req)
 }
