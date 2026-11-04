@@ -4093,7 +4093,7 @@ if os.environ.get("MOCK_LONG_SLOTS"):
 
 
 # MOCK_ASK_USER=1: Jarvis's main conversation ends with two ask_user calls (#677): one answered (a pick, and a
-# multi-select), one the user let go; the hub's answers to the model are as hub/assistant_tools.go writes them.
+# multi-select), one the user let go; the hub's answers to the model are as assistant/tools.go writes them.
 if os.environ.get("MOCK_ASK_USER"):
     ITEMS[ASK1] = ITEMS[ASK1] + [it("user", "text", 2, text="用 ask user 问我一下先做什么")] + tool(
         "mcp__jarvis__ask_user", {"questions": [

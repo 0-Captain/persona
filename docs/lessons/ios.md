@@ -619,7 +619,7 @@ Task 里只遍历这个序列，就能编过。选择器用 `preferredItemEncodi
 对话里的工具行按工具名取标签、参数（`ToolPresentation.verb` / `subject`）和展开的样子（`ToolDetail`），不认识的名字走默认：
 标签是原名，参数取输入里第一个字符串值。`ask_user` 的输入只有 `questions` 数组，参数就是空字符串，BeautifulUI 的 `ToolChipRow` 照样画出参数框，
 于是成了「ask_user + 一个空灰框」；卡片答完一收，对话里再也看不到问了什么、选了什么，看着像「没显示问题」。
-当时线上 hub 的交互记录里问题建了、推了、21 秒后答了，问题出在 App 怎么画。给助手加只给它用的工具（`hub/assistant_tools.go`）时，
+当时线上 hub 的交互记录里问题建了、推了、21 秒后答了，问题出在 App 怎么画。给助手加只给它用的工具（`assistant/tools.go`）时，
 顺手在 `ToolPresentation` 里给它起中文名、挑参数；它的结果是给模型看的英文时，展开后换成用户看得懂的（`AskUserDetail` 从结果里读回选了哪项）。
 
 ## 「两页共用一个组件」要从调用处查到底（2026-11-04，#1079 → #1091）
