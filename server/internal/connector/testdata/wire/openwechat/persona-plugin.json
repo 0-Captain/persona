@@ -1,0 +1,25 @@
+{
+  "manifest_version": 1,
+  "id": "openwechat",
+  "name": "OpenWechat",
+  "version": "0.1.0",
+  "description": "Synthetic manifest for the wire fixtures: personal WeChat through OpenWechat, as a connector plugin.",
+  "engines": {"plugin_protocol": 1},
+  "runtime": {"command": "bin/openwechat-persona"},
+  "contributes": {
+    "connectors": [
+      {
+        "id": "openwechat",
+        "name": "微信",
+        "capabilities": ["status", "tools", "actions", "events", "inbox", "archive", "login", "threads"],
+        "poll_seconds": 60,
+        "kinds": ["dm", "mention", "group"],
+        "kind_descriptions": {
+          "dm": "微信私聊：对方发来消息，用户最后没有回复。",
+          "mention": "微信群里有人 @ 了用户（或 @所有人）。",
+          "group": "微信群里的新消息（没有 @ 用户）。"
+        }
+      }
+    ]
+  }
+}
