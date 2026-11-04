@@ -2754,6 +2754,8 @@ LARK_DOCUMENT = {"title": "新版图标评审", "partial": False, "authority": {
     {"type": "codeBlock", "attrs": {"language": "text"}, "content": [{"type": "text", "text": "icon-v2/\n  app.svg\n  widget.svg"}]},
 ]}}
 
+LARK_NATIVE_OLK = {"locked": True, "prepared": {}, "sent": {}}
+
 # MOCK_LARK_OLK=1 exercises the authorized read projection with synthetic content only.
 if os.environ.get("MOCK_LARK_OLK"):
     def _olk(pos, state, body, cover, handout=False):
@@ -5702,7 +5704,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({k: v for k, v in st.items() if v is not None})
         if p == "/api/v1/lark/raw/accounts":
             return self.send_json({"activeId": "1", "accounts": [{"id": "1", "active": True,
-                "signedIn": not bool(os.environ.get("MOCK_LARK_LOGGED_OUT")), "userId": "mock-lark-account"}]})
+                "signedIn": not bool(os.environ.get("MOCK_LARK_LOGGED_OUT")), "userId": "123" if os.environ.get("MOCK_LARK_NATIVE_OLK") else "mock-lark-account"}]})
         if p.startswith("/api/v1/lark/raw/messages/"):
             mid = p.rsplit("/", 1)[-1]
             for feed, messages in LARK_MESSAGES.items():
@@ -5711,6 +5713,8 @@ class H(BaseHTTPRequestHandler):
                         return self.send_json({"item": {"id": mid, "feedId": feed,
                             "isMine": message.get("is_mine", False), "localState": message.get("local_state", "synced")}})
             return self.send_json({"error": "消息不存在"}, 404)
+        if p == "/api/v1/lark/encryption" and os.environ.get("MOCK_LARK_NATIVE_OLK"):
+            return self.send_json({"accountId": "123", "configured": True, "locked": LARK_NATIVE_OLK["locked"], "unifiedPassword": False})
         if p == "/api/v1/lark/status":  # 设置 › 连接器 › 飞书
             return self.send_json({"configured": True, "connected": True, "name": "我", "last_event_at": int(time.time()) - 95})
         lark_read = p in ("/api/v1/lark/conversations", "/api/v1/lark/pinned") or (
@@ -6208,6 +6212,42 @@ class H(BaseHTTPRequestHandler):
                 if kind == "projects": meta["kind"], meta["status"] = e["extra"].split(" · ")
             KB_UPDATES.append({"kind": kind, "id": eid, **body})
             return self.send_json({"ok": True})
+        if os.environ.get("MOCK_LARK_NATIVE_OLK") and (p == "/test/lark-encryption/reset" or p == "/api/v1/lark/encryption/unlock" or p.endswith(("/encryption/covers", "/encryption/prepare", "/encrypted-messages"))):
+            body = json.loads(self.last_body or b"{}")
+            if p == "/test/lark-encryption/reset":
+                LARK_NATIVE_OLK.update(locked=body.get("locked", True), fail_once=body.get("fail_once", False), prepared={}, sent={})
+                LARK_MESSAGES["f2"] = [m for m in LARK_MESSAGES["f2"] if not m.get("client_id")]
+                return self.send_json({"ok": True})
+            if p == "/api/v1/lark/encryption/unlock":
+                if body.get("password") != "synthetic-password":
+                    return self.send_json({"error": "密码不正确，请重试", "code": "OLK_VAULT_INVALID_PASSWORD"}, 401)
+                LARK_NATIVE_OLK["locked"] = False
+                return self.send_json({"accountId": "123", "configured": True, "locked": False, "unifiedPassword": False})
+            if p.endswith("/encryption/covers"):
+                return self.send_json({"lines": ["下周再聊", "午饭后再确认", "我看看"]})
+            if p.endswith("/encryption/prepare"):
+                if LARK_NATIVE_OLK["locked"]:
+                    return self.send_json({"error": "请先解锁密钥库", "code": "OLK_VAULT_LOCKED"}, 409)
+                key = body["cover"] + "".join(chr(0xe0100 + b - 16) for b in ("OLK3." + str(len(LARK_NATIVE_OLK["prepared"]))).encode())
+                LARK_NATIVE_OLK["prepared"][key] = body
+                return self.send_json({"accountId": "123", "feedId": p.split("/")[5], "messages": [{"text": key}]})
+            if p.endswith("/encrypted-messages"):
+                key, cid, feed = body.get("ciphertext"), body.get("client_id"), p.split("/")[5]
+                if cid in LARK_NATIVE_OLK["sent"]:
+                    return self.send_json({"message_id": LARK_NATIVE_OLK["sent"][cid]})
+                if LARK_NATIVE_OLK.pop("fail_once", False):
+                    return self.send_json({"error": "请求过于频繁，请稍后重试"}, 429)
+                original = LARK_NATIVE_OLK["prepared"].get(key)
+                if not original: return self.send_json({"error": "not prepared"}, 400)
+                msgs = LARK_MESSAGES.setdefault(feed, [])
+                pos = str(max([int(m["position"]) for m in msgs] or [0]) + 1)
+                message = _lm(pos, "我", original["text"], mine=True, mins=0)
+                message.update(client_id=cid, local_state="synced", olk={"version": 1, "state": "decrypted",
+                    "publicParts": [{"kind": "text", "text": original["cover"]}],
+                    "bodyParts": [{"kind": "text", "text": original["text"]}]})
+                msgs.append(message)
+                LARK_NATIVE_OLK["sent"][cid] = message["id"]
+                return self.send_json({"message_id": message["id"]})
         if p.startswith("/api/v1/lark/conversations/") and p.endswith(("/images", "/files")):
             image = p.endswith("/images")
             body = json.loads(self.last_body or b"{}") if image else {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
