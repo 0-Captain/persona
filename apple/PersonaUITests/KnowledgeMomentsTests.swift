@@ -1,6 +1,6 @@
 import XCTest
 
-/// A project's 相关字节圈: the posts the hub linked, and one opened with its comments. Against scripts/mock/mock_hub.py
+/// A project's 相关公司圈: the posts the hub linked, and one opened with its comments. Against scripts/mock/mock_hub.py
 /// (JARVIS_MOCK_HUB).
 final class KnowledgeMomentsTests: XCTestCase {
     @MainActor func testAProjectListsItsPostsAndOpensOne() throws {
@@ -17,7 +17,7 @@ final class KnowledgeMomentsTests: XCTestCase {
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 15), "the project did not open:\n\(app.debugDescription)")
         for _ in 0..<8 where !post.isHittable { list.swipeUp(velocity: .slow) }
-        XCTAssertTrue(post.isHittable, "no 相关字节圈 row:\n\(app.debugDescription)")
+        XCTAssertTrue(post.isHittable, "no 相关公司圈 row:\n\(app.debugDescription)")
         XCTAssertTrue(post.label.contains("用户反馈降雨条看不清") && post.label.contains("12 条评论"), post.label)
         try? app.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "/tmp/kb-moments-1.png"))
         post.tap()
