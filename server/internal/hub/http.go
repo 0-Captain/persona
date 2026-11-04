@@ -598,6 +598,10 @@ func (h *Hub) startSession(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(p.NameHint) != "" {
 		nameFrom = p.NameHint
 	}
+	if p.TodoID != "" {
+		// The decisions go to the agent, not into its tab's name (nameFrom is taken before).
+		p.Prompt = h.withTodoDecisions(r.Context(), p.TodoID, p.Prompt)
+	}
 	// Match the node: only Claude can acknowledge startup before the session is ready.
 	async := p.Async && p.ResumeSessionID == "" && (p.AgentType == "" || p.AgentType == "claude")
 	parent := r.Context()

@@ -219,6 +219,9 @@ type Store interface {
 	AutoLinkTodoAgent(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time) (bool, []string, error)
 	UnlinkTodoAgent(ctx context.Context, todoID, machineID, sessionID string) error
 	UpdateTodoAgentSnapshot(ctx context.Context, machineID, sessionID, title, startError string) error
+	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
+	InsertTodoDecision(ctx context.Context, r db.TodoDecisionRow) (bool, error)
+	SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersedesID string, at time.Time) (*db.TodoDecisionRow, error)
 	CreateTaskPlan(ctx context.Context, p db.TaskPlanRow) error
 	TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error)
 	TaskPlans(ctx context.Context, conversation string) ([]db.TaskPlanRow, error)
@@ -963,12 +966,14 @@ func (h *Hub) resolve(id string, r proto.Resolution) error {
 		h.recordEnd(id, status, &kept)
 		h.finished(p)
 		go h.taskAnswered(p.ix, r, status)
+		go h.cardDecisions(p.ix, r, status)
 		return err
 	}
 	kept := redacted(p.ix, r)
 	h.recordEnd(id, status, &kept)
 	h.botResolution(p.ix, r)
 	go h.taskAnswered(p.ix, r, status)
+	go h.cardDecisions(p.ix, r, status)
 	select {
 	case p.done <- r:
 	default:
