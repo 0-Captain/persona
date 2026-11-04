@@ -1275,6 +1275,18 @@ if MOCK_TASKS:
                         "/Users/me/code/weather", 8, "plan_mock_4"),
              done_at=ago(minutes=7.9), start_error="rpc: connection closed", agents=[]),
     ]
+    # MOCK_TASKS_DOCK=2: only the two tasks going on (the widget fix and the unit tests), for the dock with few pills;
+    # =many: four more tasks going on (working, needing you, two still opening), for a dock wider than the screen.
+    _dock = os.environ.get("MOCK_TASKS_DOCK", "")
+    if _dock == "2":
+        TODOS_INIT[:] = [t for t in TODOS_INIT if t.get("origin") != ASK1 or t["id"] in ("todo_task_widget", "todo_task_tests")]
+    elif _dock == "many":
+        TODOS_INIT += [
+            _task_todo("todo_task_orders", "排查 /orders 接口变慢", "", "server", ORDERS, "/home/me/code/shop-api", 20, "plan_mock_2"),
+            _task_todo("todo_task_photos", "照片同步支持 HEIC", "", "studio", PHOTOS, "/Users/me/code/photo-sync", 18, "plan_mock_2"),
+            dict(_task_todo("todo_task_pay", "接入支付回调", "", "macbook", "", "/Users/me/code/shop-api", 1, "plan_mock_2"), agents=[]),
+            dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
+        ]
     TODOS = copy.deepcopy(TODOS_INIT)
 
     def _plan(pid, state, minutes, tasks):
