@@ -1,4 +1,4 @@
-// 收件箱 (docs/inbox.md): Feishu messages, mail, Feishu documents and 字节圈 in one list, sorted by the AI's triage,
+// 收件箱 (docs/inbox.md): Feishu messages, mail, Feishu documents and 公司圈 in one list, sorted by the AI's triage,
 // with the agents waiting on you at the head of 需要你. Wide: the list (380px) and the opened item side by side;
 // narrow: the opened item takes the list's place, with a way back.
 import { useState } from "react";
