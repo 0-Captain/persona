@@ -5923,6 +5923,48 @@ def png(w, h, rgb):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def calculator_png(w=230, h=408):
+    """A made-up Calculator window showing 42, drawn here (stdlib only): the screenshot computer_state brings back."""
+    import zlib
+    px = bytearray(bytes((28, 28, 30)) * w * h)
+
+    def fill(x0, y0, x1, y1, c):
+        x0, x1 = max(0, int(x0)), min(w, int(x1))
+        for y in range(max(0, int(y0)), min(h, int(y1))):
+            if x1 > x0: px[(y * w + x0) * 3:(y * w + x1) * 3] = bytes(c) * (x1 - x0)
+
+    def disc(cx, cy, r, c):
+        for y in range(cy - r, cy + r + 1):
+            dx = int((r * r - (y - cy) ** 2) ** 0.5)
+            fill(cx - dx, y, cx + dx + 1, y + 1, c)
+
+    def digit(x, y, segs, dw=34, dh=56, t=7):  # seven segments: a top, b c right, d bottom, e f left, g middle
+        white = (255, 255, 255)
+        parts = {"a": (x + t, y, x + dw - t, y + t), "b": (x + dw - t, y + t, x + dw, y + dh // 2),
+                 "c": (x + dw - t, y + dh // 2, x + dw, y + dh - t), "d": (x + t, y + dh - t, x + dw - t, y + dh),
+                 "e": (x, y + dh // 2, x + t, y + dh - t), "f": (x, y + t, x + t, y + dh // 2),
+                 "g": (x + t, y + dh // 2 - t // 2, x + dw - t, y + dh // 2 + t // 2 + 1)}
+        for k in segs: fill(*parts[k], white)
+
+    for i, c in enumerate([(255, 95, 87), (254, 188, 46), (40, 200, 64)]):  # the window's three buttons
+        disc(18 + i * 20, 16, 6, c)
+    digit(134, 78, "fgbc")   # 4
+    digit(178, 78, "abged")  # 2
+    d, gap, top = 44, 8, 150
+    for row in range(5):
+        for col in range(4):
+            c = (255, 159, 10) if col == 3 else (165, 165, 165) if row == 0 else (51, 51, 51)
+            cx, cy = 12 + col * (d + gap) + d // 2, top + row * (d + gap) + d // 2
+            if row == 4 and col == 0:  # 0 is twice as wide
+                disc(cx, cy, d // 2, c); disc(cx + d + gap, cy, d // 2, c); fill(cx, cy - d // 2, cx + d + gap, cy + d // 2 + 1, c)
+            elif not (row == 4 and col == 1):
+                disc(cx, cy, d // 2, c)
+    raw = b"".join(b"\0" + bytes(px[y * w * 3:(y + 1) * w * 3]) for y in range(h))
+    def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
 def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=False):
     import time
     flips = [s for s in SESSIONS if s["state"] == "working"][-1:] if real else []
@@ -6120,17 +6162,27 @@ def say(text, user=None, stream=False, steps=10, ms=300):
 
 if os.environ.get("MOCK_COMPUTER", "") not in ("", "off"):
     # The assistant operating MacBook (#1182, #1184), in a conversation of its own: its tools read 操控电脑 / 看电脑, the
-    # screenshot is a made-up placeholder, and under them 看画面 opens the live screen.
+    # screenshot is a made-up Calculator (calculator_png), and under them 看画面 opens the live screen.
     _steps = [{"click": {"app": "Calculator", "role": "button", "name": n}} for n in ("All Clear", "6", "Multiply", "7", "Equals")]
     _run = tool("mcp__jarvis__computer_run", {"machine": "macbook", "steps": _steps}, '{"ok":true,"executed":5,"total":5}', 1)
     _look = tool("mcp__jarvis__computer_state", {"machine": "macbook", "app": "Calculator"},
                  '{"snapshot_id":"s1","tree_markdown":"- [0] AXWindow \\"Calculator\\"\\n  - AXStaticText = \\"42\\""}', 1)
     _calc = it("user", "image", 1, tool_use_id=_look[0]["tool_use_id"],
-               image={"mime": "image/png", "data": base64.b64encode(png(230, 408, (44, 44, 48))).decode(), "width": 230, "height": 408})
+               image={"mime": "image/png", "data": base64.b64encode(calculator_png()).decode(), "width": 230, "height": 408})
     ASK_CUA = "b2e4d6f8-0000-4000-8000-0000000000c1"  # a conversation of its own: -openAssistant server/<it>
     ASSISTANT.append(assistant_sess(ASK_CUA, "用计算器算 6×7", 1, "算好了：6 × 7 = 42。"))
     ITEMS[ASK_CUA] = [it("user", "text", 2, text="在 MacBook 上用计算器算一下 6×7，把截图发给我")] + _run + _look + [_calc] + \
         [it("assistant", "text", 1, text="算好了：6 × 7 = 42。截图在上面。")]
+    if os.environ.get("MOCK_COMPUTER_OPERATING") == "1":
+        # It is operating MacBook right now (#1343): the last call has no result yet, in the assistant's conversation and
+        # in an agent's (its own Cua Driver MCP), so the running work shows 「正在操作 MacBook · …」.
+        _again = [{"click": {"app": "Calculator", "role": "button", "name": n}} for n in ("All Clear", "9", "Multiply", "8")]
+        ITEMS[ASK_CUA] += [it("user", "text", 0, text="再算一下 9×8"),
+                           it("assistant", "tool_use", 0, tool_use_id="toolu_mock_operating", tool_name="mcp__jarvis__computer_run",
+                              tool_input={"machine": "macbook", "steps": _again})]
+        ITEMS[WIDGET] = ITEMS[WIDGET] + [it("assistant", "tool_use", 0, tool_use_id="toolu_mock_cua_click",
+                                            tool_name="mcp__cua-driver__click",
+                                            tool_input={"app": "Simulator", "role": "button", "name": "小组件"})]
 
 if os.environ.get("MOCK_CHURN") == "1":
     # Machines enough that the ⋯ menu scrolls, as it does with six on a phone.
