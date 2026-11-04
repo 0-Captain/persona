@@ -754,6 +754,14 @@ modifier 是按顺序包的：遮罩只裁它前面的内容，后加的 overlay
   值留在绑定里，框里写「已填写…」。用 `.onChange(of: focus)` 在 SwiftUI 里清不行：键盘还在时直接点返回，清空赶不上，照样弹。
 - 以后凡是 token、API Key、别人的密钥（不是这个 App 的登录密码）都用 `SecretField`，不直接写 `SecureField`。
   UI 测试 `PluginMarketTests.testASecretFieldIsNotAPassword`、`testManageMarkets` 用 `PasswordPrompt.assertNone` 查系统的「保存密码？」sheet（标题「保存密码？」、按钮「以后」）。
+- #1598 把其余的也换了：配对的 Token（iOS）、模型供应商的 API Key（自己填写 / 从插件添加）、飞书机器人的 App Secret（iOS）、连接器登录步骤里的隐藏字段（iOS；Telegram 的 api_hash、两步验证密码，渠道的令牌）、
+  权限表单的隐藏字段、终端要的密码（sudo）、邮箱的密码 / 授权码。邮箱密码虽然是真的登录密码，但它属于邮件服务器、只在添加时填一次、hub 加密保存，
+  存进「密码」只会挂在 Persona 名下成一条孤儿记录，国内邮箱填的还多是给单个客户端生成的授权码，所以也不让系统保存。
+  故意没换的：飞书加密消息的解锁框（Open Lark 登录密码 / 密钥库密码）每次解锁都要输、hub 不保存，`.textContentType(.password)` 是有意让用户从「密码」里自动填充；
+  sheet 里只有这一个框、点「解锁」时先清空，不像登录表单（`LarkNativeEncryptionFlowTests` 解锁后也查 `PasswordPrompt.assertNone`）。Mac 上各处照旧是 `SecureField`。
+  UI 测试 `SecretFieldTests`（供应商 Key × 2、机器人、邮箱、终端密码），以及 `PermissionInputUITests`、`ChannelSettingsTests.testBindWithAToken`、`TelegramConnectorTests`、`EngineChoiceTests.testManualPairingShowsEngineStep` 末尾的 `PasswordPrompt.assertNone`。
+- `SecretField` 是 UIKit 的框，SwiftUI 的 `.font`、`.multilineTextAlignment` 不会自己传过去：对齐在 `updateUIView` 里按环境的 `multilineTextAlignment` 设（表单行里值靠右），字体固定 `Theme.Font.uiBody`；
+  `accessibilityIdentifier` 用它的 `identifier` 参数给，UI 测试按 `app.secureTextFields[<id>]` 找。
 - 真机：同样的启发式，行为应该一致；真机上还取决于 iCloud 钥匙串 / 密码 App 的「自动填充密码」开关，关着的设备本来就不弹，没在真机上复现过。
 - iOS 截图里正在输入的隐藏框整块是空白（连占位文字都没有），改动前后一样，不是 bug。
 
