@@ -17,7 +17,10 @@ struct RootView: View {
 
     /// The ChatGPT-style shell (docs/ios.md「新外壳」): an iPhone-width screen, unless 设置 › 外观 › 旧布局 is on.
     private var usesShell: Bool {
-        #if os(iOS) || os(visionOS)
+        #if os(visionOS)
+        // Apple Vision Pro keeps the tabs, as the system's ornament (VisionShell), whatever the window's width.
+        return false
+        #elseif os(iOS)
         return !model.oldLayout && (widthClass == .compact || flipped)
         #else
         return false
@@ -32,7 +35,9 @@ struct RootView: View {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
             } else if model.isPaired {
-                #if os(iOS) || os(visionOS)
+                #if os(visionOS)
+                RootTabs().visionShell()
+                #elseif os(iOS)
                 if usesShell { ShellView() } else { RootTabs() }
                 #else
                 RootTabs()

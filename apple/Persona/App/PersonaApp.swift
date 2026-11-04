@@ -30,6 +30,9 @@ struct PersonaApp: App {
                     }
                 }
         }
+        #if os(visionOS)
+        .defaultSize(width: Theme.Size.visionMainWindowWidth, height: Theme.Size.visionMainWindowHeight)
+        #endif
         // `initial`: a launch into the foreground is already active here, and `start()` may have found the app in the
         // background (scene apps are, during didFinishLaunching): the socket opens now.
         .onChange(of: phase, initial: true) { old, new in
@@ -48,6 +51,10 @@ struct PersonaApp: App {
                 model.suspendLinks()
             }
         }
+        #if os(visionOS)
+        // A conversation opened in a window of its own (VisionScenes).
+        VisionChatScene(model: model)
+        #endif
     }
 }
 

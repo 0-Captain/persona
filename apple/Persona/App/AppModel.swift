@@ -207,6 +207,14 @@ final class AppModel {
             registry = HubRegistry()
             registryUnreadable = true
         }
+        #if DEBUG && os(visionOS)
+        // `-openWelcome YES` just emptied the registry: known empty, even when the keychain cannot be read at all (an
+        // unsigned simulator build has no keychain entitlement, errSecMissingEntitlement), so `-demo.on YES` starts 体验模式.
+        if UserDefaults.standard.bool(forKey: "openWelcome"), registryUnreadable {
+            registry = HubRegistry()
+            registryUnreadable = false
+        }
+        #endif
         hubGroup = UserDefaults.standard.string(forKey: Self.hubGroupKey) ?? ""
         if let raw = UserDefaults.standard.string(forKey: "app.tab"), let tab = AppTab(rawValue: raw) {
             selectedTab = tab
