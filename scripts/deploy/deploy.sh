@@ -107,10 +107,16 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o 
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o bin/jarvisd-darwin-arm64 ./cmd/personad
 echo "built $VERSION"
 
-# is_here <machine id>: the config lists this computer's host name for it.
+# is_here <machine id>: the config lists this computer's host name for it. Only non-empty names count (#1725): a
+# machine without hostnames is remote, and an empty `hostname -s` or scutil (none on Linux) matches nothing.
 is_here() {
-  local here=" $(field "$1" hostnames) "
-  [[ "$here" == *" $(hostname -s) "* || "$here" == *" $(scutil --get LocalHostName 2>/dev/null) "* ]]
+  local here name
+  here=" $(field "$1" hostnames) "
+  [[ "$here" == *[![:space:]]* ]] || return 1
+  for name in "$(hostname -s 2>/dev/null)" "$(scutil --get LocalHostName 2>/dev/null)"; do
+    [ -n "$name" ] && [[ "$here" == *" $name "* ]] && return 0
+  done
+  return 1
 }
 
 install_bin() { # machine-id binary
