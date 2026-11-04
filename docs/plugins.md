@@ -403,7 +403,8 @@ https 和 GitHub 市场只收 https。私有的 https / GitHub 市场填一个 *
 接口还是 `/api/v1/agents*`（`docs/protocol.md`「个人 Agent」），会话 id 是 `<贡献 id>:<sessionKey>`，按 `provider` 分组和显示名字。
 用于直接连一个个人 Agent 的服务（比如它有实时推送，就不用 Open Lark 那样每分钟轮询）。
 
-- **id**：不能是 `olk-bridge`（hub 自己的，装不上），也不能和别的插件的重复。插件启用、开始跑就进 Agents 页，停用、卸载、升级时先拿掉
+- **id**：不能和别的插件的重复。`olk-bridge`（hub 自己的 Open Lark agent-bridge）是**可迁出**的（`agents.MigratableSources`，#1497）：
+  插件贡献同名来源时，插件跑着期间 hub 自己的让出，停用、卸载后放回；会话 id 不变（`olk-bridge:<sessionKey>`），App 里的会话、未读、缓存接得上。插件启用、开始跑就进 Agents 页，停用、卸载、升级时先拿掉
   （App 收到 `{"type":"agents"}` 重新拉）。进程崩溃、超时、没起来时来源还在：它的 `status` 带错误，列全部会话、搜索时跳过它（别的来源照常），
   只问它的时候才回错误。
 - **hub 调插件**（`agentsrc.<方法>`，参数带 `contribution`；字段和 Open Lark agent-bridge 返回的一样，`server/internal/lark/agent_bridge.go`）：
@@ -424,7 +425,7 @@ https 和 GitHub 市场只收 https。私有的 https / GitHub 市场填一个 *
   hub 清掉缓存、推 `{"type":"agents","session_ids":[…]}`，App 立刻重拉。只认这个插件自己的来源。hub 自己的发送之后也会推，并在 4 / 15 / 45 秒再推一次；
   hub 每 60 秒还会兜底重新列一遍各来源。
 - 实现：`server/internal/hub/plugin_agents.go`；测试 `TestPluginAgentSource`（`plugin_agents_test.go`，假插件经协议走一遍）、
-  `agents.TestAddAndRemoveSources`。
+  `agents.TestAddAndRemoveSources`、`TestPluginTakesOverOLKBridge`（接管和放回）。
 
 ## 事件
 
