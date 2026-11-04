@@ -285,6 +285,22 @@ import SwiftUI
         VNCPiP.log.notice("pip: \(line, privacy: .public)")
     }
 }
+#elseif os(visionOS)
+/// visionOS has no picture in picture for a sample-buffer layer: the small window is not offered there
+/// (`supported` is false); the full page shows the screen.
+@MainActor final class VNCPiP: NSObject {
+    static let shared = VNCPiP()
+    nonisolated static let log = Logger(subsystem: "jarvis", category: "vnc")
+    private(set) var ref: MachineRef?
+
+    static var supported: Bool { false }
+    var active: Bool { false }
+
+    func start(_ ref: MachineRef, from: SessionKey? = nil) {}
+    func restore() {}
+    func handOver() {}
+    func stop() {}
+}
 #else
 /// A Mac's VNC in a small window that floats over the other windows (#1343): it only shows; a click on it opens the
 /// full window; closing it ends the connection unless that window has it.
