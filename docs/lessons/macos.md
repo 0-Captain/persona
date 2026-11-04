@@ -144,3 +144,5 @@
 - Mac 上 SwiftUI `List` 的分组页脚只排一行，后面是省略号；`.listStyle(.sidebar)` 干脆不显示页脚（2026-11-04，#1212，单独写了个最小程序在真窗口里试过）。
   `fixedSize(horizontal: false, vertical: true)`、`lineLimit(nil)`、`lineLimit(5)`、套一层 `VStack`、`.plain` / `.bordered` / `.inset` 样式都一样。
   只有 `Form` + `.formStyle(.grouped)` 的页脚会换行（或者把说明当成一行内容放进分组里）。设置的子页因此在 Mac 上用 `SettingsForm`（分组表单）。
+- Mac 分组表单（`Form` + `.grouped`）里 `.listRowBackground(Color.clear)` 不起作用，那一行的圆角卡片还在（2026-11-04，#1221，真窗口看过；我在第二批里写了「去掉底色」，是错的，第三批改正）。
+  单独一个按钮的行在 Mac 上就是卡片里靠右的标准按钮。Mac 表单里输入框的标题画在左边当标签：标题本身就是提示的（「添加一项」「默认：…」「静音仓库：owner/name」）要 `.labelsHidden()`，否则左边一串提示、右边一个空框。

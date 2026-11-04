@@ -285,7 +285,6 @@ struct SSHTunnelForm<Status: View>: View {
                 Spacer(minLength: 0)
                 if !dismissOnSave { saveButton.buttonStyle(.borderedProminent) }
             }
-            .listRowBackground(Color.clear)
         } footer: {
             Text("会用上面的设置登录 SSH 服务器，并打开一次到隧道目标的转发。")
         }
