@@ -599,6 +599,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case "codex_app_server": "Codex 实时"
         case "identity_conflict": "身份冲突"
         case "codex_history": "Codex 历史"
+        case "claude_bg": "Claude 后台"
         case "runtime": agentLabel // an agent runtime's session (docs/runtimes.md): its own name, "DSH"
         case .some(let kind) where !kind.isEmpty: kind
         default: nil
