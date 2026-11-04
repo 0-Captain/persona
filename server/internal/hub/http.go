@@ -163,7 +163,7 @@ func (h *Hub) routes() http.Handler {
 		}
 		if err := h.resolve(r.PathValue("id"), res); err != nil {
 			if errors.Is(err, errNotPending) {
-				writeErr(w, http.StatusGone, err)
+				h.writeEnded(w, r.PathValue("id"), res, err)
 			} else if errors.Is(err, errInvalidElicitation) {
 				writeErr(w, http.StatusBadRequest, err)
 			} else {

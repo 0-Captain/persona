@@ -889,6 +889,31 @@ func (h *Hub) recordEnd(id, status string, r *proto.Resolution) {
 
 // errNotPending: the interaction was answered, withdrawn or expired already.
 var errNotPending = errors.New("no longer pending")
+
+// writeEnded answers a resolve of an interaction that is over already. Answered (or handed back, and handed back
+// again) it is the same outcome as the first time: 200 with already and the answer as the history keeps it, so the
+// app shows the card as answered rather than an error — the first answer's event may not have reached it. Otherwise
+// (expired, withdrawn, handed back, or unknown) 410, with how it ended when the history knows.
+func (h *Hub) writeEnded(w http.ResponseWriter, id string, r proto.Resolution, err error) {
+	var status string
+	var kept *proto.Resolution
+	if h.store != nil {
+		status, kept, _ = h.store.InteractionOutcome(context.Background(), id)
+	}
+	if status == "resolved" || (status == "dismissed" && r.Dismiss) {
+		out := map[string]any{"ok": true, "already": true, "status": status}
+		if kept != nil {
+			out["resolution"] = kept
+		}
+		writeJSON(w, out)
+		return
+	}
+	body := errorBody(http.StatusGone, "", err)
+	if status != "" && status != "pending" {
+		body["status"] = status
+	}
+	writeErrorBody(w, http.StatusGone, body)
+}
 var errInvalidElicitation = errors.New("elicitation requires action accept, decline or cancel")
 
 // resolve answers an interaction from the app. A screen card acts right away and its error comes back (the
