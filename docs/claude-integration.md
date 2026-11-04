@@ -265,8 +265,11 @@ hooks 和上面一样是插件，比 agent 的多一个 Bash 上的飞书闸门�
 
 - 文件：`~/.claude/projects/<cwd>/<session>/subagents/agent-<id>.jsonl`（每行 `isSidechain:true`、带 `agentId`，格式同主 transcript）
   + `agent-<id>.meta.json`：`{agentType, description, toolUseId, requestShape:"background"|…, finished}`。
+- 嵌套（2026-11-04 看 2.1 写的 meta）：子 Agent 再起的子 Agent 也在同一个 `subagents/` 目录，meta 多了 `parentAgentId`（起它的子 Agent 的 id，主会话起的没有这个字段）、
+  `spawnDepth`（1 = 主会话起的）、`isFork`（`agentType: "fork"` 的为 true），还有 `launchedWithDefaults`、`requestNonInteractive`、`model`。
 - node：会话 id `<session>@<agent id>` 打开子 Agent 的文件（`transcript.NewSubagentFile`，保留 sidechain 行），所以 items / watch / 分页全复用；
-  `Session.subagents` 列出子 Agent（未 finished 且 20 分钟内有写入算运行中；完成超过一天的不列）。后台任务列表里不再放 agent，只剩 shell。
+  `Session.subagents` 列出子 Agent（未 finished 且 20 分钟内有写入算运行中；完成超过一天的不列，每个单独判断：父的没列、子的照列）。后台任务列表里不再放 agent，只剩 shell。
+  meta 只用 `agentType`、`description`、`toolUseId`、`requestShape`、`finished`、`parentAgentId`（→ `parent_id`）、`isFork`（→ `fork`）；层级由客户端按 `parent_id` 搭，不用 `spawnDepth`。
 
 ## 跨会话消息（2026-10-25 实测）
 
