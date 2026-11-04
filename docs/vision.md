@@ -26,9 +26,14 @@
 
 ## 壳
 
-- 主窗口的 tab 用系统 `TabView`，visionOS 画成窗口左侧竖排的装饰条；选中状态和 iOS 是同一个来源（`docs/shell.md`）。
-- 对话可以单独开一个窗口（`WindowGroup(for: SessionKey.self)`），系统会恢复这些窗口。
-- 主窗口底部的「需要你」装饰条：有等你回答的提问、计划、工具授权时显示个数，点了去处理；没有就不显示。
+- 主窗口的 tab 用系统 `TabView`，visionOS 画成窗口左侧竖排的装饰条：就是 iOS 旧布局 / iPad 的 `RootTabs`（同样的页面、标题、`Theme.Icon` 图标和角标），
+  选中状态绑 `AppModel.selectedTab`。visionOS 上 `RootView` 不建 iPhone 的新外壳（`ShellView`、`ShellState`），所以没有第二个来源：
+  通知、收件箱等写 `selectedTab` 的地方直接切 tab（`docs/shell.md` 说的唯一来源在这里就是 `selectedTab`）。外壳是 `Vision/App/VisionShell.swift` 的 `.visionShell()`。
+- 对话可以单独开一个窗口（`Vision/App/VisionScenes.swift`：`WindowGroup("对话", id: "chat", for: SessionKey.self)`，和 Mac 的 `MacChatWindow` 同一个做法），
+  会话键就是窗口的可恢复值，系统会恢复这些窗口。入口：Agents 列表行的长按菜单「在新窗口打开」。窗口里的对话是第一页（没有返回箭头），对话里推出的页面在这个窗口自己的导航栈里，和 iPad 一样。
+  DEBUG：`-openChatWindow <machine>/<session>` 启动时开这个对话的窗口（截图用）。
+- 主窗口底部的「需要你」装饰条（`.ornament(attachmentAnchor: .scene(.bottom))`）：个数就是 tab 角标的两个数相加（`AppModel.badges`：Persona 的和 Agents 的，屏蔽的 Agent 不算），
+  「去处理」打开等得最久的那个，正开着其中一个时打开下一个；个数为 0 时不显示。玻璃背景是系统的 `glassBackgroundEffect`，收在设计系统的 `.visionOrnamentPanel()`（`Vision/Design/VisionTokens.swift`，visionOS 专用的尺寸 token 也在这里）。
 
 ## 构建、运行、截图
 
@@ -45,5 +50,7 @@ xcrun simctl io <udid> screenshot vision.png
 ```
 
 - 模拟器上要用本机自签名（`CODE_SIGN_IDENTITY=-`）：`CODE_SIGNING_ALLOWED=NO` 编出来的读写不了钥匙串，进不了体验模式。
+  原因：钥匙串读失败（缺 entitlement）时注册表算「读不出来」（`registryUnreadable`），体验模式只在注册表确定为空时才开。
+  DEBUG 的 visionOS 构建上，`-openWelcome YES` 把刚清空的注册表当作确定为空，所以没签名也能进体验模式（没在模拟器上验证过）。
 - 改了 iOS / Mac 共用的代码，三个都编一遍：`Persona`、`PersonaMac`、`PersonaVision`。
 - visionOS 模拟器上 `simctl terminate` 之后再 `launch`，常常不出窗口（进程在、场景没建）：先 `simctl shutdown` 再 `boot`。
