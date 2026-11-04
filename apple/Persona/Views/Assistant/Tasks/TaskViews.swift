@@ -286,11 +286,14 @@ struct PlanEditSheet: View {
             }
             .navigationTitle("改一下")
             .navigationBarTitleDisplayMode(.inline)
+            .sheetCancel(unsaved: !tasks.isEmpty && tasks != plan.tasks) { dismiss() }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("开始") { start(tasks) }.bold() }
             }
         }
+        #if os(macOS)
+        .macSheet()
+        #endif
         .onAppear { if tasks.isEmpty { tasks = plan.tasks } }
     }
 }

@@ -390,6 +390,9 @@ Agent › 在新窗口打开终端：那个 Agent 的终端单独一个窗口（
 - 单独的窗口：`WindowGroup(id: "link", for: URL.self)`（`MacLinkWindow`）、`WindowGroup(id: "inbox-item", for: String.self)`（`MacInboxItemWindow`）。
 - DEBUG：`-openInboxFirst YES`、`-openInboxMatch <标题里的字>` 选中一件，`-showInboxAction draft|handoff` 打开弹层，`-openInboxLink <url>` 打开链接面板，`-addMail YES` 管理邮箱。
   例：`scripts/app/mac_shot.sh inbox-link -tab mail -openInboxMatch 下周的分享 -openInboxLink https://example.com/`。
+- sheet 的关闭和保存（#1248）：Mac 的 sheet 只能靠底栏的取消 / 完成（Esc）关，编辑类 sheet 用 `sheetCancel(unsaved:)`（有未保存的修改先确认），只看的用 `macSheetDone`，
+  见 `docs/lessons/macos.md`。截图：`-showModelConfigSheet <分类 id>|all` 打开「模型配置」sheet（`all` 那一行在「设置 › 助手」列表靠下，窗口要够高它才渲染、才会弹：`SIZE=1280x1500`），
+  `-showDiscardConfirm YES` 让编辑类 sheet 一打开就弹出「放弃未保存的修改？」（存成 `<名字>.sheet2.png`）。
 - 截图补充（2026-11-01）：窗口上的 sheet 是另一个窗口，`-macSnapshot` 现在把它另存成 `<名字>.sheet.png`；sheet 里有文本编辑器时 `terminate` 会被挡住，截完 1 秒后直接退出。
   锁屏时未签名的新构建读另一个构建写的钥匙串条目会一直卡在 securityd（跳过授权界面也一样），截图模式（`-macSnapshot`）下 Mac 的 DEBUG 构建不读钥匙串。
   没锁屏时同样的读会弹「想要使用你储存在钥匙串的 <bundle id> 中的机密信息」、要输登录密码的框，App 卡在启动、一直没有窗口（2026-11-03）：

@@ -455,8 +455,8 @@ private struct PluginSecretSheet: View {
             .themedPage()
             .navigationTitle(secret.title)
             .navigationBarTitleDisplayMode(.inline)
+            .sheetCancel(unsaved: !value.isEmpty) { dismiss() }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Text("取消").lineLimit(1) } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         Task {
@@ -473,5 +473,8 @@ private struct PluginSecretSheet: View {
             }
         }
         .presentationDetents([.medium])
+        #if os(macOS)
+        .macSheet()
+        #endif
     }
 }
