@@ -294,6 +294,12 @@ Session 新增可选字段：`source_kind`（`codex_history` / `codex_app_server
  "launcher":"cc_ds","model":"deepseek/v4.1-flash-chain","started_by_jarvis":true,"assistant":false,
  "updated_at":"...","last_text":"最后一条 assistant 文本的前 200 字",
      "turn_error":"API Error: Connection lost mid-response…（停着且最后一句是模型 API 错误时 hub 填，否则不带；它的任务算「中断了」，#1516）","pending_interactions":1,
+ "work":{"phase":"blocked","on":"external","line":"等部署跑完再跑线上测试","wait":"部署跑完","then":"跑线上测试","every_minutes":5,
+         "wake_at":"...","attempts":1,"max":6,"turn_at":"...","at":"...","by":"model"},
+     // 工作态（docs/agent-work.md）：phase working | blocked | done；blocked 的 on 是 user（等你决定，questions / link /
+     // interaction_id 是 hub 替它开的卡片）| agent（等另一个 Agent，agent:{machine_id,session_id,label}）| external（等部署、CI、时间点，
+     // 到 wake_at hub 叫醒它）| transient（模型服务暂时出错，到 wake_at hub 发「继续」）；done 带 artifacts:[{kind:pr|commit|doc|build|url,ref}]。
+     // 工作中只有 {"phase":"working"}；一轮停下后 hub 还没分诊（或看不出来）时不带。做完的、在等 hub 叫醒的，state 是 idle 不是 unread
  "activity":"在跑测试","activity_at":"...",   // 最近一步是工具调用、之后还没有新文字时才有：这一步在做什么（node 从 transcript 概括，40 字以内）和开始的时间；写出新文字或开始新一轮就没了
  "queued":["工作中输入、还没被取走的消息"],
  "subagents":[{"id":"a849e1f0…","session_id":"<id>@a849e1f0…","type":"Explore","description":"…","tool_use_id":"toolu_…",
