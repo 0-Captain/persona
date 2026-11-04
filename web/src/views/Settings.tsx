@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, enc, errorText, setToken } from "../lib/api";
 import { splitDevices } from "../lib/devices";
 import { ago } from "../lib/format";
+import { install, useInstall, type InstallState } from "../lib/pwa";
 import { reset, useStore } from "../lib/store";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
@@ -268,12 +269,37 @@ function About() {
         </Row>
       )}
       <Row label="电脑">{`${machines.filter((m) => m.online).length} / ${machines.length} 在线`}</Row>
+      <InstallRow />
       <div className="flex justify-end px-4 py-2.5">
         <Button tone="quiet" icon="logout" onClick={() => void logout()} className="text-red enabled:hover:text-red">
           断开这个浏览器
         </Button>
       </div>
     </Group>
+  );
+}
+
+// Installing the web client as an app (lib/pwa.ts): the browser's prompt where it has one, else where to find it.
+const INSTALL_HINT: Record<InstallState, string> = {
+  installed: "已经在独立窗口里打开",
+  prompt: "装到桌面或主屏幕，在独立窗口里打开",
+  ios: "在 Safari 的分享菜单里选「添加到主屏幕」",
+  safari: "在 Safari 的「文件」菜单里选「添加到程序坞」",
+  insecure: "用 HTTPS 地址打开 hub 才能安装",
+  menu: "在浏览器菜单里选「安装」或「添加到主屏幕」",
+};
+
+function InstallRow() {
+  const state = useInstall();
+  return (
+    <Row label="安装为 App" hint={INSTALL_HINT[state]}>
+      {state === "installed" && <Pill tone="green">已安装</Pill>}
+      {state === "prompt" && (
+        <Button icon="download" onClick={() => void install()}>
+          安装
+        </Button>
+      )}
+    </Row>
   );
 }
 
