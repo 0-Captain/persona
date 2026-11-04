@@ -2,11 +2,24 @@
   "tools": [
     {
       "name": "openwechat_send",
-      "description": "Send a plain-text WeChat message to one chat (at most 4000 characters). The user confirms the full text on the phone first.",
+      "description": "给一个微信联系人发一条纯文本消息（最长 4000 字）。每次发送都会先在用户的手机上弹出确认卡片，写明发给谁和全文，用户批准后才发出；外发开关关闭、密钥没有发送权限、收件人不是个人联系人时不会发送。只能发给个人，不能发到群；不支持图片、文件、@、引用回复、红包和转账。收件人要先用 openwechat_contacts 或 openwechat_chats 确认，不要猜。结果以微信回执为准：只有返回「已发送」才表示发出，「已提交」「结果未知」都表示可能已经发出，不要重发。",
       "input_schema": {
         "type": "object",
-        "properties": {"chat": {"type": "string"}, "text": {"type": "string", "maxLength": 4000}},
-        "required": ["chat", "text"]
+        "properties": {
+          "chat": {
+            "type": "string",
+            "description": "收件人，格式 <账号>.<username>，从 openwechat_contacts 或 openwechat_chats 里取（个人联系人）。"
+          },
+          "text": {
+            "type": "string",
+            "description": "要发送的纯文本，1 到 4000 个字符。"
+          }
+        },
+        "required": [
+          "chat",
+          "text"
+        ],
+        "additionalProperties": false
       }
     }
   ]
