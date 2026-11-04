@@ -220,7 +220,8 @@ open ../../build/DerivedDataMac/Build/Products/Debug/Persona.app   # 或直接�
 - Mac 的表单把输入框的标题画在左边、框在右边：标题写字段名，要填什么写进 `prompt`；标题本身就是提示的（屏蔽目录、Claude 设置的文本项）在 Mac 上 `.labelsHidden()`。
 - 单选在 Mac 上用 `.radioGroup`；空的分组在 Mac 上不画（表单里会留一块空白）。
 - 页尾单独一个按钮（添加 hub、清除全部缓存、登录某个连接器）在 Mac 上是一张卡片里靠右的标准按钮（同系统设置）；`.listRowBackground(Color.clear)` 在 Mac 的分组表单里不起作用，卡片去不掉（`FormAction`）。
-- 已经换的页：通知、Claude Code 设置、Codex 设置、飞书机器人（第一批）；设备、翻译、存储空间、hub、hub 列表、Skills（第二批）；邮箱、飞书、GitHub / Telegram、信息、插件和插件详情（第三批）；其余逐页换，见 #1221。
+- 已经换的页：通知、Claude Code 设置、Codex 设置、飞书机器人（第一批）；设备、翻译、存储空间、hub、hub 列表、Skills（第二批）；邮箱、飞书、GitHub / Telegram、信息、插件和插件详情（第三批）；模型配置和用途、模型供应商和某个供应商、形象、主题色、界面风格（第四批）。
+  助手（`AssistantProfileView`）、机器（卡片）、信息 › 会话 这类不是表单的页面不换。
 
 ## SSH 隧道（Mac）
 
