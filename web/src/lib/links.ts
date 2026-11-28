@@ -15,15 +15,15 @@ import { APP_SCHEMES, assistantPath } from "./compatibility";
 // writing in, as <persona-context> tags in the next message (docs/protocol/protocol.md "Tags in messages").
 import { t } from "../i18n";
 import { useSyncExternalStore } from "react";
-import { uuid } from "./format";
+import { safeWebURL, uuid } from "./format";
 import { openPanel } from "./panel";
 import { agentOpenMode } from "./agent-open";
-import { leaveChat, taskRoute } from "./handoff";
+import { openLinkPage, taskRoute } from "./handoff";
 import { navigate, parse as parseRoute } from "./router";
 import { BASE, stripBase } from "./base";
 import { contextXML } from "./context-xml";
 import { otherManager } from "./manager-choice";
-import { localhostLink, PREVIEW_FEATURE } from "./preview";
+import { localhostLink, PREVIEW_FEATURE } from "./preview-link";
 import type { PortLink } from "./port-links";
 import { getSession, getState, hubHas, larkOn, onHubEvent } from "./store";
 import { mediaMatches, NARROW } from "./viewport";
@@ -145,7 +145,38 @@ function hubPage(u: URL, origin: string | string[], base: string): LinkRoute | n
     const id = p[1] || u.searchParams.get("id");
     if (id) return { kind: "task", id };
   }
-  return parseRoute(path, u.search).name === "not-found" ? null : { kind: "page", path: path + u.search };
+  return parseRoute(path, u.search).name === "not-found" ? null : { kind: "page", path: path + u.search + u.hash };
+}
+
+const CTRL = /[\u0000-\u001f\u007f]/;
+
+function safeSystemHref(raw: string): string | undefined {
+  if (!raw || CTRL.test(raw)) return undefined;
+  const u = parse(raw);
+  if (!u) return undefined;
+  const scheme = u.protocol.toLowerCase();
+  if (scheme !== "mailto:" && scheme !== "tel:") return undefined;
+  if (u.username || u.password) return undefined;
+  const rest = raw.slice(scheme.length);
+  if (!rest || rest.startsWith("//") || !(u.pathname || u.search)) return undefined;
+  return raw;
+}
+
+function isApiPath(raw: string): boolean {
+  if (!raw.startsWith("/") || CTRL.test(raw) || raw.includes("\\") || raw.includes("#")) return false;
+  const p = raw.split("?", 1)[0];
+  if (p.includes("//") || /%(?:25)*5c/i.test(p) || /(?:^|\/|%2f)(?:\.|%(?:25)*2e){1,2}(?:$|\/|%2f)/i.test(p)) return false;
+  const u = parse(raw, "https://hub.invalid");
+  return !!u && u.origin === "https://hub.invalid" && (u.pathname.startsWith("/api/") || (!!BASE && u.pathname.startsWith(`${BASE}/api/`)));
+}
+
+// A link relative to the page it is on, as a Markdown file links its own sections and the files beside it: a
+// fragment (#heading) or a path from the page's folder (./other.md). No backslash, control character or `..` segment,
+// so it names no other site or scheme and no page above that folder. A bare relative path (api/v1/…) stays refused.
+function isRelativeLink(raw: string): boolean {
+  if (!/^(?:#|\.\/)/.test(raw) || CTRL.test(raw) || raw.includes("\\")) return false;
+  const p = raw.split(/[?#]/, 1)[0];
+  return !/%(?:25)*5c/i.test(p) && !/(?:^|\/|%2f)(?:\.|%(?:25)*2e){2}(?:$|\/|%2f)/i.test(p);
 }
 
 /**
@@ -153,10 +184,13 @@ function hubPage(u: URL, origin: string | string[], base: string): LinkRoute | n
  * `origin`: this page's and the hub's advertised ones, for telling the hub's own pages from other sites.
  */
 export function linkRoute(url: string, lark = larkOn(), origin: string | string[] = pageOrigin(), base = BASE): LinkRoute {
-  const u = parse(url.trim());
+  const raw = url.trim();
+  if (!raw || CTRL.test(raw)) return { kind: "none" };
+  const u = parse(raw);
   if (!u) return { kind: "none" };
   const scheme = u.protocol.toLowerCase();
   if (APP_SCHEMES.has(scheme.slice(0, -1))) {
+    if (u.username || u.password) return { kind: "none" };
     // persona://session/<mid>/<sid>: the host is "session"
     try {
       const parts = `${u.host}${u.pathname}`.split("/").filter(Boolean).map(decodeURIComponent);
@@ -166,16 +200,19 @@ export function linkRoute(url: string, lark = larkOn(), origin: string | string[
       return { kind: "none" };
     }
     // the route table's other forms (docs/protocol/deep-links.md): read when opened, off the first screen
-    return /^(open|session|task|kb|settings|extension)$/.test(u.host) ? { kind: "app", url: url.trim() } : { kind: "none" };
+    return /^(open|session|task|kb|settings|extension)$/.test(u.host) ? { kind: "app", url: raw } : { kind: "none" };
   }
-  if (scheme === "mailto:" || scheme === "tel:") return { kind: "system" };
+  if (scheme === "mailto:" || scheme === "tel:") return safeSystemHref(raw) ? { kind: "system" } : { kind: "none" };
   if (scheme !== "http:" && scheme !== "https:") return { kind: "none" };
-  const own = hubPage(u, origin, base);
+  const safe = safeWebURL(raw);
+  if (!safe) return { kind: "none" };
+  const su = parse(safe)!;
+  const own = hubPage(su, origin, base);
   if (own) return own;
-  if (lark && isFeishuHost(u.hostname)) {
-    const first = u.pathname.split("/").filter(Boolean)[0] ?? "";
-    if (DOC_PATHS.includes(first)) return { kind: "doc", doc: docKind(url) };
-    const post = momentsPostID(u);
+  if (lark && isFeishuHost(su.hostname)) {
+    const first = su.pathname.split("/").filter(Boolean)[0] ?? "";
+    if (DOC_PATHS.includes(first)) return { kind: "doc", doc: docKind(safe) };
+    const post = momentsPostID(su);
     if (post) return { kind: "moments", id: post };
   }
   return { kind: "web" };
@@ -228,10 +265,16 @@ export function isHubPortLink(l: PortLink, hostnames: readonly string[]): boolea
   });
 }
 
-/** The href to put on an <a>: persona://session links become the in-app path, so ⌘-click opens a tab of that page. */
-export function linkHref(url: string): string {
-  const r = linkRoute(url);
-  return r.kind === "session" ? `${BASE}/s/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.sid)}` : url;
+/** The href to put on an <a>: persona://session links become the in-app path, so ⌘-click opens a tab of that page;
+ *  disallowed schemes and unsafe URLs resolve to undefined rather than leaking into <a href>. */
+export function linkHref(url: string): string | undefined {
+  const raw = url.trim();
+  const r = linkRoute(raw);
+  if (r.kind === "session") return `${BASE}/s/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.sid)}`;
+  if (r.kind === "app") return r.url;
+  if (r.kind === "system") return safeSystemHref(raw);
+  if (r.kind === "none") return isApiPath(raw) || isRelativeLink(raw) ? raw : undefined;
+  return safeWebURL(raw);
 }
 
 /** Opens a link where it belongs (see the top of this file). `title` names it in the panel until the page says;
@@ -248,14 +291,14 @@ export function openLink(url: string, title?: string, manager?: string) {
       navigate({ name: "session", mid: r.mid, sid: r.sid });
       return;
     // the side panel on a wide screen while Agents open there (#5424), else a page of its own (#5096, cindy's session
-    // links), the chat keeping its place
+    // links), the chat keeping its place and, from a Persona conversation, the page naming it (#13164)
     case "agent":
       if (beside()) openPanel({ kind: "agent", mid: r.mid, sid: r.sid });
-      else leaveChat({ name: "session", mid: r.mid, sid: r.sid }, false);
+      else openLinkPage({ name: "session", mid: r.mid, sid: r.sid });
       return;
     case "task":
       if (beside()) openPanel({ kind: "task", todo: r.id });
-      else leaveChat(taskRoute(r.id), false);
+      else openLinkPage(taskRoute(r.id));
       return;
     case "conversation":
       navigate({ name: "persona", sid: r.sid, ...(r.mid ? { mid: r.mid } : {}), ...(r.manager ? { manager: r.manager } : {}) });
@@ -270,19 +313,26 @@ export function openLink(url: string, title?: string, manager?: string) {
       });
       return;
     case "doc":
-    case "moments":
-      if (opensInApp(url)) {
-        openPanel({ kind: "link", url, title: title || undefined, manager: otherManager(manager) });
+    case "moments": {
+      const safe = safeWebURL(url);
+      if (!safe) return;
+      if (opensInApp(safe)) {
+        openPanel({ kind: "link", url: safe, title: title || undefined, manager: otherManager(manager) });
         return;
       }
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(safe, "_blank", "noopener,noreferrer");
       return;
-    case "web":
-      window.open(url, "_blank", "noopener,noreferrer");
+    }
+    case "web": {
+      const safe = safeWebURL(url);
+      if (safe) window.open(safe, "_blank", "noopener,noreferrer");
       return;
-    case "system":
-      location.href = url;
+    }
+    case "system": {
+      const safe = safeSystemHref(url.trim());
+      if (safe) location.href = safe;
       return;
+    }
     case "none":
       return;
   }
@@ -319,8 +369,9 @@ export function prefetchLink(url: string | undefined, manager?: string) {
 export interface ContextRef {
   id: string;
   /** "workspace": a folder on a computer picked in the @ menu, carrying `machine` and `cwd` (docs/protocol/protocol.md "Tags in messages").
+   *  "repository": an assistant-bound repository reference picked in the @ menu, carrying `repo_id`, `provider` and `path`.
    *  "forward": a message forwarded from another chat (lib/forward.ts, docs/protocol/protocol.md "Forwarded messages"). */
-  kind: "context" | "edit" | "workspace" | "forward" | "skill";
+  kind: "context" | "edit" | "workspace" | "repository" | "forward" | "skill" | "file";
   title: string;
   url: string;
   text: string;

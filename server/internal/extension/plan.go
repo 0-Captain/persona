@@ -83,10 +83,11 @@ func ManifestsEqual(a, b *Manifest) bool {
 var errPlanDigest = errors.New("权限摘要对不上：装的不是你看过的那一份")
 
 type plannedRecord struct {
-	preview *Preview
-	old     *Extension
-	row     Record
-	next    *Extension
+	preview               *Preview
+	old                   *Extension
+	row                   Record
+	next                  *Extension
+	mutation, oldMutation *settingsMutation
 }
 type packageMove struct {
 	preview        *Preview
@@ -180,7 +181,8 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 		}
 		r.dropStaging(plan.preview)
 		r.audit(ctx, plan.row.ID, action, actor, detail)
-		r.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old})
+		plan.oldMutation.finish()
+		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old})
 	}
 	return main, nil
 }
@@ -310,6 +312,13 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 	for _, plan := range plans {
 		rows = append(rows, plan.row)
 	}
+	for i := range plans {
+		plan := &plans[i]
+		plan.mutation = r.settingsWriteLocked(plan.row.ID)
+		if plan.old != nil && plan.old.Record.ID != plan.row.ID {
+			plan.oldMutation = r.settingsWriteLocked(plan.old.Record.ID)
+		}
+	}
 	if store, ok := r.store.(PlanStore); ok {
 		err = store.PutExtensionPlan(ctx, rows)
 	} else if len(rows) == 1 {
@@ -318,6 +327,10 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		err = i18n.Err("extension-status.plan_transaction")
 	}
 	if err != nil {
+		for i := range plans {
+			plans[i].oldMutation.finishLocked()
+			plans[i].mutation.finishLocked()
+		}
 		var unknown *CommitUnknownError
 		if errors.As(err, &unknown) {
 			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 hub 后核对", err}
@@ -328,13 +341,14 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 	for i := range plans {
 		plan := &plans[i]
 		plan.next = r.fromRow(plan.row)
-		if r.yielding(r.extensions[plan.row.ID]) {
+		if plan.preview.builtinHandoff || r.yielding(r.extensions[plan.row.ID]) {
 			r.yielded[plan.row.ID] = r.extensions[plan.row.ID]
 		}
 		if plan.old != nil && plan.old.Record.ID != plan.row.ID {
 			delete(r.extensions, plan.old.Record.ID)
 		}
 		r.extensions[plan.row.ID] = plan.next
+		delete(r.dormant, plan.row.ID)
 		delete(r.previews, plan.preview.ID)
 		if plan.preview.ID == previewID {
 			main = plan.next
@@ -440,7 +454,12 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		}
 		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: true, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
 		if pv.Upgrade {
-			if old == nil || old.Record.Source != SourceInstalled || old.Record.Version != pv.From {
+			if old != nil && (pv.builtinHandoff || old.Record.BuiltinPredecessor) {
+				if err := r.checkHandoffPreview(old, pv, requested); err != nil {
+					return nil, err
+				}
+			}
+			if old == nil || (!pv.builtinHandoff && old.Record.Source != SourceInstalled) || old.Record.Version != pv.From {
 				return nil, errors.New("扩展在预览之后变了，重新预览一次")
 			}
 			if old.Record.AttachedPackage() {
@@ -471,6 +490,15 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			row.PreviousOrigin, row.PreviousMarketKey = old.Record.Origin, old.Record.MarketKey
 			row.Origin = pv.source.String()
 			row.Granted, row.GrantedDigest = m.Permissions, pv.Digest
+			if pv.builtinHandoff {
+				row.Source, row.BuiltinPredecessor = SourceInstalled, true
+				row.PreviousOrigin = builtinOrigin(m.ID)
+			}
+			if row.BuiltinPredecessor {
+				if err := r.guardHandoff(ctx, old, &row); err != nil {
+					return nil, err
+				}
+			}
 		} else {
 			if pv.replaces != "" && r.extensions[pv.replaces] != nil {
 				return nil, ErrIdentity
@@ -481,11 +509,16 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			if requested != pv.Digest {
 				return nil, errPlanDigest
 			}
-			if old != nil && !r.yielding(old) {
+			if old != nil && (!r.yielding(old) || r.handoffs[m.ID]) {
 				return nil, fmt.Errorf("已经有扩展 %s", m.ID)
 			}
 			row.DisabledContributions = m.StartsOff(nil, nil)
 			row.NewInstallation = !r.yielding(old)
+			if held, ok := r.dormant[m.ID]; ok { // a row Load set aside: adopted in place, or refused (dormant.go)
+				if err := r.adoptDormant(ctx, held, pv, m, requested, &row); err != nil {
+					return nil, err
+				}
+			}
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
@@ -509,6 +542,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			}
 			row.Config = migrated
 			row.ExpectedConfig = compactConfig(old.Record.Config)
+		}
+		if pv.builtinHandoff && len(row.Config) == 0 {
+			row.Config = compactConfig(row.Config)
 		}
 		if !json.Valid(row.Config) {
 			return nil, i18n.Err("extension-status.saved_config_json")

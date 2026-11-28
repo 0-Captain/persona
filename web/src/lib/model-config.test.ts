@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import {
-  modelPurpose, modelSummary, runtimeFallbackText,
+  modelPurpose, modelProviderTitle, modelSummary, providerName, runtimeFallbackText, runtimeLabel,
   type ModelProvider, type ModelPurpose,
 } from "./model-config";
 import {
@@ -24,6 +25,17 @@ const providers: ModelProvider[] = [
 afterEach(() => vi.unstubAllGlobals());
 
 describe("用途配置", () => {
+  it("displays the built-in TRAE CLI provider without changing its saved ID or custom names", () => {
+    for (const launcher of ["traex", "traecli", "trae-cli"]) {
+      const provider = { id: `launcher.${launcher}`, name: launcher, kind: "launcher" as const };
+      expect(modelProviderTitle(provider)).toBe("TRAE CLI");
+      expect(providerName(provider.id)).toBe("TRAE CLI");
+      expect(providerName(provider.id, [{ ...provider, name: "Team relay" }])).toBe("Team relay");
+      expect(runtimeLabel("cli", launcher)).toBe("TRAE CLI");
+    }
+    expect(modelProviderTitle({ id: "api.traecli", name: "traecli" })).toBe("traecli");
+  });
+
   it("uses overrides for editing, never silently fixes a missing provider", () => {
     expect(draftFor(purpose)).toEqual({ provider: "strong", model: "main", effort: "high", runtime: "" });
     expect(draftFor({ ...purpose, override: { provider: "gone" } })).toEqual({ provider: "gone", model: "", effort: "", runtime: "" });
@@ -68,6 +80,12 @@ describe("用途配置", () => {
     expect(permissionModesForProvider(withPerm, { id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude" }, "claude").length).toBeGreaterThan(0);
     expect(permissionModesForProvider(withPerm, { id: "launcher.omp", name: "OMP", kind: "launcher", agent: "omp" }, "omp")).toEqual([]);
     expect(permissionModesForProvider({ ...withPerm, kind: "api" }, { id: "api", name: "API", kind: "api" }, "")).toEqual([]);
+    const restrictedAgy = permissionModesForProvider(withPerm, {
+      id: "launcher.agy", name: "Antigravity", kind: "launcher", agent: "agy",
+      permission_modes: ["default", "acceptEdits", "plan", "bypassPermissions"],
+    }, "agy");
+    expect(restrictedAgy.map((m) => m.id)).toEqual(["default", "acceptEdits", "plan", "bypassPermissions"]);
+    expect(restrictedAgy[0].title).toBe(t("lib-session-actions.mode_default"));
   });
   it("uses server capability candidates and keeps a referenced hidden provider", () => {
     expect(providersFor(purpose, providers).map((p) => p.id)).toEqual(["strong", "other"]);
@@ -248,7 +266,7 @@ describe("后台督办的用途 (#5082)", () => {
     // a hub before #5086 sends none: nothing for Main chat, this page's own sentence for the background supervisor
     expect(purposeDescription(main)).toBe("");
     expect(purposeDescription({ ...main, description: "   " })).toBe("");
-    expect(purposeDescription(supervise)).toContain("跟进并验收");
+    expect(purposeDescription(supervise)).toContain("跟进并审核");
   });
 });
 
@@ -402,5 +420,5 @@ describe("the two meeting uses (#7980)", () => {
 });
 
 describe("退回 CLI", () => {
-  it("says why", () => expect(runtimeFallbackText(" 没有 Node.js 22+ ")).toBe("已退回 CLI：没有 Node.js 22+"));
+  it("says why", () => expect(runtimeFallbackText(" 没有 Node.js 22+ ")).toBe("已回退至 CLI：没有 Node.js 22+"));
 });

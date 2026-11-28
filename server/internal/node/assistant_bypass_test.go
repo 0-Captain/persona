@@ -86,6 +86,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 		{"credential guard", proto.ModeBypass, "echo $EXAMPLE_TOKEN", true, false, "deny", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "11111111-1111-4111-8111-111111111111"
@@ -108,7 +109,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			n.mu.Unlock()
 			n.persistModes(sid, tc.mode, "")
 			if tc.health {
-				n.gates().markHealth(sid)
+				n.gates().markSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {
@@ -352,6 +353,7 @@ func TestAssistantBypassReviewCommands(t *testing.T) {
 }
 
 func TestAssistantBypassCodexUnknownCommand(t *testing.T) {
+	needsLarkGate(t)
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	cwd := t.TempDir()
@@ -608,6 +610,7 @@ func TestAssistantBypassShellNames(t *testing.T) {
 
 func assertAssistantBypassClassification(t *testing.T, command string, cards int, gates ...proto.CommandGate) {
 	t.Helper()
+	needsLarkGateForCommand(t, command)
 
 	for _, adapter := range []string{"claude", "codex"} {
 		t.Run(adapter, func(t *testing.T) {
@@ -624,6 +627,10 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			n.larkCfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			// Seed metadata without starting the CLI or executing the classified commands.
 			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write", "\x00im messages get": larkCLIMissing}
+			// The login shell's PATH: what the assistant's Bash resolves programs in, which this process's own PATH
+			// may lack (#12483). No shell is asked in tests.
+			n.larkPATH = []string{"/opt/login/bin"}
+			n.larkPATHAt = time.Now()
 			n.noteModes(testThread, proto.ModeBypass, "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			decision, want := "", "allow"
@@ -750,6 +757,7 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "22222222-2222-4222-8222-222222222222"
@@ -762,7 +770,7 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 			n.mu.Unlock()
 			n.persistModes(sid, proto.ModeBypass, "")
 			if tc.health {
-				n.gates().markHealth(sid)
+				n.gates().markSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {

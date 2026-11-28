@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +28,19 @@ type fakeForge struct {
 	issueState    string            // default issue state ("open" when empty)
 	issueStates   map[string]string // optional per-issue states keyed by "owner/repo#number"
 	issueStateErr error
-	calls         int
+	// ownedPRs maps "owner/repo#number" to whether the viewer opened it; a missing key means ownership is unknown
+	// (known=false), so the gate keeps its conservative delivery default.
+	ownedPRs     map[string]bool
+	calls        int
+	compareCalls int
+}
+
+// PROwnedByViewer backs prOwnershipForge in tests; a missing key reads as unknown, never foreign.
+func (f *fakeForge) PROwnedByViewer(_ context.Context, repo string, number int) (bool, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	owned, known := f.ownedPRs[repo+"#"+strconv.Itoa(number)]
+	return owned, known, nil
 }
 
 func (f *fakeForge) IssueState(_ context.Context, repo string, number int) (string, error) {
@@ -66,6 +79,7 @@ func (f *fakeForge) PRMerge(_ context.Context, repo string, number int) (bool, s
 func (f *fakeForge) Contains(_ context.Context, repo, base, head string) (bool, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.compareCalls++
 	if base != f.sha {
 		return false, false, errors.New("unexpected base")
 	}
@@ -101,7 +115,8 @@ const (
 // merged as mergeSHA, in newHub and not in oldHub.
 func deployService(t *testing.T) (*Service, *fakeHub, func() []string, *runningHub, *fakeForge) {
 	t.Helper()
-	s, f, posts := acceptService(t)
+	s, f, posts := acceptService(t, repositorystore.New(todoTestDB(t)))
+	artifactNodeProof(f, "https://github.com/o/r/pull/9", "contributor", "contributor", "fix/work", "fix/work", "abc", "abc")
 	s.ownerVerifiesAll = false
 	hub := &runningHub{commit: oldHub}
 	forge := &fakeForge{merged: true, sha: mergeSHA, contains: map[string]bool{oldHub: false, newHub: true}}
@@ -198,9 +213,41 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	}
 }
 
+func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.T) {
+	s, _, _, hub, forge := deployService(t)
+	ctx := t.Context()
+	now := time.Now()
+	const pr = "https://github.com/o/r/pull/9"
+	putTodo(s, Todo{ID: "todo_merge", Title: "Confirm delivery", Origin: "conv1", CreatedAt: now})
+	s.setTaskStage(ctx, "todo_merge", "review", pr)
+	s.sweepDeploys(now)
+	if got := todoNow(s, "todo_merge"); got.Delivery == nil || got.Delivery.State != deliveryMerged {
+		t.Fatalf("initial confirmed merge: %+v", got.Delivery)
+	}
+
+	forge.err = errors.New("the forge is offline")
+	for i, sha := range []string{newHub, strings.Repeat("e", 40)} {
+		hub.deploy(sha)
+		writeDeployed(t, s, sha, oldHub+" unrelated change (#5)")
+		s.sweepDeploys(now.Add(time.Duration(i+1) * time.Minute))
+		got := todoNow(s, "todo_merge")
+		if got.Delivery == nil || got.Delivery.State != deliveryMerged || !strings.Contains(got.Delivery.Gate, "还没有这个 PR") {
+			t.Fatalf("build %s lost its upstream merge evidence: %+v", sha, got.Delivery)
+		}
+	}
+	got := todoNow(s, "todo_merge")
+	if stage, live := s.gateDeployStage(ctx, got, "deploy", pr, "", "", ""); stage != "merge" || live {
+		t.Fatalf("repeat deployment claim during outage: stage %s, live %v", stage, live)
+	}
+	if d := s.gateDelivery(ctx, got, TodoDelivery{State: deliveryLive}, "https://github.com/o/r/pull/10", true); d.State != deliveryPR {
+		t.Fatalf("another PR inherited merge evidence: %+v", d)
+	}
+}
+
 // Deployed and in the running hub at once: deployed, accepted by the assistant (no card); a big feature (a high
 // priority to-do) asks the owner with the card instead.
 func TestDeployedInTheRunningHub(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, posts, hub, _ := deployService(t)
 	hub.deploy(newHub)
 	todo := startedTask(t, s, f)
@@ -271,14 +318,14 @@ func TestJudgedLiveIsGated(t *testing.T) {
 	s, _, _, hub, _ := deployService(t)
 	ctx := context.Background()
 	todo := Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryMerged || d.Unblock != unblockOther {
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Unblock != unblockOther {
 		t.Fatalf("not deployed: %+v", d)
 	}
 	hub.deploy(newHub)
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
 		t.Fatalf("deployed: %+v", d)
 	}
-	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
 		t.Fatalf("no PR: %+v", d)
 	}
 }

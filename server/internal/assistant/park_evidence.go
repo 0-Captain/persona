@@ -12,6 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
+// nextActorExternal is the evidence.next_actor of a wait on a third party, a system or a date: no owner action.
+const nextActorExternal = "external"
+
 // ParkEvidence records the supervisor's source-backed account of an external wait. It is not a provider receipt
 // fetched by the hub: the supervisor must inspect the linked source before recording it. nil means a legacy park
 // without recorded evidence, not a verified contact. RecordedBy is set by task_review, never trusted from its input.
@@ -20,6 +23,8 @@ type ParkEvidence struct {
 	Target string `json:"target"`
 	URL    string `json:"url,omitempty"`
 	Wake   string `json:"wake"`
+	// NextActor is required on admission. Old reviews can have typed evidence without it.
+	NextActor string `json:"next_actor,omitempty"`
 	// InteractionID is an external_event's existing pending owner request, verified against this task's worker.
 	InteractionID string                        `json:"interaction_id,omitempty"`
 	PREvent       string                        `json:"pr_event,omitempty"`
@@ -72,6 +77,14 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	}
 	text("evidence.target (the named person/reviewer or external object)", e.Target, 200)
 	text("evidence.wake (the observable change that ends this wait)", e.Wake, 600)
+	e.NextActor = strings.TrimSpace(e.NextActor)
+	switch e.NextActor {
+	case nextActorExternal:
+	case "owner":
+		missing = append(missing, "evidence.next_actor: only the owner can take the next step: use needs_user with why_owner, reason, recommend, options and cost_of_waiting")
+	default:
+		missing = append(missing, "evidence.next_actor (external for a third party, a system or a date that needs no owner action; use needs_user for owner action)")
+	}
 	want := ""
 	switch e.Kind {
 	case "person_reply", "merge_review":
@@ -161,6 +174,34 @@ func parkSourceURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil &&
 		u.Path != "" && u.Path != "/"
+}
+
+// parkSelfTodoURL rejects evidence URLs that point back to the task's own page (e.g. /todos/<todoID> or
+// /api/v1/todos/<todoID>), because an internal task cannot act as its own external wait event.
+func parkSelfTodoURL(todoID, raw string) bool {
+	todoID = strings.TrimSpace(todoID)
+	raw = strings.TrimSpace(raw)
+	if todoID == "" || raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := 0; i+1 < len(segs); i++ {
+		if segs[i] == "todos" && segs[i+1] == todoID {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyParkTarget(todoID string, e *ParkEvidence) error {
+	if e != nil && e.Kind == "external_event" && parkSelfTodoURL(todoID, e.URL) {
+		return fmt.Errorf("parked is refused: evidence.url points to task %s's own page, not an observable external event; owner/internal waits cannot be parked. %s", todoID, parkElse)
+	}
+	return nil
 }
 
 func parkReviewURL(raw string) bool {

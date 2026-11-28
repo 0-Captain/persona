@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,6 +53,14 @@ const (
 	MethodRename = "devices.rename"
 )
 
+var (
+	RequestMethod         = buswire.Method[NodeCall, json.RawMessage]{Name: MethodRequest}
+	ConnectedMethod       = buswire.Method[Connected, ConnectedReply]{Name: MethodConnected}
+	ConnectorCredMethod   = buswire.Method[ConnectorCredRequest, ConnectorCred]{Name: MethodConnectorCred}
+	ConnectorPairedMethod = buswire.Method[ConnectorCred, buswire.None]{Name: MethodConnectorPaired}
+	RenameMethod          = buswire.Method[Rename, RenameReply]{Name: MethodRename}
+)
+
 // Rename is devices.rename's params: Name "" is the computer's id again.
 type Rename struct {
 	MachineID string `json:"machine_id"`
@@ -77,6 +86,9 @@ const (
 	// MethodFileCall has NodeCall's params too, but only for a long file.copy / file.zip whose caller may cancel it.
 	// Keeping it separate leaves ordinary devices.call completion semantics unchanged when an HTTP client disconnects.
 	MethodFileCall = "devices.file_call"
+	// MethodRetireCall forwards only session.stop_if_idle and propagates cancellation.
+	// An old manager refuses it; unlike a file call, it has no unconditional fallback.
+	MethodRetireCall = "devices.retire_call"
 	// EventNotify {machine_id, event, params}: a one-way event to a node (terminal input, a port's bytes).
 	EventNotify = "devices.notify"
 	// EventConfig Config: what the hub hands the manager changed (an entry added on the admin page, the mesh, the
@@ -114,6 +126,22 @@ const (
 	MethodEnginePut = "devices.engine.put"
 )
 
+var (
+	CallMethod                 = buswire.Method[NodeCall, json.RawMessage]{Name: MethodCall}
+	FileCallMethod             = buswire.Method[NodeCall, json.RawMessage]{Name: MethodFileCall}
+	RetireCallMethod           = buswire.Method[NodeCall, json.RawMessage]{Name: MethodRetireCall}
+	AcceptMethod               = buswire.Method[Accept, buswire.None]{Name: MethodAccept}
+	UpdateNodesMethod          = buswire.Method[buswire.None, buswire.None]{Name: MethodUpdateNodes}
+	PairConnectorMethod        = buswire.Method[PairConnector, PairConnectorReply]{Name: MethodPairConnector}
+	ReconnectMethod            = buswire.Method[ReconnectRequest, buswire.None]{Name: MethodReconnect}
+	UsageGatewayAccountsMethod = buswire.Method[buswire.None, proto.GatewayAccounts]{Name: MethodUsageGatewayAccounts}
+	MachinesPutMethod          = buswire.Method[MachinePut, buswire.None]{Name: MethodMachinesPut}
+	MachinesRemoveMethod       = buswire.Method[MachineRef, MachineRemoved]{Name: MethodMachinesRemove}
+	MachinesGetMethod          = buswire.Method[MachineRef, MachineEntry]{Name: MethodMachinesGet}
+	EngineGetMethod            = buswire.Method[MachineRef, MachineEngine]{Name: MethodEngineGet}
+	EnginePutMethod            = buswire.Method[MachineEngine, buswire.None]{Name: MethodEnginePut}
+)
+
 // MachineEngine is one machine's engine choice (devices.engine.get's answer, devices.engine.put's params).
 type MachineEngine struct {
 	MachineID string              `json:"machine_id"`
@@ -132,6 +160,17 @@ type MachinePut struct {
 // MachineRef names one machine.
 type MachineRef struct {
 	MachineID string `json:"machine_id"`
+}
+
+// ReconnectRequest names the machine whose node should reconnect.
+type ReconnectRequest MachineRef
+
+// UnmarshalJSON uses the manager's original anonymous struct to preserve invalid-parameter errors.
+func (r *ReconnectRequest) UnmarshalJSON(data []byte) error {
+	legacy := (*struct {
+		MachineID string `json:"machine_id"`
+	})(r)
+	return json.Unmarshal(data, legacy)
 }
 
 // MachineRemoved is devices.machines.remove's answer: whether the list had it.
@@ -199,11 +238,17 @@ type Config struct {
 	WebURL string `json:"web_url,omitempty"`
 	// TailcatDERPMapURL is hub.json's tailcat.derp_map_url.
 	TailcatDERPMapURL string `json:"tailcat_derp_map_url,omitempty"`
+	// PrivateNetwork is hub.json's security.private_network_only (office network mode): the manager never dials
+	// tailcat and tells every node to stop its tailcat endpoint (node.configure private_network).
+	PrivateNetwork bool `json:"private_network,omitempty"`
 	// NodePackagesURL is where the manager fetches the node builds the hub has none of (docs/operations/node-update.md "Node
 	// packages"): a release's dl/ (hub.json's node_packages.url, else the hub build's update URL; "" none), through
 	// NodePackagesProxy (an http:// proxy, internal/netproxy; "" direct).
-	NodePackagesURL   string `json:"node_packages_url,omitempty"`
-	NodePackagesProxy string `json:"node_packages_proxy,omitempty"`
+	NodePackagesURL   string             `json:"node_packages_url,omitempty"`
+	NodePackagesProxy string             `json:"node_packages_proxy,omitempty"`
+	DevelopmentTarget *DevelopmentTarget `json:"development_target,omitempty"`
+	PublishedTarget   *DevelopmentTarget `json:"published_target,omitempty"`
+	DevelopmentHold   bool               `json:"development_hold,omitempty"`
 	// LinkPingMS / LinkPingTimeoutMS: the heartbeats of the links and streams, hub.json's link section (0: the
 	// protocol's, link.PingEvery / PingTimeout; tests shorten them). The manager tells Persona Link them too.
 	LinkPingMS        int `json:"link_ping_ms,omitempty"`
@@ -268,6 +313,10 @@ type RecMachine struct {
 
 // State is one machine as the manager has it.
 type State struct {
+	// TransportFor is an owning manager's retained transport identity. The hub
+	// validates the referenced computer belongs to that manager; it never resolves
+	// sessions or stores business mappings itself.
+	TransportFor string `json:"transport_for,omitempty"`
 	// Machine is what the apps get, but for what the hub adds (system, computer, browser).
 	Machine proto.Machine `json:"machine"`
 	// Config is the machine's entry: hub.json's, or a member's (a derived machine), as the hub gave it.
@@ -375,6 +424,8 @@ const (
 	PortStreamHalfCloseV1 = 1
 )
 
+var PortDialMethod = buswire.Method[PortDial, PortDialReply]{Name: MethodPortDial}
+
 // PortDial opens a stream to a port on the node. The hub offers StreamVersion only for an endpoint with CloseWrite.
 type PortDial struct {
 	ID            string `json:"id"`
@@ -428,6 +479,20 @@ type ConnectedReply struct {
 	Calls []NodeCall `json:"calls,omitempty"`
 }
 
+// ConnectorCredRequest asks for the credential of one machine.
+type ConnectorCredRequest MachineRef
+
+// UnmarshalJSON keeps the hub's legacy decode through ConnectorCred. Only the
+// machine ID is used, but malformed fields must still produce the same error.
+func (r *ConnectorCredRequest) UnmarshalJSON(data []byte) error {
+	legacy := ConnectorCred{MachineID: r.MachineID}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	r.MachineID = legacy.MachineID
+	return nil
+}
+
 // ConnectorCred is a computer of kind service's pin and credential (the token in the clear: the bus is the manager's).
 type ConnectorCred struct {
 	MachineID string `json:"machine_id"`
@@ -442,6 +507,12 @@ type PairConnector struct {
 	MachineID string `json:"machine_id"`
 	Address   string `json:"address,omitempty"`
 	Proxy     string `json:"proxy,omitempty"`
+}
+
+// PairConnectorReply is the paired connector's address and version.
+type PairConnectorReply struct {
+	Address string `json:"address"`
+	Version string `json:"version"`
 }
 
 // Routes are the apps' routes on machines the manager answers itself (the hub relays them as http.request, as the
@@ -463,8 +534,14 @@ var Routes = []string{
 	"GET /api/v1/machines/{mid}/herdr",
 	"PUT /api/v1/machines/{mid}/herdr",
 	"POST /api/v1/machines/{mid}/herdr/start",
+	// Named herdr sessions kept out of Persona (#14898, internal/devices herdrsessions.go).
+	"GET /api/v1/machines/{mid}/herdr/sessions",
+	"PUT /api/v1/machines/{mid}/herdr/sessions/blocked",
 	"GET /api/v1/machines/{mid}/botmux",
 	"PUT /api/v1/machines/{mid}/botmux",
+	// "Start new Agents as Orca chats" (#17650, internal/devices orca_chat_starts.go).
+	"GET /api/v1/machines/{mid}/orca-chat-starts",
+	"PUT /api/v1/machines/{mid}/orca-chat-starts",
 	"GET /api/v1/machines/{mid}/health/reports",
 	"DELETE /api/v1/machines/{mid}/health/reports/{name}",
 	"POST /api/v1/machines/{mid}/deploy",
@@ -474,6 +551,11 @@ var Routes = []string{
 	// A computer's diagnosis and cache cleanup (#8037, internal/devices diagnosis.go).
 	"GET /api/v1/machines/{mid}/diagnosis",
 	"POST /api/v1/machines/{mid}/cleanup",
+	// A computer's disk usage map and its guarded trash (#14576, internal/devices usagemap.go).
+	"GET /api/v1/machines/{mid}/storage/usage",
+	"POST /api/v1/machines/{mid}/storage/trash",
+	"POST /api/v1/machines/{mid}/storage/trash/undo",
+	"POST /api/v1/machines/{mid}/storage/trash/purge",
 	"GET /api/v1/machines/{mid}/claude-dirs",
 	"PUT /api/v1/machines/{mid}/claude-dirs/blocked",
 	// Hidden Agent folders, beside the blocked Claude config folders (internal/devices agentdirs.go).
@@ -500,11 +582,13 @@ var TransferRoutes = []string{
 	"POST /api/v1/files/transfer",
 	"GET /api/v1/files/transfer/{id}",
 	"DELETE /api/v1/files/transfer/{id}",
+	// The audit of the Agents' file_transfer calls (internal/devices agent_transfer.go), full devices only.
+	"GET /api/v1/files/transfer-audit",
 }
 
 // MetricsRoutes are the machines' monitoring's routes (internal/devices metrics.go), relayed the same way: every
-// machine's latest sample and its last hour, one machine's history, the token usage (all, one machine's range, and
-// the history: the days, the last days by the hour).
+// machine's latest sample and its last hour, one machine's history, the token usage (all, one machine's range, the
+// history: the days, the last days by the hour, and by project: usage_projects.go).
 var MetricsRoutes = []string{
 	"GET /api/v1/metrics",
 	"GET /api/v1/machines/{id}/metrics",
@@ -512,6 +596,8 @@ var MetricsRoutes = []string{
 	"GET /api/v1/usage",
 	"GET /api/v1/usage/days",
 	"GET /api/v1/usage/hours",
+	"GET /api/v1/usage/projects",
+	"GET /api/v1/usage/projects/detail",
 }
 
 // UsageRoutes are the subscription usage windows' routes (internal/devices usagewindows.go, docs/server/usage-windows.md),

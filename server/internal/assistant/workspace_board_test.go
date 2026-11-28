@@ -26,7 +26,7 @@ type memoryBoardStore struct {
 }
 
 func newMemoryBoardStore() *memoryBoardStore {
-	return &memoryBoardStore{state: workspaceboard.Default(), snapshots: map[string]db.WorkspaceSnapshotRow{}}
+	return &memoryBoardStore{Store: &memStore{}, state: workspaceboard.Default(), snapshots: map[string]db.WorkspaceSnapshotRow{}}
 }
 func (s *memoryBoardStore) WorkspaceBoard(context.Context) (workspaceboard.State, error) {
 	s.mu.Lock()
@@ -76,6 +76,8 @@ type boardDevs struct {
 type boardDev struct {
 	id       string
 	online   bool
+	home     string
+	homeReal string
 	sessions []proto.Session
 	fn       func(ctx context.Context, method string, raw json.RawMessage) (any, error)
 }
@@ -109,7 +111,7 @@ func (d *boardDevs) List() []devices.Summary {
 	out := []devices.Summary{}
 	for _, id := range d.order {
 		if m := d.machines[id]; m != nil {
-			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online})
+			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online, Home: m.home, HomeReal: m.homeReal})
 		}
 	}
 	return out
@@ -120,6 +122,7 @@ func (d *boardDevs) Summary(id string) (devices.Summary, bool) {
 func (d *boardDevs) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
+func (d *boardDevs) ConnectedAt(string) time.Time { return time.Time{} }
 
 func (d *boardDevs) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
 	list, ok := d.Sessions(id)
@@ -233,9 +236,6 @@ func directoryNode(_ context.Context, method string, raw json.RawMessage) (any, 
 		return nil, errors.New("unexpected operation: " + method)
 	}
 }
-
-// roleAnswer is an answer-only device (a watch): it may read the board, not change it.
-const roleAnswer = "answer"
 
 func TestWorkspaceBoardMetadataNeverExecutesSession(t *testing.T) {
 	store := newMemoryBoardStore()
@@ -626,7 +626,8 @@ func TestWorkspacesUseVerifiedSessionDirectory(t *testing.T) {
 	if len(list.Workspaces) != 1 || list.Workspaces[0].Cwd != "/work/weather" {
 		t.Fatalf("symlink produced duplicate directories: %s", w.Body)
 	}
-	candidate := workspaceForSession("laptop", sessions[0])
+	dirs, _ := s.boardSessions("laptop")
+	candidate := dirs[0].workspace("laptop")
 	if candidate.Cwd != "/work/weather" || candidate.SourceID != "/work/weather" {
 		t.Fatalf("session fallback ignored verified path: %+v", candidate)
 	}
@@ -686,4 +687,177 @@ func TestPaseoWorkspacePinsSurviveSnapshotsAndClearOnRefresh(t *testing.T) {
 	assertPin(read(restarted), "")
 	d.setOnline("laptop", false)
 	assertPin(read(restarted), "")
+}
+
+func TestWorkspacesHiddenByDirectoryFlagPreservesBoardCardsAndAvoidsStaleSnapshots(t *testing.T) {
+	store := newMemoryBoardStore()
+	d := newBoardDevs()
+	dev := d.add("laptop", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case "workspaces.list":
+			return proto.WorkspacesResponse{Workspaces: []proto.Workspace{
+				{ID: "hidden-hide", Source: "codex_app", SourceID: "p-hide", Title: "Hidden", Cwd: "/work/secret/app", Available: true},
+				{ID: "hidden-home", Source: "claude_desktop", SourceID: "p-home", Title: "HomeSecret", Cwd: "/data/home/u/.private/proj", Available: true},
+				{ID: "hidden-block", Source: "herdr", SourceID: "w-block", Title: "Blocked", Cwd: "/work/blocked/job", Available: true},
+				{ID: "visible", Source: "herdr", SourceID: "w-visible", Title: "Visible", Cwd: "/work/visible", Available: true},
+				{ID: "disabled", Source: "herdr", SourceID: "w-disabled", Title: "Disabled", Cwd: "/work/disabled", Available: true},
+				{ID: "spoofed", Source: "herdr", SourceID: "w-spoofed", Title: "Spoofed", Cwd: "/work/open", Available: true, HiddenByDirectory: true},
+			}}, nil
+		case "workspace.resolve":
+			return proto.Workspace{ID: "/work/secret/app", Source: "directory", SourceID: "/work/secret/app", Title: "Hidden", Cwd: "/work/secret/app", Available: true}, nil
+		case "fs.stat":
+			return map[string]any{"stats": []map[string]string{{"path": "/work/secret/app", "kind": "dir"}}}, nil
+		default:
+			return nil, errors.New("unexpected method: " + method)
+		}
+	})
+	dev.home, dev.homeReal = "/home/u", "/data/home/u"
+	s, _ := newBoardService(t, store, d)
+	dirs := &memAgentDirs{rules: map[string][]proto.HiddenAgentDir{}}
+	s.agentDirs = dirs
+	dirs.set(t, "laptop",
+		proto.HiddenAgentDir{Pattern: "/work/secret", Enabled: true, Action: proto.AgentDirHide},
+		proto.HiddenAgentDir{Pattern: "~/.private", Enabled: true, Action: proto.AgentDirHide},
+		proto.HiddenAgentDir{Pattern: "/work/blocked/*", Enabled: true, Action: proto.AgentDirBlock},
+		proto.HiddenAgentDir{Pattern: "/work/disabled", Enabled: false, Action: proto.AgentDirHide},
+	)
+	// Explicit Workspace Board card bound to a hidden folder still binds and reports availability.
+	st := boardState(t, boardCall(s, "POST", "/api/v1/workspace-board", `{"revision":0,"action":"add_card","machine_id":"laptop","cwd":"/work/secret/app","column_id":"todo"}`, roleFull))
+	if len(st.Cards) != 1 || st.Cards[0].Cwd != "/work/secret/app" {
+		t.Fatalf("board card binding broke: %+v", st)
+	}
+	readFlags := func() map[string]proto.Workspace {
+		t.Helper()
+		w := boardCall(s, "GET", "/api/v1/workspaces", "", roleFull)
+		if w.Code != 200 {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+		}
+		var resp proto.WorkspacesResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		bySourceID := map[string]proto.Workspace{}
+		for _, item := range resp.Workspaces {
+			bySourceID[item.SourceID] = item
+		}
+		return bySourceID
+	}
+	got := readFlags()
+	if !got["p-hide"].HiddenByDirectory || !got["p-hide"].Available {
+		t.Fatalf("hide rule should tag workspace without dropping board availability: %+v", got["p-hide"])
+	}
+	if !got["p-home"].HiddenByDirectory {
+		t.Fatalf("~ rule through symlinked homeReal should tag workspace: %+v", got["p-home"])
+	}
+	if !got["w-block"].HiddenByDirectory {
+		t.Fatalf("block rule should also tag workspace: %+v", got["w-block"])
+	}
+	for _, id := range []string{"w-visible", "w-disabled", "w-spoofed"} {
+		if got[id].HiddenByDirectory {
+			t.Fatalf("%s must not be marked hidden: %+v", id, got[id])
+		}
+	}
+	// Stored snapshots must not bake in hidden_by_directory.
+	if strings.Contains(string(store.snapshots["laptop"].Data), `"hidden_by_directory":true`) {
+		t.Fatalf("snapshot persisted hidden_by_directory: %s", store.snapshots["laptop"].Data)
+	}
+	// Turning the rule off clears the flag immediately, even while the machine is offline.
+	d.setOnline("laptop", false)
+	dirs.set(t, "laptop", proto.HiddenAgentDir{Pattern: "/work/secret", Enabled: false, Action: proto.AgentDirHide})
+	got = readFlags()
+	if got["p-hide"].HiddenByDirectory || got["p-home"].HiddenByDirectory || got["w-block"].HiddenByDirectory {
+		t.Fatalf("disabling/removing rules left stale hidden flags while offline: %+v", got)
+	}
+}
+
+func TestWorkspaceSuggestionsExcludeMissingAndTestDirectories(t *testing.T) {
+	const valid = "/tmp/my-project"
+	const deleted = "/work/old-project"
+	const staleHost = "/work/deleted-terminal (deleted)"
+	const scratch = "/tmp/persona-example-suite.sample/TestStart/002"
+	store := newMemoryBoardStore()
+	d := newBoardDevs()
+	s, _ := newBoardService(t, store, d)
+	d.add("laptop", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case "workspaces.list":
+			return proto.WorkspacesResponse{Workspaces: []proto.Workspace{
+				{ID: "stale", Source: "herdr", Cwd: staleHost, Available: true},
+			}}, nil
+		case "fs.stat":
+			var req struct{ Paths []string }
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			stats := make([]map[string]string, 0, len(req.Paths))
+			for _, path := range req.Paths {
+				kind := "missing"
+				if path == valid || path == scratch {
+					kind = "dir"
+				}
+				stats = append(stats, map[string]string{"path": path, "kind": kind})
+			}
+			return map[string]any{"stats": stats}, nil
+		default:
+			return nil, errors.New("unexpected method: " + method)
+		}
+	})
+	d.setSessions("laptop", []proto.Session{
+		{SessionID: "good", Cwd: valid},
+		{SessionID: "old", Cwd: deleted},
+		{SessionID: "test", Cwd: scratch, SpaceName: "Codex conversation"},
+	})
+	read := func() map[string]proto.Workspace {
+		t.Helper()
+		w := boardCall(s, "GET", "/api/v1/workspaces", "", roleFull)
+		var resp proto.WorkspacesResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil {
+			t.Fatalf("workspaces HTTP %d: %s", w.Code, w.Body)
+		}
+		rows := map[string]proto.Workspace{}
+		for _, row := range resp.Workspaces {
+			rows[row.Cwd] = row
+		}
+		return rows
+	}
+
+	rows := read()
+	t.Run("deleted", func(t *testing.T) {
+		for _, dir := range []string{deleted, staleHost} {
+			if rows[dir].Available {
+				t.Errorf("deleted directory is selectable: %q", dir)
+			}
+		}
+		if !rows[valid].Available {
+			t.Error("ordinary directory is missing from suggestions")
+		}
+	})
+	t.Run("scratch", func(t *testing.T) {
+		if _, ok := rows[scratch]; ok {
+			t.Error("test directory entered the workspace catalog")
+		}
+		if strings.Contains(string(store.snapshots["laptop"].Data), scratch) {
+			t.Error("test directory entered the workspace snapshot")
+		}
+	})
+	t.Run("legacy snapshot", func(t *testing.T) {
+		raw, err := json.Marshal([]proto.Workspace{
+			sessionDirectory{cwd: valid}.workspace("laptop"),
+			sessionDirectory{cwd: scratch}.workspace("laptop"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveWorkspaceSnapshot(t.Context(), "laptop", raw); err != nil {
+			t.Fatal(err)
+		}
+		d.setOnline("laptop", false)
+		rows := read()
+		if _, ok := rows[scratch]; ok {
+			t.Error("test directory leaked from an old snapshot")
+		}
+		if row, ok := rows[valid]; !ok || row.Available {
+			t.Errorf("ordinary offline snapshot not retained correctly: %+v", row)
+		}
+	})
 }

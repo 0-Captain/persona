@@ -164,6 +164,7 @@ type legacyUIPlace struct {
 	Group *extension.UIGroup `json:"group,omitempty"`
 	// IconColor as on the new path; such an app ignores it too
 	IconColor string `json:"icon_color,omitempty"`
+	IconURL   string `json:"icon_url,omitempty"`
 }
 
 func legacyUIPlaces(us []UIPlace) []legacyUIPlace {
@@ -228,6 +229,7 @@ type legacyMarketView struct {
 	AddedAt            time.Time           `json:"added_at"`
 	Official           bool                `json:"official,omitempty"`
 	Signature          MarketSignatureView `json:"signature"`
+	TrustedKeys        map[string]string   `json:"trusted_keys,omitempty"`
 }
 
 // marketOut is v for r: the old keys under an old path.

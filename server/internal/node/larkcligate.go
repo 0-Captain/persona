@@ -66,7 +66,11 @@ var (
 	larkCLINamed = lazyre.New(`(^|[^A-Za-z0-9_.-])lark-cli([^A-Za-z0-9_.-]|$)`)
 )
 
-func isLarkCLI(name string) bool { return name == "lark-cli" || filepath.Base(name) == "lark-cli" }
+// isLarkCLI sees through zsh's `=cmd` expansion (`=lark-cli …` runs the resolved path): the word still names lark-cli.
+func isLarkCLI(name string) bool {
+	name = strings.TrimPrefix(name, "=")
+	return name == "lark-cli" || filepath.Base(name) == "lark-cli"
+}
 
 // larkProfileEnvName is the variable lark-cli takes its profile from when no --profile is given (lark-cli 1.0.98): the
 // node sets it to lark.cli.profile in the assistant's environment (assistantLarkEnvNamed, #9123).
@@ -238,40 +242,6 @@ func (c larkCall) cliRead() bool {
 		return larkCLIReads(c.Risk)
 	}
 	return c.Method == "GET" || c.Method == "HEAD"
-}
-
-// larkRiskNote marks the card when lark-cli calls a command high-risk, or could not say how risky it is.
-func larkRiskNote(c larkCall) string {
-	switch {
-	case c.Method != "CLI":
-		return ""
-	case c.Risk == "high-risk-write":
-		return "（lark-cli 标为高风险）"
-	case c.Risk == "":
-		return "（lark-cli 没给出风险等级）"
-	}
-	return ""
-}
-
-// larkCLIActor is who a lark-cli write acts as, for the card: the app's bot with --as bot, the user otherwise (the
-// app usually has no send_as_user scope, so the assistant sends messages as the bot).
-func larkCLIActor(args []string) string {
-	if flagValue(args, "--as") == "bot" {
-		return "以机器人身份"
-	}
-	return "以你的身份"
-}
-
-// shellJoin is the arguments as the user would type them, for the card: quoted only where a shell needs it.
-func shellJoin(args []string) string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		if a == "" || strings.ContainsAny(a, " \t\n'\"\\$`|&;<>()*?[]{}#~!") {
-			a = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-		out[i] = a
-	}
-	return strings.Join(out, " ")
 }
 
 // flagOn says a switch (--help, --dry-run…) is on. lark-cli's flags are pflag's: "--dry-run=false" turns it off,
@@ -464,7 +434,7 @@ func (n *Node) larkCLIBin(c *proto.LarkCLI) string {
 	}
 	if p, _ = exec.LookPath(bin); p == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		out, _ := loginShell(ctx, "command -v "+shellQuote(bin)).Output()
+		out := larkShellOutput(ctx, "command -v "+shellQuote(bin))
 		cancel()
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if last := strings.TrimSpace(lines[len(lines)-1]); filepath.IsAbs(last) {
@@ -480,6 +450,70 @@ func (n *Node) larkCLIBin(c *proto.LarkCLI) string {
 		n.mu.Unlock()
 	}
 	return p
+}
+
+// larkShellOutput is what a login shell printed for script, for the gate's asks (where lark-cli is, the shell's PATH),
+// which run inside a tool call's hook. Output waits for stdout to close, not for the shell to exit, and a background
+// job the user's shell startup leaves running (an update check, a daemon started from ~/.zshrc) inherits stdout: without
+// WaitDelay that job would decide how long the call waits, past ctx's timeout. What the shell printed is kept either way.
+func larkShellOutput(ctx context.Context, script string) []byte {
+	cmd := loginShell(ctx, script)
+	cmd.WaitDelay = time.Second
+	out, _ := cmd.Output()
+	return out
+}
+
+// larkLoginPATHRetry: how long a failed ask of the login shell's PATH stands before another try.
+const larkLoginPATHRetry = 5 * time.Minute
+
+// larkLoginPATHMark starts the line the login shell prints its PATH on, apart from what the user's shell startup
+// prints.
+const larkLoginPATHMark = "__PERSONA_LOGIN_PATH__"
+
+// larkLoginPATH is the login shell's PATH directories: the ones the assistant's Bash resolves programs in. Claude Code
+// runs each command through the user's shell snapshot (larkgate_env.go), which restores that PATH, and an npm global
+// lark-cli and the node it starts live in a version manager's directory that this process's own PATH need not have
+// (#12483). Asked at most once per larkLoginPATHRetry; nil when the shell cannot say.
+func (n *Node) larkLoginPATH() []string {
+	n.mu.Lock()
+	dirs, at := n.larkPATH, n.larkPATHAt
+	n.mu.Unlock()
+	if dirs != nil || time.Since(at) < larkLoginPATHRetry {
+		return dirs
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	out := larkShellOutput(ctx, `printf '\n`+larkLoginPATHMark+`%s\n' "$PATH"`)
+	cancel()
+	dirs = parseLoginPATH(out)
+	n.mu.Lock()
+	n.larkPATHAt = time.Now()
+	if dirs != nil {
+		n.larkPATH = dirs
+	}
+	n.mu.Unlock()
+	return dirs
+}
+
+// parseLoginPATH reads the last marked line of a login shell's output: its PATH directories. Anything else the shell
+// printed (a profile's greeting) counts for nothing, and only absolute directories are kept. nil when the line is not
+// there, so the ask is tried again later.
+func parseLoginPATH(out []byte) []string {
+	path, seen := "", false
+	for _, line := range strings.Split(string(out), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), larkLoginPATHMark); ok {
+			path, seen = v, true
+		}
+	}
+	if !seen {
+		return nil
+	}
+	dirs := []string{}
+	for _, d := range strings.Split(path, ":") {
+		if d != "" && filepath.IsAbs(d) {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
 }
 
 func larkCLIProfile(c *proto.LarkCLI) []string {

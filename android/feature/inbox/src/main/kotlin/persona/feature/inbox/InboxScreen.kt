@@ -32,6 +32,9 @@ import persona.core.navigation.Navigator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import persona.core.inbox.*
+import persona.core.moduleapi.HubModule
+import persona.core.moduleapi.ModuleRegistry
 
 /** [onOpenCard]: the app opens a request card outside any session on Agents (#5610); without it, Agents opens. */
 @Composable
@@ -120,6 +123,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         landing?.let { it.drawn++ }
         onDispose { landing?.let { it.drawn-- } }
     }
+    val isGlass = PersonaTheme.style == AppStyle.Glass
     val listStates = rememberSaveableStateHolder()
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(repository, snapshot.refreshes) {
@@ -181,14 +185,40 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             emptyList(), emptyList(), folded = false)
     // A choice draws its section alone; All draws every section, folding as before.
     val groups = if (chosen == InboxBar.ALL) displayGroups else displayGroups.filter { it.id == chosen }
-    val sources = listOf("" to res.getString(R.string.inbox_all_sources)) + snapshot.records.map { record ->
-        record.item.account to record.sourceLabel.ifBlank { if (record.feedId != null) res.getString(R.string.inbox_source_lark) else record.item.account.ifBlank { res.getString(R.string.inbox_source_mail) } }
-    }.filter { it.first.isNotEmpty() }.distinctBy { it.first }
+    val sourceOptions = remember(snapshot.records, res) {
+        snapshot.records.map { record ->
+            val label = record.sourceLabel.ifBlank {
+                if (record.feedId != null) res.getString(R.string.inbox_source_lark)
+                else record.item.account.ifBlank { res.getString(R.string.inbox_source_mail) }
+            }
+            val type = when {
+                record.isLark -> "lark"
+                record.isMail -> "mail"
+                else -> record.source
+            }
+            InboxSourceOption(record.item.account, label, type)
+        }.filter { it.id.isNotEmpty() }.distinctBy { it.id }.distinctBy { it.label }
+    }
+    val sources = listOf("" to res.getString(R.string.inbox_all_sources)) + sourceOptions.map { it.id to it.label }
     var showFilters by remember { mutableStateOf(false) }
     var filterPage by remember { mutableStateOf<String?>(null) }
     var handingOff by remember { mutableStateOf<String?>(null) }
     var composeDraft by remember { mutableStateOf<MailDraft?>(null) }
     val mailTransport by repository.mailTransport.collectAsStateWithLifecycle()
+    val mailAccess = LocalMailAccess.current
+    val larkFeatures = LocalLarkFeatures.current
+    val hubFeatures = LocalHubFeatures.current
+    val sourceVisibility = inboxSourceVisibility(
+        larkOffered = larkFeatures.chats || ModuleRegistry.isActive(HubModule.Lark, hubFeatures),
+        mailOffered = mailAccess == MailAccess.Live,
+        stored = snapshot.storedSources,
+    )
+    // The Kind sheet and the Glass strip offer the same fixed values with the same labels (#17814).
+    val kindFilterOptions = visibleInboxFilterKinds(sourceVisibility).map { it to inboxFilterKindLabel(res, it) }
+    // A hidden Mail kind choice must not remain as an invisible persisted filter (#17814), matching the web fallback.
+    LaunchedEffect(sourceVisibility.mail, kind) {
+        if (!sourceVisibility.mail && kind == "mail") filter(currentFilters.copy(kind = ""))
+    }
 
     val haptics = rememberHaptics()
     // Tap-driven row motion only (#9600). A hub refresh changes the rows with the flag clear.
@@ -265,12 +295,15 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             return
         }
         // The large title comes back on this frame, with no spring (InboxView.swift:152-153). The
-        // removal waits until that frame has been laid out, then fades in its new place
-        // (InboxView.swift:632-634). Doing both here draws the fading row on top of the next one.
+        // removal waits until that frame has been laid out, then prepares `exitFade` for one frame
+        // without arming placement yet so a hub push cannot steal the removal's tap (InboxView.swift:632-634).
         after?.invoke()
         val job = scope.launch {
             try {
                 androidx.compose.runtime.withFrameNanos { }
+                androidx.compose.runtime.withFrameNanos { }
+                listTapMotion.prepareExitFade()
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                 androidx.compose.runtime.withFrameNanos { }
                 listTapMotion.arm(ListTapMotionKind.State)
                 asked.forEach { pending[it.id] = done }
@@ -284,11 +317,13 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.NonCancellable).launch { send() }
         }
     }
-    /** [ListTapMotion.arm], then the list write on the next frame, so the spec is already measured. */
+    /** Prepares exit fade for one frame, then arms and writes on the next frame so a hub push cannot steal the tap. */
     fun animateChange(block: () -> Unit) {
-        listTapMotion.arm(ListTapMotionKind.State)
+        listTapMotion.prepareExitFade()
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
         scope.launch {
             androidx.compose.runtime.withFrameNanos { }
+            listTapMotion.arm(ListTapMotionKind.State)
             block()
         }
     }
@@ -483,8 +518,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         }
     }
     if (filterPage == "kind") JActionSheet(title = stringResource(R.string.inbox_kind), onDismiss = { filterPage = null }, actions =
-        listOf("" to res.getString(R.string.inbox_all_kinds), "mention" to res.getString(R.string.inbox_mention_me), "dm" to res.getString(R.string.inbox_kind_dm),
-            "group" to res.getString(R.string.inbox_kind_group), "mail" to res.getString(R.string.inbox_source_mail), "agent" to res.getString(R.string.inbox_kind_agent)).map { (value, label) ->
+        (listOf("" to res.getString(R.string.inbox_all_kinds)) + kindFilterOptions).map { (value, label) ->
             JAction(label, checked = kind == value) {
                 // A kind chip (InboxView.swift:1263, :1294).
                 animateChange { filter(currentFilters.copy(kind = value)) }
@@ -506,7 +540,10 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             androidx.compose.runtime.withFrameNanos { }
             androidx.compose.runtime.withFrameNanos { }
             // Jump to (InboxView.swift:924, :1099) scrolls with Theme.Motion.standard. The row swap itself stays instant.
-            listIndex.positions[key]?.let { at -> scroll.animateScrollToItem((scroll.layoutInfo.totalItemsCount - listIndex.counted).coerceAtLeast(0) + at) }
+            listIndex.positions[key]?.let { at ->
+                listTapMotion.onProgrammaticScroll()
+                scroll.animateScrollToItem((scroll.layoutInfo.totalItemsCount - listIndex.counted).coerceAtLeast(0) + at)
+            }
             jumpTo = null
         }
         BindListTapMotion(listTapMotion)
@@ -537,7 +574,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     size = JButtonSize.Small, enabled = pickedTargets.isNotEmpty())
                 if (picked.size == 1) JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { pickedMenu = true })
             }) else ({
-                if (mailTransport != null) {
+                if (mailTransport != null && mailAccess == MailAccess.Live) {
                     JIconButton(PhIcons.PencilSimple, stringResource(R.string.inbox_compose_mail), {
                         composeDraft = MailDraft(accountId = "")
                     })
@@ -559,12 +596,40 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     Bay(inboxChoiceTitle(choice.id), choice.count, Status.NeedsYou.takeIf { choice.id == InboxBar.ACTION },
                         countTone = when (choice.tone) { InboxBar.Tone.Needs -> Status.NeedsYou; InboxBar.Tone.Neutral -> Status.Idle; null -> null })
                 }
-                // A search or a link can choose All or Done past the edge of a narrow bar: it scrolls them into sight, while
-                // Needs you stays at the start so its count is in sight from every choice (DESIGN_SYSTEM 3.4), and the edge
-                // that cuts choices off fades so the strip reads as one that scrolls.
-                QuickFilterBar(bays, selected = barView.choices.indexOfFirst { it.id == chosen },
-                    onSelect = { landing?.picked(); moveBar(InboxBar.picked(bar, barView.choices[it].id)) }, revealSelected = true, pinFirst = true,
-                    fadeCut = true)
+                if (isGlass) {
+                    val capsuleGroupings = if (chosen == InboxBar.DONE || chosen == InboxBar.WORKING) emptyList() else listOf(
+                        JAction(res.getString(R.string.inbox_grouping_source), checked = grouping != InboxGroups.TIME) {
+                            filter(currentFilters.copy(grouping = InboxGroups.SOURCE))
+                        },
+                        JAction(res.getString(R.string.inbox_grouping_time), checked = grouping == InboxGroups.TIME) {
+                            filter(currentFilters.copy(grouping = InboxGroups.TIME))
+                        },
+                    )
+                    JInboxSectionCapsule(
+                        bays = bays,
+                        selected = barView.choices.indexOfFirst { it.id == chosen },
+                        onSelect = { landing?.picked(); moveBar(InboxBar.picked(bar, barView.choices[it].id)) },
+                        groupLabel = stringResource(R.string.inbox_grouping_title),
+                        groupActions = capsuleGroupings,
+                    )
+                    Spacer(Modifier.height(Tokens.Space.xs))
+                    GlassInboxFilterStrip(
+                        sources = sourceOptions,
+                        kinds = kindFilterOptions,
+                        activeSource = source,
+                        activeKind = kind,
+                        onSelectSource = { next -> animateChange { filter(currentFilters.copy(source = next)) } },
+                        onSelectKind = { next -> animateChange { filter(currentFilters.copy(kind = next)) } },
+                        onClearAll = { animateChange { filter(currentFilters.copy(source = "", kind = "")) } },
+                    )
+                } else {
+                    // A search or a link can choose All or Done past the edge of a narrow bar: it scrolls them into sight, while
+                    // Needs you stays at the start so its count is in sight from every choice (DESIGN_SYSTEM 3.4), and the edge
+                    // that cuts choices off fades so the strip reads as one that scrolls.
+                    QuickFilterBar(bays, selected = barView.choices.indexOfFirst { it.id == chosen },
+                        onSelect = { landing?.picked(); moveBar(InboxBar.picked(bar, barView.choices[it].id)) }, revealSelected = true, pinFirst = true,
+                        fadeCut = true)
+                }
                 Spacer(Modifier.height(Tokens.Space.s))
                 JSearchField(query, { filter(currentFilters.copy(query = it)) }, stringResource(R.string.inbox_search_hint))
             }
@@ -615,7 +680,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     )
                     empty == InboxBar.Empty.NoMatch -> JEmptyState(stringResource(R.string.inbox_empty_search_title), stringResource(R.string.inbox_empty_search_text, query.trim()), icon = PhIcons.MagnifyingGlass)
                     snapshot.records.isEmpty() && snapshot.interactions.isEmpty() -> JEmptyState(stringResource(R.string.inbox_empty_title),
-                        stringResource(R.string.inbox_empty_text), icon = PhIcons.Tray)
+                        stringResource(inboxEmptyText(sourceVisibility)), icon = PhIcons.Tray)
                     else -> JEmptyState(stringResource(R.string.inbox_empty_caught_up_title), stringResource(R.string.inbox_empty_caught_up_text), icon = PhIcons.CheckCircle)
                 }
             } }
@@ -627,15 +692,27 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     onStart = { selecting = true; picked = setOf(row.id); haptics(Haptic.Tap) })
                 if (row.type == InboxRowType.Interaction) {
                     interactions[row.id]?.let { interaction ->
-                        MessageItem(sender = "Persona", title = interaction.sessionTitle.ifBlank { interaction.title },
-                            preview = interaction.summary ?: interaction.title, position = position, status = Status.NeedsYou, dimmed = selecting,
-                            onClick = {
-                                if (selecting) return@MessageItem
+                        val openInteraction: () -> Unit = {
+                            if (!selecting) {
                                 // A card outside any session (`personad ask` in a plain terminal) has no chat to open.
                                 if (interaction.sessionId.isNotBlank()) navigator.navigate(ChatRoute(interaction.machineId, interaction.sessionId))
                                 else onOpenCard?.invoke(persona.core.navigation.RequestRef(interaction.machineId, interaction.id))
                                     ?: navigator.selectTab(persona.core.navigation.AppTab.Agents)
-                            })
+                            }
+                        }
+                        if (isGlass) {
+                            GlassInboxAgentRow(
+                                interaction = interaction,
+                                machineName = snapshot.machines[interaction.machineId],
+                                position = position,
+                                dimmed = selecting,
+                                onClick = openInteraction,
+                            )
+                        } else {
+                            MessageItem(sender = "Persona", title = interaction.sessionTitle.ifBlank { interaction.title },
+                                preview = interaction.summary ?: interaction.title, position = position, status = Status.NeedsYou, dimmed = selecting,
+                                onClick = openInteraction)
+                        }
                     }
                 } else records[row.id]?.let { record ->
                     val done = pending[record.item.id] ?: record.item.isDone
@@ -877,6 +954,12 @@ private fun kindLabel(res: Resources, kind: String) = when (kind) {
     "mention" -> res.getString(R.string.inbox_mention_me); "dm" -> res.getString(R.string.inbox_kind_dm)
     "group" -> res.getString(R.string.inbox_kind_group); "bot" -> res.getString(R.string.inbox_bot)
     "mail" -> res.getString(R.string.inbox_source_mail); "moment" -> res.getString(R.string.inbox_moments); else -> ""
+}
+
+/** Labels for the fixed Kind filter values shared by the Kind sheet and Glass strip (#17814). */
+internal fun inboxFilterKindLabel(res: Resources, kind: String): String = when (kind) {
+    "agent" -> res.getString(R.string.inbox_kind_agent)
+    else -> kindLabel(res, kind)
 }
 
 /** The row's kind: an @ of everyone is "@all", a mail the user was only copied on is "Cc" (the old app's labels). */

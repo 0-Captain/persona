@@ -2,41 +2,50 @@ import { managedProvider } from "../lib/compatibility";
 // Settings (docs/web/web.md): appearance, where the assistant runs, "Models" (every launcher: rc-file and PATH ones synced, the
 // built-in claude, Persona ones kept by the hub — docs/integrations/launchers.md), this browser and the other devices, about. The same data as the app's Settings.
 import { BASE, stripBase } from "../lib/base";
-import { href } from "../lib/router";
+import { replaceReturnedEntry, href, subscribeRoute } from "../lib/router";
 import { takeOverlayEntry } from "../lib/back-close";
 import { useScrollMemory } from "../lib/scroll-memory";
 import { Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText } from "../lib/api";
-import { splitDevices } from "../lib/devices";
+import { groupDevices, type DeviceGroupKey } from "../lib/devices";
 import { ago } from "../lib/format";
+import { agentName, isTraeCli } from "../lib/agent-kind";
 import { install, useInstall, type InstallState } from "../lib/pwa";
 import { useStore } from "../lib/store";
 import { composing } from "../lib/send-history";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../ui/atoms";
+import { NoticeDot } from "../ui/NoticeDot";
+import { useHasUnseenLabs } from "../lib/labs-seen";
 import { Icon, type IconName } from "../ui/icons";
 import { ExtensionThemePicker } from "../ui/ExtensionThemePicker";
 import { setTheme, useTheme, type Theme } from "./theme";
-import { Group, Row, Pill, RowConfirm, Switch } from "./settings/SettingsParts";
+import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/SettingsParts";
 import { LanguageRow } from "./settings/LanguageRow";
-import { FontRows, RecentChatsRow, SidebarIconsRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
+import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
 import { setAgentDetails, useAgentDetails } from "../lib/context-usage";
+import { setConfirmationEnabled, useApprovalConfirmation } from "../lib/approval-confirmation";
 import { setSidebarTerminals, useSidebarTerminals } from "../lib/sidebar-terminals";
 import { HubList } from "./Hubs";
 import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
 import { SavedPrompts } from "./settings/SavedPrompts";
-import { SourcesUI } from "./subscriptions/SourcesUI";
 import { useInboxSourcesShown } from "../lib/subscriptions";
 import { ModelConfiguration } from "./settings/ModelConfiguration";
+import { RuntimesCard } from "./settings/RuntimesCard";
+import { ExecutionChannelsCard } from "./settings/ExecutionChannelsCard";
+import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./settings/ChannelAliasNote";
 import { HiddenAgentDirs } from "./settings/HiddenAgentDirs";
+import { HerdrSessions } from "./settings/HerdrSessions";
 import { AgentSettings } from "./settings/AgentSettings";
 import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { StartPageGroup } from "./settings/StartPage";
 import { AgentsDisplayRow } from "./settings/AgentsDisplayRow";
 import { AgentGroup } from "./settings/AgentGroup";
 import { AssistantSettings } from "./settings/AssistantSettings";
-import { PersonaPicker } from "./assistant/Persona";
+import { PersonaPicker } from "./assistant/PersonaPicker";
 import { TriageSettings } from "./settings/TriageSettings";
 import { TranslationSettings } from "./settings/TranslationSettings";
 import { ShortcutSettings } from "./settings/ShortcutSettings";
@@ -46,9 +55,10 @@ import { DevModeRows } from "./settings/DevModeSettings";
 import { ChannelList, ChannelPage } from "./settings/Channels";
 import { ConnectDevice } from "./settings/ConnectDevice";
 import { settingsTarget } from "../lib/channels";
-import { extensionsRoute, routeSub } from "../lib/extension-market";
-import { otherManager, ownedSub, parseOwnedSub, pinManagerAt, useChosenManager } from "../lib/manager-choice";
+import { routeSub } from "../lib/extension-market";
+import { otherManager, ownedSub, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../lib/manager-choice";
 import { HubSettings } from "./settings/HubSettings";
+import { RecoverySettings } from "./settings/RecoverySettings";
 import { ManagersSettings } from "./settings/ManagersSettings";
 import { LauncherQuota } from "./settings/LauncherQuota";
 import { LauncherExtensionSections } from "./settings/ExtensionView";
@@ -64,13 +74,20 @@ import { ProviderLinkCopy } from "./settings/ProviderLinkCopy";
 import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type LauncherSync } from "../lib/launcher-list";
 import { TerminalModeRow } from "./settings/TerminalModeSetting";
 import { AgentOpenRow } from "./settings/AgentOpenSetting";
-import { AGENT_KINDS, ASSISTANT_TABS, categoryState, FROM_LIST, itemIsPage, itemState, NAV_GROUPS, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, SENT_SUB, stepsToList, TAB_INFO, TABS, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
+import { SeenRowsRow } from "./settings/SeenRowsSetting";
+import { ADVANCED_HUB_TABS, AGENT_KINDS, ASSISTANT_TABS, categoryState, FROM_LIST, INTEGRATIONS_SETTINGS_REGISTRATION, integrationChildState, integrationParent, isAdvancedHubTab, isCoreTab, isModuleTab, itemIsPage, itemState, navGroups, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, SENT_SUB, stepsToList, tabInfo, TAB_INFO, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
+import { decodeIntegrationsRoute, integrationHref, integrationManager, integrationScope, isIntegrationDetailRoute, isIntegrationTab, isLegacyIntegrationTab, readIntegrationsAddress, type IntegrationsRoute, type IntegrationView } from "./settings/integrations-route";
+import { useOtherIntegrationsMode } from "./settings/integrations-mode";
+import { moduleFeaturesSource } from "../core/module-features";
+import { useModuleStates } from "../core/module-host";
+import { ModuleSettingsPage } from "../core/ModuleSettingsPage";
 import { searchSettings, type SearchGroup } from "./settings/search";
 import { GroupAction, GroupFooter, GroupTitle, hasFooter } from "./settings/SettingsGroups";
 import { SHEET_QUERY, useMedia } from "../ui/overlay";
 import { lazyDialog, lazyOverlay, useOpened } from "./LazyOverlay";
 import { lazyPage } from "../lib/lazy-page";
 import { formatList, t } from "../i18n";
+import { settingsPrefill } from "../lib/settings-prefill";
 
 // ── types (docs/integrations/launchers.md) ───────────────────────────
 
@@ -95,6 +112,8 @@ interface LauncherView extends ProviderView {
   agent?: "claude" | "codex" | "agy" | string;
   /** Managed: pi can use it too on the computers in its scope (docs/integrations/pi.md "Persona's model providers"). */
   pi?: boolean;
+  /** A managed channel's read-only alias (docs/assistant/execution-spec.md): edited on the Channels card. */
+  channel?: string;
   machines?: string[];
   hidden?: boolean;
   /** zshrc: the rc files it was found in; absent from older hubs (all ~/.zshrc). */
@@ -149,63 +168,129 @@ export function tokens(n: number): string {
 // the sidebar (NavRow). Every other category draws with the Settings chunk as before.
 const Extensions = lazyPage(() => import("./settings/Extensions").then((m) => m.Extensions));
 const Connectors = lazyPage(() => import("./settings/Connectors").then((m) => m.Connectors));
-// Labs and its configuration form come with their own chunk, on first open (src/startup-preload.ts FIRST_SCREEN_BUDGET)
+const Integrations = lazyPage(() => import("./settings/Integrations").then((m) => m.Integrations));
+const SourcesUI = lazyPage(() => import("./subscriptions/SourcesUI").then((m) => m.SourcesUI));
+// Labs and the shared configuration form load on first use.
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
-const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors };
+const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
+const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
 
 function readSettingsLocation() {
-  const redirect = redirectLegacySettings(location.search, location.hash, stripBase(location.pathname));
-  if (redirect) history.replaceState(history.state, "", BASE + redirect);
-  return settingsAt(location.search, location.hash);
+  return { path: stripBase(location.pathname), search: location.search, hash: location.hash, state: history.state as unknown };
+}
+
+function popSettingsItem() {
+  if (!takeOverlayEntry()) return history.back();
+  history.replaceState(null, "", location.href);
+  history.go(-2);
 }
 
 export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
+  // a module switched on or off adds or takes away its categories (core/module-host.ts settingsTabs)
+  useModuleStates();
   const phone = useMedia(SHEET_QUERY);
-  // list pages (channels / connectors / extensions) keep their list beside the open item from this width
+  // list pages (channels / connectors / extensions / integrations) keep their list beside the open item from this width
   const twoCol = useMedia("(min-width: 900px)");
-  // The category (null: none named, the phone's list) and the purpose (model configuration) or extension ("Extensions") it has open.
-  const [at, setAt] = useState(readSettingsLocation);
-  // Back from a category opened from the list: the URL went back, the page follows it.
-  useEffect(() => {
-    const back = () => {
-      const path = stripBase(location.pathname);
-      if (path !== "/settings" && path !== "/settings/sent" && path !== "/settings/sent/") return;
-      const now = readSettingsLocation();
-      setAt((was) => (was.tab === now.tab && was.sub === now.sub && was.section === now.section ? was : now));
-    };
-    addEventListener("popstate", back);
-    return () => removeEventListener("popstate", back);
-  }, []);
-  const listed = phone && !at.tab;
-  const tab: Tab = at.tab ?? "general";
-  // one scroller shows the list and every page: each keeps its own spot, and Back to the list lands where it was (#5133).
-  // An item that opens in a dialog over its category's page (a model purpose) is not a page: the key leaves it out, so
-  // opening and closing it leave the page where it was (#4282).
-  const scroller = useRef<HTMLDivElement>(null);
-  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${itemIsPage(tab) ? (at.sub ?? "") : ""}`);
-  const { sub } = at;
   // The current assistant's group (docs/assistant/managers.md "The current assistant"): its pages read and write that
   // assistant only. Their merged lists are filtered by it, its configuration editors name it, and what else they ask of
   // its manager (ASSISTANT_PREFIXES) names it while the page is open.
   const picked = useChosenManager();
-  useLayoutEffect(() => (ASSISTANT_TABS.has(tab) ? pinManagerAt(ASSISTANT_PREFIXES, otherManager(picked ?? undefined)) : undefined), [tab, picked]);
+  const targetManager = useShownManager();
+  const integrationsMode = useStore((s) =>
+    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.integrations_v2 === true : "loading",
+  );
+  const integrationsV2 = integrationsMode === true;
+  const [address, setAddress] = useState(readSettingsLocation);
+  const integrationAddress = useMemo(() => readIntegrationsAddress(address.search, address.path), [address.search, address.path]);
+  const integration = integrationAddress?.route;
+  const namedManager = integration && integrationManager(integration.scope);
+  const other = namedManager && namedManager !== targetManager ? namedManager : undefined;
+  const otherMode = useOtherIntegrationsMode(other);
+  const mode = other ? otherMode : integrationsMode;
+  const unavailable = integration?.view.kind === "unavailable" || mode === "unavailable";
+  const redirect = redirectLegacySettings(address.search, address.hash, address.path, mode === "unavailable" ? "loading" : mode, integrationAddress);
+  useLayoutEffect(() => {
+    if (!redirect) return;
+    history.replaceState(history.state, "", BASE + redirect);
+    setAddress(readSettingsLocation());
+  }, [redirect]);
+  const advancedReturn = useRef<"parent" | "child" | null>(null);
+  // External in-app navigation to /settings (e.g. "Change in Settings" from the sidebar while Settings is already open).
+  useEffect(() => subscribeRoute(() => {
+    const path = stripBase(location.pathname);
+    if (path === "/settings" || path.startsWith("/settings/")) {
+      const target = settingsAt(location.search, location.hash);
+      if (advancedReturn.current === "parent" && target.tab !== "advanced") {
+        // A sidebar selection can replace Advanced between Back and Forward. Return to the child's
+        // entry before replacing it so both the actual previous page and later history survive.
+        advancedReturn.current = "child";
+        history.forward();
+        return;
+      }
+      if (advancedReturn.current === "child" && target.tab && isAdvancedHubTab(target.tab)) {
+        replaceReturnedEntry(BASE + settingsHref("advanced", null, false), categoryState(history.state));
+      }
+      advancedReturn.current = null;
+      setAddress(readSettingsLocation());
+    }
+  }), []);
+  const canonical = redirect ? new URL(redirect, location.origin) : address;
+  const at = unavailable ? { tab: "integrations" as const, sub: null, section: null } : settingsAt(canonical.search, canonical.hash);
+  const listed = phone && !at.tab;
+  const tab: Tab = at.tab ?? "general";
+  const advancedChild = isAdvancedHubTab(tab);
+  const linkedManager = at.section === "repositories" || at.section === "knowledge-items"
+    ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
+  const manager = namedManager ?? linkedManager ?? otherManager(picked ?? undefined);
+  const loadingIntegration = mode === "loading" && (tab === "integrations" || Boolean(namedManager));
+  const canShowIntegration = !unavailable && !loadingIntegration;
+  const parent = integration ? integrationParent(address.state) : null;
+  // one scroller shows the list and every page: each keeps its own spot, and Back to the list lands where it was (#5133).
+  // An item that opens in a dialog over its category's page (a model purpose) is not a page: the key leaves it out, so
+  // opening and closing it leave the page where it was (#4282).
+  const scroller = useRef<HTMLDivElement>(null);
+  useScrollMemory(scroller, listed ? "settings" : `settings/${tab}/${namedManager ? `${namedManager}/` : ""}${itemIsPage(tab) ? (at.sub ?? "") : ""}`);
+  const { sub } = at;
+  const view = integration?.view;
+  const legacyChannel = view?.kind === "channel" || view?.kind === "builtin"
+    ? view.id === "feishu-bot" ? "feishu" : view.id
+    : undefined;
+  // The host excludes both the Settings navigation and the app sidebar (including a resized sidebar).
+  const [wideIntegrations, setWideIntegrations] = useState(false);
+  useLayoutEffect(() => {
+    const host = scroller.current;
+    if (!host || tab !== "integrations" || phone) return;
+    // Reserve 440px for the detail beside the 300px list, including its page padding.
+    const measure = () => setWideIntegrations(host.clientWidth >= 740);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [tab, phone]);
+  const extensionPrefill = tab === "extensions" || tab === "integrations" ? settingsPrefill(canonical.search) : undefined;
+  useLayoutEffect(() => (
+    ASSISTANT_TABS.has(tab) && canShowIntegration ? pinManagerAt(ASSISTANT_PREFIXES, manager) : undefined
+  ), [tab, manager, canShowIntegration]);
   // Another assistant made current with one of the group's items open (a connector, an extension, a channel, a model
   // purpose): that item is the last assistant's, so the page goes back to its list, which then lists the new one's.
-  const [pickSeen, setPickSeen] = useState(picked);
-  if (pickSeen !== picked) {
-    setPickSeen(picked);
-    if (ASSISTANT_TABS.has(tab) && sub) setAt({ tab, sub: null, section: null });
-  }
-  // the address follows an item closed so
+  const pickSeen = useRef(picked);
   useLayoutEffect(() => {
-    if (ASSISTANT_TABS.has(tab) && !sub && settingsAt(location.search, location.hash).sub) history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
-  }, [tab, sub, phone]);
+    if (pickSeen.current === picked) return;
+    pickSeen.current = picked;
+    if (!ASSISTANT_TABS.has(tab) || !sub || namedManager) return;
+    history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
+    setAddress(readSettingsLocation());
+  }, [tab, sub, phone, picked, namedManager]);
   useEffect(() => {
     if (!at.section || listed) return;
     const section = document.getElementById(`settings-${at.section}`);
-    if (!section) return;
+    if (!section) {
+      setScrollAnchor(at.section);
+      return;
+    }
     section.scrollIntoView?.({ block: "start" });
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => section.scrollIntoView?.({ block: "start" }));
@@ -219,52 +304,121 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const hasChannels = useStore((s) => s.features.includes("channels"));
   // Inbox Sources (#5278) only with a manager that draws them; a link to it still opens it
   const hasSources = useInboxSourcesShown();
-  const shown = (k: Tab) => (k !== "extensions" || hasExtensions || tab === "extensions") && (k !== "channels" || hasChannels || tab === "channels") &&
-    (k !== "sources" || hasSources || tab === "sources");
+  const shown = (k: Tab) => {
+    const visibility = { integrationsV2, activeTab: tab, hasChannels, hasExtensions, hasSources };
+    if (k === INTEGRATIONS_SETTINGS_REGISTRATION.id) return INTEGRATIONS_SETTINGS_REGISTRATION.isVisible(visibility);
+    if (isLegacyIntegrationTab(k)) return INTEGRATIONS_SETTINGS_REGISTRATION.isLegacyTabVisible(k, visibility);
+    return true;
+  };
   const contentId = useId();
   const configurationOwner = useRef<string | null>(new URLSearchParams(location.search).get("manager"));
-  const pick = (k: Tab, id: string | null = null, section?: SettingsSection) => {
+  const openIntegration = (
+    next: IntegrationsRoute,
+    action: "push" | "replace" | "root" = "push",
+    legacyHref?: string,
+    anchor?: string,
+  ) => {
+    const owner = integrationManager(next.scope);
+    const nextMode = !owner || owner === targetManager ? integrationsMode : owner === namedManager ? mode : "loading";
+    const useUnified = typeof nextMode === "boolean" ? nextMode : tab === "integrations" || !legacyHref;
+    let to = useUnified || !legacyHref ? integrationHref(next, useUnified) : legacyHref;
+    if (anchor) to += `#${anchor}`;
+    const state: unknown = history.state;
+    if (action !== "root" && to === stripBase(location.pathname) + location.search + location.hash) return;
+    if (listed) history.pushState({ [FROM_LIST]: true }, "", BASE + to);
+    else if (action === "push" && integration && integration.view.kind !== "unavailable") {
+      const child = integrationChildState(state, integration);
+      if (takeOverlayEntry()) history.replaceState(child, "", BASE + to);
+      else history.pushState(child, "", BASE + to);
+    } else {
+      history.replaceState(action === "replace" ? state : categoryState(state), "", BASE + to);
+    }
+    setAddress(readSettingsLocation());
+  };
+  const pick = (k: Tab, id: string | null = null, section?: SettingsSection, options?: { anchor?: string; manager?: string }) => {
     configurationOwner.current = new URLSearchParams(location.search).get("manager") ?? configurationOwner.current;
+    if (isIntegrationTab(k)) {
+      if (k === tab && !id && parent?.view.kind === "list" && parent.scope.kind === "current") return popSettingsItem();
+      return openIntegration(decodeIntegrationsRoute(k, id), id ? "push" : "root", settingsHref(k, id, phone), options?.anchor);
+    }
     const state: unknown = history.state;
     // Out of an item's page opened on its category's page: back to that page's entry, as Back does, so neither a copy of
     // it nor the item is left to go back to. A sheet open over the item has an entry of its own on top: off with both,
     // its marker taken first so its close does not go back once more.
-    if (k === tab && sub && !id && openedFromSub(state)) {
-      setAt({ tab: k, sub: null, section: section ?? null });
-      if (!takeOverlayEntry()) return history.back();
-      history.replaceState(null, "", location.href);
-      return history.go(-2);
+    const returningToAdvanced = advancedChild && k === "advanced";
+    if (((k === tab && sub && !id) || returningToAdvanced) && openedFromSub(state)) {
+      if (returningToAdvanced) advancedReturn.current = "parent";
+      return popSettingsItem();
     }
-    setAt({ tab: k, sub: id, section: section ?? null });
     // the hub's page keeps its own choice of manager (the download mirrors); the current assistant's pages follow the pick
-    const to = settingsHref(k, id, phone, k === "hub" ? configurationOwner.current : null, section);
+    let to = settingsHref(k, id, phone, k === "hub" ? configurationOwner.current : options?.manager, section);
+    if (options?.anchor) to += `#${options.anchor}`;
     // from the phone's list the category goes on top of it, and an item's page on top of its category's page, so Back
     // returns to each; another item of the category keeps the entry's way back, another category only the way to the list
     if (listed) history.pushState({ [FROM_LIST]: true }, "", BASE + to);
-    else if (k === tab && !sub && id && itemIsPage(k)) {
+    else if ((k === tab && !sub && id && itemIsPage(k)) || (tab === "advanced" && isAdvancedHubTab(k))) {
       if (takeOverlayEntry()) history.replaceState(itemState(state), "", BASE + to);
       else history.pushState(itemState(state), "", BASE + to);
-    } else history.replaceState(k === tab && sub && id && openedFromSub(state) ? state : categoryState(state), "", BASE + to);
+    } else {
+      const sameParent = (k === tab && sub && id) || (advancedChild && isAdvancedHubTab(k));
+      const nextState = sameParent && openedFromSub(state) ? state : categoryState(state);
+      history.replaceState(nextState, "", BASE + to);
+    }
+    setAddress(readSettingsLocation());
+  };
+  const openLegacyIntegration = (k: "extensions" | "channels" | "connectors", id: string, fromList = false) => {
+    const next = decodeIntegrationsRoute(k, id);
+    if (next.scope.kind === "current" && integration) next.scope = integration.scope;
+    if (integration && new URLSearchParams(address.search).has("filter")) next.filter = integration.filter;
+    // The old pages own their item spellings, including the legacy Feishu channel.
+    let to = settingsHref(k, id, phone, integrationManager(next.scope));
+    if (next.filter !== "all") to += `&filter=${next.filter}`;
+    const sibling = fromList && sub && isIntegrationDetailRoute(next.view);
+    return openIntegration(next, sibling ? "replace" : "push", to);
+  };
+  const openLegacyItem = (k: "extensions" | "channels" | "connectors", id: string | null) => {
+    if (!id) return backIntegration();
+    openLegacyIntegration(k, id, true);
   };
   const toList = () => {
     configurationOwner.current = new URLSearchParams(location.search).get("manager") ?? configurationOwner.current;
     const steps = stepsToList(history.state);
     if (steps) return steps === 1 ? history.back() : history.go(-steps);
     history.replaceState(null, "", href({ name: "settings" }));
-    setAt({ tab: null, sub: null, section: null });
+    setAddress(readSettingsLocation());
   };
   // On a phone the top bar's Back steps out of an item's page (a connector, a channel, an extension) to where the page's
   // own Back went, so that page draws none (audit item 64): its category's page, or, from a page inside an extension's
   // or the market's, that page; from a category it goes to the list. The Lark bot's settings are a dialog over the
   // Connectors list, not a page, so its address leaves the top bar going to the list.
   const itemOpen = phone && !!sub && itemIsPage(tab) && !(tab === "connectors" && sub === "feishu-bot");
-  const up = itemOpen && sub ? itemParent(tab, sub) : null;
+  const integrationUp = integration && (parent || integration.view.kind !== "list") && !(tab === "sources" && !sub && !parent)
+    && !(tab === "connectors" && sub === "feishu-bot" && !parent);
+  const up = integrationUp ? { label: integrationBackLabel(tab, parent?.view) }
+    : itemOpen ? { label: t("settings.back_to", { name: tabInfo(tab).label }) } : null;
+  const backLabel = advancedChild ? t("settings.back_to", { name: TAB_INFO.advanced.label }) : up?.label ?? t("settings.back");
+  const backIntegration = () => {
+    if (!integration) return;
+    if (parent) return popSettingsItem();
+    const scope = unavailable ? integrationScope() : integration.scope;
+    const filter = integration.filter === "all" && tab === "channels" ? "channels"
+      : integration.filter === "all" && tab === "connectors" ? "data" : integration.filter;
+    openIntegration({ scope, view: { kind: tab === "sources" ? "data-flow" : "list" }, filter }, "root");
+  };
+  const goBack = () => {
+    if (advancedChild) pick("advanced");
+    else if (integrationUp) backIntegration();
+    else if (itemOpen) pick(tab);
+    else toList();
+  };
   // Settings search: filters the sidebar categories, and jumps to a group or a setting's row inside a page (scroll +
   // brief highlight).
   const [query, setQuery] = useState("");
-  const search = searchSettings(query);
+  const search = searchSettings(query, integrationsV2);
   // Inbox Sources' relationship view (#5741) takes the wide page while it is shown; the list keeps its width.
   const [sourcesGraph, setSourcesGraph] = useState(false);
+  // Wide extension plugin_page views (code/diff/split/columns/graph/scene/map) expand to the full extension page width.
+  const [extensionPageWide, setExtensionPageWide] = useState(false);
   const [scrollAnchor, setScrollAnchor] = useState<string | null>(null);
   useEffect(() => {
     if (!scrollAnchor) return;
@@ -274,11 +428,21 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     let prev = "";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let observer: MutationObserver | undefined;
+    let resize: ResizeObserver | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     // a group's card is lit, a row itself; a row is brought to the middle, a group to the top
     const show = (el: HTMLElement) => {
       clearTimeout(timer);
       const row = el.hasAttribute("data-settings-row");
-      el.scrollIntoView({ block: row ? "center" : "start" });
+      const align = () => el.scrollIntoView?.({ block: row ? "center" : "start" });
+      align();
+      if (typeof ResizeObserver !== "undefined") {
+        resize = new ResizeObserver(align);
+        resize.observe(el);
+        // The viewport can keep its height while async groups above the target grow.
+        if (box?.firstElementChild) resize.observe(box.firstElementChild);
+        settleTimer = setTimeout(() => resize?.disconnect(), 500);
+      }
       card = row ? el : el.querySelector<HTMLElement>(":scope > div") ?? el;
       prev = card.style.boxShadow;
       card.style.boxShadow = "inset 0 0 0 2px var(--accent)";
@@ -306,22 +470,46 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     return () => {
       observer?.disconnect();
       clearTimeout(timer);
+      resize?.disconnect();
+      clearTimeout(settleTimer);
       if (card) card.style.boxShadow = prev;
     };
   }, [scrollAnchor, tab]);
   const goGroup = (g: SearchGroup) => {
     setQuery("");
     const agent = g.tab === "agents" ? AGENT_KINDS.find((id) => g.anchor === `settings-${id}`) : undefined;
-    pick(g.tab, null, agent);
+    pick(g.tab, g.sub ?? null, agent);
     setScrollAnchor(g.anchor);
   };
+  const openSettingsUrl = (url: string, manager?: string) => {
+    const target = settingsTarget(url);
+    if (!target || !(isCoreTab(target.tab) || isModuleTab(target.tab))) return;
+    const owner = manager ?? namedManager;
+    if (owner && isIntegrationTab(target.tab)) {
+      const next = decodeIntegrationsRoute(target.tab, target.sub);
+      if (next.scope.kind === "current") next.scope = integrationScope(owner);
+      if (integration) next.filter = integration.filter;
+      openIntegration(next, "push", undefined, target.anchor);
+    } else {
+      pick(target.tab as Tab, target.sub, undefined, { anchor: target.anchor, manager: owner });
+    }
+    if (target.anchor) setScrollAnchor(target.anchor);
+  };
+  const onExtensionPage = view?.kind === "page";
+  const integrationsSplit =
+    !listed &&
+    !phone &&
+    wideIntegrations &&
+    tab === "integrations" &&
+    canShowIntegration &&
+    Boolean(integration && isIntegrationDetailRoute(integration.view));
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
-      <header className="flex min-h-14 shrink-0 items-center gap-2 border-b border-line px-3 py-2 sm:px-4">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         {phone && at.tab ? (
           <>
-            <IconButton icon="chevronLeft" label={up ? up.label : t("settings.back")} onClick={up ? () => pick(tab, up.sub) : toList} />
-            <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{TAB_INFO[tab].label}</h1>
+            <IconButton icon="chevronLeft" label={backLabel} onClick={goBack} />
+            <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{tabInfo(tab).label}</h1>
           </>
         ) : (
           <>
@@ -332,31 +520,74 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </header>
       <div className="flex min-h-0 min-w-0 flex-1">
         {!phone && (
-          <SettingsNav tab={tab} query={query} onQuery={setQuery} search={search} shown={shown} onPick={pick} onGroup={goGroup} contentId={contentId} />
+          <SettingsNav tab={tab} query={query} onQuery={setQuery} search={search} shown={shown} integrationsV2={integrationsV2} onPick={pick} onGroup={goGroup} contentId={contentId} />
         )}
-        <div ref={scroller} id={contentId} role={listed ? undefined : "region"} aria-label={listed ? undefined : TAB_INFO[tab].label} tabIndex={0} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
+        <div
+          ref={scroller}
+          id={contentId}
+          role={listed ? undefined : "region"}
+          aria-label={listed ? undefined : tabInfo(tab).label}
+          tabIndex={0}
+          data-integrations-split-host={integrationsSplit ? "" : undefined}
+          className={cx(
+            "min-h-0 min-w-0 flex-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+            integrationsSplit ? "flex h-full overflow-hidden" : "overflow-y-auto overscroll-contain",
+          )}
+        >
           {listed ? (
             <div className="px-4 py-5" style={{ animation: `fade-up 320ms ${EASE} both` }}>
-              <SettingsList shown={shown} onPick={pick} />
+              <SettingsList shown={shown} integrationsV2={integrationsV2} onPick={pick} />
             </div>
           ) : (
-            <div key={ASSISTANT_TABS.has(tab) ? `${tab}@${picked ?? ""}` : tab} className={cx("mx-auto px-5 py-6 sm:px-8", tab === "channels" || tab === "connectors" || tab === "extensions" || (tab === "sources" && sourcesGraph) ? "max-w-[1120px]" : "max-w-[760px]")} style={{ animation: `fade-up 320ms ${EASE} both` }}>
+            <div
+              key={ASSISTANT_TABS.has(tab) ? `${tab}@${namedManager ?? linkedManager ?? targetManager}` : tab}
+              className={
+                integrationsSplit
+                  ? "flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+                  : cx(
+                      "mx-auto px-5 py-6 sm:px-8",
+                      onExtensionPage && extensionPageWide
+                        ? "max-w-[1680px]"
+                        : tab === "integrations" || tab === "channels" || tab === "connectors" || tab === "extensions" || (tab === "sources" && sourcesGraph)
+                          ? "max-w-[1120px]"
+                          : "max-w-[760px]",
+                    )
+              }
+              style={{ animation: `fade-up 320ms ${EASE} both` }}
+            >
               {tab === "general" && <General onModel={() => pick("models", "translate", "model-config")} />}
-              {tab === "persona" && <AssistantProfile onTriageModel={() => pick("models", "agent.triage", "model-config")} />}
+              {tab === "advanced" && <Advanced onPick={pick} />}
+              {advancedChild && !phone && (
+                <Button tone="quiet" icon="chevronLeft" aria-label={backLabel} onClick={goBack} className="-ml-2 mb-3">{TAB_INFO.advanced.label}</Button>
+              )}
+              {tab === "persona" && <AssistantProfile manager={linkedManager} onTriageModel={() => pick("models", "agent.triage", "model-config")} />}
               {tab === "avatar" && (
                 <Group title={t("settings.avatar")} footer={t("settings.avatar_footer")} anchor="avatar">
                   <PersonaPicker onExtensions={() => pick("extensions")} />
                 </Group>
               )}
               {tab === "notifications" && <NotificationSettings />}
-              {tab === "knowledge" && <KnowledgeSelection />}
+              {tab === "knowledge" && <KnowledgeSelection manager={linkedManager} />}
               {tab === "prompts" && <SavedPrompts />}
-              {tab === "sources" && <SourcesUI title={TAB_INFO.sources.label} onGraph={setSourcesGraph} />}
+              {tab === "sources" && canShowIntegration && (
+                <Suspense fallback={<Loading />}>
+                  {sub && !phone && (
+                    <Button tone="quiet" icon="chevronLeft" onClick={backIntegration} className="-ml-2 mb-3">
+                      {integrationBackLabel(tab, parent?.view)}
+                    </Button>
+                  )}
+                  <SourcesUI key={manager} manager={manager} title={TAB_INFO.sources.label}
+                    state={integration?.view.kind === "source" ? integration.view.state : undefined} onGraph={setSourcesGraph} />
+                </Suspense>
+              )}
               {tab === "models" && <>
                 <section id="settings-providers" className="scroll-mt-4">
                   <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{TAB_INFO.models.label}</h2>
                   <Models />
                 </section>
+                {/* the four dimensions (docs/assistant/execution-spec.md): the engines, then the channels they run on */}
+                <section id="settings-runtimes" className="scroll-mt-4"><RuntimesCard /></section>
+                <section id="settings-execution-channels" className="scroll-mt-4"><ExecutionChannelsCard /></section>
                 <section id="settings-model-config" className="scroll-mt-4">
                   {/* no section: the row is on the page in view, which stays where it is (#4282) */}
                   <ModelConfiguration open={sub} onOpen={(id) => pick("models", id)} onProviders={() => pick("models", null, "providers")} />
@@ -366,46 +597,65 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <Group title={t("settings.agent_preferences")} anchor="agents-display"><AgentsDisplayRow /></Group>
                 <AgentSections section={at.section} />
               </>}
-              {tab === "channels" && (sub ? (twoCol ? (
+              {unavailable && (
+                <Group>
+                  <div className="px-4 py-3">
+                    {!phone && <Button tone="quiet" icon="chevronLeft" onClick={backIntegration} className="-ml-2">{integrationBackLabel(tab, parent?.view)}</Button>}
+                    <SettingsHint>{t(integration?.view.kind === "unavailable" ? "settings-integrations.link_conflict" : "settings.start_page_unavailable")}</SettingsHint>
+                  </div>
+                </Group>
+              )}
+              {loadingIntegration && !unavailable && <Loading />}
+              {tab === "integrations" && integration && canShowIntegration && (
+                <Suspense fallback={integrationsSplit ? <div className="p-6"><Loading /></div> : <Loading />}>
+                  <Integrations
+                    route={integration}
+                    prefill={extensionPrefill}
+                    twoCol={integrationsSplit}
+                    headerBack={phone}
+                    parentView={parent?.view}
+                    onBack={backIntegration}
+                    onOpen={openIntegration}
+                    onPageWide={setExtensionPageWide}
+                    onSettings={openSettingsUrl}
+                  />
+                </Suspense>
+              )}
+              {tab === "channels" && canShowIntegration && (legacyChannel ? (twoCol ? (
                 <div className="flex gap-6">
-                  <div className="w-[300px] shrink-0"><ChannelList openBeside={sub} onOpen={(id) => pick("channels", id)} onMarketItem={(market, id) => pick("extensions", routeSub({ kind: "item", market, id }))} /></div>
-                  <div className="min-w-0 flex-1"><ChannelPage key={sub} {...parseOwnedSub(sub)} onBack={() => pick("channels")} onSettings={(url) => {
-                    const target = settingsTarget(url);
-                    if (target && TABS.includes(target.tab as Tab)) pick(target.tab as Tab, target.sub);
-                  }} /></div>
+                  <div className="w-[300px] shrink-0"><ChannelList manager={namedManager} openBeside={sub} onOpen={(id) => openLegacyItem("channels", id)} onMarketItem={(market, id) => openLegacyIntegration("extensions", routeSub({ kind: "item", market, id })!)} /></div>
+                  <div className="min-w-0 flex-1"><ChannelPage key={sub} id={legacyChannel} manager={manager} onBack={backIntegration} onSettings={openSettingsUrl} /></div>
                 </div>
               ) : (
-                <ChannelPage key={sub} {...parseOwnedSub(sub)} onBack={() => pick("channels")} headerBack={phone} onSettings={(url) => {
-                  const target = settingsTarget(url);
-                  if (target && TABS.includes(target.tab as Tab)) pick(target.tab as Tab, target.sub);
-                }} />
+                <ChannelPage key={sub} id={legacyChannel} manager={manager} onBack={backIntegration} headerBack={phone} onSettings={openSettingsUrl} />
               )) : (
-                <ChannelList onOpen={(id) => pick("channels", id)} onMarketItem={(market, id) => pick("extensions", routeSub({ kind: "item", market, id }))} />
+                <ChannelList manager={namedManager} onOpen={(id) => openLegacyItem("channels", id)} onMarketItem={(market, id) => openLegacyIntegration("extensions", routeSub({ kind: "item", market, id })!)} />
               ))}
-              {tab === "connectors" && <Suspense fallback={<Loading />}>{sub && sub !== SENT_SUB && sub !== "feishu-bot" && twoCol ? (
+              {tab === "connectors" && canShowIntegration && <Suspense fallback={<Loading />}>{sub && sub !== SENT_SUB && sub !== "feishu-bot" && twoCol ? (
                 <div className="flex gap-6">
-                  <div className="w-[300px] shrink-0"><Connectors open={null} openBeside={sub} onOpen={(id) => pick("connectors", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} /></div>
-                  <div className="min-w-0 flex-1"><Connectors open={sub} onOpen={(id) => pick("connectors", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} /></div>
+                  <div className="w-[300px] shrink-0"><Connectors manager={namedManager} open={null} openBeside={sub} onOpen={(id) => openLegacyItem("connectors", id)} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} /></div>
+                  <div className="min-w-0 flex-1"><Connectors manager={namedManager} open={sub} onOpen={(id) => openLegacyItem("connectors", id)} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} /></div>
                 </div>
               ) : (
-                <Connectors open={sub} headerBack={phone} onOpen={(id) => pick("connectors", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} />
+                <Connectors manager={namedManager} open={sub} headerBack={phone} onOpen={(id) => openLegacyItem("connectors", id)} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} />
               )}</Suspense>}
-              {tab === "extensions" && <Suspense fallback={<Loading />}>{extensionsRoute(sub).kind === "extension" && twoCol ? (
+              {tab === "extensions" && canShowIntegration && <Suspense fallback={<Loading />}>{view?.kind === "extension" && twoCol ? (
                 <div className="flex gap-6">
-                  <div className="w-[300px] shrink-0"><Extensions open={null} openBeside={sub} onOpen={(id) => pick("extensions", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} onConnector={(id, manager) => pick("connectors", ownedSub(id, manager))} /></div>
-                  <div className="min-w-0 flex-1"><Extensions open={sub} onOpen={(id) => pick("extensions", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} onConnector={(id, manager) => pick("connectors", ownedSub(id, manager))} /></div>
+                  <div className="w-[300px] shrink-0"><Extensions manager={namedManager} open={null} openBeside={sub} onOpen={(id) => openLegacyItem("extensions", id)} onBack={backIntegration} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} onConnector={(id, owner) => openLegacyIntegration("connectors", ownedSub(id, owner))} prefill={extensionPrefill} /></div>
+                  <div className="min-w-0 flex-1"><Extensions manager={namedManager} open={sub} onOpen={(id) => openLegacyItem("extensions", id)} onBack={backIntegration} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} onConnector={(id, owner) => openLegacyIntegration("connectors", ownedSub(id, owner))} prefill={extensionPrefill} /></div>
                 </div>
               ) : (
-                <Extensions open={sub} headerBack={phone} onOpen={(id) => pick("extensions", id)} onChannel={(id, manager) => pick("channels", ownedSub(id, manager))} onConnector={(id, manager) => pick("connectors", ownedSub(id, manager))} />
+                <Extensions manager={namedManager} open={sub} headerBack={phone} onOpen={(id) => openLegacyItem("extensions", id)} onBack={backIntegration} onChannel={(id, owner) => openLegacyIntegration("channels", ownedSub(id, owner))} onConnector={(id, owner) => openLegacyIntegration("connectors", ownedSub(id, owner))} onPageWide={setExtensionPageWide} prefill={extensionPrefill} />
               )}</Suspense>}
               {tab === "shortcuts" && <ShortcutSettings />}
               {tab === "labs" && <Suspense fallback={<Loading />}><LabsSettings /></Suspense>}
               {tab === "devices" && <Devices />}
-              {tab === "hub" && <>
-                <HubSettings />
+              {tab === "hub" && (sub === "recovery" ? <RecoverySettings onBack={() => pick("hub")} /> : <>
+                <HubSettings onOpenRecovery={() => pick("hub", "recovery")} />
                 <AgentGroup />
-              </>}
+              </>)}
               {tab === "managers" && <ManagersSettings />}
+              {!isCoreTab(tab) && <ModuleSettingsPage tab={tab} />}
             </div>
           )}
         </div>
@@ -414,17 +664,11 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   );
 }
 
-/** Where the phone's top bar's Back goes from an item's page `sub` of `tab`, and its label: what the page's own Back did.
- *  An extension's own page (one it draws) goes back to the extension, and a market's extension or the list of markets to
- *  the catalog, unless the market's extension was opened as another assistant's upgrade (MarketItem's Back); any other
- *  item's page goes to its category's page. */
-function itemParent(tab: Tab, sub: string): { sub: string | null; label: string } {
-  if (tab === "extensions") {
-    const r = extensionsRoute(sub);
-    if (r.kind === "page" || (r.kind === "item" && r.manager)) return { sub: routeSub({ kind: "extension", id: r.id, manager: r.manager }), label: t("settings-extensionview.back") };
-    if (r.kind === "item" || r.kind === "markets") return { sub: routeSub({ kind: "catalog" }), label: t("settings.back_to", { name: t("settings-extensionmarket.market_title") }) };
-  }
-  return { sub: null, label: t("settings.back_to", { name: TAB_INFO[tab].label }) };
+function integrationBackLabel(tab: Tab, parent?: IntegrationView): string {
+  if (parent?.kind === "data-flow") return t("settings.back_to", { name: t("subscriptions.view_graph") });
+  if (parent?.kind === "catalog") return t("settings.back_to", { name: t("settings-extensionmarket.market_title") });
+  if (parent && parent.kind !== "list") return t("settings-extensionview.back");
+  return t("settings.back_to", { name: tabInfo(tab).label });
 }
 
 const AGENT_LABEL: Record<AgentTab, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", omp: "omp", grok: "Grok" };
@@ -456,6 +700,7 @@ function AgentSections({ section }: { section: SettingsSection | null }) {
   return (
     <>
       <HiddenAgentDirs />
+      <HerdrSessions />
       {AGENT_KINDS.map((id) => {
         const shown = !closed.has(id);
         return (
@@ -482,22 +727,25 @@ function AgentSections({ section }: { section: SettingsSection | null }) {
 }
 
 /** The desktop left sidebar: a sticky "Settings" title and search box, then the grouped categories. */
-function SettingsNav({ tab, query, onQuery, search, shown, onPick, onGroup, contentId }: {
+function SettingsNav({ tab, query, onQuery, search, shown, integrationsV2, onPick, onGroup, contentId }: {
   tab: Tab;
   query: string;
   onQuery: (q: string) => void;
   search: ReturnType<typeof searchSettings>;
   shown: (k: Tab) => boolean;
+  integrationsV2: boolean;
   onPick: (k: Tab) => void;
   onGroup: (g: SearchGroup) => void;
   contentId: string;
 }) {
   const nav = useRef<HTMLElement>(null);
+  const labsUnseen = useHasUnseenLabs();
   // A deep link or a width change can select a category below the sidebar's fold.
   useEffect(() => {
     nav.current?.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest" });
   }, [tab, query]);
   const tabs = search.tabs.filter(shown);
+  const selected = isAdvancedHubTab(tab) && (!query || !tabs.includes(tab)) ? "advanced" : tab;
   const groups = search.groups.filter((g) => shown(g.tab));
   const none = !!query && !tabs.length && !groups.length;
   return (
@@ -532,13 +780,13 @@ function SettingsNav({ tab, query, onQuery, search, shown, onPick, onGroup, cont
       <nav ref={nav} aria-label={t("settings.categories")} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
         {query ? (
           <>
-            {tabs.map((k) => <NavRow key={k} k={k} selected={tab === k} contentId={contentId} onPick={onPick} />)}
+            {tabs.map((k) => <NavRow key={k} k={k} selected={selected === k} notice={k === "labs" && labsUnseen} contentId={contentId} onPick={onPick} />)}
             {groups.length > 0 && <div className="px-3 pt-3 pb-1 text-[11px] font-medium text-ink-3">{t("settings.search_in_page")}</div>}
             {groups.map((g) => <GroupResult key={`${g.tab}/${g.anchor}/${g.group}`} g={g} onGroup={onGroup} />)}
             {none && <p className="px-3 py-3 text-[12.5px] leading-relaxed text-ink-3">{t("settings.search_no_results")}</p>}
           </>
         ) : (
-          NAV_GROUPS.map((g) => {
+          navGroups(integrationsV2).map((g) => {
             const its = g.tabs.filter(shown);
             if (!its.length) return null;
             return (
@@ -547,7 +795,7 @@ function SettingsNav({ tab, query, onQuery, search, shown, onPick, onGroup, cont
                   <span className="min-w-0 flex-1"><GroupTitle group={g.key} compact /></span>
                   <GroupAction group={g.key} />
                 </div>
-                {its.map((k) => <NavRow key={k} k={k} selected={tab === k} contentId={contentId} onPick={onPick} />)}
+                {its.map((k) => <NavRow key={k} k={k} selected={selected === k} notice={k === "labs" && labsUnseen} contentId={contentId} onPick={onPick} />)}
                 {hasFooter(g.key) && <p className="px-3 pt-1 pb-1.5 text-[11px] leading-snug text-ink-3"><GroupFooter group={g.key} /></p>}
               </div>
             );
@@ -558,8 +806,8 @@ function SettingsNav({ tab, query, onQuery, search, shown, onPick, onGroup, cont
   );
 }
 
-function NavRow({ k, selected, contentId, onPick }: { k: Tab; selected: boolean; contentId: string; onPick: (k: Tab) => void }) {
-  const info = TAB_INFO[k];
+function NavRow({ k, selected, notice, contentId, onPick }: { k: Tab; selected: boolean; notice: boolean; contentId: string; onPick: (k: Tab) => void }) {
+  const info = tabInfo(k);
   return (
     <button
       type="button"
@@ -568,6 +816,7 @@ function NavRow({ k, selected, contentId, onPick }: { k: Tab; selected: boolean;
       onFocus={() => preloadTab(k)}
       aria-current={selected ? "page" : undefined}
       aria-controls={contentId}
+      aria-label={notice ? `${info.label}, ${t("sidebar.labs_unseen")}` : undefined}
       className={cx(
         "relative flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-[13px] transition-colors",
         selected ? "bg-accent-tint font-medium text-accent-ink" : "text-ink-2 hover:bg-hover hover:text-ink",
@@ -576,6 +825,7 @@ function NavRow({ k, selected, contentId, onPick }: { k: Tab; selected: boolean;
       {selected && <span aria-hidden className="absolute left-0 top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-accent" />}
       <Icon name={info.icon} size={15} className="shrink-0" />
       <span className="truncate" title={info.label}>{info.label}</span>
+      {notice && <NoticeDot />}
     </button>
   );
 }
@@ -585,7 +835,7 @@ function GroupResult({ g, onGroup }: { g: SearchGroup; onGroup: (g: SearchGroup)
   return (
     <button type="button" onClick={() => onGroup(g)} className="flex w-full items-center gap-1.5 rounded-[7px] px-3 py-1.5 text-left text-[12.5px] text-ink-2 transition-colors hover:bg-hover hover:text-ink">
       <span className="min-w-0 break-words">
-        <span className="font-medium text-ink">{TAB_INFO[g.tab].label}</span>
+        <span className="font-medium text-ink">{tabInfo(g.tab).label}</span>
         <span className="mx-1 text-ink-3">›</span>
         <span>{g.group}</span>
       </span>
@@ -594,16 +844,19 @@ function GroupResult({ g, onGroup }: { g: SearchGroup; onGroup: (g: SearchGroup)
 }
 
 /** The phone's first page of Settings: the categories in grouped cards, each opening its page (as on iOS). */
-function SettingsList({ shown, onPick }: { shown: (k: Tab) => boolean; onPick: (k: Tab) => void }) {
+function SettingsList({ shown, integrationsV2, onPick }: { shown: (k: Tab) => boolean; integrationsV2: boolean; onPick: (k: Tab) => void }) {
+  const labsUnseen = useHasUnseenLabs();
   return (
     <nav aria-label={t("settings.categories")}>
-      {NAV_GROUPS.map((g) => {
+      {navGroups(integrationsV2).map((g) => {
         const tabs = g.tabs.filter(shown);
         if (!tabs.length) return null;
         return (
           <Group key={g.key} anchor={`nav-${g.key}`} title={<GroupTitle group={g.key} />} right={<GroupAction group={g.key} />} footer={hasFooter(g.key) ? <GroupFooter group={g.key} /> : undefined}>
             {tabs.map((k) => (
-              <Row key={k} icon={TAB_INFO[k].icon} label={TAB_INFO[k].label} hint={TAB_INFO[k].hint} onClick={() => onPick(k)} />
+              <Row key={k} icon={tabInfo(k).icon} label={tabInfo(k).label} hint={tabInfo(k).hint} onClick={() => onPick(k)}>
+                {k === "labs" && labsUnseen ? <><NoticeDot /><span className="sr-only">{t("sidebar.labs_unseen")}</span></> : undefined}
+              </Row>
             ))}
           </Group>
         );
@@ -619,6 +872,9 @@ const host = hostOf;
 function General({ onModel }: { onModel: () => void }) {
   const theme = useTheme();
   const replyMotion = useReplyMotionSetting();
+  const starred = useStarredSetting();
+  const autoOpenNeedsYou = useNeedsYouAutoOpen();
+  const features = moduleFeaturesSource();
 
   const themes: { k: Theme; label: string; icon: IconName }[] = [
     { k: "system", label: t("language.system"), icon: "monitor" },
@@ -646,21 +902,29 @@ function General({ onModel }: { onModel: () => void }) {
             </button>
           ))}
         </div>
-        <ThemeColorPicker />
-        <ExtensionThemePicker />
         <TextSizeRow />
-        <FontRows />
         <LanguageRow />
         <Row label={t("settings.reply_motion")} hint={t("settings.reply_motion_hint")} wrapHint anchor="reply-motion">
           <Switch on={replyMotion} onChange={setReplyMotionEnabled} label={t("settings.reply_motion")} />
         </Row>
         <RecentChatsRow />
-        <SidebarIconsRow />
+        <Row label={t("settings.starred_messages")} hint={t("settings.starred_messages_hint")} wrapHint anchor="starred-messages">
+          <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
+        </Row>
+        <SidebarUsageRow />
+        <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
+          <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
+        </Row>
       </Group>
 
       <DesktopSettings />
       <StartPageGroup />
       <SidebarPagesGroup />
+      {features && (
+        <div className="mb-6">
+          <Suspense fallback={<Loading />}><ModuleFeaturesForm source={features} /></Suspense>
+        </div>
+      )}
 
       <section id="settings-translation" className="scroll-mt-4">
         <TranslationSettings onConfigure={onModel} />
@@ -681,12 +945,42 @@ function General({ onModel }: { onModel: () => void }) {
   );
 }
 
-/** The assistant's profile (the current assistant's): About me, memory, skills, scheduled tasks and where it runs, then
- *  session triage. Its avatar is the hub's (the Avatar page), and what was about this browser is under General. */
-function AssistantProfile({ onTriageModel }: { onTriageModel: () => void }) {
+/** Settings › Advanced › Appearance (#13398): the non-default looks — theme color, extension theme, interface/code
+ *  fonts and colored sidebar icons. General keeps the default appearance (Match system / Light / Dark), text size,
+ *  language and behavior rows. These are the same components reading the same browser storage as before, so an
+ *  existing choice and the untouched default look are unchanged. */
+function Advanced({ onPick }: { onPick: (k: Tab) => void }) {
+  const confirm = useApprovalConfirmation();
   return (
     <>
-      <AssistantSettings bare />
+      <Group title={t("settings.appearance")} anchor="appearance">
+        <SurfaceStyleRow />
+        <ThemeColorPicker />
+        <ExtensionThemePicker />
+        <FontRows />
+        <SidebarIconsRow />
+        <PhoneNavRow />
+      </Group>
+      <Group title={t("approval-impact.approvals")} anchor="outward-confirmation">
+        <Row label={t("approval-impact.setting")} hint={t("approval-impact.hint")} wrapHint>
+          <Switch label={t("approval-impact.setting")} on={confirm} onChange={setConfirmationEnabled} />
+        </Row>
+      </Group>
+      <Group title={t("settings-nav.group_hub")}>
+        {ADVANCED_HUB_TABS.map(k => (
+          <Row key={k} {...TAB_INFO[k]} wrapHint onClick={() => onPick(k)} />
+        ))}
+      </Group>
+    </>
+  );
+}
+
+/** The assistant's profile (the current assistant's): About me, memory, skills, scheduled tasks and where it runs, then
+ *  session triage. Its avatar is the hub's (the Avatar page), and what was about this browser is under General. */
+function AssistantProfile({ onTriageModel, manager }: { onTriageModel: () => void; manager?: string }) {
+  return (
+    <>
+      <AssistantSettings bare manager={manager} />
       <TriageSettings onModel={onTriageModel} />
     </>
   );
@@ -700,6 +994,7 @@ function AgentPreferences() {
   return (
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
       <AgentOpenRow />
+      <SeenRowsRow />
       <TerminalModeRow />
       {!workBrowserReady && <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
         <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />
@@ -869,7 +1164,8 @@ function Models() {
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!list || !q) return list ?? [];
-    return list.filter((l) => [l.name, l.display_name, l.model, l.small_model, l.base_url, ...(l.machines ?? []).map(name)].some((v) => v?.toLowerCase().includes(q)));
+    return list.filter((l) => [l.name, l.display_name, providerTitle(l), isTraeCli(l.name) ? "traecli" : undefined, l.model, l.small_model, l.base_url,
+      ...(l.machines ?? []).map(name)].some((v) => v?.toLowerCase().includes(q)));
   }, [list, query, machines, sync]);
   const managed = shown.filter((l) => managedProvider(l.source));
   const builtin = builtinRows(shown);
@@ -885,15 +1181,16 @@ function Models() {
     <button key={l.name} type="button" onClick={() => setOpen(l.name)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          {l.display_name ? <span className="truncate text-[13px] font-medium text-ink">{l.display_name}</span> : <span className="truncate font-mono text-[13px] font-medium text-ink">{l.name}</span>}
+          <span className={cx("truncate text-[13px] font-medium text-ink", !l.display_name && providerTitle(l) === l.name && "font-mono")}>{providerTitle(l)}</span>
           {managedProvider(l.source) && <Pill tone="accent">Persona</Pill>}
+          {l.channel && <ChannelAliasPill channel={l.channel} />}
           {managedProvider(l.source) && l.pi && <span title={t("settings.pi_too_title")}><Pill>{t("settings.pi_too")}</Pill></span>}
           {l.source === "agy" && <Pill>Antigravity Runtime</Pill>}
           {l.kind === "api" && <Pill>{t("settings.direct_api")}</Pill>}
           {staleMark(l.stale)}
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-3">
-          {l.display_name && <span className="shrink-0 font-mono">{l.name}</span>}
+          {l.display_name && l.name !== "traex" && <span className="shrink-0 font-mono">{l.name}</span>}
           {l.model && <span className="truncate font-mono text-ink-2">{l.model}</span>}
           {host(l.base_url) && <span className="truncate">{host(l.base_url)}</span>}
         </div>
@@ -1096,7 +1393,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       onChanged();
       onClose();
     } catch (e) {
-      toast(errorText(e), "error");
+      launcherWriteFailed(e, l.channel);
     }
   };
   const restore = async () => {
@@ -1118,11 +1415,11 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       onClose={onClose}
       width={620}
       // a provider's display name with its startup ID after it (#5029); an rc alias, or one not read yet, by its ID
-      title={l && providerIdNote(l) ? <>{providerTitle(l)} <span className="font-mono text-[11.5px] font-normal text-ink-3">{providerIdNote(l)}</span></> : <span className="font-mono">{name}</span>}
+      title={l && providerIdNote(l) ? <>{providerTitle(l)} <span className="font-mono text-[11.5px] font-normal text-ink-3">{providerIdNote(l)}</span></> : <span className="font-mono">{name ? providerTitle(l ?? { name }) : name}</span>}
       footer={
         l && (
           <>
-            {l.hidden ? (
+            {l.channel ? null : l.hidden ? (
               <Button tone="secondary" onClick={() => void restore()}>
                 {t("settings.restore")}
               </Button>
@@ -1152,7 +1449,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
                 )}
               </>
             )}
-            {managedProvider(l.source) && (
+            {managedProvider(l.source) && !l.channel && (
               <Button tone="secondary" onClick={() => onEdit(l)}>
                 {t("settings.edit")}
               </Button>
@@ -1168,6 +1465,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       {error && <p className="text-[13px] text-red">{error}</p>}
       {l && (
         <div className="flex max-h-[62vh] flex-col gap-4 overflow-y-auto pr-1">
+          {l.channel && <ChannelAliasNote channel={l.channel} onLeave={onClose} />}
           <div className="flex flex-wrap items-center gap-1.5">
             <Pill tone={managedProvider(l.source) ? "accent" : undefined}>{managedProvider(l.source) ? t("settings.managed") : l.source === "agy" ? "Antigravity Runtime (agy acp)" : l.source === "path" ? t("settings.path_script") : t("settings.zshrc_function", { file: rcFilesOf(l).join(" / ") })}</Pill>
             {(l.machines ?? []).map((id) => (
@@ -1301,7 +1599,7 @@ function KVRow({ k, v, mono, sub }: { k: React.ReactNode; v?: React.ReactNode; m
 function DetailBlock({ d, place }: { d: LauncherDetail; place?: string }) {
   const titled = (s: string) => (place ? `${s} · ${place}` : s);
   if (d.error) return <KV title={titled(t("settings.run"))}><p className="py-2 text-[12px] text-ink-3">{d.error}</p></KV>;
-  const agent = d.agent === "codex" ? "Codex" : d.agent === "traex" ? "TRAEX" : d.agent === "agy" ? "Antigravity" : "Claude Code";
+  const agent = d.agent === "codex" || isTraeCli(d.agent) ? agentName(d.agent) : d.agent === "agy" ? "Antigravity" : "Claude Code";
   return (
     <>
       <KV title={titled(t("settings.run"))}>
@@ -1343,15 +1641,16 @@ function DetailBlock({ d, place }: { d: LauncherDetail; place?: string }) {
 // ── Devices ─────────────────────────────────────────────
 
 function Devices() {
-  const [data, setData] = useState<{ tokens: DeviceToken[]; current?: string } | null>(null);
+  const [data, setData] = useState<{ tokens: DeviceToken[]; current?: string; online: Set<string> } | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [revokingOthers, setRevokingOthers] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const load = () => {
     setLoading(true);
-    return api<{ tokens: DeviceToken[]; current?: string }>("/auth/tokens")
-      .then((r) => (setData({ tokens: r.tokens ?? [], current: r.current }), setError("")))
+    return api<{ tokens: DeviceToken[]; current?: string; online?: string[] }>("/auth/tokens")
+      .then((r) => (setData({ tokens: r.tokens ?? [], current: r.current, online: new Set(r.online ?? []) }), setError("")))
       .catch((e) => setError(errorText(e)))
       .finally(() => setLoading(false));
   };
@@ -1367,18 +1666,57 @@ function Devices() {
       toast(errorText(e), "error");
     }
   };
-  const kind: Record<string, string> = { phone: t("settings.kind_phone"), watch: t("settings.kind_watch"), other: t("settings.kind_cli"), web: t("settings.kind_web") };
+  const { groups, revoked } = groupDevices(data?.tokens ?? [], data?.current, data?.online);
+  const otherBrowsers = (groups.find((g) => g.key === "browsers")?.items ?? []).filter((tok) => tok.id !== data?.current);
+  const revokeOtherBrowsers = async () => {
+    if (revokingOthers || otherBrowsers.length === 0) return;
+    setRevokingOthers(true);
+    let ok = 0;
+    let firstError = "";
+    try {
+      for (const tok of otherBrowsers) {
+        try {
+          await api(`/auth/tokens/${enc(tok.id)}`, { method: "DELETE" });
+          ok++;
+        } catch (e) {
+          if (!firstError) firstError = errorText(e);
+        }
+      }
+      setConfirm(null);
+      if (ok > 0) toast(t("settings.revoked_other_browsers_toast", { count: ok }), "ok");
+      if (firstError) toast(firstError, "error");
+      void load();
+    } finally {
+      setRevokingOthers(false);
+    }
+  };
+
+  const kind: Record<string, string> = {
+    phone: t("settings.kind_phone"),
+    watch: t("settings.kind_watch"),
+    other: t("settings.kind_cli"),
+    web: t("settings.kind_web"),
+    link: t("settings.kind_link"),
+  };
   const roles: Record<string, string> = { answer: t("settings.role_answer"), scoped: t("settings.role_scoped") };
-  const { active, revoked } = splitDevices(data?.tokens ?? [], data?.current);
+  const groupTitle = (key: DeviceGroupKey, count: number): string => {
+    if (key === "devices") return t("settings.devices_title", { count });
+    if (key === "browsers") return t("settings.devices_group_browsers", { count });
+    if (key === "links") return t("settings.devices_group_links", { count });
+    return t("settings.devices_group_integrations", { count });
+  };
+  const iconFor = (tok: DeviceToken) =>
+    tok.kind === "phone" ? "phone" : tok.kind === "watch" ? "watch" : tok.kind === "web" ? "web" : tok.kind === "link" ? "link" : "key";
 
   // A revoked credential is shown greyed, with when it was revoked and no "Revoke" (iOS DeviceCredentials.swift).
   const row = (tok: DeviceToken, gone: boolean) => (
     <div key={tok.id} className="flex items-center gap-3 px-4 py-2.5">
-      <Icon name={tok.kind === "phone" ? "phone" : tok.kind === "watch" ? "watch" : "web"} size={15} className="shrink-0 text-ink-3" />
+      <Icon name={iconFor(tok)} size={15} className="shrink-0 text-ink-3" />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className={cx("truncate text-[13px]", gone ? "text-ink-3" : "text-ink")}>{tok.name || tok.id}</span>
           {tok.id === data?.current && <Pill tone="green">{t("settings.this_browser")}</Pill>}
+          {!gone && tok.id !== data?.current && data?.online.has(tok.id) && <Pill tone="green">{t("settings.device_online")}</Pill>}
           {tok.role !== "full" && <Pill>{roles[tok.role] ?? tok.role}</Pill>}
         </div>
         <div className="mt-0.5 truncate text-[11.5px] text-ink-3">
@@ -1398,7 +1736,7 @@ function Devices() {
           onCancel={() => setConfirm(null)}
           onConfirm={() => void revoke(tok.id)}
           trigger={
-            <Button tone="quiet" onClick={() => setConfirm(tok.id)} className="text-red enabled:hover:text-red">
+            <Button tone="quiet" onClick={() => setConfirm(tok.id)} className="whitespace-nowrap text-red enabled:hover:text-red">
               {t("settings.revoke")}
             </Button>
           }
@@ -1407,6 +1745,30 @@ function Devices() {
     </div>
   );
 
+  const connectButton = (
+    <Button tone="quiet" icon="plus" onClick={() => setConnecting(true)} className="whitespace-nowrap">
+      {t("settings-connectdevice.add")}
+    </Button>
+  );
+  const revokeOthersControl = otherBrowsers.length > 0 ? (
+    <RowConfirm
+      open={confirm === "__other_browsers__"}
+      confirm={t("settings.confirm_revoke_other_browsers")}
+      onCancel={() => setConfirm(null)}
+      onConfirm={() => void revokeOtherBrowsers()}
+      trigger={
+        <Button
+          tone="quiet"
+          busy={revokingOthers}
+          onClick={() => setConfirm("__other_browsers__")}
+          className="whitespace-nowrap text-red enabled:hover:text-red"
+        >
+          {t("settings.revoke_other_browsers")}
+        </Button>
+      }
+    />
+  ) : null;
+
   return (
     <>
       {!data && !error && <Loading />}
@@ -1414,21 +1776,38 @@ function Devices() {
         <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{error}</p>
         <Button icon="retry" onClick={() => void load()} busy={loading}>{t("settings.retry")}</Button>
       </div>}
-      {data && (
+      {data && groups.length === 0 && (
         <Group
           anchor="devices"
-          title={t("settings.devices_title", { count: active.length })}
+          title={t("settings.devices_title", { count: 0 })}
           footer={t("settings.devices_footer")}
-          right={
-            <Button tone="quiet" icon="plus" onClick={() => setConnecting(true)} className="whitespace-nowrap">
-              {t("settings-connectdevice.add")}
-            </Button>
-          }
+          right={connectButton}
         >
-          {active.length === 0 && <p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings.no_devices")}</p>}
-          {active.map((tok) => row(tok, false))}
+          <p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings.no_devices")}</p>
         </Group>
       )}
+      {data && groups.map((group, idx) => {
+        const isFirst = idx === 0;
+        const isLast = idx === groups.length - 1;
+        const right = isFirst && group.key === "browsers" && revokeOthersControl
+          ? <div className="flex items-center gap-2">{revokeOthersControl}{connectButton}</div>
+          : isFirst
+            ? connectButton
+            : group.key === "browsers"
+              ? revokeOthersControl
+              : undefined;
+        return (
+          <Group
+            key={group.key}
+            anchor={isFirst ? "devices" : undefined}
+            title={groupTitle(group.key, group.items.length)}
+            footer={isLast ? t("settings.devices_footer") : undefined}
+            right={right}
+          >
+            {group.items.map((tok) => row(tok, false))}
+          </Group>
+        );
+      })}
       {data && revoked.length > 0 && <Group title={t("settings.revoked_title", { count: revoked.length })}>{revoked.map((tok) => row(tok, true))}</Group>}
       <ConnectDevice open={connecting} onClose={() => setConnecting(false)} onPaired={() => void load()} />
     </>

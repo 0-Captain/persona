@@ -16,7 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-const conversationHistoryKey = "assistant.history"
+const (
+	conversationHistoryKey      = "assistant.history"
+	historyProbeInterval        = 30 * time.Second
+	historyOfflineProbeInterval = 10 * time.Minute
+	historyPersistTimeout       = 15 * time.Second
+	historyUpgradeTimeout       = 10 * time.Second
+)
 
 var errHistoryGenerationUnavailable = errors.New("runtime did not provide a history generation")
 
@@ -31,10 +37,21 @@ type conversationHistoryStore interface {
 
 type conversationHistoryBook struct {
 	mu               sync.Mutex
+	now              func() time.Time
 	wake             chan struct{}
 	changes, checked map[searchKey]uint64
 	probed           map[searchKey]time.Time
 	retry            map[searchKey]historyRetry
+}
+
+func (s *Service) historyNow() time.Time {
+	s.history.mu.Lock()
+	nowFn := s.history.now
+	s.history.mu.Unlock()
+	if nowFn != nil {
+		return nowFn()
+	}
+	return time.Now()
 }
 
 type historyRetry struct {
@@ -46,10 +63,32 @@ type historyRetry struct {
 // historySourceKey prevents a synchronization source read from reading itself from the database.
 type historySourceKey struct{}
 
+// liveHistoryReadKey asks historyCall to bypass the database cache and read the live source directly.
+// Unlike historySourceKey, logicalCall still resolves a logical conversation to its active segment, while
+// logicalHistoryPage clears this flag for retired frozen segments so their durable history remains cached.
+type liveHistoryReadKey struct{}
+
+func withLiveHistoryRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveHistoryReadKey{}, true)
+}
+
+func withoutLiveHistoryRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveHistoryReadKey{}, false)
+}
+
+func liveHistoryRead(ctx context.Context) bool {
+	v, _ := ctx.Value(liveHistoryReadKey{}).(bool)
+	return v
+}
+
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	st := s.store()
 	if st == nil {
 		return nil
+	}
+	if ctx.Value(logicalSourceKey{}) != nil {
+		durable, _ := st.(conversationHistoryStore)
+		return durable
 	}
 	var setting struct {
 		Enabled *bool `json:"enabled"`
@@ -68,7 +107,7 @@ func (s *Service) historySource(ctx context.Context, machine, method string, par
 
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
-		if c, ok := s.nodeSession(machine, sid); ok {
+		if c, ok := s.physicalDevices().Session(machine, sid); ok {
 			if m, exists := s.fleetMachine(machine); exists {
 				c.Assistant = m.isAssistant(c)
 			}
@@ -103,6 +142,7 @@ type historyParams struct {
 	FoldWork   bool   `json:"fold_work"`
 	Strict     bool   `json:"strict_read"`
 	UserInputs bool   `json:"user_inputs"`
+	MetaOnly   bool   `json:"meta_only"`
 }
 
 type historyPage struct {
@@ -120,7 +160,7 @@ type historyPage struct {
 // historyCall covers both manager-internal reads and hub-proxied node calls. It
 // leaves live execution, strict source exports and input-index projections on the runtime.
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (result json.RawMessage, handled bool, err error) {
-	if ctx.Value(historySourceKey{}) != nil {
+	if ctx.Value(historySourceKey{}) != nil || liveHistoryRead(ctx) || ctx.Value(inlineViewSourceKey{}) != nil {
 		return nil, false, nil
 	}
 	if method != DeviceSessionItems && method != DeviceAssistantHandoff && method != "session.item" && method != "session.image" {
@@ -432,7 +472,19 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 	if page.History == "" {
 		return errHistoryGenerationUnavailable
 	}
-	if err := s.conversationAvailable(ctx, machine, sid); err != nil {
+	// Detach persistence from a nearly exhausted caller deadline (such as a slow
+	// session.items HTTP request) so an already-fetched page can finish item
+	// upgrades and DB persistence while still canceling promptly on service stop.
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), historyPersistTimeout)
+	defer cancelPersist()
+	if runCtx := s.runCtx(); runCtx.Done() != nil {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(runCtx, cancelPersist)
+		defer stop()
+	}
+	if err := s.conversationAvailable(persistCtx, machine, sid); err != nil {
 		return err
 	}
 	from, through := 0, 0
@@ -454,6 +506,11 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 	for _, it := range page.Items {
 		through = max(through, it.Seq)
 	}
+	if page.ToSeq != nil && through < from {
+		// The source ends before the reader's cursor, which is from an earlier numbering of it: what the page
+		// proves is that end. Stored at the cursor, the tail would claim lines the source does not have.
+		from = through
+	}
 	through = max(from, through)
 	expected, history := "", page.History
 	if previous != nil {
@@ -467,7 +524,7 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 	}
 	tail := (p.Before == nil || *p.Before <= 0) && p.Through == nil && !page.MoreAfter
 	items := append([]proto.Item(nil), page.Items...)
-	upgradeCtx, cancelUpgrades := context.WithTimeout(ctx, 10*time.Second)
+	upgradeCtx, cancelUpgrades := context.WithTimeout(persistCtx, historyUpgradeTimeout)
 	defer cancelUpgrades()
 	upgrades := 0
 	for i := range items {
@@ -494,7 +551,7 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 			return db.ErrConversationHistoryChanged
 		}
 	}
-	return st.PutConversationPage(ctx, db.ConversationPage{MachineID: machine, SessionID: sid, History: history, ExpectedHistory: expected,
+	return st.PutConversationPage(persistCtx, db.ConversationPage{MachineID: machine, SessionID: sid, History: history, ExpectedHistory: expected,
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items})
 }
 
@@ -607,6 +664,14 @@ func (s *Service) historySignal(machine, event string, raw json.RawMessage) {
 	default:
 		return
 	}
+	expanded := make([]searchKey, 0, len(keys))
+	for _, k := range keys {
+		for _, alias := range s.physicalAliases(k.machine) {
+			expanded = append(expanded, searchKey{alias, k.session})
+		}
+	}
+	keys = expanded
+
 	s.history.mu.Lock()
 	if s.history.changes == nil {
 		s.history.changes = map[searchKey]uint64{}
@@ -629,8 +694,17 @@ func (s *Service) historyLoop(ctx context.Context) {
 	wake := s.history.wake
 	s.history.mu.Unlock()
 	for {
+		s.logicalSweep(ctx)
+		s.wakeConversationSwitches()
+		s.machineFallbackSweep(ctx, time.Now())
 		if st := s.historyDB(ctx); st != nil {
 			s.historySweep(ctx, st)
+		} else if st, ok := s.store().(conversationHistoryStore); ok {
+			rows, _, err := s.logicalIndex()
+			if err == nil && len(rows) > 0 {
+				syncCtx := context.WithValue(context.WithValue(ctx, logicalSourceKey{}, true), logicalHistoryOnlyKey{}, true)
+				s.historySweep(syncCtx, st)
+			}
 		}
 		timer := time.NewTimer(5 * time.Second)
 		select {
@@ -656,6 +730,19 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 			continue
 		}
 		list, err := s.sessions(ctx, machine.ID)
+		if physical := s.physicalDevices(); physical != nil {
+			var known bool
+			list, known = physical.Sessions(machine.ID)
+			if !known {
+				continue
+			}
+			if m, ok := s.fleetMachine(machine.ID); ok {
+				for i := range list {
+					list[i].Assistant = m.isAssistant(list[i])
+				}
+			}
+			err = nil
+		}
 		if err != nil {
 			continue
 		}
@@ -666,13 +753,41 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 			if !c.Assistant || c.PaneID != "" || c.IsDeleted() {
 				continue
 			}
-			if err := s.historySync(ctx, st, machine.ID, c); err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
-				k := searchKey{machine.ID, c.SessionID}
+			source := machine.ID
+			root, lookupErr := func() (*db.LogicalConversation, error) {
+				if logical, ok := s.store().(logicalConversationStore); ok {
+					return s.physicalLogicalConversation(ctx, logical, source, c.SessionID)
+				}
+				return nil, nil
+			}()
+			if lookupErr != nil {
+				continue
+			}
+			if ctx.Value(logicalHistoryOnlyKey{}) != nil && root == nil {
+				continue
+			}
+			if root != nil {
+				// Retired sources remain readable for frozen history, but their tails do
+				// not revise the logical generation. Keep their original durable keys.
+				matches := 0
+				for _, seg := range root.Segments {
+					if seg.SessionID == c.SessionID && s.physicalSameMachine(seg.MachineID, source) {
+						source = seg.MachineID
+						matches++
+					}
+				}
+				if matches != 1 {
+					continue
+				}
+			}
+			if err := s.historySync(ctx, st, source, c); err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
+				k := searchKey{source, c.SessionID}
+				now := s.historyNow()
 				s.history.mu.Lock()
 				if s.history.retry == nil {
 					s.history.retry = map[searchKey]historyRetry{}
 				}
-				s.history.retry[k] = historyRetry{time.Now().Add(time.Minute), c.Rev, s.history.changes[k]}
+				s.history.retry[k] = historyRetry{now.Add(time.Minute), c.Rev, s.history.changes[k]}
 				s.history.mu.Unlock()
 				if !errors.Is(err, errHistoryGenerationUnavailable) {
 					s.logf("assistant: synchronize durable conversation: %v", err)
@@ -684,14 +799,24 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 
 func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, machine string, c proto.Session) error {
 	k := searchKey{machine, c.SessionID}
+	now := s.historyNow()
 	s.history.mu.Lock()
 	change := s.history.changes[k]
-	force := change != s.history.checked[k] || time.Since(s.history.probed[k]) >= 30*time.Second
+	dirty := change != s.history.checked[k]
+	probedAt := s.history.probed[k]
 	retry := s.history.retry[k]
 	s.history.mu.Unlock()
-	if retry.revision == c.Rev && retry.change == change && time.Now().Before(retry.until) {
+	if retry.revision == c.Rev && retry.change == change && now.Before(retry.until) {
 		return nil
 	}
+	probeInterval := historyProbeInterval
+	if c.Status == proto.StatusOffline {
+		// Idle offline conversations whose durable history already covers the full
+		// range at the current revision do not need a forced node probe every 30s;
+		// still re-probe periodically so a same-revision rewrite is detected.
+		probeInterval = historyOfflineProbeInterval
+	}
+	force := dirty || probedAt.IsZero() || now.Sub(probedAt) >= probeInterval
 	for range 8 {
 		if s.historyDB(ctx) == nil {
 			return nil
@@ -737,6 +862,15 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 		if err := s.historyRemember(ctx, st, machine, c.SessionID, h, p, page, revision); err != nil {
 			return err
 		}
+		if logical, ok := s.store().(logicalConversationStore); ok {
+			if err := logical.ObserveConversationSource(ctx, machine, c.SessionID, page.History); err != nil {
+				return err
+			}
+			if err := logical.ObserveConversationRevision(ctx, machine, c.SessionID, c.Rev); err != nil {
+				return err
+			}
+			s.logicalChanged()
+		}
 		advanced := intValue(page.ToSeq)
 		for _, it := range page.Items {
 			advanced = max(advanced, it.Seq)
@@ -776,6 +910,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 					}
 				}
 			}
+			probedAt := s.historyNow()
 			s.history.mu.Lock()
 			if s.history.checked == nil {
 				s.history.checked = map[searchKey]uint64{}
@@ -783,7 +918,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 			if s.history.probed == nil {
 				s.history.probed = map[searchKey]time.Time{}
 			}
-			s.history.checked[k], s.history.probed[k] = change, time.Now()
+			s.history.checked[k], s.history.probed[k] = change, probedAt
 			delete(s.history.retry, k)
 			s.history.mu.Unlock()
 			return nil

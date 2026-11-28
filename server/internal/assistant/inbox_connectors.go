@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -16,12 +17,13 @@ import (
 
 // InboxConnector is an item's thread in a connector, and how it is answered.
 type InboxConnector struct {
-	Thread   string `json:"thread"`
-	Label    string `json:"label,omitempty"`    // the row's tag: "Review requested"
-	URL      string `json:"url,omitempty"`      // the thread on the web, opened in the app
-	OpenURL  string `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
-	ReplyTo  string `json:"reply_to,omitempty"` // where a reply goes and who sees it
-	CanReply bool   `json:"can_reply,omitempty"`
+	Thread      string `json:"thread"`
+	Label       string `json:"label,omitempty"` // the row's tag: "Review requested"
+	URL         string `json:"url,omitempty"`   // the thread on the web, opened in the app
+	ThreadState string `json:"thread_state,omitempty"`
+	OpenURL     string `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
+	ReplyTo     string `json:"reply_to,omitempty"` // where a reply goes and who sees it
+	CanReply    bool   `json:"can_reply,omitempty"`
 	// Avatar is the thread's picture as its connector names it (InboxThing.Avatar: a media ref or an https address),
 	// kept, not listed. AvatarURL is what the apps load it from instead, listed only: the avatars route's path
 	// (extwire.AvatarURL, docs/protocol/protocol.md "Avatars"); without one they draw the initial. Both apart from the
@@ -31,7 +33,8 @@ type InboxConnector struct {
 	// RuleTier is the connector's tier for triage without a model.
 	RuleTier string `json:"rule_tier,omitempty"`
 	// Tags are what the thread is about (its repository, chat, sender…): what it can be muted by.
-	Tags []connector.Tag `json:"tags,omitempty"`
+	Tags         []connector.Tag             `json:"tags,omitempty"`
+	OwnerPromise *connectorwire.OwnerPromise `json:"owner_promise,omitempty"`
 }
 
 // settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
@@ -114,6 +117,8 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				b.roundWrite(open)
 				open.Count += moveCount(t)
 				fillConnectorItem(open, t)
+				b.setConnectorExternalPath(open, t)
+				b.replaceContextKeepingMergedMembers(open, open.Context)
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)
@@ -155,13 +160,18 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.Last == t.Last || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
-		sum := sha1.Sum([]byte(t.Thread + "\n" + t.Last))
-		itemID := id + ":" + hex.EncodeToString(sum[:8])
+		itemID := connectorInboxItemID(id, t.Thread, t.Last)
 		if b.has(itemID) {
 			continue // this move started an item already (one handled since): adding it again would replace that item
 		}
 		it := &InboxItem{ID: itemID, Source: id, Account: id, AccountName: name, StartedAt: t.At, Count: moveCount(t)}
 		fillConnectorItem(it, t)
+		if t.OwnerPromise != nil {
+			it.Summary = t.Preview
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: t.Preview, At: now.UTC()}
+			it.SuggestSeq = 1
+		}
+		b.setConnectorExternalPath(it, t)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -180,6 +190,11 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 	return changed
 }
 
+func connectorInboxItemID(source, thread, last string) string {
+	sum := sha1.Sum([]byte(thread + "\n" + last))
+	return source + ":" + hex.EncodeToString(sum[:8])
+}
+
 // settleThing ends an open item a thing says is over: the user's own reply in the source is recorded as such (and the
 // processing conversation, if one works on it, is told), anything else as filed. Under b.mu.
 // A "replied" that is the reply Persona just sent for a confirmed suggestion is not the user's: the event stays open,
@@ -189,6 +204,9 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 		return false
 	}
 	b.roundWrite(open)
+	if t.ThreadState != "" && open.Connector != nil {
+		open.Connector.ThreadState = t.ThreadState
+	}
 	if t.Done == connector.DoneReplied {
 		b.noteSelfReplied(open, now)
 		open.done(now, t.Done)
@@ -227,8 +245,8 @@ func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 	if rule == "" && t.Extra != nil && connector.Tier(t.Extra.RuleTier).Known() {
 		rule = connector.Tier(t.Extra.RuleTier) // its fallback (capability fallback): the model still sorts it first
 	}
-	it.Connector = &InboxConnector{Thread: t.Thread, Label: t.Label, URL: t.URL, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply,
-		Avatar: thingAvatar(t), RuleTier: string(rule), Tags: t.Tags}
+	it.Connector = &InboxConnector{Thread: t.Thread, Label: t.Label, URL: t.URL, ThreadState: t.ThreadState, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply,
+		Avatar: thingAvatar(t), RuleTier: string(rule), Tags: t.Tags, OwnerPromise: t.OwnerPromise}
 	if where := whereOf(t.Tags); where != "" {
 		it.Where = where
 	}
@@ -278,7 +296,9 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	if !c.Connector.CanReply {
 		return false, errCannotReply
 	}
-	if err = s.connectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text}, r.sendID); err != nil {
+	// A transport duplicate may be this manager's first delivered receipt.
+	// Only the local repeat above can skip sent/waiting bookkeeping.
+	if _, err = s.connectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text, Mentions: r.mentions}, r.sendID); err != nil {
 		return false, err
 	}
 	r.once.clientID = r.text

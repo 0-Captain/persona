@@ -31,13 +31,16 @@ func (s *Service) channelsNow(ctx context.Context) ([]channel.View, error) {
 func (s *Service) channelsFresh(ctx context.Context) ([]channel.View, error) {
 	c := &s.chans
 	var res struct {
-		Channels []channel.View `json:"channels"`
+		Channels        []channel.View                     `json:"channels"`
+		TargetOverrides map[string]*channel.TargetOverride `json:"target_overrides"`
 	}
 	if err := s.appCall(ctx, AppChannels, ChannelsList, map[string]any{}, &res); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	c.list, c.listAt = res.Channels, time.Now()
+	c.overrides = res.TargetOverrides
+	c.hasOverrides = res.TargetOverrides != nil
 	c.mu.Unlock()
 	return res.Channels, nil
 }
@@ -46,6 +49,8 @@ func (s *Service) channelsFresh(ctx context.Context) ([]channel.View, error) {
 func (s *Service) forgetChannelList() {
 	s.chans.mu.Lock()
 	s.chans.list = nil
+	s.chans.overrides = nil
+	s.chans.hasOverrides = false
 	s.chans.mu.Unlock()
 }
 
@@ -88,20 +93,20 @@ func withRequestLang(r *http.Request) *http.Request {
 }
 
 // channelList is every channel as the app sees it: the hub's list with what is the assistant's filled in.
-func (s *Service) channelList(ctx context.Context) ([]channel.View, error) {
+func (s *Service) channelList(ctx context.Context, v2 bool) ([]channel.View, error) {
 	list, err := s.channelsFresh(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]channel.View, len(list))
 	for i, v := range list {
-		out[i] = s.filledChannel(ctx, v)
+		out[i] = s.filledChannel(ctx, v, v2)
 	}
 	return out, nil
 }
 
 // filledChannel is v with its target, and a plugin channel's features.
-func (s *Service) filledChannel(ctx context.Context, v channel.View) channel.View {
+func (s *Service) filledChannel(ctx context.Context, v channel.View, v2 bool) channel.View {
 	switch {
 	case v.ID == channel.Feishu:
 		t := s.feishuChannelTarget(ctx)
@@ -118,12 +123,16 @@ func (s *Service) filledChannel(ctx context.Context, v channel.View) channel.Vie
 		if pref.Target != nil {
 			t = *pref.Target
 		}
+		threadMode := pref.ThreadMode.ForDisplay(v2 && v.Capabilities.Threads)
+		threadIdleHours := pref.ThreadIdleHours
 		features := channel.PluginFeatures(s.botLang(ctx), v.Capabilities, pref.Features)
 		c.mu.Unlock()
 		if t.Kind == channel.TargetConversation && t.Title == "" {
 			t.Title = s.conversationTitle(ctx, t.MachineID, t.SessionID)
 		}
 		v.Target = &t
+		v.ThreadMode = threadMode
+		v.ThreadIdleHours = threadIdleHours
 		if v.Kind == channel.KindIM {
 			v.Features = features
 		}
@@ -140,8 +149,8 @@ func (s *Service) conversationTitle(ctx context.Context, machine, session string
 	return conversationName(c, s.settings(ctx).Main)
 }
 
-func (s *Service) channelView(ctx context.Context, id string) (channel.View, bool, error) {
-	list, err := s.channelList(ctx)
+func (s *Service) channelView(ctx context.Context, id string, v2 bool) (channel.View, bool, error) {
+	list, err := s.channelList(ctx, v2)
 	if err != nil {
 		return channel.View{}, false, err
 	}
@@ -154,7 +163,11 @@ func (s *Service) channelView(ctx context.Context, id string) (channel.View, boo
 }
 
 func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail, bool, error) {
-	v, ok, err := s.channelView(ctx, id)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return channel.Detail{}, false, err
+	}
+	v, ok, err := s.channelView(ctx, id, v2)
 	if err != nil || !ok {
 		return channel.Detail{}, ok, err
 	}
@@ -163,7 +176,7 @@ func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail,
 	case channel.Feishu:
 		d.SettingsURL = "settings/connectors/feishu-bot"
 		d.Waiting = s.channelWaiting(id)
-		d.Waiting.Asks = s.feishuCardsWaiting()
+		d.Waiting.Asks = s.larkModule().CardsWaiting()
 	case channel.App:
 	default:
 		if v.Source == channel.SourcePlugin && v.Plugin != "" {
@@ -174,10 +187,33 @@ func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail,
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelsLocked(ctx)
+	var configured channel.ThreadMode
 	if p := c.prefs[id]; p != nil {
 		d.Conversations = slices.Clone(p.Recent)
+		configured = p.ThreadMode
 	}
+	ov, hasOverrides := c.overrides[id], c.hasOverrides
 	c.mu.Unlock()
+	// A reported map without an override for this channel explicitly suppresses the hint.
+	if !d.ReadOnly && d.Source != channel.SourceMarket && d.Target != nil && (!hasOverrides || ov != nil) {
+		routing := threadRouting(v, configured, v2)
+		if v.Source == channel.SourcePlugin && v.Installed && routing.mode != "" {
+			switch routing.mode {
+			case channel.ThreadModePerGroupAndTopic:
+				d.TargetOverride = &channel.TargetOverride{Mode: channel.TargetOverrideGroupsAndTopics}
+			case channel.ThreadModePerTopic:
+				d.TargetOverride = &channel.TargetOverride{Mode: channel.TargetOverrideTopics}
+			}
+		} else {
+			switch {
+			case ov != nil:
+				cp := *ov
+				d.TargetOverride = &cp
+			case v.Source == channel.SourcePlugin && v.Installed && v.Capabilities.Threads:
+				d.TargetOverride = &channel.TargetOverride{Mode: channel.TargetOverrideThreads}
+			}
+		}
+	}
 	for i := range d.Conversations {
 		if t := s.conversationTitle(ctx, d.Conversations[i].MachineID, d.Conversations[i].SessionID); t != "" {
 			d.Conversations[i].Title = t

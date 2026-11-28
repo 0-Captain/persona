@@ -26,6 +26,7 @@ func (n *Node) doctorOptions() DoctorOptions {
 		Dir: n.dir, Bin: n.bin,
 		NodeSock: nodeclient.SocketPath(), RuntimeSock: RuntimeSocketPath(),
 		ClaudeConfigDir: claudeDirOf(n.home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
+		Orca: doctorOrca,
 	}
 	if def, err := DefaultDoctorOptions(); err == nil {
 		opts.HerdrSock = def.HerdrSock
@@ -37,6 +38,17 @@ func (n *Node) doctorOptions() DoctorOptions {
 		opts.Preflight = n.preflightIn
 	}
 	return opts
+}
+
+// node.doctor is the machine page's "What this computer can do": node doctor's report, read-only unless {"fix":true};
+// node.doctor.fix takes the same path as `node doctor --fix`, on Persona's own generated files only.
+func init() {
+	nodeRPC("node.doctor", func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
+		return n.doctor(ctx, params, false)
+	})
+	nodeRPC("node.doctor.fix", func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
+		return n.doctor(ctx, params, true)
+	})
 }
 
 // doctor is node.doctor ({"fix": bool, "preflight": bool, "locale": string}) and node.doctor.fix (always fix). The

@@ -2,11 +2,14 @@
 // The catalogs and the code agree (docs/web/web.md "Internationalization"): the three languages have the same namespaces, keys and
 // placeholders; every t("literal") key exists and gets a value for each placeholder its text uses; every key is used; and no interface text is written into the code in Chinese. That last
 // one is a ratchet while the strings move into catalogs: a file may only lose hard-coded strings, never gain them
-// (hardcoded-baseline.json; a file that reaches zero leaves it). Comments and tests don't count; a line that has to
-// keep CJK text (it matches what someone else writes, like a hub's output) says `i18n-ignore` in a comment.
+// (hardcoded-baseline.json; a file that reaches zero leaves it). Only a gain fails: a file under its record is noted,
+// and lowering the record is tidying anyone can do (docs/operations/testing.md, "Count ratchets"). Comments and tests
+// don't count; a line that has to keep CJK text (it matches what someone else writes, like a hub's output) says
+// `i18n-ignore` in a comment.
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import ts from "typescript";
+import { catalogFiles } from "../../i18n-catalogs";
 import { describe, expect, it } from "vitest";
 import { adminCatalog } from "../admin/catalog";
 import { FALLBACK_LANG, LANG_NAMES, LANGS, SOURCE_LANG } from "./index";
@@ -34,8 +37,9 @@ function catalogs(): Record<string, Record<string, Catalog>> {
   const out: Record<string, Record<string, Catalog>> = {};
   for (const lang of LANGS) {
     out[lang] = {};
-    for (const f of readdirSync(join(LOCALES, lang)).filter((f) => f.endsWith(".json") && !f.startsWith("_")).sort()) {
-      out[lang][f.replace(/\.json$/, "")] = JSON.parse(readFileSync(join(LOCALES, lang, f), "utf8"));
+    const meta = join(LOCALES, lang, "_meta.json");
+    for (const f of [...catalogFiles(meta, "client"), ...catalogFiles(meta, "admin")]) {
+      out[lang][basename(f, ".json")] = JSON.parse(readFileSync(f, "utf8"));
     }
   }
   return out;
@@ -241,6 +245,16 @@ describe("catalogs", () => {
     }
   });
 
+  it("keeps workspace template tokens literal in field hints across languages", () => {
+    for (const lang of LANGS) {
+      const hints = all[lang]["workspace-naming"];
+      const tokens = (key: string) => hints[key].match(/\{[\w-]+\}/g)?.sort();
+      expect(tokens("help_base_directory")).toEqual(["{home}"]);
+      expect(tokens("help_task_directory_template")).toEqual(["{mmdd}", "{task-id}", "{task-slug}", "{yyyy}"]);
+      expect(tokens("help_branch_template")).toEqual(["{base-branch}", "{repo}"]);
+    }
+  });
+
   it("gives every plural an _other form and no empty text", () => {
     for (const lang of LANGS) {
       for (const [ns, cat] of Object.entries(all[lang])) {
@@ -350,16 +364,25 @@ describe("code", () => {
   it("writes no more interface text in Chinese than before", () => {
     const counts: Record<string, number> = {};
     for (const [f, s] of scans) if (s.hardcoded.length) counts[f] = s.hardcoded.length;
-    if (process.env.UPDATE_I18N_BASELINE) {
-      writeFileSync(BASELINE, JSON.stringify(counts, null, 2) + "\n");
-      return;
-    }
     const baseline: Record<string, number> = JSON.parse(readFileSync(BASELINE, "utf8"));
+    if (process.env.UPDATE_I18N_BASELINE) {
+      // Only lower: a file above its record (or new) keeps what the record allows, and still fails below.
+      const lowered = Object.fromEntries(
+        Object.entries(baseline)
+          .map(([f, n]) => [f, Math.min(n, counts[f] ?? 0)] as const)
+          .filter(([, n]) => n > 0),
+      );
+      writeFileSync(BASELINE, JSON.stringify(lowered, null, 2) + "\n");
+    }
     const grew = Object.entries(counts)
       .filter(([f, n]) => n > (baseline[f] ?? 0))
       .map(([f, n]) => `${f}: ${n} (baseline ${baseline[f] ?? 0})\n` + scans.get(f)!.hardcoded.map((h) => `  ${f}:${h.line} ${h.text}`).join("\n"));
     expect(grew, "move these into src/i18n/locales (or mark data with i18n-ignore)").toEqual([]);
     const stale = Object.entries(baseline).filter(([f, n]) => (counts[f] ?? 0) < n).map(([f]) => f);
-    expect(stale, "fewer hard-coded strings now: run UPDATE_I18N_BASELINE=1 npx vitest run src/i18n/catalog.test.ts").toEqual([]);
+    if (stale.length && !process.env.UPDATE_I18N_BASELINE)
+      console.info(
+        `fewer hard-coded strings now in ${stale.join(", ")}; lowering the baseline is tidying anyone can do: ` +
+          "python3 scripts/ci/lower_baselines.py, or UPDATE_I18N_BASELINE=1 npx vitest run src/i18n/catalog.test.ts",
+      );
   });
 });

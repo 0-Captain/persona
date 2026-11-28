@@ -8,6 +8,29 @@ import (
 	"time"
 )
 
+func TestTodoEditRestartsAnOpenWorkRoundOnlyWhenRequested(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	row := TodoRow{ID: "open-round", Title: "Inspect the layout", CreatedAt: at, UpdatedAt: at}
+	if err := d.CreateTodo(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	notDone := false
+	rowAgain, err := d.UpdateTodo(ctx, row.ID, nil, nil, &notDone, at.Add(time.Second))
+	if err != nil || rowAgain.DoneAt != nil || rowAgain.ReopenedAt != nil {
+		t.Fatalf("ordinary open edit started a new work round: %+v, %v", rowAgain, err)
+	}
+	restartedAt := at.Add(2 * time.Second)
+	rowAgain, err = d.EditTodo(ctx, row.ID, TodoEdit{Done: &notDone, RestartWork: true}, restartedAt)
+	if err != nil || rowAgain.DoneAt != nil || rowAgain.ReopenedAt == nil || !rowAgain.ReopenedAt.Equal(restartedAt) {
+		t.Fatalf("explicit work restart was not persisted: %+v, %v", rowAgain, err)
+	}
+	stored, err := d.GetTodo(ctx, row.ID)
+	if err != nil || stored.ReopenedAt == nil || !stored.ReopenedAt.Equal(restartedAt) {
+		t.Fatalf("stored work restart: %+v, %v", stored, err)
+	}
+}
+
 func TestTodos(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -131,17 +154,17 @@ func TestTodos(t *testing.T) {
 		t.Fatalf("reopen not remembered: %+v", up)
 	}
 	autoTime := reopenTime.Add(time.Minute)
-	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(-time.Second)); err != nil || ok || row != nil {
+	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(-time.Second), nil); err != nil || ok || row != nil {
 		t.Fatalf("auto done over work from before the reopen: %+v %v %v", row, ok, err)
 	}
-	row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(time.Second))
+	row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(time.Second), nil)
 	if err != nil || !ok || row.DoneAt == nil || !row.DoneAt.Equal(autoTime) || row.DoneBy != DoneByAuto || row.DoneReason != "已合并 PR" {
 		t.Fatalf("auto done = %+v %v %v", row, ok, err)
 	}
-	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "again", autoTime.Add(time.Minute), autoTime); err != nil || ok || row != nil {
+	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "again", autoTime.Add(time.Minute), autoTime, nil); err != nil || ok || row != nil {
 		t.Fatalf("auto done twice: %+v %v %v", row, ok, err)
 	}
-	if _, _, err := d.AutoDoneTodo(ctx, "nope", "x", autoTime, autoTime); err != ErrTodoNotFound {
+	if _, _, err := d.AutoDoneTodo(ctx, "nope", "x", autoTime, autoTime, nil); err != ErrTodoNotFound {
 		t.Fatalf("AutoDoneTodo on a missing todo: %v", err)
 	}
 	reopen2 := autoTime.Add(time.Minute)

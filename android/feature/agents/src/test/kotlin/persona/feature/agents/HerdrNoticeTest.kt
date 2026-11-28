@@ -25,7 +25,7 @@ class HerdrNoticeTest {
         assertFalse(stopped.herdrStopped(off.copy(known = false)))
         assertFalse(stopped.herdrStopped(null))
         assertFalse(stopped.herdrStopped(off.copy(running = true)))
-        for (engine in listOf("herdr-core", "orca", "tern", "paseo", "cindy", "future"))
+        for (engine in listOf("herdr-core", "orca", "tern", "rex", "paseo", "cindy", "t3code", "future"))
             assertFalse(engine, stopped.copy(engine = engine).herdrStopped(off))
     }
 
@@ -39,6 +39,12 @@ class HerdrNoticeTest {
         assertTrue(stopped.copy(engine = "herdr", engineHosts = null).herdrStopped(off))
         assertTrue(stopped.copy(engine = "herdr", engineHosts = listOf("herdr")).herdrStopped(off))
         assertTrue(stopped.copy(engine = "herdr", engineHosts = listOf("herdr", "orca")).herdrStopped(off))
+    }
+
+    /** The notice follows the engine set, not its default: herdr enabled beside an Orca default still offers Start (#17037). */
+    @Test fun herdrInTheSetCountsWhateverTheDefault() {
+        assertTrue(stopped.copy(engine = "orca", engineHosts = listOf("herdr", "orca"), engineDefault = "orca").herdrStopped(off))
+        assertFalse(stopped.copy(engine = "orca", engineHosts = listOf("herdr-core", "orca"), engineDefault = "orca").herdrStopped(off))
     }
 
     @Test fun choosingNoEngineHidesTheNoticeAndPickingHerdrBringsItBack() = runTest {

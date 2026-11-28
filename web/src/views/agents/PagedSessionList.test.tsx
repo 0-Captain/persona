@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { api } from "../../lib/api";
@@ -19,6 +20,8 @@ vi.mock("../../lib/store", () => ({
     hub.handlers.add(entry);
     return () => { hub.handlers.delete(entry); };
   },
+  // the grouped list reads the computers' online state (a space's + is offered on one that is online, #13523): none here
+  useStore: (select: (state: { machines: [] }) => unknown) => select({ machines: [] }),
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -96,6 +99,36 @@ async function search() {
 }
 
 beforeAll(() => loadPages(), 60_000);
+
+describe("counts as the page shows them", () => {
+  it("draws the chips from holdCounts, given the rows read with the counts (an agent seen here, still Unread there)", async () => {
+    vi.mocked(api).mockImplementation((path) => {
+      const params = new URL(path, "https://example.com").searchParams;
+      return (params.has("counts") ? rootCounts()
+        : Promise.resolve({ sessions: [{ id: "a" }, { id: "b" }], remove: [], has_more: false, total: 2, revision: "rows", counts: counts() })) as ReturnType<typeof api>;
+    });
+    const given: Row[][] = [];
+    const holdCounts = (c: ListCounts, rows: readonly Row[]) => {
+      given.push([...rows]);
+      return rows.some((r) => r.id === "a") ? { ...c, state: { ...c.state, unread: c.state.unread - 1, idle: c.state.idle + 1 } } : c;
+    };
+    list = new SessionList<Row>("/sessions", identity, compare, undefined, undefined, { pageCounts: () => true });
+    await list.load();
+    await act(async () => root.render(<PagedSessionList root={list} path="/sessions" identity={identity} compare={compare}
+      event="sessions_list" renderRow={(row) => <span>{row.id}</span>} holdCounts={holdCounts} />));
+    expect(labels()).toEqual(expected({ ...initialState, unread: 2, idle: 5 }));
+    expect(given.at(-1)?.map((r) => r.id)).toEqual(["a", "b"]);
+  });
+
+  it("leaves counts read apart from the rows as the hub said them (a hub without sessions_page_counts)", async () => {
+    const holdCounts = vi.fn((c: ListCounts) => ({ ...c, state: { ...c.state, unread: 0 } }));
+    await list.load();
+    await act(async () => root.render(<PagedSessionList root={list} path="/sessions" identity={identity} compare={compare}
+      event="sessions_list" renderRow={(row) => <span>{row.id}</span>} holdCounts={holdCounts} />));
+    expect(labels()).toEqual(expected(initialState));
+    expect(holdCounts).not.toHaveBeenCalled();
+  });
+});
 
 describe("paged state chips during count refreshes", () => {
   it("retains every chip and count while a new scope loads, then applies its successful counts", async () => {
@@ -249,5 +282,25 @@ describe("paged grouping controls", () => {
     pick.getBoundingClientRect = () => measured(96);
     await act(async () => pick.click());
     expect(menuWidth()).toBe(`${SESSION_LIST_METRICS.pickMenuMin}px`);
+  });
+
+  it("renders preloaded root counts synchronously on first render without a loading flash", async () => {
+    localStorage.setItem("persona.agentBrowseBy", "project");
+    rootCounts.mockResolvedValue({ ...counts(), project: { "/work/alpha": 2, "/work/beta": 5 } });
+    await list.load();
+    const html = renderToStaticMarkup(
+      <PagedSessionList
+        root={list}
+        path="/sessions"
+        identity={identity}
+        compare={compare}
+        event="sessions_list"
+        renderRow={(row) => <span>{row.id}</span>}
+      />,
+    );
+    expect(html).not.toContain(`role="status"`);
+    expect(html).not.toContain(t("sidebar.loading"));
+    expect(html).toContain(t("paged-agents.count", { count: 21 }));
+    expect(html).toContain("data-session-group");
   });
 });

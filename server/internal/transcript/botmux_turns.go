@@ -12,10 +12,13 @@ import (
 )
 
 // BotMux structured turn endpoint contract (deepcoldy/botmux#3597, #3599):
-// GET /api/sessions/:sessionId/turns?since=<cursor>&limit=<n> returns BotmuxTurnsResponse.
+// GET /api/sessions/:sessionId/turns?since=<cursor>&limit=<n> returns BotmuxTurnsResponse. BotmuxCapOwnerUnionID: its
+// /api/trigger also takes `actorUnionId` (a union_id) with `actor: "owner"`, and refuses one that is not the bot's owner
+// with 403 owner_unresolved / owner_mismatch.
 const (
-	BotmuxTurnsSchema   = "botmux.session-turns.v1"
-	BotmuxCapOwnerActor = "ownerActor"
+	BotmuxTurnsSchema     = "botmux.session-turns.v1"
+	BotmuxCapOwnerActor   = "ownerActor"
+	BotmuxCapOwnerUnionID = "ownerUnionId"
 )
 
 // BotmuxTurnsResponse is the JSON payload of BotMux's read-only GET /api/sessions/:id/turns endpoint.
@@ -98,7 +101,7 @@ func (r BotmuxTurnsResponse) HasCapability(cap string) bool {
 }
 
 // ApplyBotmuxTurns overlays structured BotMux turn records onto transcript items.
-// Each user turn is matched by anchor.cliEntryId first, then anchor.inputSha256.
+// User items are matched by anchor.cliEntryId first, all of them, then the rest by an unambiguous anchor.inputSha256.
 // Matched turns populate Item.Botmux for the user message and for the turn's `botmux send` replies
 // (including file/card replies whose text was not on the command line). Unmatched turns are left
 // untouched so wrapper parsing from markBotmux acts as a per-turn fallback.
@@ -154,31 +157,63 @@ func ApplyBotmuxTurns(items []proto.Item, turns []BotmuxTurn, transcriptSessionI
 		}
 	}
 
-	matchTurn := func(it proto.Item) int {
-		if it.ID != "" {
-			if idx, ok := byEntry[it.ID]; ok && !used[idx] {
-				return idx
-			}
-			if prefix, _, found := strings.Cut(it.ID, "#"); found && prefix != "" {
-				if idx, ok := byEntry[prefix]; ok && !used[idx] {
-					return idx
-				}
+	entryKeys := func(id string) []string {
+		if id == "" {
+			return nil
+		}
+		if prefix, _, found := strings.Cut(id, "#"); found && prefix != "" {
+			return []string{id, prefix}
+		}
+		return []string{id}
+	}
+
+	// Entry IDs are matched first for every user item, so a turn that names its own entry is never claimed through
+	// an earlier item's identical input hash.
+	matched := make([]int, len(userIdx))
+	loadedEntries := map[string]bool{}
+	for ui, start := range userIdx {
+		matched[ui] = -1
+		for _, key := range entryKeys(items[start].ID) {
+			loadedEntries[key] = true
+			if idx, ok := byEntry[key]; ok && !used[idx] && matched[ui] < 0 {
+				matched[ui] = idx
+				used[idx] = true
 			}
 		}
-		for _, candidate := range itemInputHashCandidates(it) {
-			if idxs := byHash[candidate]; len(idxs) == 1 && !used[idxs[0]] {
-				return idxs[0]
+	}
+	// The hash fallback only takes a turn whose entry is not loaded here, and only when both the turn and the
+	// unmatched user item are the single ones with that hash; anything else keeps the wrapper decoding.
+	unmatchedByHash := map[string]int{}
+	for ui, start := range userIdx {
+		if matched[ui] < 0 {
+			for _, candidate := range itemInputHashCandidates(items[start]) {
+				unmatchedByHash[candidate]++
 			}
 		}
-		return -1
+	}
+	for ui, start := range userIdx {
+		if matched[ui] >= 0 {
+			continue
+		}
+		for _, candidate := range itemInputHashCandidates(items[start]) {
+			idxs := byHash[candidate]
+			if len(idxs) != 1 || used[idxs[0]] || unmatchedByHash[candidate] != 1 {
+				continue
+			}
+			if entry := strings.TrimSpace(turns[idxs[0]].Anchor.CLIEntryID); entry != "" && loadedEntries[entry] {
+				continue
+			}
+			matched[ui] = idxs[0]
+			used[idxs[0]] = true
+			break
+		}
 	}
 
 	for ui, start := range userIdx {
-		tIdx := matchTurn(items[start])
+		tIdx := matched[ui]
 		if tIdx < 0 {
 			continue // per-turn fallback: keep wrapper-parsed Botmux as is
 		}
-		used[tIdx] = true
 		turn := turns[tIdx]
 
 		end := len(items)
@@ -213,7 +248,7 @@ func ApplyBotmuxTurns(items []proto.Item, turns []BotmuxTurn, transcriptSessionI
 			if sendCount == 0 {
 				continue
 			}
-			messageIDs := botmuxSendReceiptIDs(result.Text)
+			messageIDs := botmuxSendReceiptIDs(result)
 			if len(messageIDs) > sendCount {
 				continue
 			}
@@ -237,22 +272,41 @@ func ApplyBotmuxTurns(items []proto.Item, turns []BotmuxTurn, transcriptSessionI
 	return out
 }
 
-func botmuxSendReceiptIDs(text string) []string {
+// botmuxSendReceiptIDs is the messageId of each successful BotMux JSON receipt in res's output, in order. A page carries
+// only the start of a long output (light): the end, where `botmux send` prints its receipt after whatever ran before it
+// (a script that builds and checks a card first), is in the outcome's tail then.
+func botmuxSendReceiptIDs(res *proto.Item) []string {
 	var messageIDs []string
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var receipt struct {
-			Success   bool   `json:"success"`
-			MessageID string `json:"messageId"`
-		}
-		if json.Unmarshal([]byte(line), &receipt) == nil && receipt.Success && receipt.MessageID != "" {
-			messageIDs = append(messageIDs, receipt.MessageID)
+	seen := map[string]bool{}
+	for _, text := range botmuxResultTexts(res) {
+		for line := range strings.SplitSeq(text, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var receipt struct {
+				Success   bool   `json:"success"`
+				MessageID string `json:"messageId"`
+			}
+			if json.Unmarshal([]byte(line), &receipt) == nil && receipt.Success && receipt.MessageID != "" && !seen[receipt.MessageID] {
+				seen[receipt.MessageID] = true
+				messageIDs = append(messageIDs, receipt.MessageID)
+			}
 		}
 	}
 	return messageIDs
+}
+
+// botmuxResultTexts is what a tool result shows of its output: its text, and the outcome's tail when the page cut the
+// text (FullSize) so the end of the output is only there.
+func botmuxResultTexts(res *proto.Item) []string {
+	if res == nil {
+		return nil
+	}
+	if res.FullSize > 0 && res.Outcome != nil && res.Outcome.Tail != "" {
+		return []string{res.Text, res.Outcome.Tail}
+	}
+	return []string{res.Text}
 }
 
 func itemInputHashCandidates(it proto.Item) []string {
@@ -302,7 +356,7 @@ func botmuxFromInbound(inbound []BotmuxTurnInbound, existing *proto.Botmux) *pro
 			// Display name only: never fall back to openId.
 			if name := strings.TrimSpace(m.Sender.Name); name != "" {
 				b.Sender = name
-				b.SenderType = strings.TrimSpace(m.Sender.Type)
+				b.SenderType = proto.BotmuxSenderType(strings.TrimSpace(m.Sender.Type))
 			}
 		}
 		if strings.TrimSpace(m.QuotedMessageID) != "" {
@@ -320,9 +374,9 @@ func botmuxFromInbound(inbound []BotmuxTurnInbound, existing *proto.Botmux) *pro
 				}
 			}
 			meta = append(meta, proto.BotmuxAttachment{
-				Kind:     strings.TrimSpace(a.Kind),
+				Kind:     proto.BotmuxAttachmentKind(strings.TrimSpace(a.Kind)),
 				Name:     name,
-				MimeType: strings.TrimSpace(a.MimeType),
+				MimeType: proto.MIMEType(strings.TrimSpace(a.MimeType)),
 			})
 		}
 		for _, mn := range m.Mentions {
@@ -370,9 +424,8 @@ func botmuxFromReply(r BotmuxTurnReply, existing *proto.Botmux) *proto.Botmux {
 		voice = existing.Voice
 		attachments = existing.Attachments
 	}
-	if text == "" && !voice && attachments == 0 {
-		return nil
-	}
+	// BotMux confirmed this reply by its messageId: it was delivered even when neither its record nor the command line
+	// has its words (a card, or a record from before BotMux kept them), and the apps show it as sent without text.
 	return &proto.Botmux{
 		Kind:        proto.BotmuxReply,
 		Text:        text,
@@ -408,9 +461,6 @@ func botmuxFromReplies(replies []BotmuxTurnReply, existing *proto.Botmux) *proto
 	if existing != nil {
 		voice = existing.Voice
 		attachments = existing.Attachments
-	}
-	if text == "" && !voice && attachments == 0 {
-		return nil
 	}
 	return &proto.Botmux{
 		Kind:        proto.BotmuxReply,

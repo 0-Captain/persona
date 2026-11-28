@@ -283,6 +283,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		return nil, err
 	}
 	peer := rpc.New("h", l.w)
+	peer.ReadLimit = nodeproto.RPCReadLimit
 	// Lanes are asked for below, once node.info says the node has them; until then (and with an older node for good)
 	// the connection is JSON lines.
 	peer.EnableLanes(nodeproto.ControlLane, nodeproto.BulkLane)
@@ -293,6 +294,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		proto.MethodRoutineCheck: true,
 		"file.copy":              true,
 		"file.zip":               true,
+		nodeproto.StopIfIdle:     true,
 	}
 	// Every event goes on to the hub, the forwarded ports' bytes among them (the hub is their end, ports.go there).
 	c := &nodeConn{path: p, via: via, ctx: cctx, peer: peer, served: make(chan error, 1), cancel: cancel}
@@ -323,6 +325,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			if m.peer == peer {
 				m.reloadUntil = time.Now().Add(m.reconnectGrace)
 				peer.SuspendCalls()
+				m.nodeUpdateHandoverLocked(params)
 			}
 			m.mu.Unlock()
 			return

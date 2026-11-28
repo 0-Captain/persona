@@ -89,8 +89,9 @@ struct AgentListDisplayChoice {
     var binding: Binding<AgentListDisplay> { Binding(get: { display }, set: { display = $0 }) }
 }
 
-/// Style A's avatar: the agent's mark in a round well, its state on the corner (`StatusDot`, which breathes for Needs You),
-/// rimmed in the row's background so it reads apart from the well. VoiceOver reads both, as on the rows before.
+/// Style A's avatar: contact-style model/vendor circular avatar (`CodingAgentAvatar`), its hosting engine badge on the
+/// bottom-trailing corner and its live state (`StatusDot`, breathing for Needs You) on the top-trailing corner so
+/// neither overlaps. VoiceOver reads both.
 struct AgentAvatar: View {
     var session: Session
     var dense = false
@@ -99,18 +100,14 @@ struct AgentAvatar: View {
     var muted = false
 
     var body: some View {
-        let side = dense ? Theme.Size.wellS : Theme.Size.wellL
-        AgentMark(session, side: dense ? Theme.Size.markS : Theme.Size.markL)
-            .scaledFrame(width: side, height: side)
-            .background(Theme.Fill.well, in: Circle())
-            .overlay(alignment: .bottomTrailing) {
-                if dot {
-                    StatusDot(state: session.state, size: dense ? Theme.Size.dot : Theme.Size.dotXL, waiting: session.waitsInBackground, justFinished: session.showsJustFinished(muted: muted))
-                        .padding(Theme.Size.rule)
-                        .background(Theme.card, in: Circle())
-                        .offset(x: Theme.Size.rule, y: Theme.Size.rule)
-                }
-            }
+        let side = dense ? Theme.Size.well : Theme.Size.avatar
+        let status = dot ? CodingAgentAvatar.Status(
+            state: session.state,
+            size: dense ? Theme.Size.dot : Theme.Size.dotXL,
+            waiting: session.waitsInBackground,
+            justFinished: session.showsJustFinished(muted: muted)
+        ) : nil
+        CodingAgentAvatar(session: session, side: side, ringColor: Theme.card, status: status)
     }
 }
 
@@ -133,7 +130,7 @@ extension SlotRow {
     }
 
     @MainActor private var titleText: some View {
-        UltracodeMark.after(session.displayTitle, on: ultracodeMark)
+        UltracodeMark.after(rowTitle, on: ultracodeMark)
             .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
             .lineLimit(1)
             .animation(UltracodeMark.motion, value: ultracodeMark)
@@ -191,7 +188,7 @@ extension SlotRow {
                 } time: {
                     timeText
                 }
-                if let words = session.listPreview(muted: muted) {
+                if let words = rowPreview {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         Text(words)
                             .font(dense ? Theme.Font.caption : Theme.Font.secondary)
@@ -203,6 +200,7 @@ extension SlotRow {
                 } else if needsYouPill {
                     needsYouChip
                 }
+                if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
                 if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
                 RunningChildrenCaption(session: session)
                 if hasPlaceLine { placeLine().padding(.top, Theme.Space.xxs) }
@@ -226,19 +224,25 @@ extension SlotRow {
                 } time: {
                     timeText
                 }
-                HStack(spacing: Theme.Space.xs) {
-                    if needsYouPill { needsYouChip }
-                    let words = Text(session.listPreview(muted: muted) ?? placeString)
-                    (stateWords.map { $0 + Text(verbatim: " · ") + words } ?? words)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if muted {
-                        ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
+                if sideUnread?.replacesPreview != true || needsYouPill || stateWords != nil || muted || rowSource != nil {
+                    HStack(spacing: Theme.Space.xs) {
+                        if needsYouPill { needsYouChip }
+                        let detailLine = rowPreview.map { preview in
+                            titleDetail.map { "\($0) · \(preview)" } ?? preview
+                        } ?? placeString
+                        let words = Text(detailLine)
+                        (stateWords.map { $0 + Text(verbatim: " · ") + words } ?? words)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if muted {
+                            ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
+                        }
+                        sourceLabel
                     }
-                    sourceLabel
                 }
+                if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
                 if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
                 RunningChildrenCaption(session: session)
             }
@@ -263,10 +267,11 @@ extension SlotRow {
             } time: {
                 timeText
             }
-            if let words = session.listPreview(muted: muted) {
+            if let words = rowPreview {
                 Text(words).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
             if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
             RunningChildrenCaption(session: session)
             HStack(spacing: Theme.Space.s) {

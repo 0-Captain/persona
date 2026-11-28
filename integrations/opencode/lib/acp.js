@@ -9,19 +9,26 @@ import { homedir } from 'node:os'
 
 const DEFAULT_RPC_TIMEOUT_MS = 60_000
 const STOP_GRACE_MS = 3_000
+const childExited = (child) => !child || child.exitCode != null || child.signalCode != null
+
+// Dedicated workers must not inherit a user's fixed/public server listener.
+// Keep ordinary ACP arguments untouched, and never mutate the supplied array.
+export function privateAcpArgs(args = ['acp']) {
+  const result = []
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
+    if (arg === '-p' || arg === '--port' || arg === '--hostname') { index++; continue }
+    if (arg === '--mdns' || arg === '--no-mdns') {
+      if (args[index + 1] === 'true' || args[index + 1] === 'false') index++
+      continue
+    }
+    if (/^(?:-p\d+|--(?:port|hostname|(?:no-)?mdns)=)/.test(arg)) continue
+    result.push(arg)
+  }
+  return [...result, '--port', '0', '--hostname', '127.0.0.1', '--no-mdns']
+}
 
 export class OpencodeAcpClient extends EventEmitter {
-  /**
-   * @param {{
-   *   bin?: string,
-   *   args?: string[],
-   *   cwd?: string,
-   *   env?: NodeJS.ProcessEnv,
-   *   log?: (msg: string) => void,
-   *   spawn?: typeof spawn,
-   *   onPermissionRequest?: (params: any) => Promise<any> | any,
-   * }} [options]
-   */
   constructor(options = {}) {
     super()
     this.bin = options.bin || 'opencode'
@@ -30,6 +37,7 @@ export class OpencodeAcpClient extends EventEmitter {
     this.env = options.env || process.env
     this.log = options.log || (() => {})
     this._spawn = options.spawn || spawn
+    this.processGroup = options.processGroup === true && process.platform !== 'win32'
     this.onPermissionRequest = options.onPermissionRequest || (async () => ({ outcome: { outcome: 'cancelled' } }))
     this.proc = null
     this.pending = new Map() // id -> { resolve, reject, timer }
@@ -47,9 +55,13 @@ export class OpencodeAcpClient extends EventEmitter {
     return this.proc?.pid ?? 0
   }
 
+  get busy() {
+    return Boolean(this.starting) || this.pending.size > 0
+  }
+
   async ensureStarted(timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
     if (this.stopped) throw new Error('opencode ACP client stopped')
-    if (this.proc && !this.proc.killed && this.proc.exitCode === null && this.capabilities) {
+    if (!childExited(this.proc) && !this.proc.killed && this.capabilities) {
       return { capabilities: this.capabilities, agentInfo: this.agentInfo }
     }
     if (this.starting) return this.starting
@@ -60,11 +72,12 @@ export class OpencodeAcpClient extends EventEmitter {
   }
 
   async _start(timeoutMs) {
-    const args = this.args.includes('--cwd') ? [...this.args] : [...this.args, '--cwd', this.cwd]
+    const args = this.args.some((a) => a === '--cwd' || a.startsWith('--cwd=')) ? [...this.args] : [...this.args, '--cwd', this.cwd]
     const child = this._spawn(this.bin, args, {
       cwd: this.cwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...(this.processGroup ? { detached: true } : {}),
     })
     this.proc = child
     this.generation++
@@ -74,8 +87,16 @@ export class OpencodeAcpClient extends EventEmitter {
     this.agentInfo = null
     this.emit('process', child.pid ?? 0)
 
+    child.stdin?.on('error', (err) => {
+      this.log(`opencode acp stdin error: ${err?.message ?? err}`)
+      if (this.proc === child) {
+        this._failAll(new Error(`opencode acp stdin error: ${err?.message ?? err}`))
+        this._clearProc()
+        this._terminateChild(child)
+      }
+    })
     child.stdout?.setEncoding('utf8')
-    child.stdout?.on('data', (chunk) => this._onStdout(chunk))
+    child.stdout?.on('data', (chunk) => { if (this.proc === child) this._onStdout(chunk) })
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk) => {
       for (const line of String(chunk).split(/\r?\n/)) {
@@ -84,23 +105,60 @@ export class OpencodeAcpClient extends EventEmitter {
       }
     })
     child.on('error', (err) => {
-      this._failAll(new Error(`opencode acp failed: ${err.message}`))
-      if (this.proc === child) this._clearProc()
+      if (this.proc === child) {
+        this._failAll(new Error(`opencode acp failed: ${err.message}`))
+        this._clearProc()
+      }
     })
     child.on('exit', (code, signal) => {
+      // A native launcher may have spawned a server beneath itself. A crashed
+      // group leader must not leave that server driving the retired session.
+      if (this.processGroup) {
+        try { process.kill(-child.pid, 'SIGKILL') } catch {}
+      }
       const reason = signal ? `signal ${signal}` : `exit code ${code}`
-      this._failAll(new Error(`opencode acp exited (${reason})`))
-      if (this.proc === child) this._clearProc()
+      if (this.proc === child) {
+        this._failAll(new Error(`opencode acp exited (${reason})`))
+        this._clearProc()
+      }
     })
 
-    const init = await this._callRaw('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'persona', version: '0.1.0' },
-    }, timeoutMs)
+    let init
+    try {
+      init = await this._callRaw('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'persona', version: '0.1.0' },
+      }, timeoutMs)
+    } catch (err) {
+      if (this.proc === child) this._clearProc()
+      this._terminateChild(child)
+      throw err
+    }
     this.capabilities = init?.agentCapabilities || {}
     this.agentInfo = init?.agentInfo || null
     return { capabilities: this.capabilities, agentInfo: this.agentInfo }
+  }
+
+  _signal(child, signal) {
+    // Only assistant clients opt into a new process group. This never targets
+    // a user's existing server or the ordinary shared Agent process tree.
+    if (this.processGroup && child.pid > 1) {
+      try { process.kill(-child.pid, signal); return } catch {}
+    }
+    child.kill(signal)
+  }
+
+  _terminateChild(child) {
+    if (childExited(child)) return
+    try { this._signal(child, 'SIGTERM') } catch {}
+    const killTimer = setTimeout(() => {
+      if (!childExited(child)) {
+        try { this._signal(child, 'SIGKILL') } catch {}
+      }
+    }, STOP_GRACE_MS)
+    killTimer.unref?.()
+    child.once('exit', () => clearTimeout(killTimer))
   }
 
   _clearProc() {
@@ -155,7 +213,11 @@ export class OpencodeAcpClient extends EventEmitter {
     }
     // Server-initiated request (e.g. session/request_permission)
     if (msg.id !== undefined && typeof msg.method === 'string') {
-      this._handleServerRequest(msg)
+      const expectedProc = this.proc
+      const expectedGen = this.generation
+      void this._handleServerRequest(msg, expectedProc, expectedGen).catch((err) => {
+        this.log(`opencode acp server request failed: ${err?.message ?? err}`)
+      })
       return
     }
     // Notification (e.g. session/update)
@@ -165,18 +227,43 @@ export class OpencodeAcpClient extends EventEmitter {
     }
   }
 
-  async _handleServerRequest(msg) {
+  _safeWriteFor(expectedProc, expectedGen, obj) {
+    if (!expectedProc || this.proc !== expectedProc || this.generation !== expectedGen) {
+      return false
+    }
+    try {
+      this._write(obj)
+      return true
+    } catch (err) {
+      this.log(`opencode acp write dropped: ${err?.message ?? err}`)
+      return false
+    }
+  }
+
+  async _handleServerRequest(msg, expectedProc = this.proc, expectedGen = this.generation) {
     try {
       let result
       if (msg.method === 'session/request_permission') {
         result = await this.onPermissionRequest(msg.params)
       } else {
-        this._write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } })
+        this._safeWriteFor(expectedProc, expectedGen, {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: `Method not found: ${msg.method}` },
+        })
         return
       }
-      this._write({ jsonrpc: '2.0', id: msg.id, result: result ?? { outcome: { outcome: 'cancelled' } } })
+      this._safeWriteFor(expectedProc, expectedGen, {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: result ?? { outcome: { outcome: 'cancelled' } },
+      })
     } catch (err) {
-      this._write({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: err?.message ?? String(err) } })
+      this._safeWriteFor(expectedProc, expectedGen, {
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: err?.message ?? String(err) },
+      })
     }
   }
 
@@ -196,7 +283,6 @@ export class OpencodeAcpClient extends EventEmitter {
           this.pending.delete(id)
           reject(new Error(`opencode acp ${method} timed out after ${timeoutMs}ms`))
         }, timeoutMs)
-        timer.unref?.()
       }
       this.pending.set(id, { resolve, reject, timer })
       try {
@@ -209,13 +295,23 @@ export class OpencodeAcpClient extends EventEmitter {
     })
   }
 
-  async call(method, params, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+  async call(method, params, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, signal) {
+    if (signal?.aborted) {
+      const err = new Error('opencode acp call aborted')
+      err.name = 'AbortError'
+      throw err
+    }
     await this.ensureStarted()
+    if (signal?.aborted) {
+      const err = new Error('opencode acp call aborted')
+      err.name = 'AbortError'
+      throw err
+    }
     return this._callRaw(method, params, timeoutMs)
   }
 
   notify(method, params) {
-    if (!this.proc || this.proc.killed || this.proc.exitCode !== null) return false
+    if (childExited(this.proc) || this.proc.killed) return false
     try {
       this._write({ jsonrpc: '2.0', method, params })
       return true
@@ -224,8 +320,8 @@ export class OpencodeAcpClient extends EventEmitter {
     }
   }
 
-  async newSession({ cwd, mcpServers = [] }, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
-    const res = await this.call('session/new', { cwd, mcpServers }, timeoutMs)
+  async newSession({ cwd, mcpServers = [], systemPrompt }, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+    const res = await this.call('session/new', { cwd, mcpServers, ...(systemPrompt === undefined ? {} : { systemPrompt }) }, timeoutMs)
     if (res?.sessionId) this.loadedSessions.add(res.sessionId)
     return res
   }
@@ -236,12 +332,19 @@ export class OpencodeAcpClient extends EventEmitter {
     return res
   }
 
+  async resumeSession({ sessionId, cwd, mcpServers = [], systemPrompt }, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+    // resume reconnects without replaying the transcript as session/update.
+    const res = await this.call('session/resume', { sessionId, cwd, mcpServers, ...(systemPrompt === undefined ? {} : { systemPrompt }) }, timeoutMs)
+    this.loadedSessions.add(sessionId)
+    return res
+  }
+
   async setConfigOption(sessionId, configId, value, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
     return this.call('session/set_config_option', { sessionId, configId, value }, timeoutMs)
   }
 
-  async prompt(sessionId, prompt, timeoutMs = 0) {
-    return this.call('session/prompt', { sessionId, prompt }, timeoutMs)
+  async prompt(sessionId, prompt, timeoutMs = 0, signal) {
+    return this.call('session/prompt', { sessionId, prompt }, timeoutMs, signal)
   }
 
   cancel(sessionId) {
@@ -250,7 +353,7 @@ export class OpencodeAcpClient extends EventEmitter {
 
   async closeSession(sessionId, timeoutMs = 5_000) {
     this.loadedSessions.delete(sessionId)
-    if (!this.proc || this.proc.killed || this.proc.exitCode !== null) return
+    if (childExited(this.proc) || this.proc.killed) return
     try {
       await this._callRaw('session/close', { sessionId }, timeoutMs)
     } catch {
@@ -258,13 +361,12 @@ export class OpencodeAcpClient extends EventEmitter {
     }
   }
 
-  async stop() {
-    this.stopped = true
+  async stopChild() {
     const child = this.proc
     this._failAll(new Error('opencode acp stopped'))
     if (!child) return
     this._clearProc()
-    if (child.exitCode !== null) return
+    if (childExited(child)) return
     await new Promise((resolve) => {
       const done = () => {
         clearTimeout(killTimer)
@@ -272,11 +374,16 @@ export class OpencodeAcpClient extends EventEmitter {
       }
       child.once('exit', done)
       const killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL') } catch {}
-        done()
+        if (childExited(child)) { done(); return }
+        try { this._signal(child, 'SIGKILL') } catch { done() }
       }, STOP_GRACE_MS)
       killTimer.unref?.()
-      try { child.kill('SIGTERM') } catch { done() }
+      try { this._signal(child, 'SIGTERM') } catch { done() }
     })
+  }
+
+  async stop() {
+    this.stopped = true
+    await this.stopChild()
   }
 }

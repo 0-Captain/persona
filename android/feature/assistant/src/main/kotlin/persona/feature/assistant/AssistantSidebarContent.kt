@@ -28,15 +28,21 @@ import persona.core.designsystem.*
  */
 object AssistantSidebarShade {
     const val Conversation = "conversation"
+    const val Starred = "starred"
     const val Inbox = "inbox"
+    const val Messages = "messages"
     const val Todos = "todos"
     const val Knowledge = "knowledge"
     const val Machines = "machines"
     const val Schedule = "schedule"
     const val Health = "health"
     const val None = "none"
+    /** The new space form (#13500): [space] of [SpacesModel.NEW], a word no space's address may be. */
+    const val NewSpace = "space:new"
 
     fun agent(key: SessionKey) = "agent:${key.path}"
+    /** A domain space's row (#13500). */
+    fun space(slug: String) = "space:$slug"
 }
 
 /** The Agents list supplies the scroll viewport and places the footer below its Needs You jump. */
@@ -49,6 +55,7 @@ class MergedSidebarContent(
     val onSearchAgent: (SessionKey) -> Unit,
     val agentsInFront: Boolean,
     val showKnowledge: Boolean,
+    val herdrTabNameHubs: Set<String?> = emptySet(),
 )
 
 /** The real shared history remains available even while a secondary page hides the Assistant root. */
@@ -93,12 +100,23 @@ fun AssistantSidebarContent(
     onFoldColumn: (() -> Unit)? = null,
     merged: MergedSidebarContent? = null,
     onSchedule: (() -> Unit)? = null,
+    /**
+     * The selected hub group's management, scoped to the shown manager here. The shell draws this sidebar outside
+     * `AssistantAppHost`, so [LocalAssistantHost] is null there; without this the conversation menu keeps only the two
+     * copy actions (#17123). Null: the composition local, as an assistant-hosted page has it.
+     */
+    management: AssistantManagement? = LocalAssistantHost.current?.management,
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val received = snapshot.takeIf { it.managerId == choice.shown }
         ?: AssistantSnapshot(manager = choice.manager, managerId = choice.shown)
-    val base = LocalAssistantHost.current?.management
+    val base = management ?: LocalAssistantHost.current?.management
     val management = remember(base, choice.hubId, choice.shown) { base?.forManager(choice.shown) }
+    // The domain spaces (#13500): the page opens them, so they show only where the page is the real assistant's.
+    val sidebarHost = LocalAssistantSidebarHost.current
+    val spacesEnabled = LocalSpaceConversationsEnabled.current?.collectAsStateWithLifecycle()?.value == true
+    val spaces = rememberSpaces(choice.hubId, base,
+        enabled = spacesEnabled && !demo && sidebarHost != null && repository is persona.core.contracts.api.AssistantConversations)
     val conversationArranger = remember(management, repository, demo) {
         management?.takeUnless { demo }?.let { api ->
             ConversationArranger(
@@ -208,6 +226,9 @@ fun AssistantSidebarContent(
         query, remember(groups) { (groups.directions + groups.others).distinctBy { it.sessionId } },
         knownChats.withConversationTag(history.activeTag), searchOn, management, "${choice.hubId.orEmpty()}|${choice.shown}",
         activeTag = history.activeTag)
+    val fullSearchChats = remember(openChats, groups.directions, groups.externalDirections) {
+        openChats + groups.directions.filter { it.sessionId in groups.externalDirections }
+    }
     Column(Modifier.fillMaxHeight()) {
         failure?.let { JNotice(it, status = Status.NeedsYou) }
         Box(Modifier.weight(1f)) {
@@ -285,19 +306,24 @@ fun AssistantSidebarContent(
                 merged = merged,
                 showSchedule = merged == null || (management != null && !demo),
                 onAgentSearch = { openSearch(true) },
-                arranger = conversationArranger, arrangeScope = operationScope, onArrange = beginArrange)
+                arranger = conversationArranger, arrangeScope = operationScope, onArrange = beginArrange,
+                spaces = spaces?.sidebar,
+                onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
+                onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
+                frontSpace = sidebarHost?.spaceInFront)
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
     if (fullSearchOpen && fullWindowSearch) {
         AssistantFullSearch(
-            chats = openChats,
+            chats = fullSearchChats,
             known = knownChats,
             searchOn = searchOn,
             management = management,
             hubKey = "${choice.hubId.orEmpty()}|${choice.shown}",
             words = words,
             names = received.directionNames,
+            externalDirections = groups.externalDirections,
             backgroundId = received.backgroundSupervisor,
             activeTag = history.activeTag,
             mainKey = received.mainSession,
@@ -309,11 +335,12 @@ fun AssistantSidebarContent(
             agents = merged?.agents,
             agentMachines = merged?.agentMachines.orEmpty(),
             pinnedAgents = merged?.pinnedAgents.orEmpty(),
+            herdrTabNameHubs = merged?.herdrTabNameHubs.orEmpty(),
             agentsFirst = searchAgentsFirst,
-            onOpenAgent = { key ->
+            onOpenAgent = if (merged == null && onOpenAgent == null) null else ({ key ->
                 fullSearchOpen = false
-                merged?.onSearchAgent?.invoke(key)
-            },
+                if (merged != null) merged.onSearchAgent(key) else onOpenAgent?.invoke(key)
+            }),
         )
     }
     ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,

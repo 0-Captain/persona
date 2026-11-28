@@ -37,18 +37,11 @@ struct StatusDot: View {
             } else if Self.showsBreathingRing(state: state, reduceMotion: reduceMotion) {
                 Circle().fill(state.color)
                     .overlay {
-                        #if os(macOS)
-                        // Core Animation runs it: the clock below relaid the whole window 30 times a second.
-                        MacBreathingRing(color: state.color.opacity(Self.ringOpacity))
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                        #else
                         VisibleWork { eligible in
                             BreathingRing(color: state.color.opacity(Self.ringOpacity), eligible: eligible)
                         }
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
-                        #endif
                     }
             } else {
                 Circle().fill(justFinished ? StatusPalette.unread.dot : state.color)
@@ -493,6 +486,11 @@ struct SegmentedChoice<Value: Hashable>: View {
 }
 
 struct EmptyStateView: View {
+    /// How the action is drawn: the page's one action, prominent; or a way to another place that holds what this one
+    /// lacks ("3 coming up this week ›"), the accent's words and ›, where the page already has its prominent action
+    /// (a foot toolbar's +). BeautifulUI draws its own secondary button for either.
+    enum ActionLook { case prominent, link }
+
     var symbol: String
     var title: String
     var message: String
@@ -500,12 +498,21 @@ struct EmptyStateView: View {
     /// The mark's color when it means something (`Theme.caution` for a warning); the accent otherwise. BeautifulUI
     /// keeps its own quiet mark.
     var tint: Color? = nil
+    var actionLook = ActionLook.prominent
+    /// Optional secondary action shown beside `action` via `StackingButtonRow` so button labels never wrap.
+    var secondaryAction: (title: String, run: () -> Void)? = nil
 
     var body: some View {
         if AppStyle.current.usesBeautifulUI {
             // BeautifulUI's empty state: the mark on a raised tile, the title, a line of help and one action.
-            BUIEmptyState(symbol: Theme.Icon.styled(symbol), title: title, message: message, actionTitle: action?.title, action: action?.run)
-                .frame(maxWidth: .infinity)
+            VStack(spacing: Theme.Space.m) {
+                BUIEmptyState(symbol: Theme.Icon.styled(symbol), title: title, message: message, actionTitle: action?.title, action: action?.run)
+                    .frame(maxWidth: .infinity)
+                if let secondaryAction {
+                    Button(action: secondaryAction.run) { Text(secondaryAction.title).buttonLabelLine() }
+                        .themedButton()
+                }
+            }
         } else {
             plain
         }
@@ -522,10 +529,35 @@ struct EmptyStateView: View {
                 .font(Theme.Font.secondary)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            if let action {
-                Button(action: action.run) { Text(action.title).lineLimit(1) }
-                    .themedButton(prominent: true)
-                    .padding(.top, Theme.Space.xs)
+            if let action, let secondaryAction {
+                StackingButtonRow {
+                    Button(action: action.run) { Text(action.title).buttonLabelLine().frame(maxWidth: .infinity) }
+                        .themedButton(prominent: true)
+                    Button(action: secondaryAction.run) { Text(secondaryAction.title).buttonLabelLine().frame(maxWidth: .infinity) }
+                        .themedButton()
+                }
+                .padding(.top, Theme.Space.xs)
+            } else if let action {
+                switch actionLook {
+                case .prominent:
+                    Button(action: action.run) { Text(action.title).lineLimit(1) }
+                        .themedButton(prominent: true)
+                        .padding(.top, Theme.Space.xs)
+                case .link:
+                    Button(action: action.run) {
+                        HStack(spacing: Theme.Space.xs) {
+                            Text(action.title).lineLimit(1)
+                            ThemedIcon(Theme.Icon.disclosure)
+                                .font(Theme.Font.labelHeavy)
+                                .accessibilityHidden(true)
+                        }
+                        .tapTargetHeight()
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityShowsLargeContentViewer()
+                }
             }
         }
         .padding(Theme.Space.xxl)

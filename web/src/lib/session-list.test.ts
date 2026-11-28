@@ -1380,6 +1380,33 @@ describe("counts read with the page (sessions_page_counts, #4858)", () => {
     expect(aggregates.mock.calls.map(([path]) => Object.fromEntries(params(path)))).toEqual([{ counts: "1" }, { counts: "1" }]);
   });
 
+  it("shows a page's counts with its rows, never before them, and not at all when the rest of its read fails", async () => {
+    // a list's rows and the counts read with them go on screen together: the page counts an agent seen there by those
+    // rows (lib/seen-outbox.ts heldCounts), and a newer count beside older rows counted it twice (one too few Unread)
+    const list = make(undefined, { pageCounts: () => true });
+    pages.mockResolvedValueOnce(withCounts(rows(10)));
+    await list.load();
+    const second = deferred<ListPage<Row>>();
+    pages
+      .mockResolvedValueOnce(withCounts([row("a", 20_000)], { revision: "next", has_more: true, next_cursor: "delta/two" }, "next"))
+      .mockReturnValueOnce(second.promise);
+    const loading = list.load();
+    await tick();
+    await tick();
+    expect(list.getSnapshot().counts).toEqual(counts("page"));
+    second.reject(new Error("offline"));
+    await expect(loading).rejects.toThrow("offline");
+    expect(list.getSnapshot().counts).toEqual(counts("page"));
+    expect(ids(list)).not.toContain("a");
+    pages.mockResolvedValueOnce(withCounts([row("a", 20_000)], { revision: "next" }, "next"));
+    const seen: Array<{ counts: string | undefined; a: boolean }> = [];
+    const off = list.subscribe(() => seen.push({ counts: list.getSnapshot().counts?.revision, a: ids(list).includes("a") }));
+    await list.retry();
+    off();
+    expect(seen.filter((x) => x.counts === "next").every((x) => x.a)).toBe(true);
+    expect(list.getSnapshot().counts).toEqual(counts("next"));
+  });
+
   it("keeps a failed page's checkpoint so the retry sees the same changes", async () => {
     const list = make(undefined, { pageCounts: () => true });
     pages.mockResolvedValueOnce(withCounts(rows(10)));
@@ -1578,5 +1605,92 @@ describe("SectionList: a section that holds all its rows passes over hints about
     plain.invalidate(hint("r1", "r2", "x"));
     await vi.advanceTimersByTimeAsync(0);
     expect(calls()).toBe(before + 1);
+  });
+});
+
+describe("SessionList revision deduplication and hidden-tab throttling", () => {
+  const setVisibility = (state: "visible" | "hidden") => {
+    const target = globalThis as { document?: EventTarget & { visibilityState?: string } };
+    if (!target.document) {
+      target.document = Object.assign(new EventTarget(), { visibilityState: state });
+    } else {
+      Object.defineProperty(target.document, "visibilityState", { configurable: true, get: () => state });
+    }
+    target.document.dispatchEvent(new Event("visibilitychange"));
+  };
+
+  afterEach(() => {
+    setVisibility("visible");
+  });
+
+  it("skips redundant fetches when a sessions_list hint repeats the already-loaded revision", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = make();
+      pages.mockResolvedValueOnce(page([row("1")], { revision: "rev-1" }));
+      await list.load();
+      expect(pages).toHaveBeenCalledTimes(1);
+
+      list.invalidate({ revision: "rev-1" });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(pages).toHaveBeenCalledTimes(1);
+
+      pages.mockResolvedValueOnce(page([], { revision: "rev-2" }));
+      list.invalidate({ revision: "rev-2" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pages).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off rapid invalidations while hidden and catches up immediately when visible again", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = make();
+      pages.mockResolvedValue(page([row("1")], { revision: "rev-1" }));
+      await list.load();
+      list.invalidate({ revision: "rev-2" });
+      await vi.advanceTimersByTimeAsync(0);
+      const beforeHidden = pages.mock.calls.length;
+
+      setVisibility("hidden");
+      for (let i = 0; i < 10; i++) {
+        list.invalidate({ revision: `rev-h-${i}` });
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      // 10 s elapsed while hidden: still inside the 15 s hidden coalescing window, so no extra reads fired.
+      expect(pages.mock.calls.length).toBe(beforeHidden);
+
+      // Returning to visible cancels the remaining hidden timer and catches up right away.
+      setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pages.mock.calls.length).toBe(beforeHidden + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses invalidations completely while hidden when pauseWhenHidden is enabled, then flushes once on visible", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = make(undefined, { pauseWhenHidden: true });
+      pages.mockResolvedValue(page([row("1")], { revision: "rev-1" }));
+      await list.load();
+      expect(pages).toHaveBeenCalledTimes(1);
+
+      setVisibility("hidden");
+      for (let i = 0; i < 20; i++) {
+        list.invalidate({ revision: `rev-p-${i}` });
+        await vi.advanceTimersByTimeAsync(3_000);
+      }
+      expect(pages).toHaveBeenCalledTimes(1);
+
+      setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pages).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

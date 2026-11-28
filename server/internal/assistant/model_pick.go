@@ -47,11 +47,16 @@ type modelPick struct {
 	Model     string    `json:"model,omitempty"`
 	Effort    string    `json:"effort,omitempty"`
 	At        time.Time `json:"at"`
+	// Runtime and Channel are what the pick was asked for in (docs/assistant/execution-spec.md), when it was: the
+	// launcher is the alias that runs them.
+	Runtime string `json:"runtime,omitempty"`
+	// Channel: see Runtime.
+	Channel string `json:"channel,omitempty"`
 }
 
 // wire is the pick as the apps get it.
 func (p modelPick) wire() *proto.ModelPick {
-	return &proto.ModelPick{Launcher: p.Launcher, Model: p.Model, Effort: p.Effort}
+	return &proto.ModelPick{Launcher: p.Launcher, Model: p.Model, Effort: p.Effort, Runtime: p.Runtime, Channel: p.Channel}
 }
 
 // modelPickBook is the book in memory. m is replaced, never changed in place, so a reader keeps the one it took; mu
@@ -92,11 +97,24 @@ func (s *Service) modelPicksLocked(ctx context.Context) bool {
 func (s *Service) modelPicksSet() (map[string]modelPick, bool) {
 	b := &s.modelPicks
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.modelPicksLocked(context.Background()) {
+		b.mu.Unlock()
 		return nil, false
 	}
-	return maps.Clone(b.m), true
+	out := maps.Clone(b.m)
+	b.mu.Unlock()
+	if s.storeFn.Load() != nil {
+		rows, _, err := s.logicalIndex()
+		if err != nil {
+			return out, false
+		}
+		for _, c := range rows {
+			if a, ok := c.Active(); ok && a.Ordinal > 1 {
+				out[c.SessionID] = modelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort}
+			}
+		}
+	}
+	return out, true
 }
 
 // modelPickOf is conversation sid's pick on machine; false when it has none (or one kept for another computer), or when
@@ -110,7 +128,16 @@ func (s *Service) modelPickOf(ctx context.Context, machine, sid string) (modelPi
 }
 
 // readModelPick distinguishes an absent selection from an unreadable one at delivery boundaries.
+// Store read errors (logical conversation lookup or model-picks book load) surface as the localized
+// assistant-model_pick.err_unreadable error rather than a raw database error.
 func (s *Service) readModelPick(ctx context.Context, machine, sid string) (modelPick, bool, error) {
+	if c, err := s.logicalPickConversation(ctx, machine, sid); err != nil {
+		s.logf("load conversation model pick (%s/%s): %v", machine, short(sid), err)
+		return modelPick{}, false, i18n.Err("assistant-model_pick.err_unreadable")
+	} else if c != nil {
+		a, _ := c.Active()
+		return modelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort}, true, nil
+	}
 	b := &s.modelPicks
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -135,6 +162,9 @@ func (s *Service) setModelPick(ctx context.Context, sid string, p *modelPick) er
 // updateModelPick changes conversation sid's pick to what change makes of it (its pick, and whether it had one): the
 // next pick (nil: none) and whether anything changed. A change is saved, then the apps are told.
 func (s *Service) updateModelPick(ctx context.Context, sid string, change func(p modelPick, had bool) (*modelPick, bool)) error {
+	if handled, err := s.logicalUpdatePick(ctx, sid, change); handled {
+		return err
+	}
 	st := s.store()
 	if st == nil {
 		return i18n.Err("assistant-models.err_no_database")
@@ -208,6 +238,10 @@ func (s *Service) evictModelPicks(ctx context.Context, picks map[string]modelPic
 // configuration › Main chat's model when the launcher is the one configured there (applyModel, later changes there
 // too), else the launcher's own default.
 func (s *Service) applyPick(ctx context.Context, p map[string]any, pick modelPick) error {
+	return s.applyPickFor(ctx, "assistant", p, pick)
+}
+
+func (s *Service) applyPickFor(ctx context.Context, purpose string, p map[string]any, pick modelPick) error {
 	if proto.IsExternalLauncher(pick.Launcher) {
 		scope, ok := ctx.Value(externalPickKey{}).(externalPickScope)
 		if !ok || scope.pick != pick {
@@ -220,7 +254,7 @@ func (s *Service) applyPick(ctx context.Context, p map[string]any, pick modelPic
 	}
 	if pick.Model == "" {
 		delete(p, "model")
-		return s.applyModel(ctx, "assistant", p)
+		return s.applyModel(ctx, purpose, p)
 	}
 	p["model"] = pick.Model
 	return s.applyPickedModel(ctx, p)
@@ -240,6 +274,42 @@ func (s *Service) relayOnPick(ctx context.Context, machine, sid string, params m
 	}
 	maps.Copy(params, p)
 	return nil
+}
+
+// relayMainModel puts Main chat's configured model into an unpicked main conversation's relayed message when it stays
+// on the conversation's current execution path, so an idle reload woken by a relay keeps the configured model.
+func (s *Service) relayMainModel(ctx context.Context, machine, sid string, params map[string]any) {
+	c, known := s.session(ctx, machine, sid)
+	if !known {
+		return
+	}
+	resolved, err := s.resolveModel(ctx, purposeMain)
+	if err != nil {
+		s.logf("[%s] %s: main chat relay model: %v; it keeps what it ran last", machine, short(sid), err)
+		return
+	}
+	targetLauncher, ok := strings.CutPrefix(resolved.Provider, "launcher.")
+	if !ok || targetLauncher == "" || proto.IsExternalLauncher(targetLauncher) {
+		return
+	}
+	if c.SourceKind == proto.SourceRuntime {
+		if c.Launcher == "" || c.Launcher != targetLauncher || (resolved.Model == "" && resolved.Effort == "") {
+			return
+		}
+	} else {
+		if err := s.otherKindPick(ctx, machine, sid, targetLauncher); err != nil {
+			return
+		}
+		if err := s.logicalAdapterPick(ctx, machine, c, targetLauncher); err != nil {
+			return
+		}
+	}
+	p := maps.Clone(params)
+	if err := preservePermissionMode(p, func() error { return s.applyModel(ctx, purposeMain, p) }); err != nil {
+		s.logf("[%s] %s: main chat relay model: %v; it keeps what it ran last", machine, short(sid), err)
+		return
+	}
+	maps.Copy(params, p)
 }
 
 // pickEffortSet makes effort the pick's effort of conversation sid on machine, when it has a pick: the apps set it
@@ -317,6 +387,13 @@ func refusePick(status int, err error) error { return &pickError{status: status,
 // lang is the app's, for the refusals that are worded here.
 func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.ModelPick, lang i18n.Lang) (modelPick, error) {
 	in.Launcher, in.Model, in.Effort = strings.TrimSpace(in.Launcher), strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort)
+	in.Runtime, in.Channel = strings.TrimSpace(in.Runtime), strings.TrimSpace(in.Channel)
+	if in.Runtime != "" || in.Channel != "" {
+		var err error
+		if in, err = s.projectPick(ctx, sid, machine, in); err != nil {
+			return modelPick{}, refusePick(http.StatusBadRequest, err)
+		}
+	}
 	switch {
 	case in.Launcher == "":
 		return modelPick{}, refusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_launcher_required"))
@@ -336,6 +413,7 @@ func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.M
 	if !s.keepsPickOn(ctx, sid, machine) {
 		return modelPick{}, refusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_not_assistant"))
 	}
+	launcherMachine := s.logicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)
 	if external {
 		pick, err := s.resolveExternalPick(ctx, sid, modelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model})
@@ -343,7 +421,7 @@ func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.M
 			return modelPick{}, refusePick(http.StatusBadRequest, err)
 		}
 		in.Model = pick.Model
-	} else if err := s.modelPickRefusal(ctx, machine, in.Launcher, lang, false); err != nil {
+	} else if err := s.modelPickRefusal(ctx, launcherMachine, in.Launcher, lang, false); err != nil {
 		return modelPick{}, err
 	}
 	var other *launcherOtherKind
@@ -351,14 +429,19 @@ func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.M
 		if errors.As(err, &other) {
 			return modelPick{}, other.rpcError(lang) // Claude Code can't resume a Codex thread, nor Codex a Claude transcript
 		}
+		var refusal *rpc.Error
+		if errors.As(err, &refusal) && refusal.Code == CodeBadRequest {
+			return modelPick{}, err // Keep the logical refusal's non-delivery receipt.
+		}
 		return modelPick{}, refusePick(http.StatusBadRequest, err)
 	}
 	if in.Model != "" && !external {
-		if err := s.pickedModelRefusal(ctx, machine, in.Launcher, in.Model); err != nil {
+		if err := s.pickedModelRefusal(ctx, launcherMachine, in.Launcher, in.Model); err != nil {
 			return modelPick{}, refusePick(http.StatusBadRequest, err)
 		}
 	}
-	p := modelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model, Effort: in.Effort, At: time.Now().UTC()}
+	p := modelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model, Effort: in.Effort, At: time.Now().UTC(),
+		Runtime: in.Runtime, Channel: in.Channel}
 	if err := s.setModelPick(ctx, sid, &p); err != nil {
 		return modelPick{}, err
 	}
@@ -479,14 +562,15 @@ func (s *Service) keepStartPick(ctx context.Context, sess *proto.Session, launch
 
 // storedPickRefused: err refuses a pick, or a message on its conversation's pick, and carries a code the hub words and
 // the apps act on (launcher_out_of_scope, launcher_own_service, launcher_missing, launcher_other_kind): it goes on as it
-// is (409 with the code).
+// is (409 with the code and the logical non-delivery receipt).
 func storedPickRefused(err error) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && slices.Contains([]string{proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService,
-		proto.CodeLauncherMissing, assistantwire.CodeLauncherOtherKind}, re.Code)
+		proto.CodeLauncherMissing, assistantwire.CodeLauncherOtherKind, CodeBadRequest}, re.Code)
 }
 
-// modelPickRoutes: PUT /api/v1/assistant/conversations/{id}/model {launcher, model?, effort?, machine_id?} keeps the pick
+// modelPickRoutes: PUT /api/v1/assistant/conversations/{id}/model {launcher | runtime?+channel?, model?, effort?,
+// machine_id?} keeps the pick
 // ({ok, model_pick}); DELETE there drops it (the conversation follows the default again; {ok}).
 func (s *Service) modelPickRoutes() {
 	s.handle("PUT /api/v1/assistant/conversations/{id}/model", func(w http.ResponseWriter, r *http.Request) {

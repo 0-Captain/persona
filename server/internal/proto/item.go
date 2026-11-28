@@ -9,6 +9,8 @@ import (
 	_ "image/png"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // Item kinds.
@@ -66,6 +68,9 @@ type Fold struct {
 	// Sources: the web pages the run's successful web calls used (FoldSource), so a chat shows its reply's sources
 	// without opening the run. Absent when it used none, and from older nodes.
 	Sources []FoldSource `json:"sources,omitempty"`
+	// ToolViews: the out-of-band declarative views returned by the run's connector tool calls (FoldToolView), rendered
+	// beside Images under the assistant's reply without opening the fold.
+	ToolViews []FoldToolView `json:"tool_views,omitempty"`
 }
 
 // FoldSourcesMax bounds Fold.Sources.
@@ -105,6 +110,17 @@ type FoldImage struct {
 	Size      int    `json:"size,omitempty"` // bytes, about (the base64's length × 3 / 4, like Image.Placeholder)
 	Width     int    `json:"width,omitempty"`
 	Height    int    `json:"height,omitempty"`
+}
+
+// FoldToolViewsMax bounds Fold.ToolViews.
+const FoldToolViewsMax = 8
+
+// FoldToolView is an out-of-band declarative view returned by a connector tool call in a folded run.
+type FoldToolView struct {
+	ItemID    string    `json:"item_id,omitempty"`
+	ToolUseID string    `json:"tool_use_id"`
+	Tool      string    `json:"tool"`
+	View      wire.View `json:"view"`
 }
 
 // FoldTaskSnapshot preserves a successful task result without its raw tool payload.
@@ -171,6 +187,9 @@ func WithoutImageData(items []Item) []Item {
 
 // PositionalItemID identifies the fallback IDs assigned to JSONL records that lack a runtime ID.
 func PositionalItemID(id string) bool {
+	if _, source, ok := ParseSegmentItemID(id); ok {
+		id = source
+	}
 	suffix, ok := strings.CutPrefix(id, "line")
 	if !ok {
 		return false
@@ -179,9 +198,31 @@ func PositionalItemID(id string) bool {
 	return ok && decimalItemPart(line) && decimalItemPart(block)
 }
 
+// SegmentItemID namespaces only later segments. The first segment retains its
+// existing identifiers, including positional IDs used by client caches.
+func SegmentItemID(segment, source string) string { return "segment:" + segment + ":" + source }
+
+func ParseSegmentItemID(id string) (segment, source string, ok bool) {
+	rest, ok := strings.CutPrefix(id, "segment:")
+	if !ok {
+		return "", "", false
+	}
+	segment, source, ok = strings.Cut(rest, ":")
+	return segment, source, ok && segment != "" && source != ""
+}
+
 func decimalItemPart(s string) bool {
 	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
 }
+
+// QuestionReply preserves the question quoted by a Codex reply. A single answer is already in Item.Text.
+type QuestionReply struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer,omitempty"`
+}
+
+// NativeLoopID identifies a schedule within a runtime session.
+type NativeLoopID string
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
@@ -200,6 +241,9 @@ type Item struct {
 	IsError   bool            `json:"is_error,omitempty"`
 	Image     *Image          `json:"image,omitempty"`
 	Queued    bool            `json:"queued,omitempty"` // user input typed while the agent worked, absorbed mid-turn
+
+	QuestionReplies    []QuestionReply `json:"question_replies,omitempty"`
+	QuestionRepliesCut bool            `json:"question_replies_cut,omitempty"`
 	// Outcome: what a tool_result's call came to (status, exit code, patch, git…), set by the node from the
 	// runtime's record; absent on other items and from older nodes (ToolOutcome).
 	Outcome *ToolOutcome `json:"outcome,omitempty"`
@@ -216,7 +260,9 @@ type Item struct {
 	// Wake marks a background task's notice that started new work after the agent had finished its turn
 	// (not one absorbed mid-turn): the exchange before it is over and its last words are an answer.
 	Wake bool `json:"wake,omitempty"`
-	// Narration marks assistant text belonging to the work summary (Codex commentary), even if sent unfolded.
+	// NativeLoopID identifies the runtime schedule that fired on a wake item.
+	NativeLoopID NativeLoopID `json:"native_loop_id,omitempty"`
+	// Narration marks public progress text (Claude narration or Codex commentary), including on unfolded pages.
 	Narration bool `json:"narration,omitempty"`
 	// From names the Claude session that sent this message (cross-session messaging), not the user.
 	From string `json:"from,omitempty"`
@@ -262,6 +308,12 @@ type Item struct {
 	// Visualization is set on KindVisualization items: a Codex visualize marker's reference to an HTML fragment on
 	// the node. The bytes are not carried here; the session visualization route serves them after path checks.
 	Visualization *Visualization `json:"visualization,omitempty"`
+	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
+	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
+	TTFTMS *int64 `json:"ttft_ms,omitempty"`
+	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
+	// rendered inline in conversation UIs and never included in model context.
+	ToolViews []wire.View `json:"tool_views,omitempty"`
 	// RawTextSHA256 and RawTextTrimmedSHA256 hold the SHA-256 hex digest of the untruncated user Text (and its
 	// \r\n-trimmed form when different), populated before light/clip truncation for local node-side matching
 	// (e.g. BotMux structured turn anchors). Never serialized over the wire.
@@ -290,11 +342,11 @@ type Visualization struct {
 // Botmux is a BotMux-wrapped item's own words and the facts the apps show as tags (docs/protocol/protocol.md
 // "BotMux messages"). Only display names leave the node: never a Lark open_id, email or message id.
 type Botmux struct {
-	Kind string `json:"kind"` // BotmuxMessage | BotmuxTrigger | BotmuxReply
-	Text string `json:"text"`
+	Kind BotmuxKind `json:"kind"` // BotmuxMessage | BotmuxTrigger | BotmuxReply
+	Text string     `json:"text"`
 	// Sender is the Lark sender's display name and SenderType its kind ("user", "bot"…), when BotMux named one.
-	Sender     string `json:"sender,omitempty"`
-	SenderType string `json:"sender_type,omitempty"`
+	Sender     string           `json:"sender,omitempty"`
+	SenderType BotmuxSenderType `json:"sender_type,omitempty"`
 	// Quoted: the message quoted another one; TopicContext: the topic had messages before the agent joined it.
 	Quoted       bool `json:"quoted,omitempty"`
 	TopicContext bool `json:"topic_context,omitempty"`
@@ -314,17 +366,39 @@ type Botmux struct {
 
 // BotmuxAttachment is safe attachment metadata from BotMux's structured turn record (never a local path or Lark id).
 type BotmuxAttachment struct {
-	Kind     string `json:"kind"`
-	Name     string `json:"name,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
+	Kind     BotmuxAttachmentKind `json:"kind"`
+	Name     string               `json:"name,omitempty"`
+	MimeType MIMEType             `json:"mime_type,omitempty"`
 }
+
+// BotmuxKind identifies the role of a BotMux-decoded transcript item.
+type BotmuxKind string
 
 // Botmux kinds.
 const (
-	BotmuxMessage = "message"
-	BotmuxTrigger = "trigger"
-	BotmuxReply   = "reply"
+	BotmuxMessage BotmuxKind = "message"
+	BotmuxTrigger BotmuxKind = "trigger"
+	BotmuxReply   BotmuxKind = "reply"
 )
+
+// Valid reports whether k is one of the known BotMux item kinds.
+func (k BotmuxKind) Valid() bool {
+	return k == BotmuxMessage || k == BotmuxTrigger || k == BotmuxReply
+}
+
+// BotmuxSenderType identifies the sender category reported by BotMux (for example "user" or "bot").
+type BotmuxSenderType string
+
+const (
+	BotmuxSenderUser BotmuxSenderType = "user"
+	BotmuxSenderBot  BotmuxSenderType = "bot"
+)
+
+// BotmuxAttachmentKind identifies the kind of an attachment reported by BotMux (for example "image", "file", "audio").
+type BotmuxAttachmentKind string
+
+// MIMEType is an IANA media type reported on wire metadata (for example "image/png" or "application/pdf").
+type MIMEType string
 
 // TokenUsage is what model requests used, as the transcript records it (#5426): tokens by kind, the way the usage
 // meter counts them (UsageBucket: Input excludes the cache). Model is the model the transcript names (never Claude
@@ -446,17 +520,27 @@ type MessageSource struct {
 	// Push is a scheduled input's delivery mode, persisted with the input so a queued user message cannot change it.
 	// "asked" suppresses that run's normal completion; absent keeps the existing every-answer behavior.
 	Push string `json:"push,omitempty"`
+	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
+	ScheduleRunID string `json:"schedule_run_id,omitempty"`
 }
 
 const (
+	A2ADeliveryPrefix   = "persona-a2a-" // Manager-assigned client message IDs for A2A deliveries.
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
+	SourceAutoContinue  = "auto-continue" // a hub-generated continuation after a transient error or usage-limit reset
 	SourceSupervision   = "supervision"
+	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
 	// the attending session"): other people's words, never the user's; Title is the meeting's name.
 	SourceMeeting = "meeting"
+	// SourceExtension: an event an extension observed and reported (assistant.event). Title is the extension's name.
+	SourceExtension = "extension"
+	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
+	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
+	SourceSideConversation = "side_conversation"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.

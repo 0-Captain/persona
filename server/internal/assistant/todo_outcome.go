@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,8 +115,14 @@ func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
 	if s.outcomeRecorded(rctx, t.ID, key) {
 		return // another assistant on the same store got there first
 	}
-	agents := s.outcomeAgents(rctx, t)
+	agents, unlinked := s.outcomeAgents(rctx, t)
 	if len(agents) == 0 {
+		if len(unlinked) > 0 {
+			recipient := cmp.Or(supervisorOf(t), t.Origin)
+			machine := s.conversationMachine(rctx, recipient, "")
+			s.logf("task %s: outcome: no agent reply to read: agy_unlinked %s", t.ID, s.agyUnlinkedDetail(rctx, t, unlinked, machine, recipient))
+			return
+		}
 		s.logf("task %s: outcome: no agent reply to read", t.ID)
 		return
 	}
@@ -173,8 +181,8 @@ func (s *Service) outcomeRecorded(ctx context.Context, todoID, key string) bool 
 
 // outcomeAgents are t's agents that said something last, the most recently linked first: their whole last reply
 // from the transcript, else the session list's clipped last_text.
-func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
-	var out []outcomeAgent
+func (s *Service) outcomeAgents(ctx context.Context, t Todo) (out []outcomeAgent, unlinked []unlinkedPane) {
+	awaitingAnswer := false
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -184,14 +192,21 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
 		if m, ok := s.device(ctx, a.MachineID); ok {
 			name = m.Name
 		}
-		_, text := s.lastTurn(ctx, a.MachineID, a.SessionID)
+		resolved, sid, listed := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
+		items, _ := s.lastTurnItems(ctx, a.MachineID, sid)
+		if listed && isUnlinkedAgyPane(resolved, items) {
+			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			continue
+		}
+		awaitingAnswer = awaitingAnswer || taskTurnAwaitingAnswer(items)
+		_, text := turnExchange(items)
 		cwd := a.Cwd
-		if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
+		if listed {
 			if text == "" {
-				text = strings.TrimSpace(c.LastText)
+				text = strings.TrimSpace(resolved.LastText)
 			}
 			if cwd == "" {
-				cwd = c.Cwd
+				cwd = resolved.Cwd
 			}
 		}
 		if text = strings.TrimSpace(text); text == "" || cutOff(text) {
@@ -199,7 +214,10 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
 		}
 		out = append(out, outcomeAgent{MachineID: a.MachineID, Machine: name, SessionID: a.SessionID, Cwd: cwd, Text: text})
 	}
-	return out
+	if awaitingAnswer {
+		unlinked = nil // an unfinished turn also explains why the task has no outcome yet
+	}
+	return out, unlinked
 }
 
 // pullOutcome asks the model what the task came to (the kb.project purpose: it writes the projects' timelines).
@@ -547,6 +565,11 @@ func (s *Service) renderProjectContexts(ctx context.Context, e *kb.Engine, proje
 		if block == "" {
 			block = s.renderLegacyProject(e, p, language, fromExtensions[p.Slug])
 		}
+		// The lessons its accepted tasks taught (task_lessons.go): a block of their own after the project's, so either
+		// rendering above stays as it was.
+		if lessons := s.renderProjectLessons(ctx, e, p, language); lessons != "" {
+			block = strings.TrimSpace(block + "\n\n" + lessons)
+		}
 		if block != "" {
 			blocks = append(blocks, block)
 		}
@@ -624,13 +647,30 @@ func (s *Service) withProjectContext(ctx context.Context, machine, dir, lead, pr
 }
 
 func (s *Service) withProjectContextForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
+	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, t, "", prompt)
+}
+
+// withProjectContextForAgent is withProjectContext for a known agent kind. An agy workflow
+// command keeps its body at byte 0 and receives the project context after it.
+func (s *Service) withProjectContextForAgent(ctx context.Context, machine, dir, lead, agent, prompt string) string {
+	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, Todo{}, agent, prompt)
+}
+
+func (s *Service) withProjectContextForTodoAgent(ctx context.Context, machine, dir, lead string, t Todo, agent, prompt string) string {
 	if strings.TrimSpace(prompt) == "" {
 		return prompt
 	}
-	if background := s.projectHandoffContextForTodo(ctx, machine, dir, lead, t); background != "" {
-		return background + "\n\n" + prompt
+	return agentprompt.WithContext(agent, prompt, s.projectBackgroundForTodo(ctx, machine, dir, lead, t, prompt))
+}
+
+func (s *Service) projectBackgroundForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
+	background := s.projectHandoffContextForTodo(ctx, machine, dir, lead, t)
+	// The memory extension's entries the work bears on (memory_extension_source.go); a planned task's carry them in
+	// handOffMemory instead.
+	if memory := s.agentStartMemory(ctx, machine, strings.TrimSpace(t.Title+"\n"+prompt)); memory != "" {
+		background = strings.TrimSpace(background + "\n\n" + memory)
 	}
-	return prompt
+	return background
 }
 
 func (s *Service) projectHandoffContext(ctx context.Context, machine, dir, lead string) string {

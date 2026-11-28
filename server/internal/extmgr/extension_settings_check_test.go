@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -170,6 +171,86 @@ func TestSettingsCheckRoutes(t *testing.T) {
 	}
 }
 
+func TestExtensionConfigHTTPChecksRevisionAtCommit(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	const id = "example-config"
+	const path = "/api/v1/extensions/" + id + "/-/"
+	m := &extension.Manifest{ID: id, Name: "Example Config", Version: "1.0.0", SettingsCheck: true,
+		Configuration: json.RawMessage(`{"type":"object","properties":{"first":{"type":"string"},"second":{"type":"string"}}}`)}
+	reg := h.extensions.reg
+	if err := reg.AddBuiltin(m, "", false); err != nil {
+		t.Fatal(err)
+	}
+	started, resume := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	reg.SettingsCheck = func(_ context.Context, _ *extension.Extension, cfg json.RawMessage, _ map[string]string) error {
+		if strings.Contains(string(cfg), "paused") {
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	mux := h.routes()
+	first := deviceToken("first-device", roleFull)
+	second := deviceToken("second-device", roleFull)
+	code, out := call(t, mux, http.MethodGet, path, first, "")
+	revision, _ := out["revision"].(string)
+	if code != http.StatusOK || revision == "" {
+		t.Fatalf("initial config: %d %v", code, out)
+	}
+	if code, out := call(t, mux, http.MethodGet, path, second, ""); code != http.StatusOK || out["revision"] != revision {
+		t.Fatalf("second device baseline: %d %v", code, out)
+	}
+	change := func(config string) string {
+		return fmt.Sprintf(`{"config":%s,"expected_revision":%q}`, config, revision)
+	}
+	type response struct {
+		code int
+		body map[string]any
+	}
+	pending := make(chan response, 1)
+	go func() {
+		code, body := call(t, mux, http.MethodPut, path+"config", first, change(`{"second":"paused"}`))
+		pending <- response{code, body}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the first edit did not reach its settings check")
+	}
+	code, winner := call(t, mux, http.MethodPut, path+"config?entry_lists=1", second, change(`{"first":"kept"}`))
+	close(resume)
+	loser := <-pending
+	if code != http.StatusOK || winner["revision"] == nil || winner["revision"] == revision {
+		t.Fatalf("second device save: %d %v", code, winner)
+	}
+	checkConflict := func(code int, body map[string]any) {
+		t.Helper()
+		current, _ := body["current"].(map[string]any)
+		if code != http.StatusConflict || body["code"] != "settings_moved" ||
+			current["revision"] != winner["revision"] || !reflect.DeepEqual(current["config"], winner["config"]) {
+			t.Fatalf("stale save: %d %v", code, body)
+		}
+	}
+	checkConflict(loser.code, loser.body)
+	code, out = call(t, mux, http.MethodPut, path+"config", first, change(`{"second":"late"}`))
+	checkConflict(code, out)
+	code, out = call(t, mux, http.MethodGet, path, first, "")
+	if code != http.StatusOK || out["revision"] != winner["revision"] || !reflect.DeepEqual(out["config"], winner["config"]) {
+		t.Fatalf("current config: %d %v", code, out)
+	}
+	code, out = call(t, mux, http.MethodPut, path+"config", first, `{"config":{"second":"legacy"}}`)
+	config, _ := out["config"].(map[string]any)
+	if code != http.StatusOK || out["revision"] == winner["revision"] || config["second"] != "legacy" {
+		t.Fatalf("unversioned save: %d %v", code, out)
+	}
+}
+
 // An extension waiting for a required key has no program to check it: the first key goes in unchecked and starts it,
 // and the ones after are checked by it (#6099).
 func TestSettingsCheckWhileNeedsSetup(t *testing.T) {
@@ -290,11 +371,11 @@ func setVarFor[T any](t *testing.T, v *T, to T) {
 // An extension's page may open its own settings (persona://settings/extensions/<id>), not another's.
 func TestOpenOwnSettings(t *testing.T) {
 	page := extension.UIItem{ID: "page", Placement: "nav_page"}
-	if err := checkOpenURL("example-gateway", page, "", extension.SettingsURL("example-gateway")); err != nil {
+	if err := checkOpenURL("example-gateway", nil, page, "", extension.SettingsURL("example-gateway")); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{extension.SettingsURL("example-notes"), "persona://settings/extensions/example-gateway/../example-notes", "persona://settings"} {
-		if err := checkOpenURL("example-gateway", page, "", bad); err == nil {
+		if err := checkOpenURL("example-gateway", nil, page, "", bad); err == nil {
 			t.Errorf("%s opened", bad)
 		}
 	}

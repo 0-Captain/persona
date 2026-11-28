@@ -2,12 +2,15 @@ package node
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 )
 
 // When herdr's server restarts it restores its panes and, once a client attaches, resumes the agents in them with its
@@ -33,12 +36,16 @@ const resumeSource = "custom:persona"
 
 // agentLaunch is what an agent in a pane was started with, to start it again the same way.
 type agentLaunch struct {
+	Source modelhttp.Source `json:"model_source,omitzero"`
+
 	AdditionalDirs                   []string `json:"additional_dirs,omitempty"`
 	TaskInstructionFile              string
 	TaskInstructions                 string
 	Agent                            string // "claude" (empty means claude), "codex", "traex", "pi"
 	Launcher, Settings, Hooks, Model string
+	managed                          bool   // a refresh must run through personad launch even if a later catalog omits it
 	Effort                           string // a work agent's explicit effort, empty for its default
+	Mode                             string // an agy's permission mode (agyModeFlags), empty in a record from before it
 	Display                          string // the live replies plugin's directory, "" for none (liveRepliesPlugin)
 	Plugins                          bool   // claude loads plugins: Persona's plugin directory and office rule
 	ID                               string
@@ -55,7 +62,11 @@ type claudeLaunch = agentLaunch
 // claudeCommandLine is the command that starts Claude for spec with args (--session-id / --resume …, mode flags),
 // quoting with q.
 func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
-	cmd := n.launcherCommandQ(spec.Launcher, q) + " " + args
+	launcher := n.launcherCommandQ(spec.Launcher, q)
+	if spec.managed {
+		launcher = q(n.bin) + " launch " + spec.Launcher
+	}
+	cmd := launcher + " " + args
 	for _, dir := range spec.AdditionalDirs {
 		cmd += " --add-dir " + q(dir)
 	}
@@ -99,7 +110,10 @@ func dquote(s string) string {
 // environment (agentenv.go). ok is false when the command cannot be said without an apostrophe (a path with one in
 // it): herdr would refuse it.
 func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok bool) {
-	cmd := withHerdrAgent(resumeHerdrAgent("claude"), n.claudeCommandLine(spec, "--resume "+id, dquote))
+	if validModes("", spec.Effort) != nil {
+		return nil, false
+	}
+	cmd := withHerdrAgent(resumeHerdrAgent("claude"), n.claudeCommandLine(spec, "--resume "+id+modeFlags("", spec.Effort), dquote))
 	cmd = n.agentCommand(cmd, dquote, herdrPaneShell())
 	if !resumeSayable(cmd) || !validID(id) {
 		return nil, false
@@ -144,6 +158,50 @@ func resumeSayable(cmd string) bool {
 		strings.IndexFunc(cmd, unicode.IsControl) < 0
 }
 
+// Keep alias credentials out of herdr's persisted command. A restore reads the
+// launcher's words again and hands them to the same resolver as a file-based start.
+func (n *Node) herdrCodexLauncher(name string) string {
+	launcherCache.Lock()
+	words := launcherCache.codex[name]
+	launcherCache.Unlock()
+	if len(words) == 0 {
+		if _, managed := n.managedLauncher(name); managed {
+			return dquote(n.bin) + " launch " + dquote(name)
+		}
+		if name == "codex" {
+			return "codex" // codex-start resolves the stock CLI even before discovery
+		}
+	}
+	if name == "codex" && len(words) == 1 && (words[0] == "codex" || filepath.IsAbs(words[0])) {
+		return dquote(words[0])
+	}
+	// Rediscover custom launcher words in the marked shell on restore.
+	return "--launcher " + dquote(name)
+}
+
+func herdrCodexRestore(args []string) (codexStartFile, error) {
+	if len(args) >= 2 && args[0] == "--launcher" {
+		name := args[1]
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		env := append(codexPaneEnv(&herdrHost{}), codexStartMarker)
+		out, err := scanLaunchers(ctx, env...)
+		if err != nil {
+			return codexStartFile{}, err
+		}
+		_, launchers, _, _ := mergeLaunchers(string(out))
+		words := launchers[name]
+		if len(words) == 0 {
+			if name != "codex" {
+				return codexStartFile{}, fmt.Errorf("%s Codex launcher %q not found", codexStartError, name)
+			}
+			words = []string{"codex"} // a function or PATH entry only the marked shell sees
+		}
+		args = append(words, args[2:]...)
+	}
+	return codexStartFile{Argv: args, Agent: herdrAgentName("codex")}, nil
+}
+
 // agentResumeArgv is the resume_argv for an agent Persona started (Claude, Codex, a compatible CLI, pi, the Cursor
 // CLI, the Antigravity CLI). A Codex, and a work agent herdr detects, gets HERDR_AGENT like Claude. A work agent's
 // command keeps its model and effort overrides. Pi names its session, omp requires its session file, and agy adds a
@@ -165,15 +223,21 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		}
 		return []string{"eval", cmd}, true
 	}
-	cmd := withHerdrAgent(resumeHerdrAgent(kind), n.launcherCommandQ(spec.Launcher, dquote)+codexTaskFlags(spec.TaskInstructions)+" resume "+id)
-	if _, program, ok := workAgent(kind); ok {
+	var cmd string
+	if kind == "codex" {
+		cmd = dquote(n.bin) + " codex-start --herdr-resume " + n.herdrCodexLauncher(spec.Launcher) + codexTaskFlags(spec.TaskInstructions) + " resume " + id
+	} else if _, program, ok := workAgent(kind); ok {
 		launcher := spec.Launcher
 		resumeID := id
+		model := spec.Model
 		if kind == agyAgent {
 			launcher = n.launcherCommandQ(launcher, dquote)
 			resumeID = spec.AgyConversation
+			model = agyEffortModel(model, spec.Effort)
 		}
-		cmd = withHerdrAgent(resumeHerdrAgent(kind), workAgentResume(kind, workAgentCommand(launcher, program, spec.Model, spec.Effort), resumeID))
+		cmd = withHerdrAgent(resumeHerdrAgent(kind), workAgentResume(kind, workAgentCommand(launcher, program, model, spec.Effort, spec.Mode), resumeID))
+	} else {
+		cmd = withHerdrAgent(resumeHerdrAgent(kind), n.launcherCommandQ(spec.Launcher, dquote)+codexTaskFlags(spec.TaskInstructions)+" resume "+id)
 	}
 	cmd = n.agentCommand(cmd, dquote, herdrPaneShell())
 	if !resumeSayable(cmd) || (!validID(id) && !runtimeIDRe.MatchString(id)) {
@@ -200,9 +264,14 @@ func (n *Node) holdResume(ctx context.Context, launch host.Launcher, pane, id st
 		return
 	}
 	spec.ID = id
+	var agyConv string
+	if spec.Agent == agyAgent {
+		n.ensureAgyHooksForLaunch() // agyhooks.go (#13950): ensure hooks exist for resumed agy panes
+		agyConv = n.agyConversation(id, pane)
+	}
 	n.mu.Lock()
 	if spec.Agent == agyAgent {
-		spec.AgyConversation = n.agyConversationLocked(id, pane)
+		spec.AgyConversation = agyConv
 	}
 	if n.launches == nil {
 		n.launches = map[string]claudeLaunch{}
@@ -225,20 +294,25 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 	if cur, ok := n.launches[pane]; ok {
 		spec = cur
 	}
+	n.mu.Unlock()
 	reportID := spec.ID
 	if spec.Agent == agyAgent {
-		spec.AgyConversation = n.agyConversationLocked(spec.ID, pane)
+		spec.AgyConversation = n.agyConversation(spec.ID, pane)
 		if spec.AgyConversation != "" {
 			reportID = spec.AgyConversation
 		}
+		n.mu.Lock()
 		if cur, ok := n.launches[pane]; ok && cur.ID == spec.ID {
 			// What is reported is what the pane resumes: kept, so the server is recorded below and backfill does not
 			// report the same conversation again.
 			cur.AgyConversation = spec.AgyConversation
 			n.launches[pane] = cur
 		}
+		n.mu.Unlock()
+		if spec.AgyConversation != "" {
+			n.noteAgyConversationMode(spec.ID, spec.AgyConversation, spec.Mode)
+		}
 	}
-	n.mu.Unlock()
 	argv, ok := n.agentResumeArgv(spec, spec.ID)
 	if !ok {
 		if spec.Agent == ompAgent && n.ompKnownFile(spec.ID) == "" {
@@ -323,6 +397,12 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	var work []todo
 	var recheck []held
 	var reports []string
+	agyByPane := map[string]string{}
+	for _, a := range agents {
+		if a.Agent == agyAgent && a.PaneID != "" && host.ParsePane(a.PaneID).Kind == host.Herdr {
+			agyByPane[a.PaneID] = n.agyConversation(otherSession(a), a.PaneID)
+		}
+	}
 	n.mu.Lock()
 	for _, a := range agents {
 		if a.PaneID == "" || host.ParsePane(a.PaneID).Kind != host.Herdr {
@@ -335,7 +415,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		var agy string
 		if a.Agent == agyAgent {
 			id = otherSession(a)
-			agy = n.agyConversationLocked(id, a.PaneID)
+			agy = agyByPane[a.PaneID]
 		} else if !validID(id) {
 			continue
 		}
@@ -365,7 +445,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if n.launches == nil {
 			n.launches = map[string]agentLaunch{}
 		}
-		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile} // claimed: once
+		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: agyBackfillMode(kind, st.AppMode), ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile} // claimed: once
 		work = append(work, todo{a.PaneID, id, st, kind, agy})
 	}
 	n.mu.Unlock()
@@ -409,9 +489,9 @@ func (n *Node) backfillResume(agents []host.Agent) {
 			if w.kind == "claude" || w.kind == "" {
 				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd)
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
-					TaskInstructionFile: w.st.TaskInstructionFile, Model: w.st.Model, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id}
+					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id}
 			} else {
-				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort, ID: w.id, AgyConversation: w.agy, TaskInstructions: codexKeptTaskInstructions(w.st)}
+				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort, Mode: agyBackfillMode(w.kind, w.st.AppMode), ID: w.id, AgyConversation: w.agy, TaskInstructions: codexKeptTaskInstructions(w.st)}
 			}
 			n.mu.Lock()
 			if cur, ok := n.launches[w.pane]; !ok || cur.ID != w.id || cur.AgyConversation != w.agy {
@@ -423,6 +503,40 @@ func (n *Node) backfillResume(agents []host.Agent) {
 			n.reportResume(ctx, h, w.pane, spec)
 		}
 	}()
+}
+
+// agyBackfillMode returns the persisted permission mode to restore into an agy pane's resume_argv across node
+// restarts; non-agy agents keep Mode empty and legacy agy records with empty AppMode stay empty (no escalation).
+func agyBackfillMode(kind, mode string) string {
+	if kind != agyAgent {
+		return ""
+	}
+	return mode
+}
+
+// noteAgyConversationMode mirrors a Persona-started agy pane's permission mode to its verified companion row ID
+// (agy-<uuid>) so if the pane later stops or is not restored across a reboot, continuing the conversation through
+// the companion keeps the same permission mode instead of falling back to local settings.json.
+func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string) {
+	if n.state == nil || conversation == "" || mode == "" {
+		return
+	}
+	st, ok := n.state.get(paneSessionID)
+	if !ok || st.Launcher == "" || st.AppMode == "" {
+		return
+	}
+	convID := agyAgent + "-" + conversation
+	if _, exists := n.state.get(convID); exists {
+		return
+	}
+	n.state.put(convID, sessionState{
+		Launcher:    st.Launcher,
+		Cwd:         st.Cwd,
+		Model:       st.Model,
+		ModelEffort: st.ModelEffort,
+		AppMode:     mode,
+		StartedAt:   st.StartedAt,
+	})
 }
 
 // resumeLocks makes the resume reports of one herdr pane take turns (reportResume).

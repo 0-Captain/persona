@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Verify handed-out work. accepted closes it (by default delivery_gate=merged keeps open PR/linked-issue tasks open until merged/closed; park verified open PRs instead of accepting early). If opted in at Start, accepted done cleans up the idle tab (report closed/skipped/pending; never close it yourself). rework allows 2 rounds before a complete owner decision. Replace stopped Agents via agent_start. External waits use parked+evidence; owner-only decisions use needs_user with why_owner, reason, recommend, 2–4 options, cost_of_waiting.\n\naccepted (outcome=done) with done_when needs every criterion once in checks (met=true + nonblank evidence); user_check cannot bypass. outcome=cannot, cancelled and no-criteria tasks are unchanged. Other verdicts may omit checks without losing progress. Report each criterion met/not_met/dropped, then also_done. Judge the scoped brief, not a handover or Agent claims.\n\nGive accepted's outcome/reason/link. The hub handles conclusion cards and passes “Please verify” on acceptance unless user_check. needs_user can default to recommend at 24h/deadline; irreversible or visible_to_others only reminds. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or taking irreversible/external action.\n\nA non-main conversation reviewing another supervisor's task may only accept/cancel; send gaps with agent_send. A leader's needs_user reaches main too. Cancel only duplicates/unwanted tasks; their Agents close/archive and waiting cards end.",
+  "description": "accepted closes after delivery_gate (default merged: park verified open PRs; linked issues must close). user_check keeps the task and Agent open until owner Pass; the acceptance guards still apply. If opted in at Start, accepted done cleans the idle tab unless user_check; report closed/skipped/pending, never close tabs yourself. Rework caps stalled/low-ROI churn at 2 rounds (external_input/substantive_new: 10 total). Replace stopped Agents via agent_start. Park external waits with evidence.\n\nFor accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. For findings, confirm each disposition with verdict=findings before acceptance, including user_check.\n\nGive accepted outcome/reason/link; pass direct PR/MR/doc URL in link for needs_user when available. The hub sends conclusion cards and passes verification unless user_check. needs_user can default to recommend at 24h/deadline; irreversible/visible_to_others only remind. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.\n\nA non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -19,8 +19,66 @@
           "rework",
           "needs_user",
           "parked",
-          "cancelled"
+          "cancelled",
+          "findings"
         ]
+      },
+      "findings_review": {
+        "type": "object",
+        "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "dispositions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "follow_up_todo_id": {
+                  "type": "string",
+                  "description": "Supervised to-do with the exact next action in done_when."
+                },
+                "needs_user_todo_id": {
+                  "type": "string",
+                  "description": "Child to-do with a needs_user card whose reason is the exact next action."
+                },
+                "wait_target": {
+                  "type": "string",
+                  "description": "A single finding may match the park evidence's target."
+                },
+                "done_evidence": {
+                  "type": "string",
+                  "description": "Evidence that this finding was resolved."
+                },
+                "owner_drop_decision_id": {
+                  "type": "string",
+                  "description": "Owner's manual decision, question 'Drop investigation finding \u003cid\u003e?', choice 'Drop', with reason."
+                }
+              }
+            }
+          }
+        }
+      },
+      "rework_kind": {
+        "type": "string",
+        "enum": [
+          "external_input",
+          "substantive_new",
+          "repeated_error",
+          "low_roi_edge"
+        ],
+        "description": "rework, optional: external_input (external review/conflict/owner input; skips 2-round stalled cap), substantive_new (prior gap fixed, new defect found; resets stalled cap), repeated_error/low_roi_edge (default when omitted; cap 2 stalled, 10 total)"
       },
       "checks": {
         "type": "array",
@@ -40,11 +98,11 @@
             },
             "evidence": {
               "type": "string",
-              "description": "what shows it is met (a link, a command's output), or what is missing"
+              "description": "proof it is met (link, command output), or what is missing"
             }
           }
         },
-        "description": "each criterion, met or not, with its evidence or gap; updates that done_when entry's persisted state, evidence, time and supervisor identity. Omitted entries keep their progress"
+        "description": "each criterion with evidence/gap; updates state, evidence, time, and supervisor. Omitted entries keep progress"
       },
       "note": {
         "type": "string",
@@ -56,11 +114,11 @@
           "done",
           "cannot"
         ],
-        "description": "accepted: done (the work is done or the answer is yes), or cannot (the task found it cannot be done); default done"
+        "description": "accepted: done (work complete or answer yes) or cannot (proved impossible); default done"
       },
       "reason": {
         "type": "string",
-        "description": "accepted: the conclusion card's one sentence of why, in the user's language; default the note's first line. needs_user (required): one sentence saying what is to be decided, in the user's language. parked (required): one sentence saying what the task waits for, in the user's language; waiting on a PR: include its link"
+        "description": "one sentence in the user's language: accepted (why; default note's first line), needs_user (required: what to decide), or parked (required: what it waits for; include PR link if waiting on a PR)"
       },
       "waiting_on": {
         "type": "string",
@@ -69,19 +127,19 @@
           "external_event",
           "date"
         ],
-        "description": "parked (required): the external wait. someone_else: another person must act or answer; external_event: an outside event must happen; date: wait only until a date. New owner decisions use needs_user; legacy owner_priority parks remain readable and retain their digest behavior"
+        "description": "parked (required): someone_else (person acts/answers), external_event (outside event), or date. Owner decisions use needs_user; legacy owner_priority parks stay readable"
       },
       "until": {
         "type": "string",
-        "description": "parked, optional: duration (\"3d\", \"36h\", \"90m\") or RFC 3339 time, 1 minute to 30 days ahead; default 24h. For waiting_on date, give an explicit RFC 3339 time (no duration or default). At that time the task returns to supervision"
+        "description": "parked, optional: duration (\"3d\", \"36h\", \"90m\") or RFC 3339 time, 1m–30d ahead; default 24h. waiting_on=date requires explicit RFC 3339"
       },
       "link": {
         "type": "string",
-        "description": "accepted and needs_user: the one link to the evidence (the PR, the page, the document); default the task's PR, a link in the note or checks, or the agent's conversation"
+        "description": "accepted/needs_user: direct PR/MR/doc URL when available (shown on decision card); defaults to task PR/MR, note/checks URL, or chat"
       },
       "recommend": {
         "type": "string",
-        "description": "needs_user (required): the option you recommend, the label of the first of options; the user's \"OK\" takes it and it goes to the task's agent"
+        "description": "needs_user (required): recommended option label (first in options); owner OK sends it to the agent"
       },
       "why_owner": {
         "type": "string",
@@ -92,7 +150,7 @@
           "acceptance",
           "only_owner_knows"
         ],
-        "description": "needs_user (required): why only the user can decide. irreversible: a step that cannot be undone (deleting, a production release or write, spending money); visible_to_others: something other people will see (a message, a comment, a review request); priority: whether to do it or what comes first; acceptance: a result they have to judge by eye; only_owner_knows: a fact only they have. Anything else is yours to decide"
+        "description": "needs_user (required): irreversible (delete/prod write/spend), visible_to_others (external message/comment/review), priority (whether/order), acceptance (visual check), only_owner_knows (private fact); decide anything else yourself"
       },
       "options": {
         "type": "array",
@@ -107,7 +165,7 @@
           "properties": {
             "label": {
               "type": "string",
-              "description": "the option in a few words, as a button says it"
+              "description": "short button label"
             },
             "leads_to": {
               "type": "string",
@@ -115,23 +173,23 @@
             }
           }
         },
-        "description": "needs_user (required): 2 to 4 options the user chooses from, the recommended one first"
+        "description": "needs_user (required): 2–4 options, recommended first"
       },
       "cost_of_waiting": {
         "type": "string",
-        "description": "needs_user (required): one sentence saying what it costs if the user does not answer soon"
+        "description": "needs_user (required): one sentence on the cost of waiting"
       },
       "question_quote": {
         "type": "string",
-        "description": "needs_user: quote the Agent's original question verbatim if reason paraphrases it, so the hub can check for an existing reply"
+        "description": "needs_user: the Agent's question verbatim when reason paraphrases it (hub checks for an existing reply)"
       },
       "can_wait": {
         "type": "boolean",
-        "description": "needs_user, optional: true when the decision can wait for the next daily briefing (no deadline within 12 hours, a low cost_of_waiting): it is not pushed and has no card, and is in the user's Needs you at once. Ignored (the answer says why) for why_owner irreversible and visible_to_others, a deadline within 12 hours or with reversible false, and when no daily briefing with facts is due within 24 hours and at least 12 hours before the deadline (24 hours by default: give a longer deadline for what can wait longer); default false (pushed as usual)"
+        "description": "needs_user, optional: defer to next daily briefing (low cost, nobody blocked today, no deadline \u003c12h); no push/card, listed in Needs you. Ignored for irreversible/visible_to_others, deadline \u003c12h, reversible=false, or no briefing with facts due within 24h and \u003e=12h before deadline; default false"
       },
       "deadline": {
         "type": "string",
-        "description": "needs_user, optional: until when the decision waits, a duration (\"4h\", \"90m\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible. Default: 24h and reversible, except for why_owner irreversible and visible_to_others, which have none"
+        "description": "needs_user, optional: how long the decision waits, duration (\"4h\") or RFC 3339 time, 1m–30d ahead; needs reversible. Default 24h reversible; none for why_owner irreversible/visible_to_others"
       },
       "also_done": {
         "type": "array",
@@ -141,20 +199,34 @@
         },
         "description": "accepted, optional: what was done beyond the task's brief (one line each); the task's page lists it after the criteria"
       },
+      "withdraw_needs_user": {
+        "type": "boolean",
+        "description": "accepted only, task in needs_user: its supervisor or main takes it back and closes it silently (no card/push)"
+      },
       "user_check": {
         "type": "boolean",
-        "description": "accepted only: the user is still to look at the result themselves (a UI change someone has to see): a \"Please verify\" card waits for their \"Pass\" instead of your acceptance passing it; default false"
+        "description": "accepted only: user must inspect result (e.g. UI change); shows \"Please verify\" card awaiting \"Pass\" instead of auto-passing; default false"
+      },
+      "deferred_scope": {
+        "type": "string",
+        "maxLength": 600,
+        "description": "accepted: quote outstanding Closeout text or describe deferred scope in the owner's language"
+      },
+      "follow_up_todo_id": {
+        "type": "string",
+        "description": "Open follow-up for deferred_scope, linked through part_of or after"
       },
       "reversible": {
         "type": "boolean",
-        "description": "with deadline: whether taking recommend can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default (why_owner irreversible and visible_to_others must say false)"
+        "description": "with deadline: whether taking recommend can be undone; false for delete/external send/spend/prod change (never auto-taken; required false for irreversible/visible_to_others)"
       },
       "evidence": {
         "type": "object",
         "required": [
           "kind",
           "target",
-          "wake"
+          "wake",
+          "next_actor"
         ],
         "properties": {
           "kind": {
@@ -176,6 +248,14 @@
             "type": "string",
             "maxLength": 600,
             "description": "Observable change that ends the wait"
+          },
+          "next_actor": {
+            "type": "string",
+            "enum": [
+              "external",
+              "owner"
+            ],
+            "description": "external: third party, system or time, without a prior owner step. owner: use needs_user"
           },
           "url": {
             "type": "string",

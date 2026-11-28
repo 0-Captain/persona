@@ -59,11 +59,28 @@ type Hello struct {
 	// ArchivedApart: the hub takes a machine's archived rows apart from its list (EventFleetArchived, #6836). An older
 	// hub never sends it, and a manager then tells them inside EventFleetSessions as before.
 	ArchivedApart bool `json:"archived_apart,omitempty"`
+	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
+	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
+	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
 	// sends it: off. A change of the switch sends manager.updated.
 	QuietPush bool `json:"quiet_push,omitempty"`
+	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
+	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
+	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
+}
+
+// PushGradingCards is the effective cards section of the hub's push grading configuration, delivered per manager
+// in Hello and manager.updated.
+type PushGradingCards struct {
+	SupervisorHold  bool     `json:"supervisor_hold"`
+	EscalateReasons []string `json:"escalate_reasons"`
+	HoldConclusions bool     `json:"hold_conclusions"`
+	HoldAcceptance  bool     `json:"hold_acceptance"`
+	DecisionLevel   string   `json:"decision_level"`
+	ReportLevel     string   `json:"report_level"`
 }
 
 // NotifyTimings are hub.json's notify section, and manager.json's hook_timeout_minutes, in milliseconds (0: the
@@ -91,12 +108,21 @@ type Placement struct {
 	MemoryDreaming bool `json:"memory_dreaming,omitempty"`
 	// CompleteAgentlessTodos lets a supervising conversation complete its own agentless memo without another card.
 	CompleteAgentlessTodos bool `json:"complete_agentless_todos,omitempty"`
+	// AutoApproveReversibleSettings skips confirmation cards only for the exact, restorable Assistant settings allowlist.
+	// It is set only by manager.json, never by persona_settings.
+	AutoApproveReversibleSettings bool `json:"auto_approve_reversible_settings,omitempty"`
 	// SupervisionBatchMinutes is manager.json's administrator-pinned routine supervision interval. Nil leaves the
 	// assistant's saved setting in effect; an explicit zero pins immediate delivery through the legacy cadence.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
+	// TaskExecutionWaitSeconds bounds pre-delivery waits for a node with scheduled execution support (default 600).
+	TaskExecutionWaitSeconds *int `json:"task_execution_wait_seconds,omitempty"`
+	// TaskExecutionLegacyFallback permits only attested inherited ordinary tasks to omit task_execution on old nodes.
+	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
+	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
+	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
 }
 
-// DeviceCall is device.call's params. Device is a machine id, or DeviceAll for DeviceDevicesList.
+// DeviceCall is device.call's params. Device is a machine id, or DeviceAll for DeviceDevicesList and fleet-wide DeviceInteractionsList.
 type DeviceCall struct {
 	Device string          `json:"device"`
 	Method string          `json:"method"`
@@ -128,7 +154,7 @@ const (
 	// DeviceDevicesList (on DeviceAll): {} → {devices: [Device], phone_online, apps: [ClientApp]}, the user's machines
 	// and the Persona apps that last said their version (apps: absent from a hub from before).
 	DeviceDevicesList = "devices.list"
-	// DeviceInteractionsList (on DeviceAll): {} → {interactions}, what the machines' agents wait on the user for.
+	// DeviceInteractionsList (on DeviceAll or a machine id): {} → {interactions}, what the machines' agents wait on the user for.
 	DeviceInteractionsList = "interactions.list"
 	// DeviceSessionsList: {} → {sessions}, the machine's sessions as the apps get them (state, titles).
 	DeviceSessionsList = "sessions.list"
@@ -158,6 +184,8 @@ type Device struct {
 	ExternalInventory bool `json:"external_inventory,omitempty"`
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
+	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
+	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
 	// claude lists the machines that have it.
 	ClaudeVersion string `json:"claude_version,omitempty"`
@@ -203,6 +231,9 @@ const (
 	// ConnectorsLarkReply: connectorwire.LarkReplyWatch -> connectorwire.LarkReplyObservation. A narrow read of an
 	// explicitly bound Lark topic, through the configured built-in reader; it never sends or changes read state.
 	ConnectorsLarkReply = "connectors.lark_reply"
+	// ConnectorsLarkTopic: connectorwire.LarkTopicWatch -> connectorwire.LarkTopicObservation.
+	// The same configured read-only source, for human activity in an existing task-topic binding.
+	ConnectorsLarkTopic = "connectors.lark_topic"
 
 	// AppInteractions is the hub's interaction queue (InteractionsGet, InteractionsAnswer).
 	AppInteractions = "interactions"
@@ -296,6 +327,8 @@ type Notification struct {
 	LongMS int64 `json:"long_ms,omitempty"`
 	// Todo is a NotifyDecide push's to-do and the round of its decision.
 	Todo *NotifyTodo `json:"todo,omitempty"`
+	// Health is a NotifyHealthWater reminder's button context.
+	Health *NotifyHealth `json:"health,omitempty"`
 	// LinkCovered: a NotifyInput push's card is what the manager's Persona Link summary shows for its agent and rings
 	// for (the card that stands for it, notifying, among the listed items), so a Persona Link desktop of the manager's
 	// may stand in for the phone's push ("Phone Muted", docs/operations/link.md "Presence"). Older managers leave it
@@ -310,6 +343,15 @@ type Notification struct {
 	// RelatedKey links the push to what it is about (a to-do id, a PR URL, a subject): in low-distraction mode the same key pushes
 	// at most once in 12 hours, and same-minute P1 conclusion pushes with it merge into one intercepted entry.
 	RelatedKey string `json:"related_key,omitempty"`
+	// Depth is how long the owner needs for it (attention.go): DepthQuick ("" too) or DepthDeep, which fragment mode
+	// keeps for a block of time instead of interrupting. Track is the track the push comes from ("" for none), which
+	// immersive mode lets through when it is the track in focus. Older hubs drop both.
+	Depth string `json:"depth,omitempty"`
+	Track string `json:"track,omitempty"`
+	// CardID is the card a NotifyPush push stands for (a plan's id) when that card is answered elsewhere: the push
+	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
+	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
+	CardID string `json:"card_id,omitempty"`
 }
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").

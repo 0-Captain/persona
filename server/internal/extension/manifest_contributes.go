@@ -179,6 +179,24 @@ func (m *Manifest) RepositoryHosts() []string {
 	return out
 }
 
+// TextLookups are the manifest's contributions to text_lookup whose languages hold to the point's rules. An omitted
+// languages list means ["en"]; any other list claims nothing.
+func (m *Manifest) TextLookups() []TextLookupItem {
+	var items []TextLookupItem
+	_ = json.Unmarshal(m.Contributes["text_lookup"], &items)
+	var out []TextLookupItem
+	for _, it := range items {
+		langs := it.Languages
+		if langs == nil {
+			langs = []string{"en"}
+		}
+		if len(langs) == 1 && langs[0] == "en" {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // Topics are the events the plugin is told about, each once.
 func (m *Manifest) Topics() []string {
 	var out []string
@@ -200,6 +218,13 @@ func (m *Manifest) Quotas() []QuotaItem {
 	return out
 }
 
+// Usages are the manifest's contributions to usage.
+func (m *Manifest) Usages() []UsageItem {
+	var out []UsageItem
+	_ = json.Unmarshal(m.Contributes["usage"], &out)
+	return out
+}
+
 // AgentSources are the manifest's contributions to agent_sources.
 func (m *Manifest) AgentSources() []AgentSourceItem {
 	var out []AgentSourceItem
@@ -216,8 +241,12 @@ func (m *Manifest) Providers() []ProviderItem {
 
 // Channels are the plugin's contributions to channel.
 func (m *Manifest) Channels() []channel.Item {
+	raw := m.Contributes["channel"]
+	if len(raw) == 0 {
+		return nil
+	}
 	var out []channel.Item
-	_ = json.Unmarshal(m.Contributes["channel"], &out)
+	_ = json.Unmarshal(raw, &out)
 	return out
 }
 
@@ -235,7 +264,7 @@ func (m *Manifest) Contributions() map[string][]string {
 // Kind is the first extension point the plugin contributes to, by a fixed order: what GET /api/v1/plugins has always
 // said as "kind" (voice for a voice plugin).
 func (m *Manifest) Kind() string {
-	for _, name := range []string{"voice", "connectors", "channel", "api", "quota", "providers", "agent_sources", "assistant", "ui", "events"} {
+	for _, name := range []string{"voice", "connectors", "channel", "api", "quota", "usage", "providers", "agent_sources", "assistant", "ui", "events"} {
 		if len(m.Items(name)) > 0 {
 			return name
 		}

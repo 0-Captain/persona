@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -22,11 +23,47 @@ func conversationDeletionKey(machine, session string) string {
 // from overlapping manager processes before deletion and index cleanup.
 func (d *DB) PutConversationDeletion(ctx context.Context, machine, session string, row json.RawMessage) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		// The pages it kept for the owner go to Recently removed, and its drafts go, in the same transaction
+		// (Dashboards, #15017). First: the pages' lock comes before any setting row's (assistant_pages.go).
+		if machine != "" && session != "" {
+			if _, err := RemoveConversationAssistantPagesTx(ctx, tx, machine, session, time.Now()); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO settings (key,value,updated_at) VALUES ($1,'{}',now()) ON CONFLICT (key) DO NOTHING`, ConversationDeletionsKey); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE settings SET value=value || jsonb_build_object($2::text,$3::jsonb), updated_at=now() WHERE key=$1`, ConversationDeletionsKey, conversationDeletionKey(machine, session), row); err != nil {
 			return err
+		}
+		// Fence execution before deleting every physical segment. Keep only closure
+		// identities for nodes that are offline; no messages or prompts survive.
+		c, err := readLogicalConversation(ctx, tx, machine, session)
+		if err != nil {
+			return err
+		}
+		if c != nil {
+			var epoch int64
+			if err = tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2 FOR UPDATE NOWAIT`, c.MachineID, c.SessionID).Scan(&epoch); err != nil {
+				return err
+			}
+			for _, seg := range c.Segments {
+				if _, err = tx.Exec(ctx, `INSERT INTO conversation_segment_closures(machine_id,session_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, seg.MachineID, seg.SessionID); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, `UPDATE settings SET value=value || jsonb_build_object($2::text,$3::jsonb || jsonb_build_object('machine_id',$4::text,'session_id',$5::text,'hidden_segment',$6::boolean)) WHERE key=$1`, ConversationDeletionsKey, conversationDeletionKey(seg.MachineID, seg.SessionID), row, seg.MachineID, seg.SessionID, seg.Ordinal > 1); err != nil {
+					return err
+				}
+				if err = dropSearchConversationTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
+					return err
+				}
+				if err = dropConversationHistoryTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
+					return err
+				}
+			}
+			if _, err = tx.Exec(ctx, `DELETE FROM logical_conversations WHERE machine_id=$1 AND session_id=$2`, c.MachineID, c.SessionID); err != nil {
+				return err
+			}
 		}
 		if err := dropSearchConversationTx(ctx, tx, machine, session); err != nil {
 			return err
