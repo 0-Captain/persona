@@ -66,6 +66,10 @@ func getOriginCounts(t *testing.T, h *Hub, q url.Values) sessionlist.Counts {
 	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
 	}
+	if c.PaneSource == nil {
+		// pane_source is omitempty: a query no row matches leaves it out, as an empty count.
+		c.PaneSource = map[string]int{}
+	}
 	return c
 }
 
@@ -119,7 +123,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 	for _, q := range queries {
 		t.Run(q.Encode(), func(t *testing.T) {
 			var expected []originRow
-			want := sessionlist.Counts{Machine: map[string]int{}, Project: map[string]int{}, Group: map[string]int{}, State: map[string]int{}, PaneSource: map[string]int{}}
+			want := sessionlist.Counts{Machine: map[string]int{}, Project: map[string]int{}, Group: map[string]int{}, State: map[string]int{}, PaneSource: map[string]int{}, Todo: map[string]int{}}
 			for _, row := range all {
 				// Expected origin labels are independently checked against sessionSource
 				// in web/src/lib/pane-source-contract.test.ts, never against the Go helper.
@@ -140,6 +144,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 				want.Group[row.SpaceID]++
 				want.State[row.State]++
 				want.PaneSource[row.PaneSource]++
+				want.Todo[""]++ // on no to-do
 			}
 			q.Set("limit", "137")
 			p := getOriginPage(t, h, q)
@@ -190,9 +195,14 @@ func TestRuntimePaneSource8000(t *testing.T) {
 	if !bytes.Equal(legacyBefore.Body.Bytes(), legacyAfter.Body.Bytes()) {
 		t.Fatal("indexing changed no-opt-in legacy output")
 	}
+	// The distribution is the corpus's: the fixture's cases over 7200 rows, then 800 Feishu rows.
+	corpus := map[string]int{}
+	for _, row := range all {
+		corpus[row.PaneSource]++
+	}
 	c := getOriginCounts(t, h, url.Values{})
-	if !reflect.DeepEqual(c.PaneSource, map[string]int{"terminal": 2400, "desktop": 2400, "unknown": 2400, "feishu": 800}) {
-		t.Fatalf("origin distribution=%v", c.PaneSource)
+	if !reflect.DeepEqual(c.PaneSource, corpus) || corpus["feishu"] != 800 || len(corpus) != 4 {
+		t.Fatalf("origin distribution=%v, corpus %v", c.PaneSource, corpus)
 	}
 }
 

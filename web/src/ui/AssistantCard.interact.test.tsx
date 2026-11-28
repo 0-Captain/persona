@@ -5,7 +5,7 @@
 // the card. The hub is a fake one (fetch), the data made up.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
@@ -13,6 +13,10 @@ import { AssistantCard, CardConversation, CardItem, LiveCard, VIEWS_FEATURE } fr
 import { applyBlock, applyView, conversationCards, getDraft, resetCards } from "../lib/assistant-views";
 import { getState } from "../lib/store";
 import type { AssistantView } from "../lib/extension-wire";
+import { loadPages } from "../lib/lazy-page";
+
+// The cards draw the renderer through a lazy chunk (#3614); these tests draw without waiting for it.
+beforeAll(() => loadPages(), 60_000);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -133,7 +137,7 @@ describe("活卡片的版本", () => {
     await flush();
     expect(calls).toHaveLength(1);
     await click(button("提交", host));
-    expect(document.body.textContent).toContain("卡片刚更新过");
+    expect(document.body.textContent).toContain("卡片刚刚已更新");
     replies.push({ status: 200, body: record("view_7", "y") });
     await click(button("发送"));
     expect(calls).toHaveLength(2);

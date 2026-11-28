@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -11,7 +10,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apns"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+const refusedRelayURL = "https://relay.example/relay"
 
 // A phone whose relay registration failed says why when it registers, and the hub, which has no apns.json, answers
 // that its pushes go nowhere and why (#5998): it used to send empty relay fields and nobody knew.
@@ -40,9 +42,32 @@ func TestDeviceRegistrationSaysWhichWay(t *testing.T) {
 	if got["route"] != "none" || got["reason"] != "no_relay" {
 		t.Fatalf("an app that names no relay: %v", got)
 	}
+	got = register(`{"device_id":"phone","name":"iPhone","kind":"iphone","apns_token":"aa","topic":"app.example",
+		"relay_url":"` + refusedRelayURL + `","relay_error":"403 topic not served"}`)
+	detail, _ := got["detail"].(string)
+	if got["route"] != "none" || got["reason"] != "relay_failed" ||
+		!strings.Contains(detail, refusedRelayURL) || !strings.Contains(detail, "403 topic not served") {
+		t.Fatalf("relay refused with its URL: %v", got)
+	}
+	if d, _ := h.push.device("phone"); d.RelayURL != refusedRelayURL {
+		t.Fatalf("kept relay URL %q, want %q", d.RelayURL, refusedRelayURL)
+	}
+	code, out := call(t, mux, "GET", "/api/v1/devices/push", h.cfg.Token, "")
+	devices, _ := out["devices"].([]any)
+	if code != 200 || len(devices) != 1 {
+		t.Fatalf("push routes: %d %v", code, out)
+	}
+	device, _ := devices[0].(map[string]any)
+	if _, ok := device["relay_url"]; ok {
+		t.Fatalf("an additive public field beside push: %v", device)
+	}
+	listed, _ := device["push"].(map[string]any)
+	if listed["route"] != "none" || listed["reason"] != "relay_failed" || listed["detail"] != detail {
+		t.Fatalf("listed relay refusal: %v", listed)
+	}
 	// A grant wins over whatever error came with it, and the error is not kept.
 	got = register(`{"device_id":"phone","name":"iPhone","kind":"iphone","apns_token":"aa","topic":"app.example",
-		"push_key":"pk","relay_url":"https://relay.example/relay","relay_grant":"g","relay_error":"stale"}`)
+		"push_key":"pk","relay_url":"` + refusedRelayURL + `","relay_grant":"g","relay_error":"stale"}`)
 	if got["route"] != "relay" || got["reason"] != nil {
 		t.Fatalf("relayed: %v", got)
 	}
@@ -189,10 +214,9 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
 		return http.DefaultClient.Do(req)
 	}
-	var out bytes.Buffer
-	d := &doctorReport{out: &out}
+	d := &doctorReport{l: i18n.ZhHans} // the wording the report had before it spoke other languages
 	d.pushRoutes(context.Background(), get)
-	text := out.String()
+	text := reportText(d)
 	for _, want := range []string{"有问题｜推送", "没有 apns.json", "1 台设备", "我的 iPhone（iphone）：收不到后台推送：向推送中继登记失败（403 topic not served）"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("doctor missing %q:\n%s", want, text)
@@ -200,6 +224,12 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 	}
 	if strings.Contains(text, "prefs-only") {
 		t.Fatalf("doctor listed a settings-only row:\n%s", text)
+	}
+	en := &doctorReport{l: i18n.En}
+	en.pushRoutes(context.Background(), get)
+	if text := reportText(en); !strings.Contains(text, "Problem | Push: The hub has no apns.json") || !strings.Contains(text, "; 1 device can’t get pushes") ||
+		!strings.Contains(text, "  我的 iPhone (iphone): Can’t get background pushes: registering with the push relay failed (403 topic not served)") {
+		t.Fatalf("en:\n%s", text)
 	}
 	if allowed(principal{Role: roleAnswer}, http.MethodGet, "/api/v1/devices/push") {
 		t.Fatal("a watch may read every device's push way")
@@ -216,18 +246,62 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 	if len(body.Devices) != 1 || body.Devices[0].Push.Reason != pushRelayFailed {
 		t.Fatalf("devices %+v", body.Devices)
 	}
+
+	h.push.register(Device{DeviceID: "b", Name: "Work iPhone", Kind: "iphone", APNSToken: "bb",
+		RelayURL: refusedRelayURL, RelayError: "403 app.example not served"})
+	// A redirect and a network failure still name the relay in their route detail, but get no refusal advice.
+	h.push.register(Device{DeviceID: "moved", Name: "Moved iPhone", Kind: "iphone", APNSToken: "cc",
+		RelayURL: refusedRelayURL, RelayError: "301 https://relay.example/new"})
+	h.push.register(Device{DeviceID: "offline", Name: "Offline iPhone", Kind: "iphone", APNSToken: "dd",
+		RelayURL: refusedRelayURL, RelayError: "dial tcp: timeout"})
+	for _, tc := range []struct {
+		lang              i18n.Lang
+		failure, guidance string
+	}{
+		{i18n.En, "Work iPhone (iphone): Can’t get background pushes: registering with the push relay failed",
+			"Check the relay's health and the topics it serves"},
+		{i18n.ZhHans, "Work iPhone（iphone）：收不到后台推送：向推送中继登记失败",
+			"请检查该中继的健康状况及其提供服务的 topic"},
+		{i18n.Ja, "Work iPhone（iphone）：バックグラウンドのプッシュ通知を受け取れません：プッシュリレーへの登録に失敗しました",
+			"リレーの稼働状況と対応しているトピックを確認してください"},
+	} {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			d := &doctorReport{l: tc.lang}
+			d.pushRoutes(context.Background(), get)
+			text := reportText(d)
+			for _, want := range []string{tc.failure, refusedRelayURL, "403 app.example not served", tc.guidance} {
+				if !strings.Contains(text, want) {
+					t.Errorf("doctor missing %q:\n%s", want, text)
+				}
+			}
+			if got := strings.Count(text, tc.guidance); got != 1 {
+				t.Errorf("refusal advice appeared %d times, want once (not for a redirect or network error):\n%s", got, text)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		route pushRoute
+		want  string
+	}{
+		{pushRoute{Route: pushNone, Reason: pushNoRelay}, "Can’t get background pushes: the hub has no apns.json and the device reported no relay (the build has no relay configured, or the app is too old)"},
+		{pushRoute{Route: pushDirect}, "Straight to APNs"},
+		{pushRoute{Route: pushRelay}, "Through the push relay"},
+	} {
+		if got := pushRouteLine(i18n.En, tc.route); got != tc.want {
+			t.Errorf("existing route wording %q, want %q", got, tc.want)
+		}
+	}
 }
 
 // An older hub has no such list: the doctor says to upgrade instead of reporting nothing.
 func TestDoctorPushOnAnOlderHub(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
-	var out bytes.Buffer
-	d := &doctorReport{out: &out}
+	d := &doctorReport{l: i18n.ZhHans}
 	d.pushRoutes(context.Background(), func(ctx context.Context, path string) (*http.Response, error) {
 		return http.Get(srv.URL + path)
 	})
-	if !strings.Contains(out.String(), "版本太旧") {
-		t.Fatalf("doctor: %s", out.String())
+	if out := reportText(d); !strings.Contains(out, "版本太旧") {
+		t.Fatalf("doctor: %s", out)
 	}
 }

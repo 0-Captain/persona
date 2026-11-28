@@ -23,9 +23,13 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.contracts.api.HubGroupInfo
+import persona.core.contracts.api.HubGroups
 import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.HubManagers
 import persona.core.contracts.api.ManagerRoster
@@ -33,6 +37,7 @@ import persona.core.designsystem.InlineTone
 import persona.core.designsystem.JAction
 import persona.core.designsystem.JAssistantSwitcherHeader
 import persona.core.designsystem.JAssistantSwitcherRow
+import persona.core.designsystem.JDefaultManagerFace
 import persona.core.designsystem.JInlineStatus
 import persona.core.designsystem.JManagerAvatar
 import persona.core.designsystem.JMenu
@@ -55,8 +60,10 @@ internal fun switcherLine(res: Resources, manager: HubManager, now: Instant): St
 
 /**
  * The switcher in the sidebar. [managers] is the selected hub's roster API (null in demo mode); without it, or before
- * the roster is read, or on a hub without one, [fallback] is the sidebar's head as it was. [waiting] is what waits for
- * the user at each assistant ([persona.core.contracts.api.waiting]); [onManage] opens Settings › Assistants.
+ * the roster is read, or on a hub without one, [fallback] is drawn instead. A single installed assistant keeps its
+ * name, avatar and roster entry in both the sidebar and Settings' first group ([head]: its title and Switch).
+ * [waiting] is what waits for the user at each assistant
+ * ([persona.core.contracts.api.waiting]); [onManage] opens Settings › Assistants.
  */
 @Composable
 fun AssistantSwitcher(
@@ -69,19 +76,46 @@ fun AssistantSwitcher(
     headModifier: Modifier = Modifier,
     /** False draws the time once (the pictures and the tests). */
     ticking: Boolean = true,
+    /** Multi-hub groups for unified hub + assistant switching in the sidebar (matching iOS #12594). */
+    hubs: HubGroups? = null,
     trailing: (@Composable () -> Unit)? = null,
     fallback: @Composable () -> Unit = {},
+    head: SwitcherHead? = null,
 ) {
     val reported = LocalManagerRoster.current
-    if (managers == null || reported == null || reported.installed.isEmpty()) { fallback(); return }
+    val scope = rememberCoroutineScope()
+    val feedback = LocalAppFeedback.current
+    val res = LocalResources.current
+    val emptyGroups = remember { MutableStateFlow(emptyList<HubGroupInfo>()) }
+    val groupList by (hubs?.groups ?: emptyGroups).collectAsState()
+    val multiHubGroups = if (groupList.size > 1) groupList else emptyList()
+    val pickHub: (HubGroupInfo) -> Unit = { group ->
+        if (!group.selected && hubs != null) {
+            scope.launch {
+                try {
+                    hubs.select(group.id)
+                    feedback?.notice(res.getString(R.string.settings_switcher_switched, group.name))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    feedback?.notice(res.getString(R.string.settings_switcher_hub_switch_failed))
+                }
+            }
+        }
+    }
+    if (managers == null || reported == null || reported.installed.isEmpty()) {
+        if (multiHubGroups.isNotEmpty() && hubs != null && head == null) {
+            MultiHubOnlySwitcher(multiHubGroups, onPickHub = pickHub, modifier = modifier, headModifier = headModifier, trailing = trailing)
+            return
+        }
+        fallback()
+        return
+    }
     // Without the hub nothing is known to be online, as the assistant page reads it.
     val roster = if (hubOnline) reported else reported.copy(managers = reported.managers.map { it.copy(online = false) })
     val choice by AssistantManagerChoice.current.collectAsState()
     val model = remember(managers) { ManagersModel(managers) }
     val state by model.state.collectAsState()
-    val scope = rememberCoroutineScope()
-    val feedback = LocalAppFeedback.current
-    val res = LocalResources.current
     var expanded by rememberSaveable { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
     val counting = ticking && (state.code != null || (expanded && roster.managers.any { it.isInstalling }))
@@ -92,8 +126,10 @@ fun AssistantSwitcher(
     }
     AssistantSwitcherContent(roster, choice.shown, waiting, expanded, now, modifier, headModifier,
         failure = state.failure.takeIf { !naming && state.code == null },
+        hubGroups = multiHubGroups,
         onToggle = { expanded = !expanded; if (expanded) model.clearFailure() },
         onDismiss = { expanded = false },
+        onPickHub = { group -> expanded = false; pickHub(group) },
         onPick = { manager ->
             if (manager.isInstalling) scope.launch {
                 // Its code is all there is of it: straight to the install commands (a new code, as on its page). The
@@ -110,7 +146,7 @@ fun AssistantSwitcher(
         },
         onNew = { model.clearFailure(); naming = true },
         onManage = { expanded = false; onManage() },
-        trailing = trailing)
+        trailing = trailing, head = head)
     if (naming) NameDialog(
         title = stringResource(R.string.settings_managers_new), confirm = stringResource(R.string.settings_managers_create), initial = "",
         busy = state.busy, failure = state.failure, onDismiss = { naming = false },
@@ -122,40 +158,53 @@ fun AssistantSwitcher(
 /**
  * The switcher as drawn for [roster] with [shown] current at [now] (the pictures draw this with fixed data): the head,
  * and while [expanded] the roster in a menu under it ([JMenu]: as wide as the switcher, closed by a tap outside, scrolled
- * when it does not fit), then New assistant and Manage assistants….
+ * when it does not fit; [ManagerRoster.switcherRows]), then New assistant and Manage assistants….
  */
 @Composable
 internal fun AssistantSwitcherContent(
     roster: ManagerRoster, shown: String, waiting: Map<String, Int>, expanded: Boolean, now: Instant,
     modifier: Modifier = Modifier, headModifier: Modifier = Modifier, failure: ResText? = null,
-    onToggle: () -> Unit, onDismiss: () -> Unit, onPick: (HubManager) -> Unit, onNew: () -> Unit, onManage: () -> Unit,
-    trailing: (@Composable () -> Unit)? = null,
+    hubGroups: List<HubGroupInfo> = emptyList(),
+    onToggle: () -> Unit, onDismiss: () -> Unit, onPickHub: (HubGroupInfo) -> Unit = {},
+    onPick: (HubManager) -> Unit, onNew: () -> Unit, onManage: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null, head: SwitcherHead? = null,
 ) {
     val res = LocalResources.current
     val density = LocalDensity.current
     val default = roster.defaultManagerId
-    val current = roster.manager(shown)?.takeIf { !it.isInstalling } ?: roster.installed.first()
+    val current = roster.manager(shown)?.takeIf { !it.isInstalling && !it.hidden } ?: roster.installed.first()
     val others = waiting.any { (id, count) -> count > 0 && id != current.id }
-    // The installed ones, the default first, then the ones still installing, as the roster orders them.
-    val list = roster.installed + roster.managers.filter { it.isInstalling }
+    // The installed ones, the default first, then the ones still installing, as the roster orders them; not the hub's
+    // own assistant while it is kept out (`hidden`).
+    val list = roster.switcherRows
     val listLabel = stringResource(R.string.settings_managers_title)
     var width by remember { mutableStateOf(Dp.Unspecified) }
     Box(modifier.fillMaxWidth().onSizeChanged { width = with(density) { it.width.toDp() } }) {
-        JAssistantSwitcherHeader(current.shownName, switcherLine(res, current, now), expanded, onToggle, headModifier,
-            avatar = { JManagerAvatar(current, current.id == default, presence = true, alert = others && !expanded) }, trailing = trailing,
+        if (head != null) head(current, current.id == default, expanded, onToggle)
+        else JAssistantSwitcherHeader(current.shownName, switcherLine(res, current, now), expanded, onToggle, headModifier,
+            // The default assistant shows the look's face (one identity with its main conversation, #6401);
+            // any other keeps its first-letter monogram.
+            avatar = {
+                if (current.id == default) JDefaultManagerFace(current, presence = true, alert = others && !expanded)
+                else JManagerAvatar(current, false, presence = true, alert = others && !expanded)
+            }, trailing = trailing,
             othersWaiting = others && !expanded)
         JMenu(expanded, onDismiss, listOf(
             JAction(stringResource(R.string.settings_managers_new), PhIcons.Plus, onClick = onNew),
             JAction(stringResource(R.string.settings_switcher_manage), PhIcons.Gear, onClick = onManage),
         ), Modifier.width(width)) {
             Column(Modifier.fillMaxWidth().semantics { contentDescription = listLabel }) {
+                HubSwitcherSection(groups = hubGroups, onPickHub = onPickHub)
                 list.forEach { manager ->
                     JAssistantSwitcherRow(manager, manager.id == default, switcherLine(res, manager, now),
                         current = manager.id == current.id, badge = waiting[manager.id] ?: 0, onClick = { onPick(manager) },
-                        defaultTag = stringResource(R.string.settings_managers_default).takeIf { manager.id == default && list.size > 1 })
+                        defaultTag = stringResource(R.string.settings_managers_default).takeIf { manager.id == default && roster.isMulti })
                 }
                 failure?.let { JInlineStatus(it.text(), Modifier.padding(Tokens.Space.s), tone = InlineTone.Failed) }
             }
         }
     }
 }
+
+/** Another head for the switcher's roster: given the current assistant, whether it is the default, whether the roster is open, and what opens or closes it. */
+typealias SwitcherHead = @Composable (current: HubManager, isDefault: Boolean, expanded: Boolean, toggle: () -> Unit) -> Unit

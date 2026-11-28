@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.imageLoader
@@ -39,35 +40,7 @@ import java.net.URLDecoder
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
-
-/** Moments share links (`…/client/moments/detail?postId=…`). */
-object LarkMoments {
-    fun postId(link: String?): String? {
-        link ?: return null
-        val uri = runCatching { URI(link.trim()) }.getOrNull() ?: return null
-        val path = uri.path ?: return null
-        if (!path.endsWith("/client/moments/detail") && !path.endsWith("/moments/detail")) return null
-        val id = (uri.rawQuery ?: return null).split('&').firstNotNullOfOrNull { kv ->
-            val i = kv.indexOf('=')
-            if (i > 0 && kv.substring(0, i) == "postId") runCatching { URLDecoder.decode(kv.substring(i + 1), "UTF-8") }.getOrNull() else null
-        } ?: return null
-        return id.takeIf { it.isNotEmpty() && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' } }
-    }
-
-    /**
-     * A post's picture [url] as [manager] reads it (docs/assistant/managers.md "Clients"): a hub path gets `manager=`, as
-     * a picture loaded by URL sends no header. As it is for none or the default, a full URL (a CDN's) and one that names
-     * a manager already; the web's withManager and iOS's LarkMedia.url do the same.
-     */
-    fun imageUrl(url: String, manager: String?): String {
-        val named = manager?.takeIf { it.isNotBlank() && it != persona.core.contracts.api.AssistantManagerChoice.current.value.defaultId }
-        if (named == null || !url.startsWith("/") || url.startsWith("//") || Regex("[?&]${persona.core.hub.ManagerQuery}=").containsMatchIn(url)) return url
-        val hash = url.indexOf('#').takeIf { it >= 0 } ?: url.length
-        val head = url.substring(0, hash)
-        return head + (if ('?' in head) "&" else "?") + persona.core.hub.ManagerQuery + "=" +
-            java.net.URLEncoder.encode(named, "UTF-8") + url.substring(hash)
-    }
-}
+import persona.core.inbox.*
 
 /** A post's or comment's time in the language the app is in: "Nov 5, 2:30 PM" in English, the same in each language's own form. */
 internal fun formatMomentTime(ms: Double?, locale: Locale, zone: ZoneId = ZoneId.systemDefault()): String = runCatching {
@@ -91,7 +64,7 @@ internal fun LarkMomentsCard(
     val card = preview?.card
     JCard(modifier.fillMaxWidth().clickable(onClick = onClick), padding = Tokens.Space.m) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            Icon(PhIcons.ChatsCircle.regular, contentDescription = stringResource(R.string.inbox_moments), tint = PersonaTheme.palette.accent, modifier = Modifier.size(Tokens.Space.xl))
+            Icon(PhIcons.ChatsCircle.regular, contentDescription = stringResource(R.string.inbox_moments), tint = PersonaTheme.palette.accent, modifier = Modifier.size(Tokens.Size.iconXS))
             Text(preview?.title ?: stringResource(R.string.inbox_moments_post), style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink)
         }
         card?.author?.let { author ->
@@ -432,7 +405,7 @@ private fun MomentsCommentRow(
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
         ) {
-            JAvatar(comment.userName.orEmpty(), size = Tokens.Space.xxxl)
+            JAvatar(comment.userName.orEmpty(), size = Tokens.Space.xxl)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(comment.userName.orEmpty(), style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink)
@@ -452,12 +425,15 @@ private fun MomentsCommentRow(
     }
 }
 
+/** A post's pictures; each says a tap opens it full screen, like a chat picture (`LarkPart.Image`, #4172). */
 @Composable
-private fun MomentsImagesLayout(
+internal fun MomentsImagesLayout(
     images: List<LarkMomentsImage>,
     onOpenImage: (List<ViewerImage>, Int) -> Unit,
 ) {
     val context = LocalContext.current
+    val imageLabel = stringResource(R.string.inbox_image)
+    val viewLabel = stringResource(R.string.inbox_lark_view_image)
     val viewerImages = images.mapIndexed { idx, img ->
         ViewerImage(
             key = img.url ?: "$idx",
@@ -483,12 +459,12 @@ private fun MomentsImagesLayout(
         val shape = RoundedCornerShape(Tokens.Space.s)
         AsyncImage(
             model = img.url,
-            contentDescription = stringResource(R.string.inbox_image),
+            contentDescription = imageLabel,
             modifier = Modifier
                 .fillMaxWidth(0.7f)
                 .aspectRatio(1.2f)
                 .clip(shape)
-                .clickable { onOpenImage(viewerImages, 0) }
+                .clickable(role = Role.Image, onClickLabel = viewLabel) { onOpenImage(viewerImages, 0) }
         )
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
@@ -496,15 +472,15 @@ private fun MomentsImagesLayout(
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                     row.forEachIndexed { colIndex, img ->
                         val index = rowIndex * 3 + colIndex
-                        val shape = RoundedCornerShape(ContentTokens.tightGap)
+                        val shape = RoundedCornerShape(Tokens.Space.sm)
                         AsyncImage(
                             model = img.url,
-                            contentDescription = stringResource(R.string.inbox_image),
+                            contentDescription = imageLabel,
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f)
                                 .clip(shape)
-                                .clickable { onOpenImage(viewerImages, index) }
+                                .clickable(role = Role.Image, onClickLabel = viewLabel) { onOpenImage(viewerImages, index) }
                         )
                     }
                     repeat(3 - row.size) {

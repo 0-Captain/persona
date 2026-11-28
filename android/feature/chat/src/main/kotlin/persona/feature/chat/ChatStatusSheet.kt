@@ -9,9 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import android.content.res.Resources
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import persona.core.contracts.BackgroundTask
 import persona.core.contracts.LoopInfo
 import persona.core.contracts.Machine
@@ -23,6 +21,7 @@ import persona.core.contracts.resultUnknown
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.sort.resumeCommand
+import persona.core.domain.sort.canSend
 
 @Composable
 internal fun ChatStatusSheet(
@@ -34,12 +33,23 @@ internal fun ChatStatusSheet(
     recovery: ChatStatusRecovery, machine: Machine?, draftSaveError: String?, readOnly: Boolean,
     onOpenSession: ((SessionKey) -> Unit)?,
 ) {
-    val clipboard = LocalClipboardManager.current
+    val copy = rememberCopy()
     val res = LocalResources.current
     val workflowFolds = remember { WorkflowFolds() }
     JSheet(onDismiss = onDismiss, title = stringResource(R.string.chat_status_title)) {
         LazyColumn(contentPadding = PaddingValues(bottom = Tokens.Space.m),
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+            val hasDetails = resolveStatusLine(state) != null ||
+                (recordedDuration != null && recordedDuration >= 0) ||
+                notice != null ||
+                recovery.notice != null ||
+                draftSaveError != null ||
+                state.ended || state.replaced || state.machineOffline ||
+                messages.isNotEmpty() ||
+                !session?.queued.isNullOrEmpty() ||
+                session?.loop != null ||
+                !session?.workflows.isNullOrEmpty() ||
+                !session?.backgroundTasks.isNullOrEmpty()
             item {
                 StatusLine(state)
                 recordedDuration?.takeIf { it >= 0 }?.let {
@@ -47,6 +57,16 @@ internal fun ChatStatusSheet(
                 }
                 if (notice != null) Text(notice, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
                 recovery.notice?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
+            }
+            if (!hasDetails && session != null) item {
+                val sessionStatus = headerStatus(state, session)
+                JGroupItem(GroupPosition.Single) {
+                    JRow(
+                        title = session.displayTitle,
+                        subtitle = sessionStatus.localizedLabel,
+                        leading = { JStatusDot(sessionStatus) },
+                    )
+                }
             }
             if (draftSaveError != null) item {
                 JGroupItem(GroupPosition.Single) {
@@ -82,7 +102,7 @@ internal fun ChatStatusSheet(
                             }
                             // Only a session in a terminal resumes there (an agent runtime's in its own UI).
                             session.resumeCommand()?.let { command ->
-                                StatusSecondaryButton(stringResource(R.string.chat_status_copy_resume), { clipboard.setText(AnnotatedString(command)) })
+                                StatusSecondaryButton(stringResource(R.string.chat_status_copy_resume), { copy(command, null) })
                             }
                         }
                         if (state.machineOffline) {
@@ -102,7 +122,7 @@ internal fun ChatStatusSheet(
                     Column(Modifier.fillMaxWidth().padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                         Text(composerMessagePreview(message.text), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink)
                         OutboxStatus(message, message.clientMessageId in busyIds,
-                            onAction = onAction?.let { action -> { choice -> action(message, choice) } })
+                            onAction = onAction?.let { action -> { choice -> action(message, choice) } }, canSend = session?.canSend != false)
                         if (message.state.resultUnknown) {
                             Text(stringResource(when (message.state) {
                                 DeliveryState.Verifying -> R.string.chat_status_verifying
@@ -124,7 +144,7 @@ internal fun ChatStatusSheet(
             if (queued.isNotEmpty()) item { JSectionHeader(stringResource(R.string.chat_status_queued), count = queued.size) }
             itemsIndexed(queued) { index, message ->
                 JGroupItem(GroupPosition.of(index, queued.size)) {
-                    JRow(message, leadingIcon = PhIcons.Clock, subtitle = stringResource(R.string.chat_status_waiting))
+                    JRow(composerMessagePreview(message), leadingIcon = PhIcons.Clock, subtitle = stringResource(R.string.chat_status_waiting))
                 }
             }
             session?.loop?.let { loop -> item {

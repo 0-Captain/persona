@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
 import type { LarkMessage } from "./inbox";
 import {
-  HIDDEN_DISPLAY, LarkDisplayModel, quoteSummary, shownParts, showsBody, showsHistory, summaryText, versionParts, type LarkDisplayDeps, type LarkMessageDisplay,
+  HIDDEN_DISPLAY, LarkDisplayModel, quoteSummary, showsBody, showsHistory, versionParts, type LarkDisplayDeps, type LarkMessageDisplay,
 } from "./lark-display";
 import { pinSummary } from "./lark-pins";
 
@@ -65,7 +65,7 @@ describe("LarkDisplayModel", () => {
     expect(m.policy).toEqual(on);
     await m.refresh();
     expect(m.policy).toBe(HIDDEN_DISPLAY);
-    expect(m.state.problem).toContain("没有登录飞书");
+    expect(m.state.problem).toContain("尚未登录飞书");
   });
 
   it("does not trust a reply without an account, and says a hub without the route needs updating", async () => {
@@ -100,7 +100,7 @@ describe("LarkDisplayModel", () => {
     await m.change("anti_recall", true);
     expect(bodies).toEqual([{ account_id: "acct", key: "anti_recall", value: true, expected: false }]);
     expect(m.state.snapshot).toBeUndefined();
-    expect(m.state.problem).toContain("重新加载一下");
+    expect(m.state.problem).toContain("重新加载后再修改");
     await m.change("anti_recall", true); // nothing known: nothing written
     expect(bodies).toHaveLength(1);
   });
@@ -117,10 +117,8 @@ describe("LarkDisplayModel", () => {
 describe("message source text", () => {
   const text = "**raw source text**";
 
-  it("preserves the message, quote, pin and summary without interpreting its contents", () => {
+  it("keeps the quote and pin text exactly as the source sent it", () => {
     for (const display of [on, HIDDEN_DISPLAY]) {
-      expect(shownParts(display, [{ kind: "text", text }])).toEqual({ parts: [{ kind: "text", text }] });
-      expect(summaryText(display, text)).toBe(text);
       expect(quoteSummary(display, { text })).toBe(text);
       expect(pinSummary({ id: "p1", message_id: "m1", message: msg({ text }) }, display)).toBe(text);
     }

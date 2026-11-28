@@ -52,6 +52,16 @@ internal suspend fun handOffDefaults(store: AgentCreationStore?, scope: String, 
 }
 
 /**
+ * The running agent "Hand off to an existing one" sends to: the one [picked] while it still runs, else the first (#4167).
+ * The list is rebuilt and re-sorted as agents work, so the pick is held by its key, not by its row.
+ */
+internal fun handOffTarget(running: List<Session>, picked: SessionKey?): SessionKey? =
+    running.firstOrNull { it.key == picked }?.key ?: running.firstOrNull()?.key
+
+/** The pick kept after [shown] is drawn: an empty list for a moment (a refresh, a reconnect) keeps the old one. */
+internal fun handOffPick(picked: SessionKey?, shown: SessionKey?): SessionKey? = shown ?: picked
+
+/**
  * [store] and [scope] are New Agent's memory on this hub: a new Agent starts from it (the last machine, its folder,
  * launcher and mode) rather than from `~`, claude and the default mode each time.
  */
@@ -106,7 +116,11 @@ internal fun TodoHandOffSheet(
         sessions.filter { !it.assistant && it.isLive }
             .sortedWith(compareByDescending<Session> { it.updated }.thenBy { it.sessionId })
     }
-    var selectedTarget by remember(runningAgents) { mutableStateOf(runningAgents.firstOrNull()?.key) }
+    // Picked once, and again only when the picked agent leaves the list (keyed on the list, any agent's output put the
+    // pick back on the top row).
+    var pickedTarget by remember { mutableStateOf<SessionKey?>(null) }
+    val selectedTarget = handOffTarget(runningAgents, pickedTarget)
+    SideEffect { pickedTarget = handOffPick(pickedTarget, selectedTarget) }
 
     JSheet(onDismiss = onDismiss, title = stringResource(R.string.agents_todo_hand_to_agent)) {
         Column(
@@ -132,6 +146,7 @@ internal fun TodoHandOffSheet(
 
             if (mode == HandOffMode.New) {
                 JSectionHeader(stringResource(R.string.agents_handoff_new_session))
+                val densities = currentTextDensities()
                 Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     Box {
                         JGroupItem(GroupPosition.of(0, 4)) {
@@ -145,14 +160,16 @@ internal fun TodoHandOffSheet(
                             )
                         }
                         DropdownMenu(showMachineMenu, onDismissRequest = { showMachineMenu = false }) {
-                            machines.forEach { m ->
-                                DropdownMenuItem(
-                                    text = { Text(if (m.online) m.displayName else stringResource(R.string.agents_handoff_machine_offline, m.displayName)) },
-                                    onClick = {
-                                        if (m.id != selectedId) pick(m)
-                                        showMachineMenu = false
-                                    }
-                                )
+                            RetainedTextDensity(densities) {
+                                machines.forEach { m ->
+                                    DropdownMenuItem(
+                                        text = { Text(if (m.online) m.displayName else stringResource(R.string.agents_handoff_machine_offline, m.displayName)) },
+                                        onClick = {
+                                            if (m.id != selectedId) pick(m)
+                                            showMachineMenu = false
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -172,14 +189,16 @@ internal fun TodoHandOffSheet(
                             )
                         }
                         DropdownMenu(showLauncherMenu, onDismissRequest = { showLauncherMenu = false }) {
-                            listOf(remembered.launcher, "claude", "codex").distinct().forEach { l ->
-                                DropdownMenuItem(
-                                    text = { Text(handOffLauncherLabel(l)) },
-                                    onClick = {
-                                        launcher = l
-                                        showLauncherMenu = false
-                                    }
-                                )
+                            RetainedTextDensity(densities) {
+                                listOf(remembered.launcher, "claude", "codex").distinct().forEach { l ->
+                                    DropdownMenuItem(
+                                        text = { Text(handOffLauncherLabel(l)) },
+                                        onClick = {
+                                            launcher = l
+                                            showLauncherMenu = false
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -195,11 +214,13 @@ internal fun TodoHandOffSheet(
                             )
                         }
                         DropdownMenu(showModeMenu, onDismissRequest = { showModeMenu = false }) {
-                            listOf("default", BYPASS_MODE, remembered.mode).distinct().forEach { m ->
-                                DropdownMenuItem(
-                                    text = { Text(handOffModeLabel(m)) },
-                                    onClick = { permissionMode = m; showModeMenu = false }
-                                )
+                            RetainedTextDensity(densities) {
+                                listOf("default", BYPASS_MODE, remembered.mode).distinct().forEach { m ->
+                                    DropdownMenuItem(
+                                        text = { Text(handOffModeLabel(m)) },
+                                        onClick = { permissionMode = m; showModeMenu = false }
+                                    )
+                                }
                             }
                         }
                     }
@@ -223,7 +244,7 @@ internal fun TodoHandOffSheet(
                                     },
                                     trailing = if (selected) ({ JIcon(PhIcons.CheckCircle, null, selected = true) }) else null,
                                     chevron = false,
-                                    onClick = { selectedTarget = session.key }
+                                    onClick = { pickedTarget = session.key }
                                 )
                             }
                         }
@@ -256,7 +277,7 @@ internal fun TodoHandOffSheet(
                             .background(PersonaTheme.palette.accent)
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(ContentTokens.tightGap)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
                             JIcon(PhIcons.ListChecks, null, size = Tokens.Space.l, tint = PersonaTheme.palette.accent)
                             Text(
                                 stringResource(R.string.agents_row_todo, todo.title),

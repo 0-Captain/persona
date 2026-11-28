@@ -3,6 +3,7 @@ package persona.feature.inbox
 import persona.core.domain.inbox.InboxListResult
 import persona.core.domain.inbox.InboxRow
 import persona.core.domain.inbox.InboxRowType
+import persona.core.inbox.*
 
 /**
  * Persona has this item in hand: the hub puts it In progress (`status`, inbox phase 1), or, from an older hub, the AI twin
@@ -21,10 +22,14 @@ fun needsYouCount(list: InboxListResult, records: List<InboxRecord>): Int {
     return needsYouCount(list) { it.type == InboxRowType.Item && it.id in working }
 }
 
-/** Use reconciled conversation reads, including receipts not yet reflected by the hub's item list. */
+/** Unread actionable items, one per item, using reconciled conversation reads before the hub item list catches up. */
 fun inboxUnreadCount(records: List<InboxRecord>, conversations: InboxConversationList? = null): Int {
-    val ids = records.map { it.item.id }.toSet()
-    val grouped = conversations?.rows.orEmpty().filter { row -> row.records.any { it.item.id in ids } }
-    val groupedIds = grouped.flatMap { it.records }.map { it.item.id }.toSet()
-    return grouped.count { it.unread } + records.count { it.item.id !in groupedIds && !it.read && !it.item.isDone }
+    val rows = buildMap {
+        conversations?.rows.orEmpty().forEach { row ->
+            row.records.forEach { record -> put(record.manager to record.item.id, row) }
+        }
+    }
+    return records.count { record ->
+        record.item.needsYou && !record.read && rows[record.manager to record.item.id]?.unread != false
+    }
 }

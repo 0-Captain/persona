@@ -26,22 +26,12 @@ struct InboxPolicySheet: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { Text("Cancel").lineLimit(1) }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { save() } label: {
-                        if model.busy { ProgressView().controlSize(.small) } else { Text("Save").lineLimit(1) }
-                    }
-                    .disabled(!model.canSave)
-                    .accessibilityIdentifier("inbox.policy.save")
-                }
+                SheetClose { dismiss() }
+                SheetConfirm(id: "inbox.policy.save", name: String(localized: "Save"), disabled: !model.canSave,
+                             busy: model.busy) { save() }
             }
             .task { await model.load() }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     @ViewBuilder private var choices: some View {
@@ -109,8 +99,8 @@ struct InboxRuleButtons: View {
     }
 }
 
-/// Rules (the Inbox's More menu, beside Muted): every source's rules, newest first; with several managers, under each
-/// one's name. A tap edits one; a swipe or a long press removes it.
+/// Rules (the Inbox's More menu, beside Muted): every source's rules, newest first; with several managers, the current
+/// assistant's. A tap edits one; a swipe or a long press removes it.
 struct InboxRulesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: InboxRulesModel
@@ -122,20 +112,7 @@ struct InboxRulesView: View {
         NavigationStack {
             LoadableContent(state: model.state, retry: { Task { await model.load() } }) { rules in
                 List {
-                    if let shares = model.shownShares {
-                        ForEach(shares) { share in
-                            Section {
-                                ManagerHeading(manager: share.manager, count: share.failed == nil ? share.items.count : nil).listRow()
-                                if let failed = share.failed {
-                                    Text(failed).font(Theme.Font.label).foregroundStyle(.secondary).themedRow()
-                                } else {
-                                    ForEach(share.items) { p in row(p).themedRow() }
-                                }
-                            }
-                        }
-                    } else {
-                        ForEach(rules) { p in row(p).themedRow() }
-                    }
+                    ForEach(rules) { p in row(p).themedRow() }
                 }
                 .listStyle(.plain)
                 .overlay {
@@ -149,16 +126,10 @@ struct InboxRulesView: View {
             #if os(iOS) || os(visionOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            #if os(macOS)
-            .macSheetDone { dismiss() }
-            #else
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { dismiss() } label: { Text("Done [Extension System Presentation c0b3fb]").lineLimit(1) }
-                }
+                SheetClose { dismiss() }
             }
-            #endif
-            .task(id: model.rosterKey) {
+            .task(id: model.readKey) {
                 await model.load()
                 #if DEBUG
                 // `-openInboxRule edit`: Edit on the newest rule, prefilled (screenshots).
@@ -169,17 +140,10 @@ struct InboxRulesView: View {
             }
             .sheet(item: $editing, onDismiss: { Task { await model.load() } }) { InboxPolicySheet(target: $0) }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     private static var hint: String {
-        #if os(macOS)
-        String(localized: "Right-click an item in the Inbox and pick a rule for its chat, sender, or repository.")
-        #else
         String(localized: "Touch and hold an item in the Inbox and pick a rule for its chat, sender, or repository.")
-        #endif
     }
 
     private func row(_ p: InboxPolicy) -> some View {

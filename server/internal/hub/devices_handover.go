@@ -19,7 +19,27 @@ import (
 // only to the carrier.
 func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	out := devicewire.Config{Machines: []json.RawMessage{}, HubID: h.hubID(), HubName: h.hubName(), HubVersion: h.version}
-	out.AutoUpdateNodes = h.upd.nodesEnabled()
+	if h.cfg != nil && h.publicShareBuildExists() {
+		out.SharePublicOrigin = h.sharingOrigin()
+	}
+	out.ShareAuthorities = map[string]devicewire.ShareAuthority{}
+	// Authority follows the trusted roster, including machines a recorded keeper
+	// holds out of hub.json. The actual machine-list handover below is unchanged.
+	for _, mc := range h.knownEntries() {
+		if h.entryOwner(mc.ID) != id {
+			continue
+		}
+		if store := h.shareRoutingStore(); store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			route, err := store.ShareRouting(ctx, h.hubID(), mc.ID, id)
+			cancel()
+			if err == nil {
+				out.ShareRoutingHandle = route.Handle
+				out.ShareAuthorities[mc.ID] = route.Authority
+			}
+		}
+	}
+	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.isConfirmed()
 	for _, mc := range h.cfgEntries() {
 		if h.entryOwner(mc.ID) != id {
 			continue
@@ -30,9 +50,28 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	}
 	if h.cfg != nil {
 		out.TailcatDERPMapURL = h.cfg.Tailcat.DERPMapURL
+		out.PrivateNetwork = h.cfg.Security.PrivateNetworkOnly
 		out.WebURL = h.webURL()
+		out.LinkSwitch = h.linkPairable() // and it answers devices.link_switch.* (link_switch.go)
 	}
 	out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()
+	if h.upd != nil {
+		target, hold := h.upd.confirmedDevelopment()
+		if h.managerCan(id, devicewire.PublishedPackagesCapability) {
+			out.PublishedTarget = h.upd.publishedBuild()
+		}
+		if target != nil && id != devicesOwner {
+			if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
+				out.DevelopmentTarget = target
+			} else {
+				hold = true
+			}
+		}
+		if hold {
+			out.DevelopmentHold = true
+			out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL = false, "", ""
+		}
+	}
 	if every, timeout, set := h.linkPingTimes(); set {
 		out.LinkPingMS, out.LinkPingTimeoutMS = int(every.Milliseconds()), int(timeout.Milliseconds())
 	}
@@ -75,8 +114,9 @@ func (h *Hub) webURL() string {
 	return ""
 }
 
-// nodePackages is where the manager fetches node builds (hub.json's node_packages): its url, else this build's update
-// URL (a release hub's, a Docker image built with one); "off" none.
+// nodePackages is where the manager fetches node builds (hub.json's node_packages): its url, else the hub's update
+// source (hub.json's update.url, else the build's: a release hub's, a Docker image built with one), then through
+// update.proxy unless node_packages.proxy names one; "off" none.
 func (h *Hub) nodePackages() (url, proxy string) {
 	if h.cfg != nil {
 		url, proxy = h.cfg.NodePackages.URL, h.cfg.NodePackages.Proxy
@@ -85,7 +125,10 @@ func (h *Hub) nodePackages() (url, proxy string) {
 	case "off":
 		return "", ""
 	case "":
-		url = h.build.UpdateURL
+		url = h.updateURL()
+		if strings.TrimSpace(proxy) == "" && h.cfg != nil {
+			proxy = h.cfg.Update.Proxy // as written: the manager's netproxy refuses one that does not read, never goes around it
+		}
 	}
 	return strings.TrimRight(strings.TrimSpace(url), "/"), proxy
 }
@@ -176,13 +219,9 @@ func (h *Hub) queueDevicesConfig(checkNodes bool) {
 				d.sent[p.ID] = b
 				d.mu.Unlock()
 			}
-			if checkNodes && cfg.AutoUpdateNodes {
-				ctx, cancel := context.WithTimeout(context.Background(), updateRequestLimit)
-				if err := h.callBus(ctx, p.ID, devicewire.MethodUpdateNodes, map[string]any{}, nil); err != nil {
-					h.logf("update: [%s] checks its node packages: %v", p.ID, err)
-				}
-				cancel()
-			}
+		}
+		if checkNodes && h.upd.nodesEnabled() && h.upd.isConfirmed() {
+			h.updateNodes(context.Background())
 		}
 	})
 }
@@ -248,6 +287,9 @@ func (h *Hub) addMachineLive(mc MachineConfig) {
 // removeMachineLive takes a hub.json entry out of what the manager connects: it lets the computer go now. A hub that
 // is not running (tests) does not read it again.
 func (h *Hub) removeMachineLive(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = h.retireShareMachine(ctx, id)
+	cancel()
 	d := &h.devices
 	d.mu.Lock()
 	if !d.started {
@@ -285,11 +327,14 @@ func (h *Hub) addedLive() []MachineConfig {
 	return out
 }
 
-func kindOf(c MachineConfig) string {
-	if c.Kind == "" {
+func kindOf(c MachineConfig) string { return kindName(c.Kind) }
+
+// kindName is an entry's kind as kindOf says it: "" is ssh.
+func kindName(kind string) string {
+	if kind == "" {
 		return "ssh"
 	}
-	return c.Kind
+	return kind
 }
 
 // withoutName is the entry but for its name, which the running hub takes as it is (machine_rename.go).

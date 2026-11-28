@@ -17,10 +17,13 @@ final class AssistantReadinessModel {
     private(set) var probeError: String?
     /// The checklist step that started this try; its feedback stays beside that row's button.
     private(set) var probeStep: String?
+    /// The model pick already tried for this route failure; a different one promotes Try a Message.
+    @ObservationIgnored private var triedRoutePick: ModelPick?
     /// A coded refusal of a start or a send: a card where the send was, not a toast.
     var failure: CodedFailure?
 
     @ObservationIgnored private var at = Date.distantPast
+    private var dismissedHomeCards: Set<String> = []
     @ObservationIgnored private var asked = 0
     @ObservationIgnored private var answered = 0
     @ObservationIgnored private var latestProbe = 0
@@ -37,18 +40,39 @@ final class AssistantReadinessModel {
     /// What holds the send button (nil: send as before).
     var blocking: AssistantReadiness.Step? { current?.blockingStep }
 
+    /// The step the main conversation's card presents. Dismissal is local presentation state, never a quota recovery.
+    var homeCardStep: AssistantReadiness.Step? {
+        guard let step = current?.cardStep else { return nil }
+        return dismissedHomeCards.contains(Self.homeCardOccurrence(step)) ? nil : step
+    }
+
+    /// Dismisses the current readiness card occurrence.
+    func dismissHomeCard() {
+        guard let step = current?.cardStep else { return }
+        dismissedHomeCards.insert(Self.homeCardOccurrence(step))
+    }
+
+    private static func homeCardOccurrence(_ step: AssistantReadiness.Step) -> String {
+        [step.id, step.state, step.code ?? "", step.launcher ?? "", step.occurrence ?? "", step.title ?? "", step.detail ?? ""].joined(separator: "\u{1f}")
+    }
+
     /// An answer from elsewhere (`warm`): kept unless a later ask has answered. A new answer also retires a failed try.
-    func land(_ r: AssistantReadiness) {
+    func land(_ r: AssistantReadiness, modelPick: ModelPick? = nil) {
+        let wasRoute = readiness?.cardStep?.code == "model_route"
+        let isRoute = r.cardStep?.code == "model_route"
+        if !isRoute { triedRoutePick = nil } else if !wasRoute { triedRoutePick = modelPick }
         readiness = r
         unsupported = false
         probeError = nil
         at = .now
+        if r.cardStep == nil { dismissedHomeCards.removeAll() } // recovery lets a later failure appear again
     }
 
     /// Asks the hub. `force`: even with a fresh answer; `probe`: try one word on the main conversation (costs a little).
     /// A later ordinary answer is never overwritten by an earlier one; only the latest probe may land or end `probing`.
     /// `probeStep` is the checklist row that owns this try's spinner and result.
-    func refresh(api: APIClient?, force: Bool = false, probe: Bool = false, probeStep: String? = nil) async {
+    func refresh(api: APIClient?, force: Bool = false, probe: Bool = false, probeStep: String? = nil,
+                 modelPick: ModelPick? = nil) async {
         guard let api else { return }
         if !probe, !force, Date.now.timeIntervalSince(at) < Self.fresh { return }
         if !probe, !force, let inflight { await inflight.value; return }
@@ -56,6 +80,7 @@ final class AssistantReadinessModel {
         let mine = asked
         let gen = generation
         if probe {
+            if current?.cardStep?.code == "model_route" { triedRoutePick = modelPick }
             probing = true
             latestProbe = mine
             self.probeStep = probeStep
@@ -67,7 +92,7 @@ final class AssistantReadinessModel {
                 let r = try await api.assistantReadiness(probe: probe)
                 guard let self, gen == self.generation, (probe ? mine == self.latestProbe : mine > self.answered) else { return }
                 self.answered = max(self.answered, mine)
-                self.land(r)
+                self.land(r, modelPick: modelPick)
                 if probe { self.probe = r.probe } else if r.probe == nil { self.probe = nil }
             } catch {
                 guard let self, gen == self.generation, (probe ? mine == self.latestProbe : mine > self.answered) else { return }
@@ -96,6 +121,11 @@ final class AssistantReadinessModel {
         if inflight == task { inflight = nil }
     }
 
+    /// The card and blocked-send action share one order, including the replacement-pick Try a Message promotion.
+    func actions(_ step: AssistantReadiness.Step, currentPick: ModelPick?) -> [String] {
+        step.clientActions(promoteTry: step.code == "model_route" && currentPick != triedRoutePick)
+    }
+
     /// Later: the checklist stops coming up by itself; the card still shows when something is missing.
     func dismiss(api: APIClient?) async {
         guard let api else { return }
@@ -114,13 +144,15 @@ final class AssistantReadinessModel {
     }
 
     /// For tests and screenshots.
-    func reset(_ r: AssistantReadiness? = nil) {
+    func reset(_ r: AssistantReadiness? = nil, modelPick: ModelPick? = nil) {
         readiness = r
+        triedRoutePick = r?.cardStep?.code == "model_route" ? modelPick : nil
         unsupported = false
         probe = nil
         probeError = nil
         probeStep = nil
         failure = nil
         at = r == nil ? .distantPast : .now
+        if r?.cardStep == nil { dismissedHomeCards.removeAll() }
     }
 }

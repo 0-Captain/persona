@@ -33,6 +33,11 @@ data class HubCredentials(
     val candidateAddresses: List<String>,
     val deviceToken: String,
     val deviceId: String? = null,
+    /**
+     * The link's proxied origins ("host:port"), checked with system trust instead of [fp] (#2622,
+     * HubPairingClient.systemTrustedOrigin). Empty in a pairing saved before it, which stays pinned throughout.
+     */
+    val systemOrigins: List<String> = emptyList(),
 ) {
     override fun toString(): String = "HubCredentials(<redacted>)"
 }
@@ -48,6 +53,10 @@ internal data class ActivePairing(
     val generation: String? = null,
     val discarding: Boolean = false,
 )
+
+/** Device credential IDs that could not be revoked when unpairing, keyed by hub ID so re-pairing sends `replaces`. */
+@Serializable
+internal data class UnrevokedTokensDocument(val version: Int = 1, val byHub: Map<String, String> = emptyMap())
 
 internal class EncryptedCredentials(context: Context) {
     val root = File(context.noBackupFilesDir, "hub-data").apply { mkdirs() }
@@ -89,6 +98,12 @@ internal class EncryptedCredentials(context: Context) {
      */
     fun sshKey(scope: CoroutineScope): DataStore<SshKeyDocument> = store(
         File(root, "ssh-key.enc"), scope, SshKeyDocument(), SshKeyDocument.serializer(), { it.version },
+    )
+
+    /** Unrevoked credential IDs from offline sign-outs; unreadable data falls back to empty. */
+    fun unrevokedTokens(scope: CoroutineScope): DataStore<UnrevokedTokensDocument> = store(
+        File(root, "unrevoked-tokens.enc"), scope, UnrevokedTokensDocument(), UnrevokedTokensDocument.serializer(),
+        { it.version }, ReplaceFileCorruptionHandler { UnrevokedTokensDocument() },
     )
 
     private fun <T> store(

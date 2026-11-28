@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 	"time"
 )
 
-var ErrReadOnly = errors.New("the knowledge base is read-only")
+var ErrReadOnly = kbwire.ErrReadOnly
 
 // OpenReadOnly reads an archive in place. A missing archive is empty; existing
 // files must be readable. Opening never creates directories or repairs files.
@@ -79,6 +80,8 @@ func validateArchiveMetadata(dir, path string) error {
 			entity = &Project{}
 		case KindRecording:
 			entity = &Recording{}
+		case KindTopic:
+			entity = &Topic{}
 		}
 	} else if len(parts) == 2 && strings.HasSuffix(parts[1], ".json") && !strings.HasPrefix(parts[1], ".") {
 		switch parts[0] {

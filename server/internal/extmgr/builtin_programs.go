@@ -26,6 +26,7 @@ var builtinConnected = []func(h *Manager, ctx context.Context, m *Machine){
 	func(h *Manager, ctx context.Context, m *Machine) { h.tellNoLock(ctx, m) },      // cua's "Don't auto-lock while the extension is on" (computer_nolock.go)
 	func(h *Manager, ctx context.Context, m *Machine) { h.tellCursor(ctx, m) },      // cua's "Show the agent's cursor" (computer_cursor.go)
 	func(h *Manager, ctx context.Context, m *Machine) { h.refreshBrowser(ctx, m) },  // ego (browser.go)
+	func(h *Manager, ctx context.Context, m *Machine) { h.refreshIPhone(ctx, m) },   // iphone (iphone.go)
 }
 
 // reconcileNodePrograms brings a machine that just connected in line with what should run on it: the built-in
@@ -38,9 +39,9 @@ func (h *Manager) reconcileNodePrograms(ctx context.Context, m *Machine) {
 	go h.syncExtensionNodes(ctx, m) // plugins' programs on this computer (extension_nodes.go)
 }
 
-// builtinPrefixes are the extensions whose programs are built into personad (cua, ego; node/builtin.go) by the prefix of
+// builtinPrefixes are the extensions whose programs are built into personad (cua, ego, iphone; node/builtin.go) by the prefix of
 // their old method names.
-var builtinPrefixes = map[string]string{"computer.": "cua", "browser.": "ego"}
+var builtinPrefixes = map[string]string{"computer.": "cua", "browser.": "ego", "iphone.": "iphone"}
 
 // callBuiltin asks m's built-in program for method, given by its old name (computer.status, browser.cookies.list…):
 // over plugin.node.call {id, method} on a node that says it has the program (node.info's builtin_programs, #1830
@@ -81,4 +82,22 @@ func (m *Machine) callBuiltinProgram(ctx context.Context, id, method string, par
 		return err
 	}
 	return m.call(ctx, "plugin.node.call", proto.PluginNodeCall{ID: id, Method: method, Params: raw}, out)
+}
+
+// builtinProgramModules are the built-in node programs a module provides (internal/modules/all/node): the program's id
+// in node.info's builtin_programs and the module's id. cua and ego are the core's.
+var builtinProgramModules = map[string]string{iphoneExtensionID: "phone-extra", imessageExtensionID: "imessage"}
+
+// switchedInfo is a node's node.info as the manager uses it: without the built-in programs of the modules its
+// `modules` setting switched off (moduleswitch), so it offers and calls none of them, as for a node built without
+// them. The node learns the switch too (from the hub's features), but only at its next node.configure, after its
+// first node.info.
+func (h *Manager) switchedInfo(info proto.NodeInfo) proto.NodeInfo {
+	s := h.modules()
+	off := func(id string) bool { m, ok := builtinProgramModules[id]; return ok && !s.On(m) }
+	if !slices.ContainsFunc(info.BuiltinPrograms, off) {
+		return info
+	}
+	info.BuiltinPrograms = slices.DeleteFunc(slices.Clone(info.BuiltinPrograms), off)
+	return info
 }

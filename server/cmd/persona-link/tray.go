@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/linktray"
 )
 
-// The Windows tray as install, uninstall and status see it (docs/windows.md "Tray"). What it touches on the computer
+// The Windows tray as install, uninstall and status see it (docs/operations/windows.md "Tray"). What it touches on the computer
 // (the user's registry, the running tray) is trayControl: systemTray on a real computer, a fake in tests.
 
 // trayControl is what install, uninstall and status do to the tray.
@@ -35,26 +38,26 @@ func startTray(e *env, on bool) {
 	exe := e.serviceExePath()
 	if !on {
 		_ = e.tray.setAutostart(exe, false)
-		fmt.Fprintln(e.stdout, "托盘图标：不装（--no-tray）。")
+		fmt.Fprintln(e.stdout, terminalText("link-cli.tray_skipped"))
 		return
 	}
 	if err := e.tray.setAutostart(exe, true); err != nil {
-		fmt.Fprintf(e.stdout, "托盘图标没设成登录时启动：%v\n", err)
+		fmt.Fprintln(e.stdout, terminalText("link-cli.tray_autostart_failed", i18n.Args{"error": err.Error()}))
 	}
 	if err := e.tray.registerLinks(exe); err != nil {
-		fmt.Fprintf(e.stdout, "配对链接没交给托盘打开：%v\n", err)
+		fmt.Fprintln(e.stdout, terminalText("link-cli.tray_links_failed", i18n.Args{"error": err.Error()}))
 	}
 	if err := e.tray.start(exe); err != nil {
-		fmt.Fprintf(e.stdout, "托盘图标没启动：%v（下次登录 Windows 时会启动）\n", err)
+		fmt.Fprintln(e.stdout, terminalText("link-cli.tray_start_failed", i18n.Args{"error": err.Error()}))
 		return
 	}
-	fmt.Fprintln(e.stdout, "托盘图标已启动：在任务栏右下角，登录时自动出现；点它看状态、重连、配对。")
+	fmt.Fprintln(e.stdout, terminalText("link-cli.tray_started"))
 }
 
 // stopTray makes the running tray go before its program is replaced or removed.
 func stopTray(e *env) {
 	if !e.tray.quit(e.personaDir(), 5*time.Second) {
-		fmt.Fprintln(e.stdout, "注意：托盘图标没有退出，它的程序文件可能换不掉；从托盘菜单里退出它再试。")
+		fmt.Fprintln(e.stdout, terminalText("link-cli.tray_quit_failed"))
 	}
 }
 
@@ -72,6 +75,10 @@ func removeTray(e *env) {
 // pairError marks the pairing failures the tray explains in the user's language: explain's two, which the command
 // line says in its own words.
 func pairError(err error) error {
+	var se *link.SSHError
+	if errors.As(err, &se) {
+		return se
+	}
 	switch {
 	case rejected(err):
 		return &linktray.PairError{Rejected: true, Err: err}

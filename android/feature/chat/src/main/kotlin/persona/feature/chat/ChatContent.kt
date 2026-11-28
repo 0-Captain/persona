@@ -6,19 +6,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
@@ -28,6 +27,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
@@ -38,130 +38,43 @@ import coil3.fetch.SourceFetchResult
 import coil3.key.Keyer
 import coil3.request.Options
 import com.mikepenz.markdown.compose.components.markdownComponents
+import com.mikepenz.markdown.compose.components.MarkdownComponents
+import com.mikepenz.markdown.compose.elements.MarkdownBlockQuote
 import com.mikepenz.markdown.compose.elements.MarkdownBulletList
 import com.mikepenz.markdown.compose.elements.MarkdownOrderedList
 import com.mikepenz.markdown.compose.elements.listDepth
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.model.markdownAnimations
+import com.mikepenz.markdown.model.markdownDimens
+import com.mikepenz.markdown.model.markdownPadding
+import com.mikepenz.markdown.model.ImageTransformer
+import com.mikepenz.markdown.model.MarkdownAnnotator
+import com.mikepenz.markdown.model.MarkdownAnimations
+import com.mikepenz.markdown.model.MarkdownColors
+import com.mikepenz.markdown.model.MarkdownDimens
+import com.mikepenz.markdown.model.MarkdownPadding
+import com.mikepenz.markdown.model.MarkdownTypography
+import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.ast.ASTNode
 import com.mikepenz.markdown.model.State as MarkdownResult
-import com.mikepenz.markdown.model.parseMarkdown
 import persona.core.contracts.Item
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatRepository
 import persona.core.designsystem.*
 import persona.core.designsystem.WorkStep as TimelineStep
+import persona.core.designsystem.dense
 import persona.core.designsystem.icons.PhIcons
+import persona.core.designsystem.row
 import persona.core.domain.lines.*
 import androidx.compose.runtime.key
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
-
-/** What a reply's text parses as: its formulas as images (MathMarkdown) and its bare links as autolinks (ChatLinks). */
-internal fun chatMarkdown(text: String) = ChatLinks.markdown(MathMarkdown.rewrite(text))
-
-/**
- * The page's parsed Markdown (docs/android/android.md "Reply Markdown parsing"): one entry per id, the text it
- * was parsed from and its parse.
- *
- * What it keeps: every id the page's prewarm last asked to [keep], and the most recently used [OTHERS] ids besides
- * (thinking, plans, recaps, replies older than the prewarm's). So it holds at most the prewarm's set (its 80 replies'
- * text parts) plus [OTHERS]: about 112 entries, which at the ~19 bytes of parse per byte of reply measured on the JVM
- * (ChatMarkdownBench.retainedHeapPerEntry: 38 KB for a 2 KB reply, 294 KB for 16 KB, 1.15 MB for 64 KB) is about 4 MB
- * of 2 KB replies and 33 MB of 16 KB ones. A plain LRU as large as the prewarm's set lost all of it to the first other
- * text: the prewarm, walking its set in order, then evicted each entry just before it came back to it.
- *
- * One parse per id and text: a caller that asks while a parse of the same id and text is under way (the page's prewarm
- * and the row it warms, say) waits for that one. The parse runs in the cache's own [scope], so a caller that leaves (a
- * row scrolled away, a prewarm restarted) does not cancel it for the others or lose its work. Nor does the last caller
- * to leave: the cache keeps no count of who waits, so a parse runs to the end and is kept even when nobody waits for it
- * any more. That costs little, since a streaming reply parses only its tail.
- *
- * A streaming reply parses from its last settled block on ([ChatMarkdownStream]); once it ends, its final text is parsed
- * whole and kept under the same id.
- */
-internal class ChatMarkdownCache(
-    /** Parses Markdown whole: mikepenz's parseMarkdown, or one that counts in tests. */
-    private val parseWhole: (String) -> MarkdownResult = { parseMarkdown(it) },
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-) {
-    /** [result] parsed from [text]; [whole]: by [parseWhole], not from a stream's tail. */
-    private class Entry(val text: String, val result: MarkdownResult, val whole: Boolean)
-    private data class Parse(val id: String, val text: String, val whole: Boolean)
-
-    /** Least recently used first. */
-    private val entries = LinkedHashMap<String, Entry>(128, 0.75f, true)
-    private var kept: Set<String> = emptySet()
-    private val running = HashMap<Parse, Deferred<MarkdownResult>>()
-    private val streams = ChatMarkdownStream(parseWhole)
-
-    @Synchronized fun cached(id: String, text: String) = entries[id]?.takeIf { it.text == text }?.result
-
-    /** The ids the page's prewarm parses, kept however many other ids are parsed between its runs. */
-    @Synchronized fun keep(ids: Collection<String>) {
-        kept = ids.toHashSet()
-        trim()
-    }
-
-    private fun trim() {
-        var others = entries.keys.count { it !in kept }
-        val ids = entries.keys.iterator()
-        while (others > OTHERS && ids.hasNext()) {
-            if (ids.next() !in kept) {
-                ids.remove()
-                others--
-            }
-        }
-    }
-
-    /**
-     * [text]'s Markdown under [id]. [streaming] is what the row knows of the reply (MessageContent): true while it
-     * streams, false once it is whole; null from a caller that does not know (the page's prewarm, a plan or a recap),
-     * which goes with what the row last said.
-     */
-    suspend fun parse(id: String, text: String, streaming: Boolean? = null): MarkdownResult {
-        val parse = synchronized(this) {
-            when (streaming) {
-                true -> streams.start(id)
-                false -> streams.end(id)
-                null -> {}
-            }
-            val whole = !streams.streaming(id)
-            entries[id]?.takeIf { it.text == text && (it.whole || !whole) }?.let { return it.result }
-            val key = Parse(id, text, whole)
-            running[key] ?: scope.async(start = CoroutineStart.LAZY) { compute(key) }.also { job ->
-                running[key] = job
-                job.invokeOnCompletion { synchronized(this) { running.remove(key, job) } }
-                job.start()
-            }
-        }
-        return parse.await()
-    }
-
-    private fun compute(parse: Parse): MarkdownResult {
-        val markdown = chatMarkdown(parse.text)
-        val (result, whole) = if (parse.whole) parseWhole(markdown) to true else streams.parse(parse.id, markdown)
-        synchronized(this) {
-            // A delta's tail parse that ends after the stream's whole parse of the same text keeps the whole one, which
-            // the next caller would otherwise parse again.
-            val entry = entries[parse.id]
-            if (whole || entry == null || !entry.whole || entry.text != parse.text) entries[parse.id] = Entry(parse.text, result, whole)
-            trim()
-        }
-        return result
-    }
-
-    companion object {
-        const val OTHERS = 32
-    }
-}
 
 internal val LocalChatMarkdownCache = staticCompositionLocalOf<ChatMarkdownCache?> { null }
 
@@ -175,9 +88,31 @@ internal val LocalChatMarkdownCache = staticCompositionLocalOf<ChatMarkdownCache
 internal fun ChatMarkdown(text: String, id: String = text,
     bodyStyle: TextStyle = PersonaTheme.type.body, color: Color = PersonaTheme.palette.ink, selectable: Boolean = true,
     viewKeys: ((Int) -> String)? = null, streaming: Boolean? = null) {
-    if (selectable) SelectionContainer { ChatMarkdownBody(text, id, bodyStyle, color, viewKeys, streaming) }
+    if (selectable) SelectionContainer {
+        CompositionLocalProvider(LocalChatLinkMenu provides null) {
+            ChatMarkdownBody(text, id, bodyStyle, color, viewKeys, streaming)
+        }
+    }
     else ChatMarkdownBody(text, id, bodyStyle, color, viewKeys, streaming)
 }
+
+/** Public streaming Markdown renderer shared with overlays (e.g. Digital Assistant quick sheet). */
+@Composable
+fun StreamingReplyMarkdown(
+    text: String,
+    id: String = text,
+    streaming: Boolean = false,
+    bodyStyle: TextStyle = PersonaTheme.type.body,
+    color: Color = PersonaTheme.palette.ink,
+    selectable: Boolean = false,
+) = ChatMarkdown(
+    text = text,
+    id = id,
+    bodyStyle = bodyStyle,
+    color = color,
+    selectable = selectable,
+    streaming = streaming,
+)
 
 /**
  * [text] with its card blocks (docs/assistant/assistant-views.md "Card identity", the hub's fence rules): the Markdown around them as
@@ -189,6 +124,7 @@ internal fun ChatMarkdown(text: String, id: String = text,
 private fun ChatMarkdownCards(text: String, id: String, fences: List<persona.core.domain.views.AssistantFence>,
     bodyStyle: TextStyle, color: Color, viewKeys: ((Int) -> String)?, streaming: Boolean?) {
     val blocks = LocalViewBlocks.current
+    val inPicture = LocalInPicture.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         var at = 0
         fences.forEachIndexed { n, fence ->
@@ -196,10 +132,13 @@ private fun ChatMarkdownCards(text: String, id: String, fences: List<persona.cor
             at = fence.end
             when {
                 blocks == null -> CodeText(fence.raw.trimEnd('\n', '\r'), fence.language, syntax = true)
-                fence.isView -> key(fence.index) { blocks.block(viewKeys?.invoke(fence.index) ?: "$id/local/${fence.index}", fence.raw, fence.complete) }
+                // Share's picture: the card as it looks, with nothing that answers, never its JSON (#7261).
+                inPicture -> key(fence.start) { InterfaceContent { blocks.picture(fence.language, fence.raw, fence.complete, fence.index) } }
+                // A card is not words: a selection of the message goes round it.
+                fence.isView -> key(fence.index) { DisableSelection { InterfaceContent { blocks.block(viewKeys?.invoke(fence.index) ?: "$id/local/${fence.index}", fence.raw, fence.complete) } } }
                 else -> {
                     val card = remember(blocks, fence.raw, fence.complete) { if (fence.complete) blocks.parse(fence.language, fence.raw) else null }
-                    if (card != null) blocks.draw(card) else CodeText(fence.raw.trimEnd('\n', '\r'), fence.language, syntax = true)
+                    if (card != null) DisableSelection { InterfaceContent { blocks.draw(card) } } else CodeText(fence.raw.trimEnd('\n', '\r'), fence.language, syntax = true)
                 }
             }
         }
@@ -210,7 +149,9 @@ private fun ChatMarkdownCards(text: String, id: String, fences: List<persona.cor
 @Composable
 private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, color: Color, viewKeys: ((Int) -> String)? = null,
     streaming: Boolean? = null) {
-    val fences = remember(text) {
+    val ancillaryStream = remember(id, streaming == true) { AssistantAncillaryStream { _, _ -> } }
+    val ancillary = if (streaming == true) ancillaryStream.update(text, linkable = emptySet()) else null
+    val fences = ancillary?.cards ?: remember(text) {
         if (persona.core.domain.views.AssistantFences.mentions(text)) persona.core.domain.views.AssistantFences.blocks(text) else emptyList()
     }
     if (fences.isNotEmpty()) return ChatMarkdownCards(text, id, fences, bodyStyle, color, viewKeys, streaming)
@@ -219,25 +160,86 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     val actions = LocalChatRowActions.current
     val presence = actions?.paths
     val open = actions?.openPath
-    val asked = remember(text, presence) { if (presence == null) emptyList() else PathLinks.asked(text) }
+    val asked = if (presence == null) emptyList() else ancillary?.paths ?:
+        remember(text, presence) { PathLinks.asked(text) }
     if (presence != null && asked.isNotEmpty()) LaunchedEffect(presence, asked) { presence.ask(asked) }
     val linkable = if (presence == null || open == null) emptySet() else asked.filterTo(LinkedHashSet(), presence::linkable)
-    val source = remember(text, linkable) { PathLinks.markdown(text, linkable) }
-    // produceState retains its previous value across key changes. Never draw a predecessor's Markdown in this slot.
-    // [streaming] is a key too: a reply that ends on the text it last streamed still gets its whole parse.
-    val parsedSource by produceState(source to cache.cached(id, source), id, source, cache, streaming) {
-        value = source to cache.parse(id, source, streaming)
+    val source = if (streaming == true) ancillaryStream.update(text, linkable = linkable).linkedMarkdown
+        else remember(text, linkable) { PathLinks.markdown(text, linkable) }
+    // Keep this message's rendered Markdown while its next parse runs. Falling back to raw text on each delta
+    // repeatedly changes block geometry. A different message or cache must start with its own state.
+    val render by key(id, cache) {
+        produceState(cache.cachedRenderState(id, source), source, streaming) {
+            value = cache.parseRenderState(id, source, streaming)
+        }
     }
-    val parsed = parsedSource.takeIf { it.first == source }?.second
+    val parsed = render?.result
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val outer = LocalUriHandler.current
     val uriHandler = remember(outer, open) { if (open == null) outer else PathLinks.handler(outer, open) }
+    // Linked code opens its target; elsewhere a tap copies the code.
+    val copy = rememberCopy()
+    val codeInk = if (color == palette.ink) palette.replyCodeInk else Color.Unspecified
+    // …except in a message whose words "Select" has selected in place: a tap there is the selection's (#4210).
+    val selecting = LocalSelectionAbove.current
+    val root = (parsed as? MarkdownResult.Success)?.node
+    val annotator = remember(codeInk, copy, selecting) {
+        DelegatingMarkdownAnnotator(copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) }))
+    }
+    annotator.delegate = remember(root, codeInk, copy, selecting) {
+        copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) })
+    }
+    val gallery = LocalReplyGallery.current
+    val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
+    val components = remember(color, bodyStyle, palette, type, gallery) {
+        markdownComponents(
+            paragraph = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.paragraph) },
+            heading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading3 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h3, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading4 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h4, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading5 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h5, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading6 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h6, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            setextHeading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            setextHeading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            orderedList = { model -> MarkdownOrderedList(model.content, model.node, depth = model.listDepth,
+                markerModifier = { firstBaselineAligned().padding(end = 8.dp.dense) },
+                listModifier = { firstBaselineAligned(Modifier.weight(1f)) }) },
+            unorderedList = { model -> MarkdownBulletList(model.content, model.node, depth = model.listDepth,
+                markerModifier = { firstBaselineAligned().padding(end = 8.dp.dense) },
+                listModifier = { firstBaselineAligned(Modifier.weight(1f)) }) },
+            table = { model -> ReadableMarkdownTable(model.content, model.node, model.typography.table,
+                enabled = !LocalInPicture.current) },
+            codeFence = { model ->
+                val raw = model.content.substring(model.node.startOffset, model.node.endOffset)
+                val group = gallery?.document?.group(raw)
+                if (group != null) ReplyPictureRun(gallery, group) else MarkdownFence(raw, color, bodyStyle) {
+                    // A card fence the hub's rules do not take as standalone (in a list or a quote): an example, drawn as
+                    // code. Standalone ones never get here (ChatMarkdownCards).
+                    CodeText(it.code, it.language, syntax = true, bar = true)
+                }
+            },
+            codeBlock = { model -> CodeText(model.content.substring(model.node.startOffset, model.node.endOffset).trimIndent(), bar = true) },
+            blockQuote = { model -> ReplyQuote(bodyStyle) { MarkdownBlockQuote(model.content, model.node) } },
+        )
+    }
     CompositionLocalProvider(LocalUriHandler provides uriHandler) {
-        if (parsed == null) ChatLinkText(text, Modifier.fillMaxWidth(), bodyStyle.copy(color = color))
-        else Markdown(parsed!!, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle),
+        val current = render
+        if (parsed == null || current == null) {
+            // The renderer's internal picture markers are never shown as reply text while the Markdown parse finishes.
+            val plain = when { gallery == null -> text; text == gallery.document.markdown -> gallery.document.original; else -> null }
+            if (plain != null) ChatLinkText(plain, Modifier.fillMaxWidth(), bodyStyle.copy(color = color))
+        }
+        else DrawParsedMarkdown(current, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
+            annotator = annotator,
+            // Text grows at its measured size; the library's default spring trails each streamed line wrap.
+            animations = markdownAnimations(animateTextSize = { this }),
+            // A quote is ReplyQuote's card: the library's own bar and indent are off.
+            dimens = markdownDimens(blockQuoteThickness = Dp(0f)), // none (a hairline still draws a pixel)
+            padding = markdownPadding(blockQuote = PaddingValues(start = Tokens.Space.m), blockQuoteBar = PaddingValues.Absolute()),
             colors = markdownColor(text = color, codeBackground = palette.sunken,
-                inlineCodeBackground = palette.sunken, dividerColor = palette.line,
+                inlineCodeBackground = palette.sunken.copy(alpha = 0f), dividerColor = palette.line,
                 tableBackground = palette.surface, darkTheme = palette.dark,
                 highlightText = palette.ink, highlightBackground = palette.marker),
             typography = markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
@@ -246,75 +248,133 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
                 quote = type.callout.copy(color = palette.ink2), ordered = bodyStyle,
                 bullet = bodyStyle, list = bodyStyle, table = bodyStyle, alertTitle = type.bodyStrong,
                 textLink = TextLinkStyles(SpanStyle(color = palette.accent, textDecoration = TextDecoration.Underline))),
-            components = markdownComponents(
-                orderedList = { model -> MarkdownOrderedList(model.content, model.node, depth = model.listDepth,
-                    markerModifier = { Modifier.alignBy(FirstBaseline).padding(end = 8.dp) },
-                    listModifier = { Modifier.weight(1f).alignBy(FirstBaseline) }) },
-                unorderedList = { model -> MarkdownBulletList(model.content, model.node, depth = model.listDepth,
-                    markerModifier = { Modifier.alignBy(FirstBaseline).padding(end = 8.dp) },
-                    listModifier = { Modifier.weight(1f).alignBy(FirstBaseline) }) },
-                codeFence = { model ->
-                    MarkdownFence(model.content.substring(model.node.startOffset, model.node.endOffset), color, bodyStyle) {
-                        // A card fence the hub's rules do not take as standalone (in a list or a quote): an example, drawn as
-                        // code. Standalone ones never get here (ChatMarkdownCards).
-                        CodeText(it.code, it.language, syntax = true)
-                    }
-                },
-                codeBlock = { model -> CodeText(model.content.substring(model.node.startOffset, model.node.endOffset).trimIndent()) },
-            ))
+            components = components)
+    }
+}
+
+private class DelegatingMarkdownAnnotator(
+    var delegate: MarkdownAnnotator,
+) : MarkdownAnnotator {
+    override val annotate: (AnnotatedString.Builder, String, ASTNode) -> Boolean = { builder, content, node ->
+        delegate.annotate?.invoke(builder, content, node) == true
+    }
+    override val config get() = delegate.config
+}
+
+@Composable
+private fun DrawParsedMarkdown(
+    render: ChatMarkdownRenderState,
+    modifier: Modifier,
+    imageTransformer: ImageTransformer,
+    annotator: MarkdownAnnotator,
+    animations: MarkdownAnimations,
+    dimens: MarkdownDimens,
+    padding: MarkdownPadding,
+    colors: MarkdownColors,
+    typography: MarkdownTypography,
+    components: MarkdownComponents,
+) {
+    val result = render.result
+    val stable = render.stable
+    if (stable != null && result is MarkdownResult.Success) {
+        val state = remember(render) {
+            stable.state.update(result, stable.stableCount)
+            stable.state
+        }
+        Markdown(state, modifier = modifier, imageTransformer = imageTransformer, annotator = annotator,
+            animations = animations, dimens = dimens, padding = padding, colors = colors, typography = typography,
+            components = components)
+    } else {
+        Markdown(result, modifier = modifier, imageTransformer = imageTransformer, annotator = annotator,
+            animations = animations, dimens = dimens, padding = padding, colors = colors, typography = typography,
+            components = components)
     }
 }
 
 /**
- * A code block with its caption ([language]) and "Copy". [syntax]: [language] is a fence's language, so the code is
- * coloured by it (web highlights fenced blocks that name one, no guessing); tool output and inputs stay plain.
+ * A code block with its caption ([language]) and "Copy", which says "Copied". [syntax]: [language] is a fence's language,
+ * so the code is coloured by it (web highlights fenced blocks that name one, no guessing); tool output and inputs stay
+ * plain. [bar]: a reply's block, as Telegram draws it (#2984): the caption and Copy in a title bar on top of the code.
  */
 @Composable
-internal fun CodeText(text: String, language: String = "", syntax: Boolean = false) {
+internal fun CodeText(text: String, language: String = "", syntax: Boolean = false, bar: Boolean = false) {
+    // In a picture the whole code shows, with nothing to tap (iOS's card theme).
+    if (LocalInPicture.current) return CodeBody(text, language, syntax && language.isNotBlank())
     var expanded by remember(text) { mutableStateOf(false) }
     val preview = remember(text, expanded) { if (expanded) text else text.lineSequence().take(40).joinToString("\n") }
-    val clipboard = LocalClipboardManager.current
+    val copy = rememberCopy()
     val palette = PersonaTheme.palette
     val colour = syntax && language.isNotBlank()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(language, Modifier.weight(1f), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-            JTextButton(stringResource(R.string.chat_content_copy), { clipboard.setText(AnnotatedString(text)) }, icon = PhIcons.Copy)
-        }
-        if (remember(preview) { ChatLinks.matches(preview).isNotEmpty() }) {
-            SelectionContainer {
-                val linked = chatLinkAnnotations(preview)
-                Text(if (colour) remember(linked, language, palette) { CodeSyntax.highlight(linked, language, palette) } else linked, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink,
-                    softWrap = false, modifier = Modifier.fillMaxWidth().clip(PersonaTheme.shapes.controlShape)
-                        .background(PersonaTheme.palette.sunken).horizontalScroll(rememberScrollState()).padding(Tokens.Space.m))
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp.dense)) {
+        if (bar) CodeBody(preview, language, colour) { CodeBar(language) { copy(text, null) } }
+        else {
+            DisableSelection {
+                InterfaceContent {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(language, Modifier.weight(1f), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                        JTextButton(stringResource(R.string.chat_content_copy), { copy(text, null) }, icon = PhIcons.Copy)
+                    }
+                }
             }
-        } else if (colour) JCodeBlock(remember(preview, language, palette) { CodeSyntax.highlight(AnnotatedString(preview), language, palette) })
-        else JCodeBlock(preview)
-        Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            if (preview.length < text.length) JTextButton(stringResource(R.string.chat_content_show_all), { expanded = true })
-            ReaderEntry(text, language.ifBlank { stringResource(R.string.chat_content_full_text) })
+            CodeBody(preview, language, colour)
+        }
+        // buttons, not words
+        DisableSelection {
+            Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                if (preview.length < text.length) InterfaceContent { JTextButton(stringResource(R.string.chat_content_show_all), { expanded = true }) }
+                ReaderEntry(text, language.ifBlank { stringResource(R.string.chat_content_full_text) })
+            }
         }
     }
 }
 
+/** True where messages are drawn into a picture (Share's card, [MessageShareCard]): code blocks lose their Copy bar and "Show all". */
+internal val LocalInPicture = staticCompositionLocalOf { false }
+
+/** A code block's code: links in it tappable, coloured by [language] when [colour]; [header] inside its box, on top. */
+@Composable
+private fun CodeBody(preview: String, language: String, colour: Boolean, header: (@Composable () -> Unit)? = null) {
+    val palette = PersonaTheme.palette
+    if (remember(preview) { ChatLinks.matches(preview).isNotEmpty() }) {
+        Column(Modifier.fillMaxWidth().clip(PersonaTheme.shapes.controlShape).background(PersonaTheme.palette.sunken)) {
+            if (header != null) DisableSelection { InterfaceContent { header() } }
+            SelectableOnItsOwn {
+                val linked = chatLinkAnnotations(preview)
+                Text(if (colour) remember(linked, language, palette) { CodeSyntax.highlight(linked, language, palette) } else linked, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink,
+                    softWrap = false, modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(Tokens.Space.m))
+            }
+        }
+    } else JCodeBlock(if (colour) remember(preview, language, palette) { CodeSyntax.highlight(AnnotatedString(preview), language, palette) }
+        else AnnotatedString(preview), header = header)
+}
+
 internal data class ChatImage(val session: SessionKey, val item: Item)
 
-internal fun chatImageLoader(context: android.content.Context, repository: ChatRepository): ImageLoader =
-    ImageLoader.Builder(context).components {
-        add(Keyer<ChatImage> { data, _ -> "${(repository as? ChatLocalStorage)?.localStorage?.value?.scope}/${data.session.path}/${data.item.id}" })
-        add(object : Fetcher.Factory<ChatImage> {
-            override fun create(data: ChatImage, options: Options, imageLoader: ImageLoader): Fetcher = object : Fetcher {
-                override suspend fun fetch() = withContext(Dispatchers.IO) {
-                    val file = checkNotNull(repository as? ChatLocalStorage) { "Scoped image storage is unavailable" }
-                        .imageFile(data.session, data.item,
-                            (options.size.width as? coil3.size.Dimension.Pixels)?.px ?: context.resources.displayMetrics.widthPixels,
-                            (options.size.height as? coil3.size.Dimension.Pixels)?.px ?: context.resources.displayMetrics.heightPixels)
-                    SourceFetchResult(ImageSource(file.toOkioPath(), FileSystem.SYSTEM), "image/png",
-                        DataSource.DISK)
+internal const val CHAT_IMAGE_MEMORY_BYTES = 96L * 1024 * 1024
+
+fun chatImageLoader(context: android.content.Context, repository: ChatRepository, scope: String? = null): ImageLoader =
+    scopedChatImageLoader(context, repository as? ChatLocalStorage, scope)
+
+fun scopedChatImageLoader(context: android.content.Context, storage: ChatLocalStorage?, scope: String? = null): ImageLoader =
+    ImageLoader.Builder(context)
+        .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(CHAT_IMAGE_MEMORY_BYTES).build() }
+        .components {
+            add(Keyer<ChatImage> { data, _ ->
+                "${scope ?: storage?.localStorage?.value?.scope}/${data.session.path}/${data.item.id}"
+            })
+            add(object : Fetcher.Factory<ChatImage> {
+                override fun create(data: ChatImage, options: Options, imageLoader: ImageLoader): Fetcher = object : Fetcher {
+                    override suspend fun fetch() = withContext(Dispatchers.IO) {
+                        val file = checkNotNull(storage) { "Scoped image storage is unavailable" }
+                            .imageFile(data.session, data.item,
+                                (options.size.width as? coil3.size.Dimension.Pixels)?.px ?: context.resources.displayMetrics.widthPixels,
+                                (options.size.height as? coil3.size.Dimension.Pixels)?.px ?: context.resources.displayMetrics.heightPixels)
+                        SourceFetchResult(ImageSource(file.toOkioPath(), FileSystem.SYSTEM), "image/png",
+                            DataSource.DISK)
+                    }
                 }
-            }
-        })
-    }.build()
+            })
+        }.build()
 
 /**
  * A picture of the conversation (R5): it keeps its shape while it loads, at most [ChatPictureMaxHeight] tall; a tap opens
@@ -342,6 +402,18 @@ internal fun ChatPicture(session: SessionKey, item: Item, loader: ImageLoader, a
  * group's plan ([latestPlan]): its TodoWrite is the full plan card, with earlier updates retained as ordinary steps.
  * [waiting]: the turn waits on you ([turnWaitsOnYou]); a running work line then reads "Waiting for you".
  */
+/** Collect a row's own stream inside this scope, so another delta cannot recompose its siblings. */
+@Composable
+private fun WithLiveText(item: Item, update: ChatTextUpdate?, live: StateFlow<String>?, streaming: Boolean,
+    content: @Composable (ChatTextUpdate?) -> Unit) {
+    if (update != null || live == null && !streaming) content(update)
+    else if (live == null) content(ChatTextUpdate(item.text.orEmpty(), streaming = true))
+    else {
+        val text by live.collectAsStateWithLifecycle()
+        content(ChatTextUpdate(text, streaming = true))
+    }
+}
+
 @Composable
 internal fun ChatLineContent(
     line: ChatLine, session: SessionKey, loader: ImageLoader, recordedDuration: Long?,
@@ -349,71 +421,182 @@ internal fun ChatLineContent(
     lastUserId: String? = null, onLastLine: (Int) -> Unit = {},
     onFullText: (Item) -> Unit,
     style: ChatRenderStyle = ChatRenderStyle.Agent,
+    agentSession: persona.core.contracts.Session? = null,
     textUpdates: Map<String, ChatTextUpdate> = emptyMap(),
+    liveText: Map<String, StateFlow<String>> = emptyMap(),
+    streamingItemIds: Set<String> = emptySet(),
     userImages: List<Item> = emptyList(),
     imagesInUserBubble: Boolean = false,
+    openingSource: (@Composable () -> Unit)? = null,
     workRunning: Boolean = false,
     lastWorkStep: Boolean = false,
     plan: LinePlan? = null,
     showSourceLabel: Boolean = true,
     waiting: Boolean = false,
+    /** The reply whose closeout block the card above the transcript shows (#3612, [closeoutReplyId]); null: none. */
+    closeoutReply: String? = null,
+    /** The main conversation folds its background rounds (#4314): a scheduled task's or follow-up's prompt is never shown. */
+    hideTaskPrompts: Boolean = false,
+    /** This line is the turn's error and the hub named its fix ([TurnErrorFix]): an answer, a notice or an API error draws the card. */
+    turnFix: TurnErrorFix? = null,
+    /** The session's launcher, named in the card's title when known. */
+    turnLauncher: String? = null,
+    /** Opens the session's terminal: the live work line's mark on Glass ([ChatTerminalPlaces.onWorkLine]). */
+    onTerminal: (() -> Unit)? = null,
+    /** A work group's attached views are already shown above its expanded steps. */
+    showToolViews: Boolean = true,
 ) {
     val res = LocalResources.current
-    when (line) {
+    if (turnFix != null) {
+        val raw = when {
+            line is ChatLine.ApiError -> line.info.raw
+            line is ChatLine.Row && (line.row.type == "reply" || line.row.type == "notice") -> line.row.item?.item?.text
+            else -> null
+        }
+        if (raw != null || line is ChatLine.ApiError) {
+            val retry = LocalChatRowActions.current?.takeIf { it.retryLineId == line.id }?.onRetry
+            return TurnErrorFixCard(turnFix, raw, turnLauncher, retry)
+        }
+    }
+    val content: @Composable () -> Unit = { when (line) {
         is ChatLine.Row -> when (line.row.type) {
             "user" -> line.row.item?.item?.let { item ->
                 val source = persona.core.domain.sourceOf(item)
                 when {
                     source != null -> SourceMessage(item, source, showSourceLabel, textUpdates[item.id],
-                        images = userPictures(userImages, session, loader))
-                    line.row.item?.injected != null -> InjectedLine(line.row.id, line.row.item!!.injected!!)
+                        images = userPictures(userImages, session, loader), hidePrompt = hideTaskPrompts)
+                    line.row.item?.injected != null -> InjectedLine(line.row.id, line.row.item!!.injected!!, showDetail = !hideTaskPrompts)
+                    // A BotMux message: as written in Lark while the chat decodes (BotmuxMessages.kt)
+                    item.botmux != null -> BotmuxUserMessage(item, userImages.isNotEmpty()) { shown ->
+                        MergedUserBubble(listOf(shown), if (shown === item) textUpdates else emptyMap(), onLastLine.takeIf { line.row.id == lastUserId },
+                            images = userPictures(userImages, session, loader), openingSource = openingSource)
+                    }
                     else -> MergedUserBubble(listOf(item), textUpdates, onLastLine.takeIf { line.row.id == lastUserId },
-                        images = userPictures(userImages, session, loader))
+                        images = userPictures(userImages, session, loader), openingSource = openingSource)
                 }
             }
-            "reply" -> line.row.item?.item?.let { MessageContent(it, false, textUpdates[it.id], boxed = true) }
-            "thinking" -> if (!style.hideThoughts) ThoughtContent(line.row.item?.text.orEmpty(), line.id, style.collapseThoughts)
+            "reply" -> line.row.item?.item?.takeUnless { botmuxSentinelHidden(it, agentSession) }?.let { item ->
+                WithLiveText(item, textUpdates[item.id], liveText[item.id], item.id in streamingItemIds) { update ->
+                    val hideCloseout = closeoutReply == line.row.id && update?.streaming != true
+                    // only the block goes; a reply that said nothing else is not drawn at all
+                    if (!hideCloseout || !onlyCloseout(update?.text ?: item.text, cut = item.fullSize != null)) {
+                        Column(Modifier.fillMaxWidth()) {
+                            MessageContent(item, false, update, boxed = true, hideCloseout = hideCloseout)
+                            val usage = LocalReplyUsage.current[item.id]
+                            // A reply still streaming has no total yet (the web hides the bar while the turn is live).
+                            if (usage != null && update?.streaming != true) ReplyUsageFooter(item, usage)
+                        }
+                    }
+                }
+            }
+            "thinking" -> if (!style.hidesThoughts()) ThoughtContent(line.row.item?.text.orEmpty(), line.id, style.collapseThoughts)
             "image" -> line.row.item?.item?.let { ChatPicture(session, it, loader) }
             "recap" -> line.row.item?.item?.let { RecapLine(listOf(it)) }
-            else -> line.row.item?.compaction?.let { TimelineMark(it.label.text()) }
+            else -> line.row.item?.item?.refusal?.let { RefusalNotice(it) }
+                ?: line.row.item?.compaction?.let { TimelineMark(it.label.text()) }
                 ?: line.row.item?.takeIf { it.task != null }?.let { TaskNoteLine(it, last = true, onFullText = onFullText) }
                 ?: ChatSystemLine(line.row.item?.text.orEmpty(), line.row.item?.task?.failed == true)
         }
         is ChatLine.Recaps -> RecapLine(line.items.map { it.item })
-        is ChatLine.Extra -> AssistantExtraLine(line.payload, LocalAssistantTaskHost.current)
-        is ChatLine.ApiError -> ApiErrorLine(line)
-        is ChatLine.UserImages -> if (!imagesInUserBubble) UserBubbleFrame {
+        is ChatLine.Viewed -> ViewedImagesRow(line.images, session, loader)
+        is ChatLine.BotmuxReplies -> BotmuxRepliesLine(line)
+        is ChatLine.ModeChange -> ModeChangeDivider(line.change, agentSession)
+        is ChatLine.EngineChanged -> EngineChangeDivider(line.change)
+        // Glass: where the replies' model changed (#5055, ModelChanges.mark), as the transcript names both.
+        is ChatLine.ModelChange -> {
+            val from = persona.core.domain.lines.ModelChanges.replyModelName(line.from)
+            val to = persona.core.domain.lines.ModelChanges.replyModelName(line.to)
+            persona.core.designsystem.JModelChangeDivider("$from → $to", res.getString(R.string.chat_model_changed, from, to))
+        }
+        is ChatLine.Extra -> {
+            val round = line.payload as? persona.core.domain.tasks.BackgroundRound
+            if (round != null) BackgroundRoundLine(round, onToggle) else AssistantExtraLine(line.payload, LocalAssistantTaskHost.current)
+        }
+        is ChatLine.ApiError -> WithLiveText(line.item.item, textUpdates[line.item.id],
+            liveText[line.item.id], line.item.id in streamingItemIds) { update ->
+            if (update == null) ApiErrorLine(line)
+            else {
+                val text = update.text
+                ApiErrorLine(line.copy(item = line.item.copy(item = line.item.item.copy(text = text)),
+                    info = persona.core.domain.lines.ApiErrorInfo.parse(text) ?: line.info))
+            }
+        }
+        is ChatLine.UserImages -> if (!imagesInUserBubble) UserBubbleFrame(footer = openingSource) {
             line.images.forEach { ChatPicture(session, it.item, loader, alignEnd = true) }
         }
         is ChatLine.Work -> Column(Modifier.fillMaxWidth()) {
-            // No live preview: ordinary tools, thoughts and intermediate text stay inside the expandable summary.
-            if (style.compactToolSummary) AssistantWorkSummary(line, onToggle)
+            // No live preview: ordinary tools, thoughts and intermediate text stay inside the expandable summary. On Glass
+            // Persona's work line is the Agent chat's, ticking while it runs (iOS has one `WorkLine`, #4339 C13).
+            if (style.compactToolSummary && PersonaTheme.style != AppStyle.Glass) AssistantWorkSummary(line, style.hidesThoughts(), onToggle)
             else {
                 // Waiting on you, the turn stays the live one (it folds and opens as while it runs), but its line says it
                 // waits: no "Working", no clock, no spinner, as the header says "Waiting for you".
                 val waits = waiting && line.live
                 val now by rememberNow(1_000, enabled = line.live && !waits)
-                WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits), line.open,
-                    { onToggle(line.id) }, running = line.live && !waits) {}
+                WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current), line.open,
+                    { onToggle(line.id) }, running = line.live && !waits,
+                    onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
+                    terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             }
         }
-        is ChatLine.Step -> WorkStep(line.step, session, loader, onFold, folding, foldErrors, onFullText, style, textUpdates, workRunning, lastWorkStep, plan)
+        // Every open step sits on the work line's rail, the plan and its items too (Glass, iOS's timeline, #4339 C5).
+        is ChatLine.Step -> Box(Modifier.fillMaxWidth().workRail(lastWorkStep)) {
+            WorkStep(line.step, session, loader, onFold, folding, foldErrors, onFullText, style, textUpdates,
+                liveText, streamingItemIds, workRunning, lastWorkStep, plan)
+        }
         is ChatLine.End -> TimelineMark(pluralStringResource(R.plurals.chat_content_collapse_steps, line.count, line.count),
-            Modifier.heightIn(min = 44.dp).clickable(role = Role.Button) { onToggle(line.groupId) })
+            Modifier.heightIn(min = 44.dp.row).clickable(role = Role.Button) { onToggle(line.groupId) })
         is ChatLine.Wakes -> ChatSystemLine(pluralStringResource(R.plurals.chat_content_wakes, line.turn.wakes.size, line.turn.wakes.size))
+    } }
+    val blocks = LocalViewBlocks.current
+    val views = remember(line, showToolViews) { if (showToolViews) line.toolViews() else emptyList() }
+    if (blocks == null || views.isEmpty()) content()
+    else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        content()
+        for (view in views) DisableSelection { InterfaceContent { blocks.toolView(view) } }
+    }
+}
+
+/** Persona's thoughts stay out of its conversation, except on Glass: there its work line counts them and opens to them, as iOS's does. */
+@Composable
+private fun ChatRenderStyle.hidesThoughts(): Boolean = hideThoughts && PersonaTheme.style != AppStyle.Glass
+
+/**
+ * Whether a compact assistant work fold (Brief/Board) has any step that would actually render when expanded.
+ * Thoughts are hidden on Brief/Board, so a live turn that has only started thinking has zero inspectable steps.
+ */
+internal fun ChatLine.Work.hasVisibleCompactSteps(hidesThoughts: Boolean): Boolean = steps.any { step ->
+    when (step) {
+        is WorkItem.Tool, is WorkItem.Narration, is WorkItem.Folded -> true
+        is WorkItem.Thought -> !hidesThoughts || step.item.kind != "thinking"
     }
 }
 
 @Composable
-private fun AssistantWorkSummary(line: ChatLine.Work, onToggle: (String) -> Unit) {
-    val state = stringResource(if (line.open) R.string.chat_tasks_expanded else R.string.chat_tasks_collapsed)
-    val label = pluralStringResource(R.plurals.chat_assistant_checked, line.tools, line.tools)
+private fun AssistantWorkSummary(line: ChatLine.Work, hidesThoughts: Boolean, onToggle: (String) -> Unit) {
+    val label = when {
+        line.tools > 0 -> pluralStringResource(R.plurals.chat_assistant_checked, line.tools, line.tools)
+        !line.hasVisibleCompactSteps(hidesThoughts) -> return
+        line.live -> stringResource(R.string.chat_work_working)
+        else -> {
+            val replies = line.steps.count { it is WorkItem.Narration }
+            if (replies > 0) stringResource(R.string.chat_work_replies, replies)
+            else stringResource(R.string.chat_work_done)
+        }
+    }
+    AssistantFoldLine(label, line.open) { onToggle(line.id) }
+}
+
+/** One muted line that opens and closes what it stands for: the work summary, a folded background round (#4314). */
+@Composable
+internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier = Modifier, onToggle: () -> Unit) {
+    val state = stringResource(if (open) R.string.chat_tasks_expanded else R.string.chat_tasks_collapsed)
     val spoken = stringResource(persona.core.designsystem.R.string.designsystem_with_state, label, state)
-    Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { onToggle(line.id) }
+    Row(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onToggle)
         .then(Modifier.semantics { stateDescription = state; contentDescription = spoken })
         .padding(vertical = Tokens.Space.s), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-        JIcon(if (line.open) PhIcons.CaretDown else PhIcons.CaretRight, decorative = true,
+        JIcon(if (open) PhIcons.CaretDown else PhIcons.CaretRight, decorative = true,
             size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
         Text(label,
             style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3,
@@ -424,7 +607,8 @@ private fun AssistantWorkSummary(line: ChatLine.Work, onToggle: (String) -> Unit
 @Composable
 private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, onFold: (Item) -> Unit,
     folding: Set<String>, errors: Map<String, String>, onFullText: (Item) -> Unit,
-    style: ChatRenderStyle, textUpdates: Map<String, ChatTextUpdate>, running: Boolean, last: Boolean, plan: LinePlan? = null) {
+    style: ChatRenderStyle, textUpdates: Map<String, ChatTextUpdate>, liveText: Map<String, StateFlow<String>>,
+    streamingItemIds: Set<String>, running: Boolean, last: Boolean, plan: LinePlan? = null) {
     when (step) {
         is WorkItem.Folded -> {
             val item = step.item.item
@@ -442,11 +626,24 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
             // A Workflow call whose run the session lists draws the run's card (#3435); otherwise the row it always was.
             if (call.name == "Workflow") LocalChatWorkflows.current?.let { workflows ->
                 call.use.item.toolUseId?.let(workflows.runs::get)?.let { run ->
-                    JWorkflowCallCard(run, folds = workflows.folds, onOpenAgent = workflows.open)
+                    Column {
+                        JWorkflowCallCard(run, folds = workflows.folds, onOpenAgent = workflows.open)
+                        workflows.openBackground?.let { open ->
+                            JTextButton(stringResource(R.string.chat_background_open_workflow), onClick = { open(run) })
+                        }
+                    }
                     return
                 }
             }
+            // Glass draws a subagent as its task card, running or done (#5045, DESIGN_SYSTEM.md 4.7 "Task cards").
+            if (PersonaTheme.style == AppStyle.Glass && Subagents.isAgent(call)) {
+                SubagentCard(call, live = running, assistant = style == ChatRenderStyle.Assistant)
+                return
+            }
             var open by remember(call.id) { mutableStateOf(false) }
+            // Tool details fade in place (ToolViews.swift:564, ChatPin.swift:707-726). TodoWrite does not: it is the plan bar.
+            val detailEdge = rememberOpenEdge(call.id)
+            val detailRevealing = detailEdge.revealing(open)
             val diff = remember(call.use.item) { toolDiff(call.use.item) }
             val todos = remember(call.use.item) { todoEntries(call.use.item) }
             val searchItem = LocalChatSearchItem.current
@@ -459,7 +656,7 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                 PlanStep(plan, running)
                 return
             }
-            val presentation = toolPresentation(LocalResources.current, call.use.item)
+            val presentation = toolPresentation(LocalResources.current, call.use.item, LocalToolNames.current)
             val taskBadge = if (call.results.any { it.task?.kind == "agent" })
                 LocalChatTaskIndex.current.badge(call.use.item.toolUseId, concise = true)?.text?.text() else null
             Column(Modifier.fillMaxWidth()) {
@@ -475,18 +672,22 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                     },
                     last = last, mono = presentation.mono, added = diff?.added ?: 0, removed = diff?.removed ?: 0,
                     onClick = { open = !open })
-                if (todos != null) TodoList(todos, call.failed)
+                if (todos != null) Box(Modifier.workDetail()) { TodoList(todos, call.failed) }
                 if (call.name == "Task" || call.name == "Agent") SubagentEntry(call.use.item.toolUseId)
                 if (call.failed && !open && call.result?.task?.kind != "agent") call.result?.text?.takeIf { it.isNotBlank() }?.let {
-                    Text(it, maxLines = 3, overflow = TextOverflow.Ellipsis, color = PersonaTheme.palette.danger.text,
+                    Text(it, Modifier.workDetail(), maxLines = 3, overflow = TextOverflow.Ellipsis, color = PersonaTheme.palette.danger.text,
                         style = PersonaTheme.type.caption)
                 }
-                if (open) Column(Modifier.fillMaxWidth().padding(start = Tokens.Space.m),
+                // Right of the rail on Glass, under the step's words (iOS's timeline, `detailLeading`).
+                if (open) Column(Modifier.unfolding(detailRevealing).fillMaxWidth().workDetail(Tokens.Space.m),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                    // A tool that operates a Mac says its steps in words on Glass, its output and picture with them (iOS ComputerToolDetail).
+                    val computer = PersonaTheme.style == AppStyle.Glass && persona.core.domain.ComputerSteps.isComputerTool(call.name)
                     if (diff != null) {
                         toolPath(call.use.item)?.let { DiffHeader(it, diff.added, diff.removed) }
                         DiffView(diff, call.id)
-                    } else if (todos == null) ToolInputDetail(call.use.item, call.result?.item)
+                    } else if (computer) ComputerToolDetail(call, session, loader)
+                    else if (todos == null) ToolInputDetail(call.use.item, call.result?.item)
                     // A truncated output opens in full from "Raw output" below. An edit's own result only says it worked; an
                     // answered ask_user's result repeats the ticked choices above in the model's words (iOS ToolViews).
                     val agentReports = call.results.any { it.task?.kind == "agent" }
@@ -505,21 +706,28 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                             }
                         }
                     } else call.result?.item?.let { result ->
-                        if (todos == null && (diff == null || call.failed) && (!PersonaTools.isAskUser(call.name) || call.failed))
+                        if (!computer && todos == null && (diff == null || call.failed) && (!PersonaTools.isAskUser(call.name) || call.failed))
                             CodeText(result.text.orEmpty(), stringResource(R.string.chat_content_output))
                     }
                     // A dev server saying where it listens (docs/operations/ports.md).
                     if (call.name == "Bash") call.result?.text?.let { PortBadges(it) }
-                    call.images.forEach { ChatPicture(session, it.item, loader) }
+                    if (!computer) call.images.forEach { ChatPicture(session, it.item, loader) }
                     ToolReaderActions(call.use.item.toolInput?.toString(), call.result?.text?.takeUnless { agentReports },
-                        call.result?.item?.takeIf { !agentReports && it.fullSize != null }?.let { result -> { onFullText(result) } })
+                        call.result?.item?.takeIf { !agentReports && it.fullSize != null }?.let { result -> { onFullText(result) } },
+                        rawInput = !drawsRawInput(call.use.item))
                 }
             }
         }
 
-        is WorkItem.Narration -> MessageContent(step.item.item, false, textUpdates[step.item.id])
+        is WorkItem.Narration -> WithLiveText(step.item.item, textUpdates[step.item.item.id],
+            liveText[step.item.item.id], step.item.item.id in streamingItemIds) { update ->
+            MessageContent(step.item.item, false, update)
+        }
         is WorkItem.Thought -> if (step.item.kind == "thinking") {
-            if (!style.hideThoughts) ThoughtContent(textUpdates[step.item.id]?.text ?: step.item.text.orEmpty(), step.item.id, style.collapseThoughts, last)
+            if (!style.hidesThoughts()) WithLiveText(step.item.item, textUpdates[step.item.id],
+                liveText[step.item.id], step.item.id in streamingItemIds) { update ->
+                ThoughtContent(update?.text ?: step.item.text.orEmpty(), step.item.id, style.collapseThoughts, last)
+            }
         }
         else step.item.compaction?.let { TimelineMark(it.label.text()) }
             ?: step.item.takeIf { it.task != null }?.let { TaskNoteLine(it, last, onFullText) }
@@ -545,15 +753,20 @@ private fun PlanStep(plan: LinePlan, running: Boolean, nested: Boolean = false) 
 private fun userPictures(images: List<Item>, session: SessionKey, loader: ImageLoader): (@Composable () -> Unit)? =
     if (images.isEmpty()) null else ({ images.forEach { image -> ChatPicture(session, image, loader, alignEnd = true) } })
 
-/** A message not in the transcript yet (the outbox): no long-press menu, its own status line has the actions. */
+/**
+ * A message not in the transcript yet (the outbox): its status line has the delivery actions; with its [pending] state its long
+ * press opens the menu for a message not sent ("Copy", "Select", "Share", "Delete"), without one none.
+ */
 @Composable
-internal fun UserBubble(text: String) {
-    MergedUserBubble(listOf(Item("pending", role = "user", kind = "text", text = text)), menu = false)
+internal fun UserBubble(text: String, id: String = "pending", pending: persona.core.contracts.api.DeliveryState? = null,
+    faded: Boolean = false, leading: (@Composable () -> Unit)? = null) {
+    MergedUserBubble(listOf(Item(id, role = "user", kind = "text", text = text)), menu = pending != null, pending = pending,
+        faded = faded, leading = leading)
 }
 
 @Composable
 internal fun ChatSystemLine(text: String, failed: Boolean = false) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp.dense), horizontalArrangement = Arrangement.spacedBy(6.dp.dense),
         verticalAlignment = Alignment.Top) {
         JIcon(if (failed) PhIcons.WarningCircle else PhIcons.Info, null, size = 16.dp,
             tint = if (failed) PersonaTheme.palette.danger.text else PersonaTheme.palette.ink2)

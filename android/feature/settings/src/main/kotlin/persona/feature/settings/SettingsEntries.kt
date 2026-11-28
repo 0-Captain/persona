@@ -76,6 +76,8 @@ data class SettingsServices(
     /** Settings › Session triage on the paired hub (docs/assistant/agent-work.md "Switches"); null in demo mode. */
     val triage: AgentTriage? = null,
     val capsule: FloatingCapsuleSettings? = null,
+    /** Local model choice for Android's Default Digital Assistant floating overlay; null where unavailable. */
+    val digitalAssistantModel: DigitalAssistantModelSettings? = null,
     /** The last pairing attempt (recorded by the pairing page, shown in "Connection diagnostics"); null in demo mode. */
     val pairingAttempts: PairingAttempts? = null,
     /** The main conversation's steps on "Checklist" (docs/assistant/onboarding.md 4.5); null or unavailable: the phone's items only. */
@@ -84,6 +86,16 @@ data class SettingsServices(
     val desktops: kotlinx.coroutines.flow.StateFlow<List<persona.core.contracts.HubDesktop>>? = null,
     /** Settings › Storage's deleting of cache files, keeping the ones the data layer has open; null deletes them directly. */
     val clearCacheFiles: ((List<java.io.File>) -> Unit)? = null,
+    /** Settings › Knowledge selection on the paired hub; null in demo mode. */
+    val knowledgeSelection: KnowledgeSelection? = null,
+    /** How the Agents list draws its agents (Settings › Interface style, Glass), kept with the list's other settings; null without a list. */
+    val agentsDisplay: persona.core.domain.sort.AgentListDisplaySettings? = null,
+    /** Settings › Standing Authorizations on the paired hub; null in demo mode. */
+    val standing: StandingAuthorizationsSource? = null,
+    /** What each extension may read of personal information (#13500), the default manager's; null in demo mode. */
+    val extensionTrust: persona.core.contracts.api.ExtensionTrustSource? = null,
+    /** Device-local Developing Persona records; never scoped to or synchronized with a hub. */
+    val developing: DevelopingDiagnostics? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {
@@ -106,4 +118,38 @@ internal fun SettingsServices.bound(): SettingsServices {
     return remember(this, current) {
         copy(deviceSettings = current?.deviceSettings, hubAddress = current?.hubAddress, binding = null)
     }
+}
+
+/**
+ * These services with the current assistant's settings scoped to it (docs/assistant/managers.md "Clients", the first group
+ * of Settings): model providers, model configuration, triage, connectors with mail and Lark, channels, the Lark bot
+ * and the sent-as-you ledger name [assistant] on every request, so their pages read and write that assistant's alone;
+ * extensions are pinned to it under `extensions/` (their list is filtered by each one's stamp). A hub without a roster
+ * (older, one assistant) gets the requests it always got.
+ */
+internal fun SettingsServices.forAssistant(assistant: persona.core.contracts.api.CurrentAssistant): SettingsServices {
+    // The default assistant's (one assistant too) and an older hub's (no roster) name none: the requests they always sent.
+    val roster = assistant.roster ?: return this
+    val id = assistant.id
+    if (id.isBlank() || id == roster.defaultManagerId) return this
+    return copy(
+        providers = providers?.forManager(id),
+        models = models?.forManager(id),
+        triage = triage?.forManager(id),
+        knowledgeSelection = knowledgeSelection?.forManager(id),
+        connectors = connectors?.forManager(id),
+        channels = channels?.forManager(id),
+        feishuBot = feishuBot?.forManager(id),
+        sent = sent?.forManager(id),
+        standing = standing?.forManager(id),
+        // Its extensions and their source subscriptions (`/api/v1/subscriptions…`, answered by its own extension manager).
+        extensions = extensions?.pinned(ManagerPins.of(listOf(listOf("extensions"), listOf("plugins"), listOf("subscriptions")), id)),
+    )
+}
+
+/** [SettingsServices.forAssistant] for the current assistant, made again when it changes. */
+@Composable
+internal fun SettingsServices.forCurrentAssistant(): SettingsServices {
+    val assistant = persona.core.designsystem.currentAssistant()
+    return remember(this, assistant.id, assistant.roster?.defaultManagerId, assistant.roster != null) { forAssistant(assistant) }
 }

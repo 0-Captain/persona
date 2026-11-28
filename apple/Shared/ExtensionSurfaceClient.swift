@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 nonisolated struct ExtensionSurfaceProjection: Sendable {
     var key: ExtensionSurfaceKey
@@ -62,18 +63,20 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
     var helloTransport: HelloTransport? = nil
     var clientMetadata: RequestClientMetadata = .current
 
-    func request<T: Decodable>(_ path: String, body: (any Encodable & Sendable)? = nil, method: String? = nil) async throws -> T {
+    func request<T: Decodable>(_ path: String, body: (any Encodable & Sendable)? = nil, method: String? = nil,
+                               query: [URLQueryItem] = []) async throws -> T {
         guard ["https", "http"].contains(credential.url.scheme?.lowercased() ?? ""),
               credential.url.user == nil, credential.url.password == nil,
               credential.url.host != "demo.invalid", !credential.token.isEmpty,
               var components = URLComponents(url: credential.url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
         components.path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/" + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !components.path.hasPrefix("/") { components.path = "/" + components.path }
-        components.queryItems = nil; components.fragment = nil
+        components.queryItems = query.isEmpty ? nil : query; components.fragment = nil
         guard let url = components.url else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+        CloudflareAccess.apply(credential.access, to: &request, hub: credential.url)
         clientMetadata.apply(to: &request)
         request.setValue(ExtensionUIContext.appLocale, forHTTPHeaderField: "Accept-Language")
         if let body {
@@ -89,6 +92,8 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
             let result = try await ExtensionSurfaceSession.session.data(for: request)
             data = result.0; response = result.1
         }
+        // Access, not the hub, turned it away (its own 403 included): not a revoked pairing.
+        try CloudflareAccessError.check(response, body: data, access: credential.access)
         guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
             throw ExtensionSurfaceHTTPError(status: (response as? HTTPURLResponse)?.statusCode ?? 0)
         }
@@ -96,24 +101,30 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    /// Read capabilities without refreshing or revoking unrelated extension catalogs.
+    func features() async throws -> Set<String> {
+        let capabilities: ExtensionSurfaceCapabilities = try await request("/api/v1/health")
+        if let advertised = capabilities.features { return Set(advertised) }
+        if credential.isAnswerOnly {
+            guard let forwarded = credential.capabilities else { throw ExtensionSurfaceCapabilitiesUnknown() }
+            return Set(forwarded)
+        }
+        return try await helloFeatures()
+    }
+
     @discardableResult
     func refreshCatalog(group: String, expected: ExtensionSurfaceGroup, store: ExtensionSurfaceStore = .shared) async throws -> Set<String> {
         do {
-            let capabilities: ExtensionSurfaceCapabilities = try await request("/api/v1/health")
-            // Public health intentionally omits features, even with Authorization. That is unknown, not an old hub.
-            let features: Set<String>
-            if let advertised = capabilities.features { features = Set(advertised) }
-            else if credential.isAnswerOnly {
-                guard let forwarded = credential.capabilities else { throw ExtensionSurfaceCapabilitiesUnknown() }
-                features = Set(forwarded)
-            } else { features = try await helloFeatures() }
+            let features = try await features()
             async let widgets = widgetCatalog(enabled: features.contains("extension_widgets"))
             async let shortcuts = shortcutCatalog(enabled: features.contains("extension_shortcuts"))
             let (w, s) = try await (widgets, shortcuts)
+            // Answers that arrive after the app went to the background are dropped, not written (#11360).
+            try Task.checkCancellation()
             try store.catalog(group: group, expected: expected, widgets: w.widgets, shortcuts: s.shortcuts)
             return features
         } catch {
-            if let error = error as? ExtensionSurfaceHTTPError, [401, 403].contains(error.status) {
+            if !Task.isCancelled, let error = error as? ExtensionSurfaceHTTPError, [401, 403].contains(error.status) {
                 try? store.revoke(group, generation: expected.generation)
             }
             throw error
@@ -146,6 +157,7 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
         guard let endpoint = url.url else { throw URLError(.badURL) }
         var request = URLRequest(url: endpoint, timeoutInterval: 15)
         request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+        CloudflareAccess.apply(credential.access, to: &request, hub: credential.url)
         clientMetadata.apply(to: &request)
         if let helloTransport { return try await helloTransport(request) }
         let socket = ExtensionSurfaceSession.session.webSocketTask(with: request)
@@ -173,6 +185,7 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
             guard hello.type == "hello" else { throw URLError(.cannotParseResponse) }
             return Set(hello.features)
         } catch {
+            try CloudflareAccessError.check(socket.response, access: credential.access)
             if let response = socket.response as? HTTPURLResponse, [401, 403].contains(response.statusCode) {
                 throw ExtensionSurfaceHTTPError(status: response.statusCode)
             }

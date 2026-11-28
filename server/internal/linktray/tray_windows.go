@@ -33,18 +33,17 @@ type Options struct {
 }
 
 const (
-	className    = "PersonaLinkTray"
-	panelWidth   = 360 // DIP: the panel's width, as tokens.css's --size-panel
-	panelGuess   = 420 // DIP: its height until the page has said
-	panelMargin  = 12  // DIP: between the panel and the taskbar or the screen's edge
-	pairWidth    = 560
-	pairHeight   = 680
-	pairMinW     = 480
-	pairMinH     = 520
-	tickEvery    = time.Second
-	taskEvery    = 30 * time.Second
-	clickGrace   = 300 * time.Millisecond // a click on the icon right after the panel closed was what closed it
-	offlineAfter = time.Minute            // a link down this long gets a notification
+	className   = "PersonaLinkTray"
+	panelWidth  = 360 // DIP: the panel's width, as tokens.css's --size-panel
+	panelGuess  = 420 // DIP: its height until the page has said
+	panelMargin = 12  // DIP: between the panel and the taskbar or the screen's edge
+	pairWidth   = 560
+	pairHeight  = 680
+	pairMinW    = 480
+	pairMinH    = 520
+	tickEvery   = time.Second
+	taskEvery   = 30 * time.Second
+	clickGrace  = 300 * time.Millisecond // a click on the icon right after the panel closed was what closed it
 )
 
 // command is what a second start of the tray, or `persona-link install` / `uninstall`, sends to the running one.
@@ -81,11 +80,7 @@ type app struct {
 	pair     *webWindow
 	pairJSON string
 
-	awaitingNotified bool
-	downSince        time.Time
-	downNotified     bool
-	connectedOnce    bool
-	ticks            int
+	ticks int
 }
 
 var current *app // the one tray of this process: the window procedure finds it here

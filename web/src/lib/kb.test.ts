@@ -1,31 +1,30 @@
-import { t } from "../i18n";
 import { describe, expect, it } from "vitest";
 import {
   agentPreset,
   askPersonaText,
   contextXml,
-  countLabel,
   dayTitle,
   dirsOf,
   entryFromDetail,
   factsOf,
   formatAt,
+  formatSpan,
   groupEntries,
   momentFeed,
   groupResults,
   hitView,
+  inboxOfRows,
   initial,
   kindOf,
+  LIST_KINDS,
+  recordingKindTag,
+  recordingPaused,
   linkGroups,
   markParts,
   parseLogLine,
-  recordingView,
-  recordingClock,
-  transcriptLineId,
-  transcriptTarget,
-  durationLabel,
   parseMessageLine,
   parseRecent,
+  messageRowKey,
   parseTags,
   profile,
   projectInfo,
@@ -37,8 +36,8 @@ import {
   tagForm,
   tagUpdate,
   timeline,
-  type KBEntry,
   type KBResult,
+  type KBEntry,
 } from "./kb";
 
 const e = (id: string, o: Partial<KBEntry> = {}): KBEntry => ({ kind: "projects", id, name: id, relevance: 0, ...o });
@@ -49,6 +48,53 @@ describe("kinds", () => {
     expect(kindOf(undefined)).toBe("projects");
     expect(kindOf("nope")).toBe("projects");
     expect(kindOf("people")).toBe("people");
+  });
+
+  it("lists recordings under meetings (#8871): no chip of their own, and an old link opens meetings", () => {
+    expect(LIST_KINDS).not.toContain("recordings");
+    expect(LIST_KINDS).toContain("meetings");
+    expect(kindOf("recordings")).toBe("meetings");
+  });
+});
+
+describe("the meetings list (#8871)", () => {
+  it("marks only notes and all-day recordings", () => {
+    expect(recordingKindTag(e("n", { kind: "recordings", recording_kind: "note" }))).toBe("笔记");
+    expect(recordingKindTag(e("d", { kind: "recordings", recording_kind: "day" }))).toBe("全天录音");
+    expect(recordingKindTag(e("m", { kind: "recordings", recording_kind: "meeting" }))).toBeNull();
+    expect(recordingKindTag(e("old", { kind: "recordings" }))).toBeNull(); // a hub before #8870
+    expect(recordingKindTag(e("imported", { kind: "meetings", recording_kind: "note" }))).toBeNull();
+  });
+
+  it("decodes paused into a closed set (#15214)", () => {
+    expect(recordingPaused("module_off")).toBe("module_off");
+    expect(recordingPaused("future_reason")).toBe("unknown");
+    expect(recordingPaused("quota")).toBe("unknown");
+    expect(recordingPaused("MODULE_OFF")).toBe("unknown");
+    expect(recordingPaused(" module_off ")).toBe("unknown");
+    expect(recordingPaused("")).toBeNull();
+    expect(recordingPaused(undefined)).toBeNull();
+    expect(recordingPaused(null)).toBeNull();
+    expect(recordingPaused(7)).toBeNull();
+    expect(recordingPaused(true)).toBeNull();
+    expect(recordingPaused({})).toBeNull();
+  });
+
+  it("orders meetings newest first, sorted ones open and the rest folded", () => {
+    const s = groupEntries("meetings", [
+      e("old", { kind: "meetings", importance: "P0", updated: "2026-10-01T09:00:00Z" }),
+      e("new", { kind: "recordings", importance: "P3", updated: "2026-11-16T09:00:00Z" }),
+      e("raw", { kind: "meetings", updated: "2026-11-15T09:00:00Z" }),
+      e("just-ended", { kind: "recordings", updated: "2026-11-16T10:00:00Z" }),
+      e("undated", { kind: "meetings" }),
+    ]);
+    // The owner's own recordings never fold, sorted or not yet (no summary yet).
+    expect(s.map((x) => [x.key, x.title, x.items.map((i) => i.id), !!x.fold])).toEqual([
+      ["ranked", "全部", ["just-ended", "new", "old"], false],
+      ["rest", "待整理", ["raw", "undated"], true],
+    ]);
+    const tagged = groupEntries("meetings", [e("a", { kind: "meetings", updated: "2026-01-01T00:00:00Z" }), e("b", { kind: "recordings", updated: "2026-02-01T00:00:00Z" })], "周会");
+    expect(tagged.map((x) => [x.title, x.items.map((i) => i.id)])).toEqual([["#周会", ["b", "a"]]]);
   });
 });
 
@@ -61,7 +107,7 @@ describe("project tagging", () => {
     expect(projectKindLabel(e("a", { extra: "short · active" }))).toBe("短期");
     expect(projectKindLabel(e("a"))).toBeNull();
     expect(statusLabel("active")).toBeNull();
-    expect(statusLabel("paused")).toBe("暂停");
+    expect(statusLabel("paused")).toBe("已暂停");
   });
 });
 
@@ -91,8 +137,8 @@ describe("groupEntries", () => {
   it("folds the untagged people under 还没整理的", () => {
     const s = groupEntries("people", [e("x", { kind: "people" }), e("y", { kind: "people", importance: "P1" })]);
     expect(s.map((x) => [x.key, x.title, x.items.map((i) => i.id), !!x.fold])).toEqual([
-      ["ranked", "按重要级和相关性", ["y"], false],
-      ["rest", "还没整理的", ["x"], true],
+      ["ranked", "按重要程度与相关性", ["y"], false],
+      ["rest", "待整理", ["x"], true],
     ]);
     expect(s[1].footer).toContain("人");
   });
@@ -131,9 +177,7 @@ describe("tags", () => {
     expect(parseTags("")).toEqual([]);
   });
 
-  it("formats counts and initials", () => {
-    expect(countLabel(1985)).toBe("1985");
-    expect(countLabel(12000)).toBe("1万+");
+  it("formats initials", () => {
     expect(initial("「设计」评审")).toBe("设");
     expect(initial("  alice")).toBe("A");
     expect(initial("😀 group")).toBe("😀");
@@ -260,7 +304,7 @@ describe("detail", () => {
     expect(factsOf("meetings", { at: "2026-10-30T14:00:00Z", url: " https://example.com/m " })).toEqual({
       at: "2026-10-30T14:00:00Z",
       url: "https://example.com/m",
-      whenLabel: "开会时间",
+      whenLabel: "会议时间",
       openLabel: "打开会议纪要",
     });
   });
@@ -271,6 +315,13 @@ describe("detail", () => {
     expect(dayTitle("nope", NOW)).toBe("nope");
     expect(formatAt("2026-10-30T14:05:00", NOW)).toBe("10月30日 周五 14:05");
     expect(formatAt("2025-01-02T09:00:00", NOW)).toBe("2025年1月2日 09:00");
+    // The minutes' span (#4713): the same dates, the end's time only on the start's day; the hub's when without them.
+    expect(formatSpan("2026-10-30T14:05:00", "2026-10-30T15:10:00", "x", NOW)).toBe("10月30日 周五 14:05–15:10");
+    expect(formatSpan("2026-10-30T23:30:00", "2026-10-31T00:20:00", "x", NOW)).toBe("10月30日 周五 23:30 – 10月31日 周六 00:20");
+    expect(formatSpan("2025-01-02T09:00:00", "2025-01-02T10:00:00", "x", NOW)).toBe("2025年1月2日 09:00–10:00");
+    expect(formatSpan(undefined, undefined, "2026-10-30 14:05–15:10", NOW)).toBe("2026-10-30 14:05–15:10");
+    expect(formatSpan("2026-10-30T14:05:00", undefined, "fallback", NOW)).toBe("fallback");
+    expect(formatSpan("nope", "2026-10-30T15:10:00", "fallback", NOW)).toBe("fallback");
   });
 
   it("reads a chat's recent messages by day", () => {
@@ -288,6 +339,19 @@ describe("detail", () => {
     expect(parseRecent("每周三下午的设计评审群")).toEqual([{ day: null, messages: [{ time: "", sender: "", text: "每周三下午的设计评审群" }] }]);
     expect(parseRecent(undefined)).toEqual([]);
   });
+
+  it("finds the Inbox item a recent row belongs to by the row the hub named (#15356)", () => {
+    const text = "## 2026-10-30\n- 10:20 Alice: Sure\n  tomorrow\n- 10:22 Bob: Thanks\n## 2026-10-31\n- 10:20 Alice: Sure\n  tomorrow\n";
+    const newer = { id: "i2", title: "Newer", updated_at: "2026-10-31T02:00:00Z", messages: [{ day: "2026-10-30", line: "- 10:20 Alice: Sure\n  tomorrow" }] };
+    const older = { id: "i1", title: "Older", updated_at: "2026-10-30T02:00:00Z", messages: [{ day: "2026-10-30", line: "- 10:20 Alice: Sure\n  tomorrow" }, { day: "2026-10-30", line: "- 10:22 Bob: Thanks" }] };
+    const rows = inboxOfRows([newer, older]);
+    const [d30, d31] = parseRecent(text);
+    expect(d30.messages.map((m) => rows.get(messageRowKey(d30.day, m))?.id)).toEqual(["i2", "i1"]);
+    // the same words on another day are another row
+    expect(d31.messages.map((m) => rows.get(messageRowKey(d31.day, m))?.id)).toEqual([undefined]);
+    expect(inboxOfRows(undefined).size).toBe(0);
+    expect(inboxOfRows([{ id: "i3", title: "None", updated_at: "" }]).size).toBe(0);
+  });
 });
 
 describe("问 Persona", () => {
@@ -303,7 +367,7 @@ describe("问 Persona", () => {
     const t = askPersonaText({ name: "天气 App" }, { summary: "# 天气 App\n档案", log, path: "/home/me/.persona/data/projects/weather-app" });
     expect(t.startsWith('<persona-context kind="context" title="知识库 · 天气 App" url="">\n# 天气 App\n档案\n\n时间线（最近）：\n- 2026-10-03')).toBe(true);
     expect(t).not.toContain("2026-10-02");
-    expect(t).toContain("知识库目录：/home/me/.persona/data/projects/weather-app\n</persona-context>\n\n说说「天气 App」现在怎么样了");
+    expect(t).toContain("知识库目录：/home/me/.persona/data/projects/weather-app\n</persona-context>\n\n请帮我同步「天气 App」目前的进展");
     expect(askPersonaText({ name: "韩梅梅", one_line: "产品经理" })).toContain('url="">\n产品经理\n</persona-context>');
   });
 });
@@ -327,62 +391,5 @@ describe("开 Agent", () => {
     expect(p).toMatchObject({ machineId: "desk", cwd: "~/code/weather" });
     expect(agentPreset("projects", { name: "天气 App" }, d, [])).toEqual({ prompt: p.prompt });
     expect(agentPreset("projects", { name: "x", one_line: "一句话" }, null, ["desk"]).prompt).toContain("\n一句话\n");
-  });
-});
-
-describe("recording minutes helpers", () => {
-  it("labels minutes search hits", () => {
-    expect(hitView({ path: "recordings/example/minutes.md", line: "- Design review" })).toEqual({ source: t("lib-kb.hit_minutes"), text: "Design review", day: null });
-  });
-  it("uses local clock math across midnight and keeps fractional offsets", () => {
-    const start = new Date(2026, 10, 9, 23, 59, 50).toISOString();
-    expect(recordingClock(start, 15.5)).toBe("00:00:05");
-    expect(recordingClock(start, 3615)).toBe("01:00:05");
-    expect(recordingClock("invalid", 65.9)).toBe("1:05");
-    expect(recordingClock(undefined, 3723)).toBe("1:02:03");
-    expect(transcriptLineId(15.5)).toBe("recording-line-15.5");
-    expect(transcriptLineId(15.5, true)).toBe("recording-bookmark-15.5");
-  });
-  it("targets ordered spoken lines, including gaps, not intervening bookmarks", () => {
-    const rec = recordingView("recordings", { bookmarks: [{ at: 12, label: "Review" }, { at: 20.5 }] }, [
-      { start: 20.5, end: 25, text: "Second" }, { start: 5, end: 10, text: "First" },
-    ])!;
-    expect(rec.lines.map((line) => line.seconds)).toEqual([5, 12, 20.5, 20.5]);
-    expect(transcriptTarget(rec.lines, 0)).toBe(transcriptLineId(5));
-    expect(transcriptTarget(rec.lines, 5)).toBe(transcriptLineId(5));
-    expect(transcriptTarget(rec.lines, 18)).toBe(transcriptLineId(5));
-    expect(transcriptTarget(rec.lines, 20.5)).toBe(transcriptLineId(20.5));
-    expect(transcriptTarget(rec.lines, 100)).toBe(transcriptLineId(20.5));
-    expect(transcriptTarget(rec.lines.filter((line) => line.bookmark), 12)).toBeUndefined();
-    expect(transcriptTarget([], 0)).toBeUndefined();
-  });
-});
-
-describe("recordingView", () => {
-  it("is only for recordings", () => {
-    expect(recordingView("meetings", {}, [])).toBeNull();
-  });
-  it("puts segments and bookmarks in order at their clock time", () => {
-    const start = new Date(2026, 10, 5, 9, 0, 0).toISOString();
-    const v = recordingView(
-      "recordings",
-      { started_at: start, duration: 3733, device: "watch", language: "zh-CN", complete: false, bookmarks: [{ at: 12, label: "灰度" }] },
-      [
-        { start: 20, end: 25, text: "后一段" },
-        { start: 0, end: 9, text: " 第一段 " },
-        { start: 30, end: 31, text: "  " },
-      ],
-    )!;
-    expect(v.lines).toEqual([
-      { seconds: 0, clock: "09:00:00", text: "第一段" },
-      { seconds: 12, clock: "09:00:12", text: "灰度", bookmark: true },
-      { seconds: 20, clock: "09:00:20", text: "后一段" },
-    ]);
-    expect(v.partial).toBe(true);
-    expect(v.duration).toBe(durationLabel(3733));
-    expect(v.device).not.toBe(recordingView("recordings", { device: "phone" }, [])!.device);
-  });
-  it("falls back to offsets without a start", () => {
-    expect(recordingView("recordings", { complete: true }, [{ start: 3723, end: 3730, text: "x" }])!.lines[0].clock).toBe("1:02:03");
   });
 });

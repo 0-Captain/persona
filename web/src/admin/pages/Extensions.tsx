@@ -4,8 +4,9 @@
 import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { extensionSignatureLabel } from "../../lib/extension-market";
 import { previewBlocked } from "../../lib/extension-model";
-import { bytes } from "../../lib/format";
+import { bytes, safeWebURL } from "../../lib/format";
 import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
 import { Switch } from "../../views/settings/SettingsParts";
 import { AdminError, errorText, getExtensions, getMetricsOverview, installExtension, previewExtension, rollbackExtension, setExtensionEnabled, uninstallExtension, upgradeExtension, uploadExtension } from "../api";
@@ -15,6 +16,7 @@ import { devDialog } from "../router";
 import { ExtensionMarkets } from "./ExtensionMarket";
 import { Permissions, PreviewBody } from "./ExtensionPreview";
 import { ExtensionRunning, RunColumns } from "./ExtensionRunning";
+import { linkedExtension, NetworkBlock } from "./ExtensionNetwork";
 import type { AdminExtension, ExtensionOverview, ExtensionPreview } from "../types";
 import { Card, Dot, EmptyState, ErrorBox, Field, Loader, Notice, PageHeader, Segmented, Tag, useLoad, useVisiblePoll } from "../parts";
 
@@ -57,7 +59,7 @@ export function Extensions() {
   }, [loadRunning]);
   useVisiblePoll(loadRunning, 60_000);
 
-  const replace = (p: AdminExtension) => data && set({ ...data, extensions: data.extensions.map((x) => (x.id === p.id ? p : x)) });
+  const replace = (p: AdminExtension) => set((cur) => cur && { ...cur, extensions: cur.extensions.map((x) => (x.id === p.id ? p : x)) });
   const missing = error instanceof AdminError && (error.status === 404 || error.code === "no_plugins");
 
   return (
@@ -135,8 +137,10 @@ function ExtensionRow({
   onRollBack: () => void;
   onRemove: () => void;
 }) {
-  // Dev only (screenshots): ?dialog=details opens the rows that can roll back.
-  const [open, setOpen] = useState(() => devDialog() === "details" && canRollBack(p));
+  // Dev only (screenshots): ?dialog=details opens the rows that can roll back. ?extension=<id> (the settings page's link
+  // to its network block, #5696) opens that one.
+  const linked = linkedExtension() === p.id;
+  const [open, setOpen] = useState(() => linked || (devDialog() === "details" && canRollBack(p)));
   const [busy, setBusy] = useState(false);
   const st = extensionStatus(p);
   const toggle = async (on: boolean) => {
@@ -151,6 +155,7 @@ function ExtensionRow({
     }
   };
   const contributes = Object.entries(p.contributes ?? {});
+  const sig = extensionSignatureLabel(p.market_signature);
   return (
     <div className="px-4 py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -164,6 +169,11 @@ function ExtensionRow({
               {p.version && <span className="font-mono text-[11.5px] text-ink-3">{p.version}</span>}
               {p.attached?.version && <Tag tone="red">{t("admin-logic.ext_program_version", { version: p.attached.version })}</Tag>}
               <Tag tone={p.source === "installed" ? "accent" : "gray"}>{extensionSourceLabel(p.source)}</Tag>
+              {sig && (
+                <Tag tone={sig.tone} title={p.market_signature?.key_id ? t("admin-pages-extensions.signature_key", { key: p.market_signature.key_id }) : undefined}>
+                  {sig.text}
+                </Tag>
+              )}
             </span>
             <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-3">
               <Dot tone={st.tone} pulse={p.status === "starting"} />
@@ -223,19 +233,23 @@ function ExtensionRow({
       <Collapse open={open} lazy>
         <div className="mt-3 ml-12 grid min-w-0 gap-3 pr-px pb-px">
           {p.permissions.length > 0 && <Permissions lines={p.permissions} title={t("admin-pages-extensions.can")} />}
+          <NetworkBlock p={p} onChanged={onChanged} linked={linked} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[12px]">
             {extensionRunNote(p) && <Meta label={t("admin-pages-extensions.now")}>{extensionRunNote(p)}</Meta>}
             {contributes.length > 0 && <Meta label={t("admin-pages-extensions.provides")}>{contributes.map(([point, ids]) => t("admin-pages-extensions.provides_item", { point: pointLabel(point), ids: ids.join(t("admin-pages-extensions.list_sep")) })).join(t("admin-pages-extensions.group_sep"))}</Meta>}
             {p.previous_version && <Meta label={t("admin-pages-extensions.previous_version")} mono>{p.previous_version}</Meta>}
             {p.origin && <Meta label={t("admin-pages-extensions.installed_from")} mono>{p.origin}</Meta>}
             {p.publisher && <Meta label={t("admin-pages-extensions.publisher")}>{p.publisher}</Meta>}
-            {p.homepage && (
-              <Meta label={t("admin-pages-extensions.homepage")}>
-                <a href={p.homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
-                  {p.homepage}
-                </a>
-              </Meta>
-            )}
+            {(() => {
+              const homepage = safeWebURL(p.homepage, true);
+              return homepage ? (
+                <Meta label={t("admin-pages-extensions.homepage")}>
+                  <a href={homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
+                    {homepage}
+                  </a>
+                </Meta>
+              ) : null;
+            })()}
             {p.read_only && <Meta label={t("admin-pages-extensions.changes")}>{t("admin-pages-extensions.changes_hub_json")}</Meta>}
           </dl>
           {p.warnings?.map((w) => (

@@ -5,6 +5,7 @@ import persona.core.domain.zhAny
 import persona.core.domain.zh
 import persona.core.contracts.CoreText
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCapabilities
 import org.junit.Assert.assertEquals
@@ -25,6 +26,32 @@ class SessionSourceTest {
         assertNull(old.sourceSubtitle)
         val missing = old.copy(sourceKind = "codex_app_server")
         assertFalse(missing.canRead || missing.canSend || missing.canInterrupt || missing.canApprove || missing.canTerminal || missing.canAttach)
+    }
+
+    @Test fun desktopCodexCanAnswerOnlyItsOwnAsyncQuestionWithoutApprovalSupport() {
+        val desktop = session("""{"machine_id":"m","session_id":"s","agent":"codex","agent_surface":"desktop",
+            "source_kind":"codex_history","capabilities":{"read":true,"send":true,"answer_questions":true}}""")
+        val question = JsonCodec.decodeFromString<Interaction>("""{"id":"ask","machine_id":"m","session_id":"s",
+            "kind":"question","agent":"codex","tool_name":"request_user_input_async","questions":[{"question":"Choose"}]}""")
+
+        assertFalse(desktop.canApprove)
+        assertTrue(desktop.canAnswerInteraction(question))
+        assertFalse(desktop.canAnswerInteraction(question.copy(kind = "permission")))
+        assertFalse(desktop.canAnswerInteraction(question.copy(kind = "plan")))
+        assertFalse(desktop.canAnswerInteraction(question.copy(toolName = "request_user_input")))
+        assertFalse(desktop.canAnswerInteraction(question.copy(sessionId = "another")))
+        assertFalse(desktop.copy(capabilities = SessionCapabilities(read = true, send = true)).canAnswerInteraction(question))
+        assertFalse(desktop.copy(capabilities = SessionCapabilities(read = true, answerQuestions = true)).canAnswerInteraction(question))
+    }
+
+    /** The engine an agent ran in made its own worktree, and is the one asked about it and to remove it (#6115). */
+    @Test fun theEngineThatMadeAnAgentsWorktree() {
+        assertEquals("herdr", session("""{"session_id":"s1","pane_id":"w1:p1"}""").worktreeKind)
+        assertEquals("orca", session("""{"session_id":"s1","pane_id":"orca:t1"}""").worktreeKind)
+        assertEquals("paseo", session("""{"session_id":"s1","source_kind":"runtime","space_kind":"paseo"}""").worktreeKind)
+        assertNull(session("""{"session_id":"s1","pane_id":"botmux:x1"}""").worktreeKind) // a Feishu topic, no engine
+        assertNull(session("""{"session_id":"s1","source_kind":"runtime","space_kind":"dsh"}""").worktreeKind)
+        assertNull(session("""{"session_id":"s1"}""").worktreeKind)
     }
 
     @Test fun historyIsReadOnlyAndResumesByItsThread() {
@@ -85,6 +112,28 @@ class SessionSourceTest {
         assertEquals("身份冲突", (conflict.sourceSubtitle).zhAny())
     }
 
+    // #6294, as the web and iOS: the node's word on close and rename wins; without it, a terminal's rule, as before.
+    @Test fun closeAndRenameGoByTheNodesWordElseByTheTerminal() {
+        val paseo = session(
+            """{"session_id":"paseo","status":"idle","agent":"claude","source_kind":"runtime","slot_name":"release",""" +
+                """"capabilities":{"read":true,"send":true,"close":true,"rename":true}}""",
+        )
+        assertFalse(paseo.canTerminal)
+        assertTrue(paseo.canClose && paseo.canRename)
+        val refused = paseo.copy(capabilities = paseo.capabilities!!.copy(close = false, rename = false))
+        assertFalse(refused.canClose || refused.canRename)
+        // An older node says neither: a runtime's session has no terminal, so neither, as before.
+        val older = paseo.copy(capabilities = SessionCapabilities(read = true, send = true))
+        assertFalse(older.canClose || older.canRename)
+        // A pane keeps both without a word (an old row, or a node's row that says terminal), and the node's no still wins.
+        val pane = session("""{"session_id":"s","status":"idle","pane_id":"w1:p1"}""")
+        assertTrue(pane.canClose && pane.canRename)
+        val stated = pane.copy(capabilities = SessionCapabilities(read = true, terminal = true))
+        assertTrue(stated.canClose && stated.canRename)
+        assertFalse(stated.copy(capabilities = stated.capabilities!!.copy(close = false)).canClose)
+        assertTrue(stated.copy(capabilities = stated.capabilities!!.copy(close = false)).canRename)
+    }
+
     @Test fun claudeOnlyControlsArePositive() {
         val claude = session("""{"session_id":"s","status":"idle","pane_id":"w1:p1"}""")
         assertTrue(claude.canChangeModes && claude.canTypeClaudeCommands)
@@ -96,6 +145,29 @@ class SessionSourceTest {
         assertTrue(persona.canChangeModes)
         assertFalse(persona.canTypeClaudeCommands)
         assertFalse(claude.copy(paneId = null).canTypeClaudeCommands)
+    }
+
+    @Test fun onlyClaudeInAPaneSteersItsQueue() {
+        val claude = session("""{"session_id":"s","status":"working","pane_id":"w1:p1"}""")
+        assertTrue(claude.steersQueue)
+        assertTrue(claude.copy(agent = "claude").steersQueue)
+        // Send now is Claude Code's own key in its terminal: no pane, another agent, Persona or a source can't take it.
+        assertFalse(claude.copy(paneId = null).steersQueue)
+        assertFalse(claude.copy(paneId = " ").steersQueue)
+        assertFalse(claude.copy(agent = "codex").steersQueue)
+        assertFalse(claude.copy(agent = "traex").steersQueue)
+        assertFalse(claude.copy(assistant = true).steersQueue)
+        assertFalse(claude.copy(sourceKind = "claude_cli", capabilities = SessionCapabilities(read = true, send = true)).steersQueue)
+    }
+
+    // iOS QueueSteerTests' own count: the relayed messages are the queue's last ones.
+    @Test fun theUsersOwnQueuedMessagesComeBeforeTheRelayedOnes() {
+        val queue = """{"session_id":"main","assistant":true,"status":"working","queued":["一","二","来自另一个对话"]"""
+        assertEquals("an older hub has only the user's own messages", 3, session("$queue}").ownQueued)
+        assertEquals(2, session("""$queue,"queued_relayed":1}""").ownQueued)
+        assertEquals("a stale count cannot make the own count negative", 0, session("""$queue,"queued_relayed":99}""").ownQueued)
+        assertEquals("a malformed negative count is none", 3, session("""$queue,"queued_relayed":-2}""").ownQueued)
+        assertEquals(0, session("""{"session_id":"idle","queued_relayed":1}""").ownQueued)
     }
 
     @Test fun modeCapabilityHidesUnsupportedClaude() {
@@ -155,5 +227,34 @@ class SessionSourceTest {
         assertEquals("cd -- '/tmp/my dir' && claude --resume 's'\"'\"'1'", (claude.resumeCommand()).zhAny())
         assertEquals("traex resume 'abc'", (claude.copy(agent = "traex", cwd = "").resumeCommand(id = "abc")).zhAny())
         assertEquals("cd -- '/x' && codex resume 's'\"'\"'1'", (claude.copy(agent = "codex").resumeCommand(cwd = "/x")).zhAny())
+    }
+
+    @Test fun codexTakeoverAndContinueCapabilitiesRequireReadOnlyCodexWithTakeover() {
+        val resumable = session(
+            """{"session_id":"s1","agent":"codex","source_kind":"codex_history","capabilities":{"read":true,"send":false,"takeover":{"running":true,"can_resume":true}}}""",
+        )
+        assertTrue(resumable.canContinueCodex)
+        assertTrue(resumable.canTakeover)
+
+        val continueOnly = session(
+            """{"session_id":"s2","agent":"codex","source_kind":"codex_history","capabilities":{"read":true,"send":false,"takeover":{"running":false,"can_resume":false,"reason":"encrypted_context"}}}""",
+        )
+        assertTrue(continueOnly.canContinueCodex)
+        assertFalse(continueOnly.canTakeover)
+
+        // Writable Codex sessions and sessions without capabilities.takeover offer neither.
+        val writable = session(
+            """{"session_id":"s3","agent":"codex","source_kind":"codex_app_server","capabilities":{"read":true,"send":true,"takeover":{"running":false,"can_resume":true}}}""",
+        )
+        assertFalse(writable.canContinueCodex)
+        assertFalse(writable.canTakeover)
+
+        val withoutTakeover = session("""{"session_id":"s4","agent":"codex","source_kind":"codex_history","capabilities":{"read":true}}""")
+        assertFalse(withoutTakeover.canContinueCodex)
+        assertFalse(withoutTakeover.canTakeover)
+
+        val claude = session("""{"session_id":"s5","agent":"claude","source_kind":"claude_cli","capabilities":{"read":true,"send":false,"takeover":{"running":false,"can_resume":true}}}""")
+        assertFalse(claude.canContinueCodex)
+        assertFalse(claude.canTakeover)
     }
 }

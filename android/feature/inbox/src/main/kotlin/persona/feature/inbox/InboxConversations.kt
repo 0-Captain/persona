@@ -37,6 +37,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
+import persona.core.inbox.*
 
 /** Conversation identity includes pairing and assistant ownership, even when they share the same source thread. */
 data class InboxConversationKey(val scope: String, val source: String, val account: String, val thread: String, val manager: String? = null)
@@ -128,7 +129,7 @@ data class InboxReadResult(
 )
 
 /**
- * Unread conversations whose message windows load ahead of being opened. Each window fetches and parses whole
+ * Legacy opt-in prefetch count. The app leaves body prefetch disabled; each window fetches and parses whole
  * message pages (cards through jsoup); 24 of them at once ran a real Feishu inbox out of a 192 MB heap within
  * seconds of launch (2026-11-06). Others load when the app or the capsule opens them.
  */
@@ -143,6 +144,8 @@ class InboxConversations(
     val scope: String,
     private val owner: CoroutineScope,
     private val composers: ReplyComposers,
+    /** Body prefetch is opt-in: unread metadata does not require retained message histories. */
+    private val prefetchWindows: Int = 0,
 ) {
     private val mutable = MutableStateFlow(InboxConversationList())
     val state: StateFlow<InboxConversationList> = mutable.asStateFlow()
@@ -164,7 +167,7 @@ class InboxConversations(
         owner.launch {
             repository.snapshot.map { snapshot -> buildInboxConversations(scope, snapshot).rows
                 .filter { it.section != InboxConversationSection.Done && it.section != InboxConversationSection.Read }
-                .take(PREFETCHED_WINDOWS).map { it.key }.toSet() }
+                .take(prefetchWindows).map { it.key }.toSet() }
                 .distinctUntilChanged().collectLatest { keys ->
                     synchronized(active) { prefetched = keys }
                     windows.update { it.filterKeys { key -> key in keys || synchronized(active) { key in active } } }
@@ -294,7 +297,7 @@ class InboxConversations(
                 combine(repository.conversation(key.thread, null).flowOn(asRow(key)), repository.messageReads) { window, reads ->
                     acceptWindow(key, window)
                     window.copy(messages = window.messages.map { message ->
-                        if (message.position != null && InboxMessageRead(scope, key.thread, message.id, message.position) in reads) message.copy(isRead = true) else message
+                        if (message.position?.let { InboxMessageRead(scope, key.thread, message.id, it) in reads } == true) message.copy(isRead = true) else message
                     })
                 }.distinctUntilChanged().collect { send(it) }
             } finally {

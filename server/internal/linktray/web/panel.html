@@ -12,7 +12,8 @@ body { width: var(--size-panel); }
 #main { display: flex; flex-direction: column; gap: var(--space-m); padding: var(--space-l) var(--space-l) var(--space-s); }
 header { display: flex; align-items: center; gap: var(--space-s); }
 header .title { flex: 1; font-weight: var(--weight-strong); white-space: nowrap; }
-header .mark { color: var(--accent); }
+header .mark { display: flex; }
+header .mark .helper { width: var(--size-icon-large); height: var(--size-icon-large); }
 #notice:empty { display: none; }
 #actions { display: flex; flex-direction: column; gap: var(--space-xxs); margin: 0 calc(-1 * var(--space-xs)); }
 #rename { margin: var(--space-xs) var(--space-xs); }

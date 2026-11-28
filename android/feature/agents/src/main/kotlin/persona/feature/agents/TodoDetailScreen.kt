@@ -1,9 +1,15 @@
 package persona.feature.agents
 
 import persona.core.domain.tasks.acceptedAtRest
+import persona.core.domain.tasks.deliveredAwaitingReview
+import persona.core.domain.tasks.restStatus
+import persona.core.domain.tasks.shownState
+import persona.core.domain.tasks.showsJustFinished
+import persona.core.domain.tasks.waitsForOwner
 
 import persona.core.domain.tasks.hold
 import persona.feature.chat.ReviewChecklist
+import persona.feature.chat.TaskShellQuestion
 import persona.core.designsystem.text
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,10 +22,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import persona.core.contracts.AgentState
 import persona.core.contracts.CoreText
@@ -30,14 +39,21 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.TodoState
-import persona.core.contracts.state
 import persona.core.designsystem.*
 import persona.core.domain.answer.askingLine
 import persona.core.domain.answer.firstBySession
 import persona.core.designsystem.icons.PhIcons
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.sort.slotLabel
 import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.TodoDecisionsSource
+import persona.core.domain.tasks.checksAsOpen
+import persona.core.domain.tasks.planTaskOf
+import persona.core.domain.tasks.retryLauncher
+import persona.core.domain.tasks.TriageSection
+import persona.core.domain.tasks.supersededFailedStarts
+import persona.core.domain.tasks.triage
 import java.time.Instant
 
 /** Where an agent on a to-do came from (iOS TodosLogic.agentSource): with a project, sent by another agent, the same chat. */
@@ -67,6 +83,8 @@ fun TodoDetailScreen(
     onBack: () -> Unit,
     onOpenSession: (SessionKey) -> Unit,
     onHandOff: (Todo) -> Unit,
+    /** Open another card in this task's takeover history (#5732). */
+    onOpenTodo: (String) -> Unit = {},
     onError: (String) -> Unit = {},
     now: Instant = Instant.now(),
     /** The cards waiting for an answer: a waiting agent's row says what its card asks (#3964). */
@@ -86,7 +104,7 @@ fun TodoDetailScreen(
     }
 
     if (todo == null) {
-        JPage(title = stringResource(R.string.agents_todo_detail), onBack = onBack) {
+        JPage(title = stringResource(R.string.agents_todo_detail), onBack = if (LocalIsSidebarRoot.current) null else onBack) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 JEmptyState(stringResource(R.string.agents_todo_gone), stringResource(R.string.agents_todo_gone_hint))
             }
@@ -100,11 +118,33 @@ fun TodoDetailScreen(
     var editingNotes by remember { mutableStateOf(false) }
     var titleText by remember(todo.title) { mutableStateOf(todo.title) }
     var notesText by remember(todo.notes) { mutableStateOf(todo.notes) }
+    var saving by remember { mutableStateOf(false) }
     var pastFolded by rememberSaveable { mutableStateOf(true) }
 
     val sessionMap = remember(sessions) { sessions.associateBy { it.key } }
     val sessionLookup: (SessionKey) -> Session? = remember(sessionMap) { { key: SessionKey -> sessionMap[key] } }
-    val state = todo.state(sessionLookup)
+    val placed = todo.triage(sessionLookup, now.toEpochMilli(), superseded = todo.id in supersededFailedStarts(todos))
+    val open = todo.checksAsOpen(placed)
+    val failedStart = open && !todo.startError.isNullOrBlank()
+    val canRetry = failedStart && !todo.origin.isNullOrBlank() && tasks != null
+    val plans = tasks?.plans?.collectAsState()?.value.orEmpty()
+    val failedTask = if (canRetry) planTaskOf(todo, plans) else null
+    val codedStartFailure = if (failedStart) startFailureCodeLine(failedTask?.errorCode, failedTask?.errorArgs) else null
+    var startFailureDetails by remember(todo.id, todo.startError, failedTask?.errorCode) { mutableStateOf(false) }
+    val hubFeatures = tasks?.features?.collectAsState()
+    val instead = if (canRetry) retryLauncher(failedTask, hubFeatures?.value.orEmpty()) else null
+    val retrying = TasksStore.retryKey(todo.id) in tasks?.busy?.collectAsState()?.value.orEmpty()
+    val seenOn = hubFeatures?.value?.contains("todo_seen") == true
+    LaunchedEffect(todoId, seenOn) {
+        val store = tasks ?: return@LaunchedEffect
+        if (!seenOn) return@LaunchedEffect
+        val placed = todo.triage(sessionLookup, now.toEpochMilli(), superseded = todo.id in supersededFailedStarts(todos))
+        if (!todo.showsJustFinished(placed, now.toEpochMilli())) return@LaunchedEffect
+        try { store.setTodoSeen(todo.id, true, placed.last) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { } // Opening is silently seen only if the hub accepts it.
+    }
+    val state = todo.shownState(sessionLookup)
 
     if (confirmDelete) {
         JDialog(
@@ -151,38 +191,92 @@ fun TodoDetailScreen(
 
     JPage(
         title = stringResource(R.string.agents_todo_detail),
-        onBack = onBack,
+        onBack = if (LocalIsSidebarRoot.current) null else onBack,
         actions = {
             JIconButton(PhIcons.DotsThree, stringResource(R.string.agents_todo_more), { menuOpen = true })
         },
         bottomBar = {
-            JBottomBar {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.xxs),
-                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
-                ) {
-                    JButton(
-                        text = stringResource(if (todo.isDone) R.string.agents_todo_reopen else R.string.agents_todo_complete),
-                        kind = JButtonKind.Secondary,
-                        icon = if (todo.isDone) PhIcons.ArrowClockwise else PhIcons.Check,
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    tasks?.setTodoDone(todo, !todo.isDone)
-                                } catch (e: Exception) {
-                                    onError(res.getString(R.string.agents_todo_state_failed, e.message.orEmpty()))
+            // No wider than a readable page, centered by the page frame, as iOS's row (#9009, #9008): across a tablet or an
+            // unfolded screen the buttons were each about 370dp wide. A phone is narrower than the cap and keeps its width.
+            // The cap grows with the text size, as Android's other width caps do: Japanese "Hand to agent" was cut at 1.3x
+            // in a fixed 560dp, where the uncapped bar showed it whole (iOS stacks the buttons instead).
+            JBottomBar(Modifier.widthIn(max = Tokens.Size.readable * LocalDensity.current.fontScale.coerceAtLeast(1f))) {
+                if (canRetry) {
+                    // A failed start is still open. Its one-tap launcher remedy comes first, then Retry, as on the web.
+                    FlowRow(
+                        Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.xxs),
+                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                    ) {
+                        if (instead != null) JButton(
+                            text = stringResource(persona.core.designsystem.R.string.designsystem_use_launcher_instead, instead),
+                            icon = PersonaIcons.retry,
+                            loading = retrying,
+                            enabled = !retrying,
+                            modifier = Modifier.testTag("todo-retry-launcher"),
+                            onClick = {
+                                tasks?.retryTaskOnLauncher(todo, instead) {
+                                    onError(operationFeedback(it).text.resolve(res))
                                 }
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    // A done to-do can't be handed over (the hub refuses, #1856): Reopen comes first.
-                    if (!todo.isDone) JButton(
-                        text = stringResource(R.string.agents_todo_hand_to_agent),
-                        icon = PhIcons.Robot,
-                        onClick = { onHandOff(todo) },
-                        modifier = Modifier.weight(1f)
-                    )
+                            },
+                        )
+                        JButton(
+                            text = stringResource(persona.core.designsystem.R.string.designsystem_retry),
+                            kind = if (instead == null) JButtonKind.Primary else JButtonKind.Secondary,
+                            icon = PersonaIcons.retry,
+                            loading = retrying,
+                            modifier = Modifier.testTag("todo-retry"),
+                            onClick = { tasks?.retryTask(todo) { onError(operationFeedback(it).text.resolve(res)) } },
+                        )
+                        if (open) JButton(
+                            text = stringResource(R.string.agents_todo_hand_to_agent),
+                            kind = JButtonKind.Secondary,
+                            icon = PersonaIcons.handToAI,
+                            onClick = { onHandOff(todo) },
+                        )
+                        JButton(
+                            text = stringResource(if (open) R.string.agents_todo_complete else R.string.agents_todo_reopen),
+                            kind = JButtonKind.Secondary,
+                            icon = if (open) PersonaIcons.done else PersonaIcons.retry,
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        tasks?.setTodoDone(todo, open)
+                                    } catch (e: Exception) {
+                                        onError(res.getString(R.string.agents_todo_state_failed, e.message.orEmpty()))
+                                    }
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.xxs),
+                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
+                    ) {
+                        JButton(
+                            text = stringResource(if (open) R.string.agents_todo_complete else R.string.agents_todo_reopen),
+                            kind = JButtonKind.Secondary,
+                            icon = if (open) PhIcons.Check else PhIcons.ArrowClockwise,
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        tasks?.setTodoDone(todo, open)
+                                    } catch (e: Exception) {
+                                        onError(res.getString(R.string.agents_todo_state_failed, e.message.orEmpty()))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        // A done to-do can't be handed over (the hub refuses, #1856): Reopen comes first.
+                        if (open) JButton(
+                            text = stringResource(R.string.agents_todo_hand_to_agent),
+                            icon = PhIcons.Robot,
+                            onClick = { onHandOff(todo) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
@@ -205,25 +299,35 @@ fun TodoDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val status = when (state) {
-                                TodoState.NeedsYou -> Status.NeedsYou
-                                TodoState.Unread -> Status.Unread
-                                TodoState.Working -> Status.Working
+                            val status = when {
+                                failedStart -> Status.NeedsYou
+                                state == TodoState.NeedsYou -> Status.NeedsYou
+                                state == TodoState.Unread -> Status.Unread
+                                state == TodoState.Working -> Status.Working
                                 else -> Status.Idle
                             }
                             JStatusDot(status)
                             Spacer(Modifier.width(Tokens.Space.s))
-                            if (todo.isDone) {
+                            if (todo.isCancelled) {
+                                JTag(stringResource(R.string.agents_todo_cancelled))
+                            } else if (!open) {
                                 if (todo.doneBy == "auto") {
                                     JTag(stringResource(R.string.agents_todo_auto_done))
                                 } else {
                                     JTag(stringResource(R.string.agents_todos_done))
                                 }
+                            } else if (failedStart) {
+                                JTag(TaskState.Failed.label.text())
                             } else if (todo.acceptedAtRest(sessionLookup)) {
                                 // accepted, then reopened by the hub with more work: still Accepted until a new review (#3156)
                                 JTag(stringResource(R.string.agents_todo_state_accepted), Tone.Positive)
+                            } else if (todo.waitsForOwner()) {
+                                JTag(stringResource(R.string.agents_todos_section_waiting), status = Status.NeedsYou)
+                            } else if (todo.deliveredAwaitingReview(sessionLookup)) {
+                                JTag(stringResource(R.string.agents_todos_section_awaiting_review), status = Status.Unread)
                             } else {
-                                JTag(state.label)
+                                val restStatus = todo.restStatus(sessionLookup, now.toEpochMilli())
+                                if (restStatus != null) TodoRestStatusTag(restStatus) else JTag(state.label)
                             }
                             // iOS: "Status · N agents · created X".
                             Text(
@@ -261,43 +365,61 @@ fun TodoDetailScreen(
                         }
 
                         if (editingNotes) {
+                            val dictate = key(todo.id) { persona.feature.chat.rememberDictation(
+                                { notesText = persona.feature.chat.withDictation(notesText, it) }, onError,
+                                stringResource(R.string.agents_todo_notes_dictation_prompt)) }
                             JTextField(
                                 notesText,
                                 { notesText = it },
                                 label = stringResource(R.string.agents_todo_notes_label),
                                 placeholder = stringResource(R.string.agents_todo_notes_edit_placeholder),
                                 minLines = 3,
-                                maxLines = 8
+                                maxLines = 8,
+                                readingContent = true,
+                                supportingText = dictate?.heard?.takeIf { it.isNotBlank() },
+                                trailing = dictate?.let { d -> {
+                                    persona.feature.chat.DictationMic(d, stringResource(R.string.agents_todo_notes_dictate), enabled = !saving)
+                                } },
                             )
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 JTextButton(stringResource(R.string.agents_todo_cancel), onClick = {
+                                    dictate?.cancel()
                                     titleText = todo.title
                                     notesText = todo.notes
                                     editingTitle = false
                                     editingNotes = false
-                                })
+                                }, enabled = !saving)
                                 Spacer(Modifier.width(Tokens.Space.s))
+                                // The hub refuses a blank title; the editor stays, with what was typed, until the save goes through.
                                 JButton(stringResource(R.string.agents_todo_save), onClick = {
-                                    editingTitle = false
-                                    editingNotes = false
+                                    if (saving || titleText.isBlank() || dictate?.active == true) return@JButton
+                                    saving = true
                                     scope.launch {
                                         try {
                                             tasks?.updateTodo(todo.id, title = titleText.trim(), notes = notesText.trim())
+                                            editingTitle = false
+                                            editingNotes = false
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         } catch (e: Exception) {
                                             onError(res.getString(R.string.agents_todo_save_failed, e.message.orEmpty()))
+                                        } finally {
+                                            saving = false
                                         }
                                     }
-                                })
+                                }, enabled = titleText.isNotBlank() && !saving && dictate?.active != true, loading = saving)
                             }
                         } else if (todo.notes.isNotBlank()) {
-                            Text(
-                                todo.notes,
-                                style = PersonaTheme.type.body,
-                                color = PersonaTheme.palette.ink2
-                            )
+                            ReadingContent {
+                                Text(
+                                    todo.notes,
+                                    style = PersonaTheme.type.body,
+                                    color = PersonaTheme.palette.ink2
+                                )
+                            }
                         } else {
                             Text(
                                 stringResource(R.string.agents_todo_notes_empty),
@@ -310,7 +432,14 @@ fun TodoDetailScreen(
                             )
                         }
 
-                        if (todo.isDone && todo.doneBy == "auto" && !todo.doneReason.isNullOrBlank()) {
+                        todo.cancellationReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                            Text(
+                                stringResource(R.string.agents_todo_cancelled_reason, reason),
+                                style = PersonaTheme.type.caption,
+                                color = PersonaTheme.palette.ink2
+                            )
+                        }
+                        if (!open && todo.doneBy == "auto" && !todo.doneReason.isNullOrBlank()) {
                             Text(
                                 stringResource(R.string.agents_todo_auto_reason, todo.doneReason.orEmpty()),
                                 style = PersonaTheme.type.caption,
@@ -325,6 +454,73 @@ fun TodoDetailScreen(
                 }
             }
 
+            todo.wait?.let { wait ->
+                item(key = "wait") {
+                    TodoWaitSection(wait, now, onOpenTodo)
+                }
+            }
+
+            if (failedStart) {
+                item(key = "start-failure") {
+                    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                        JNotice(
+                            stringResource(R.string.agents_todo_start_failed, codedStartFailure ?: todo.startError.orEmpty()),
+                            status = Status.Unknown,
+                            icon = PersonaIcons.error,
+                        )
+                        if (codedStartFailure != null) {
+                            // The short coded line leads; the raw hub failure remains available only on request.
+                            Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                                JTextButton(
+                                    stringResource(if (startFailureDetails) persona.core.designsystem.R.string.designsystem_details_collapse
+                                    else persona.core.designsystem.R.string.designsystem_details_expand),
+                                    { startFailureDetails = !startFailureDetails },
+                                    modifier = Modifier.testTag("todo-start-failure-details"),
+                                )
+                                if (startFailureDetails) JCodeBlock(todo.startError.orEmpty(), small = true)
+                            }
+                        }
+                        if (canRetry) tasks?.let { TaskShellQuestion(todo, failedTask, it) }
+                    }
+                }
+            }
+
+            // A takeover remains traceable in both directions: the old card links forward, the new one back (#5732).
+            val lineage = todo.lineage.orEmpty()
+            if (lineage.isNotEmpty()) {
+                item(key = "lineage-header") {
+                    JSectionHeader(stringResource(R.string.agents_todo_lineage), count = lineage.size)
+                }
+                itemsIndexed(lineage, key = { _, step -> "lineage:${step.todoId}" }) { index, step ->
+                    fun linkedTitle(id: String?): String? = id?.let { linked ->
+                        lineage.firstOrNull { it.todoId == linked }?.title?.ifBlank { null } ?: linked
+                    }
+                    val subtitle = listOfNotNull(
+                        if (step.current) stringResource(R.string.agents_todo_lineage_current) else null,
+                        linkedTitle(step.continues)?.let { stringResource(R.string.agents_todo_lineage_continues, it) },
+                        linkedTitle(step.supersededBy)?.let { stringResource(R.string.agents_todo_lineage_superseded, it) },
+                    ).joinToString(" · ").ifBlank { null }
+                    JGroupItem(GroupPosition.of(index, lineage.size)) {
+                        JRow(
+                            title = step.title.ifBlank { step.todoId },
+                            subtitle = subtitle,
+                            modifier = Modifier.testTag("todo-lineage-${step.todoId}"),
+                            onClick = if (step.current || step.todoId == todo.id) null else ({ onOpenTodo(step.todoId) }),
+                        )
+                    }
+                }
+            }
+
+            // Where its work stands (#4636, iOS TodoStageBar): only for a stage this build knows, never for general work
+            // (#3380, as the web and iOS), and ending with Done once closed with nothing left to deploy (#11590)
+            TodoStage.of(todo.stage)?.takeIf { todo.stageKind != "general" }?.let { stage ->
+                item(key = "stage") { JCard { TodoStageBar(stage, done = todo.stageDone) } }
+            }
+            // Due date, reminder and priority (#4636, iOS TodoPlanSection), saved as they change
+            item(key = "plan") {
+                val feedback = LocalAppFeedback.current
+                JCard { TodoPlanSection(todo, tasks) { feedback?.failure(it) } }
+            }
             // Decisions made on it, under the notes as on iOS and the web (#1618)
             todoDecisionsSection(decisionsState, todo, sessionLookup, now)
 
@@ -370,7 +566,7 @@ fun TodoDetailScreen(
             if (todo.currentAgents.isEmpty()) {
                 item(key = "active-empty") {
                     JEmptyState(stringResource(R.string.agents_todo_no_agents),
-                        stringResource(if (todo.isDone) R.string.agents_todo_no_agents_done_hint else R.string.agents_todo_no_agents_hint))
+                        stringResource(if (!open) R.string.agents_todo_no_agents_done_hint else R.string.agents_todo_no_agents_hint))
                 }
             } else {
                 itemsIndexed(todo.currentAgents, key = { _, a -> a.key.path }) { index, agent ->
@@ -410,7 +606,7 @@ fun TodoDetailScreen(
                             )
                             if (!agent.startError.isNullOrBlank()) {
                                 Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.l, vertical = ContentTokens.tightGap),
+                                    Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.sm),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
@@ -439,7 +635,7 @@ fun TodoDetailScreen(
             if (todo.releasedAgents.isNotEmpty()) {
                 item(key = "past-header") {
                     Row(
-                        Modifier.fillMaxWidth().clickable { pastFolded = !pastFolded }.padding(vertical = Tokens.Space.xs),
+                        Modifier.fillMaxWidth().foldToggle(open = !pastFolded) { pastFolded = !pastFolded }.padding(vertical = Tokens.Space.xs),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         JSectionHeader(
@@ -447,7 +643,7 @@ fun TodoDetailScreen(
                             count = todo.releasedAgents.size,
                             modifier = Modifier.weight(1f)
                         )
-                        JIcon(if (pastFolded) PhIcons.CaretDown else PhIcons.CaretRight, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
+                        JIcon(if (pastFolded) PhIcons.CaretRight else PhIcons.CaretDown, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
                     }
                 }
 

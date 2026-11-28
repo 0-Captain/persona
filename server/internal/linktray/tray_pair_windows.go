@@ -9,11 +9,12 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/link"
 )
 
 func (a *app) openPair(prefill, tab string) {
 	if !webViewInstalled() {
-		a.icon.balloon("Persona Link", i18n.T(a.lang, "link-tray.no_webview"))
+		showMessage(a.hwnd, "Persona Link", i18n.T(a.lang, "link-tray.no_webview"))
 		return
 	}
 	a.refresh(false)
@@ -60,19 +61,14 @@ func (a *app) openPair(prefill, tab string) {
 	w.show()
 }
 
-// setWindowIcon gives the pairing window the tray's mark in the title bar and Alt+Tab.
+// setWindowIcon gives the pairing window the Persona helper in the title bar and Alt+Tab, as the tray shows it.
 func (a *app) setWindowIcon(hwnd uintptr) {
 	dpi := dpiForWindow(hwnd)
 	for _, which := range []struct {
 		kind uintptr
 		size int
 	}{{0, smallIconSize(dpi)}, {1, int(32 * dpi / 96)}} {
-		theme := themeFor(appsDark(), false)
-		ink := ToneColors[ToneInfo][0]
-		if theme.Dark {
-			ink = ToneColors[ToneInfo][1]
-		}
-		img, err := renderGlyph("hotspot", which.size, ink, iconStroke(which.size))
+		img, err := helper(which.size)
 		if err != nil {
 			return
 		}
@@ -94,6 +90,7 @@ func (a *app) pairMessage(r request) {
 	w := a.pair
 	var args struct {
 		Raw, Machine, Listen, Mode, URL string
+		SSH                             *link.SSH
 	}
 	_ = json.Unmarshal(r.Args, &args)
 	reply := func(data any, err error) {
@@ -106,12 +103,36 @@ func (a *app) pairMessage(r request) {
 	case "parse_link":
 		w.reply(r.ID, ParseLink(a.lang, args.Raw), nil)
 	case "pair":
-		background(a, func() (string, error) { return a.host.Pair(args.Raw, args.Machine) }, func(machine string, err error) {
+		background(a, func() (string, error) { return a.host.Pair(args.Raw, args.Machine, args.SSH) }, func(machine string, err error) {
 			if err != nil {
 				reply(nil, err)
 				return
 			}
 			reply(map[string]string{"text": i18n.T(a.lang, "link-tray.paired_ok", i18n.Args{"name": machine})}, nil)
+		})
+	case "ssh_test":
+		var req link.SSH
+		if args.SSH != nil {
+			req = *args.SSH
+		}
+		background(a, func() (*link.SSH, error) { return a.host.TestSSH(req, args.Raw) }, func(norm *link.SSH, err error) {
+			if err != nil {
+				reply(nil, err)
+				return
+			}
+			reply(map[string]any{"text": SSHTestOKText(a.lang, norm.Target), "ssh": norm}, nil)
+		})
+	case "ssh_set":
+		background(a, func() (*link.SSH, error) { return a.host.SetSSH(args.SSH) }, func(saved *link.SSH, err error) {
+			if err != nil {
+				reply(nil, err)
+				return
+			}
+			text := SSHRemovedText(a.lang)
+			if saved != nil {
+				text = SSHSavedText(a.lang)
+			}
+			reply(map[string]any{"text": text, "ssh": saved}, nil)
 		})
 	case "pair_listen":
 		background(a, func() (Invitation, error) { return a.host.PairListen(args.Listen) }, func(inv Invitation, err error) {

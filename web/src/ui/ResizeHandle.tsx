@@ -39,6 +39,10 @@ export function ResizeHandle(props: {
 
   const start = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || release.current) return;
+    // Resizing can put a sidebar link under the mouse before its compatibility mousedown arrives.
+    // Suppress native link/text dragging, which otherwise cancels the resize pointer in Chrome.
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
     const id = e.pointerId;
     const x = e.clientX;
     // from the width drawn, so a drag starts where the edge is
@@ -99,7 +103,9 @@ export function ResizeHandle(props: {
       }}
       onPointerDown={start}
       onDoubleClick={onReset}
-      className={cx("absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none", edge === "right" ? "-right-1" : "-left-1", props.className)}
-    />
+      className={cx("group absolute inset-y-0 z-10 flex w-2 cursor-col-resize items-center justify-center touch-none", edge === "right" ? "-right-1" : "-left-1", props.className)}
+    >
+      <span aria-hidden className="pointer-events-none h-8 w-0.5 rounded-full bg-line-strong opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />
+    </div>
   );
 }

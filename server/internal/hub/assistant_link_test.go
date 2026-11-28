@@ -101,7 +101,7 @@ func turnEnded(t *testing.T, h *Hub, machine, id string) {
 // userRenamed is the user renaming a conversation in the app (assistant.rename, as renameSession asks).
 func userRenamed(t *testing.T, h *Hub, machine, id, title string) {
 	t.Helper()
-	if _, err := h.asst().Rename(context.Background(), machine, id, map[string]any{"title": title}); err != nil {
+	if _, err := h.asst().Rename(context.Background(), machine, id, map[string]any{"title": title}, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -233,7 +233,7 @@ func TestAssistantLinkScheduleCalls(t *testing.T) {
 	link := assistantLink{h}
 	ctx := context.Background()
 	raw, err := link.DeviceCall(ctx, assistant.DeviceCall{Device: assistant.DeviceAll, Method: assistant.DeviceDevicesList})
-	if err != nil || string(raw) != `{"complete":false,"devices":[{"id":"server","name":"server","kind":"local","home":"/home/me","online":false,"reachable":true}],"others":[],"phone_online":false}` {
+	if err != nil || string(raw) != `{"apps":[],"complete":false,"devices":[{"id":"server","name":"server","kind":"local","home":"/home/me","online":false,"reachable":true}],"others":[],"phone_online":false}` {
 		t.Fatalf("devices.list: %s %v", raw, err)
 	}
 	// (What the model configuration asks of the extensions, plugins.*, is the manager's: extmgr answers it in its process.)
@@ -265,5 +265,53 @@ func TestAssistantLinkScheduleCalls(t *testing.T) {
 	// The node is told what it keeps by the manager that connects it (internal/devices TestSetKeepTellsTheNodes).
 	if keep := h.assistantProfile().Keep; len(keep) != 2 || keep[0].SessionID != "main-0001" || keep[1].SessionID != "trip-0002" {
 		t.Fatalf("the profile keeps the main conversation and the tasks' own: %v", keep)
+	}
+}
+
+func TestAssistantLinkTaskInstructionsCapability(t *testing.T) {
+	h, n := conversationsHub(t)
+	for _, tc := range []struct {
+		protocol int
+		cap      bool
+		want     bool
+	}{{0, true, false}, {1, false, false}, {1, true, true}} {
+		n.m.mu.Lock()
+		n.m.info.Protocol = tc.protocol
+		n.m.info.Capabilities = nil
+		if tc.cap {
+			n.m.info.Capabilities = []string{"task_instructions_v1"}
+		}
+		n.m.mu.Unlock()
+		raw, err := (assistantLink{h}).DeviceCall(t.Context(), assistant.DeviceCall{Device: assistant.DeviceAll, Method: assistant.DeviceDevicesList})
+		var out struct {
+			Devices []assistant.Device `json:"devices"`
+		}
+		if err != nil || json.Unmarshal(raw, &out) != nil || len(out.Devices) != 1 || out.Devices[0].TaskInstructions != tc.want {
+			t.Fatalf("capability=%s %v", raw, err)
+		}
+	}
+}
+
+func TestAssistantLinkScratchWorkspaceCapability(t *testing.T) {
+	h, n := conversationsHub(t)
+	for _, tc := range []struct {
+		protocol int
+		cap      bool
+		want     bool
+	}{{0, true, false}, {1, false, false}, {1, true, true}} {
+		n.m.mu.Lock()
+		n.m.info.Protocol = tc.protocol
+		n.m.info.Capabilities = nil
+		if tc.cap {
+			n.m.info.Capabilities = []string{"scratch_workspace_v1"}
+		}
+		n.m.mu.Unlock()
+		raw, err := (assistantLink{h}).DeviceCall(t.Context(), assistant.DeviceCall{Device: assistant.DeviceAll, Method: assistant.DeviceDevicesList})
+		var out struct {
+			Devices []assistant.Device `json:"devices"`
+		}
+		if err != nil || json.Unmarshal(raw, &out) != nil || len(out.Devices) != 1 || out.Devices[0].ScratchWorkspace != tc.want {
+			t.Fatalf("scratch capability=%s %v", raw, err)
+		}
 	}
 }

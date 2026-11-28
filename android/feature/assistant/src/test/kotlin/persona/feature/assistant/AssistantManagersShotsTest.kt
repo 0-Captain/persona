@@ -21,6 +21,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
@@ -47,9 +48,9 @@ import java.io.File
 import java.time.Instant
 
 /**
- * The assistant page with several managers (docs/assistant/managers.md step 4): the switcher under the top bar (the default
- * first), an offline manager chosen (greyed, its composer off and saying 最后同步于, nothing sent), an online one, and
- * one manager (no switcher), in every style, light and dark. Written to `build/managers-shots/assistant-*.png`.
+ * The assistant page with several assistants: selection belongs to the sidebar, an offline current assistant is
+ * read-only and says when it last synced, and an online one can send. With one installed assistant the product
+ * header stays unchanged in every style, light and dark. Written to `build/managers-shots/assistant-*.png`.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -138,16 +139,28 @@ class AssistantManagersShotsTest {
         rule.waitForIdle()
         assertEquals("m-3fa21c", AssistantManagerChoice.current.value.manager)
         assertEquals(0, rule.onAllNodesWithText(offline).fetchSemanticsNodes().size)
-        capture("online-glass-light")
+        // The manager rename reaches the same shared name source: both the top bar and composer change together.
+        shown = shown.copy(managers = shown.managers.map { if (it.id == "m-3fa21c") it.copy(name = "公司") else it })
+        rule.waitForIdle()
+        rule.onNodeWithText("公司").assertExists()
+        rule.onNodeWithText("问 公司…").assertExists()
+        assertEquals(0, rule.onAllNodesWithText("问 工作…").fetchSemanticsNodes().size)
+        capture("renamed-online-glass-light")
         // The default: no header at all.
         AssistantManagerChoice.pick("assistant")
         rule.waitForIdle()
         assertNull(AssistantManagerChoice.current.value.manager)
         assertNull(AssistantManagerChoice.header("hub"))
-        // One manager: the page as before.
-        shown = one
+        // One installed assistant keeps the product title and no personal identity in every style.
+        shown = one.copy(managers = listOf(one.managers.first().copy(name = "Personal assistant name")))
         rule.waitForIdle()
-        capture("single-glass-light")
+        for (s in AppStyle.entries) for (d in listOf(false, true)) {
+            rule.runOnIdle { style = s; dark = d }
+            assertTrue(rule.onAllNodesWithText("Persona").fetchSemanticsNodes().isNotEmpty())
+            assertEquals(0, rule.onAllNodesWithText("Personal assistant name").fetchSemanticsNodes().size)
+            assertEquals(0, rule.onAllNodes(hasText("工作") and hasClickAction()).fetchSemanticsNodes().size)
+            capture("single-${s.key}-${if (d) "dark" else "light"}")
+        }
     }
 
     @Test fun whatThePageKnowsOfItsManager() {

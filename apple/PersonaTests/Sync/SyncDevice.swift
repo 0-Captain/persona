@@ -1,5 +1,6 @@
 import Foundation
 @testable import Persona
+import PersonaWire
 
 // One device of a sync scenario: the real AppModel, reached through the demo config's socket and requests (as Demo
 // Mode is), and what its chat page would draw, projected onto the README's view.
@@ -128,6 +129,10 @@ final class SyncDevice {
         if req.method == "GET" {
             var r: [String: JSONValue] = ["get": .string(name)]
             if let a = req.query["after_seq"].flatMap(Int.init) { r["after_seq"] = .number(Double(a)) }
+            // an op's receipt goes by the case's id for the write that op went with (#2770)
+            if name == "/ops", let op = req.path.components(separatedBy: "/").last.flatMap({ UUID(uuidString: $0) }) {
+                r["id"] = .string((firstOp.first { $0.value == op } ?? lastOp.first { $0.value == op })?.key ?? op.uuidString)
+            }
             requests.append(r)
             return nil
         }

@@ -68,6 +68,12 @@ func (s *Service) followStarts(ctx context.Context, d DeviceSessions) {
 	for _, sess := range d.Sessions {
 		key := [2]string{d.MachineID, sess.SessionID}
 		switch {
+		case sess.Starting && sess.PendingSwitch != nil:
+			// A running Agent moving to another launcher (node/launcher_switch.go), listed as starting meanwhile on the
+			// launcher it moves to: not followed. The row listed after it may run on either launcher (back on its own
+			// one when the new one did not come up: a start of the own launcher that worked, but not of the one this
+			// row names), so it says nothing of the new launcher's starts; the switch's outcome goes to the message
+			// that carried it out.
 		case sess.Starting:
 			if _, ok := b.starting[key]; !ok {
 				b.starting[key] = startWatch{launcher: cmp.Or(sess.Launcher, "claude"), seen: now}
@@ -139,7 +145,7 @@ func sessionStartErr(sess proto.Session) error {
 // failed task's error_code and error_args. Stalled starts also keep their code, with the node's existing message.
 func codedStartRefusal(err error) (string, map[string]string) {
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != proto.CodeAgentStartStalled && apierr.Sentence(i18n.Default, re.Code, nil) == "" {
+	if !errors.As(err, &re) || re.Code != proto.CodeAgentStartStalled && re.Code != proto.CodeCheckoutDirty && apierr.Sentence(i18n.Default, re.Code, nil) == "" {
 		return "", nil
 	}
 	var data map[string]any
@@ -160,7 +166,14 @@ func codedStartRefusal(err error) (string, map[string]string) {
 // user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642), else err's own text.
 func (s *Service) startFailureText(ctx context.Context, machine string, err error) string {
 	code, args := codedStartRefusal(err)
+	var checkout taskCheckoutRefusal
+	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+		return checkout.Text(s.lang(ctx))
+	}
 	if code == "" {
+		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
+			return text
+		}
 		return err.Error()
 	}
 	return startErrorText(s.lang(ctx), s.machineName(machine), proto.Session{StartError: err.Error(), StartErrorCode: code, StartErrorArgs: args})

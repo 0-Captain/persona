@@ -10,6 +10,7 @@ import persona.core.domain.parseContexts
 import persona.core.domain.inbox.InboxItem
 import org.junit.Assert.*
 import org.junit.Test
+import persona.core.inbox.*
 
 /** "Hand to AI" and the row labels, as the old app (`InboxTest`) and iOS (`InboxHandOffSheet.message`) have them. */
 @RunWith(AndroidJUnit4::class)
@@ -75,6 +76,28 @@ class InboxHandOffTest {
         val live = Session(machineId = "laptop", sessionId = "live", title = "Codex 实时", updatedAt = "2026-10-31T10:00:00Z",
             status = "idle", sourceKind = "codex_app_server", capabilities = SessionCapabilities(read = true, send = true))
         assertEquals(listOf("live"), handOffTargets(listOf(history, live)).map { it.sessionId })
+    }
+
+    @Test fun handOffDoesNotMarkDoneByDefaultForPersonaOrAnAgent() {
+        val agent = HandOffTarget("laptop", "s1", "Agent", "Computer")
+        assertFalse(handOffMarkDone(null))
+        assertFalse(handOffMarkDone(agent))
+    }
+
+    @Test fun aRememberedAgentDoesNotMarkDoneByDefault() {
+        val agent = HandOffTarget("laptop", "s1", "Agent", "Computer")
+        val resolved = InboxHandOffMemory.resolve("agent:${agent.key}") { path -> path == agent.key }
+        val remembered = agent.takeIf { resolved?.target == InboxHandOffMemory.agent(it) }
+        assertNotNull(remembered)
+        assertFalse(handOffMarkDone(remembered))
+    }
+
+    @Test fun changingTargetsKeepsTheExplicitDoneChoice() {
+        val agent = HandOffTarget("laptop", "s1", "Agent", "Computer")
+        assertTrue(handOffMarkDone(null, userChoice = true))
+        assertTrue(handOffMarkDone(agent, userChoice = true))
+        assertFalse(handOffMarkDone(agent, userChoice = false))
+        assertFalse(handOffMarkDone(null, userChoice = false))
     }
 
     @Test fun aRetryKeepsItsOperationAndAnythingElseGetsANewOne() {

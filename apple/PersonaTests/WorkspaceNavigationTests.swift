@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 struct WorkspaceNavigationTests {
     @Test func compactActivityAgesReserveRoomForTheModel() {
@@ -30,7 +31,9 @@ struct WorkspaceNavigationTests {
         #expect(!w.contains(s, catalog: []), "an incomplete catalog cannot assign provider history by directory")
         #expect(!workspace("chosen", group: "other").contains(s, catalog: [w]))
         #expect(!w.contains(try session(kind: "herdr"), catalog: [w]))
+        #expect(!w.contains(try session(kind: "tern"), catalog: [w]), "a Tern session is placed by Tern, not by its directory")
         #expect(!w.contains(try session(kind: "cindy"), catalog: [w]))
+        #expect(!w.contains(try session(kind: "t3code"), catalog: [w]))
     }
 
     @Test func explicitWorkspaceIdentityWinsOverItsDirectory() throws {

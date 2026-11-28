@@ -18,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import persona.core.contracts.InboxEventFields
 import persona.core.domain.inbox.InboxItem
+import persona.core.inbox.*
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "en")
@@ -48,8 +49,8 @@ class InboxPoliciesTest {
         assertEquals("2026-03-02T00:00:00Z", b.updatedAt)
         assertEquals(InboxPolicyTier.Action to InboxPolicyTwin.Never, c.tier to c.twin)
         assertEquals(InboxPolicyTier.None, d.tier)
-        assertEquals(listOf(R.string.inbox_policy_tier_action, R.string.inbox_policy_twin_never), c.summary)
-        assertEquals(listOf(R.string.inbox_policy_twin_first), b.summary)
+        assertEquals(listOf(persona.core.inbox.R.string.inbox_policy_tier_action, persona.core.inbox.R.string.inbox_policy_twin_never), c.summary)
+        assertEquals(listOf(persona.core.inbox.R.string.inbox_policy_twin_first), b.summary)
         assertEquals(InboxMuteOption("chat", "c1", "c1"), b.option)
         assertTrue(inboxPolicies(json("{}")).isEmpty())
         assertNull(inboxPolicy(json("""{"id":"","tag":"repo"}""")))
@@ -124,6 +125,17 @@ class InboxPoliciesTest {
         assertEquals(listOf(repo, sender), muted)
         assertEquals(listOf(repo, sender), ruled)
         assertTrue(muteAndRuleActions(res, record.copy(mutes = emptyList()), {}, {}).isEmpty())
+    }
+
+    @Test fun theChatMuteUsesWhereWithoutChangingTheRuleName() {
+        val res = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>().resources
+        val record = InboxRecord(InboxItem("1"), source = "lark", mutes = listOf(chat, sender),
+            event = InboxEventFields(where = "Launch group"))
+        val actions = muteAndRuleActions(res, record, {}, {})
+        assertEquals(listOf("Mute this conversation · Launch group", "Mute this sender · Alex",
+            "Rule for this conversation · Design", "Rule for this sender · Alex"), actions.map { it.label })
+        val withoutWhere = muteAndRuleActions(res, record.copy(event = InboxEventFields.None), {}, {})
+        assertEquals("Mute this conversation · Design", withoutWhere.first().label)
     }
 
     private class PolicyRepository(var policies: List<InboxPolicy> = emptyList()) : InboxRepository by FakeInboxRepository() {

@@ -1,5 +1,7 @@
 plugins {
     id("persona.android.library")
+    // Its tests expect CoreText in Simplified Chinese (CoreTextFallback).
+    id("persona.coretext.zh")
     id("persona.compose")
     id("persona.hilt")
 }
@@ -14,12 +16,25 @@ android {
             all {
                 it.maxHeapSize = "1g"
                 // Robolectric's API 36 shared-memory setup accesses the JDK file-descriptor bridge.
-                it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED")
+                it.jvmArgs(
+                    "--add-opens=java.base/java.io=ALL-UNNAMED",
+                    "--add-exports=java.base/jdk.internal.access=ALL-UNNAMED"
+                )
             }
         }
     }
     defaultConfig {
         manifestPlaceholders["googleOAuthScheme"] = "persona.oauth.unset"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    // #13282 shares the exact reviewed generated source and immutable adapter with instrumentation only.
+    // The ordinary main/debug/release source sets never compile either file.
+    sourceSets.named("androidTest") {
+        java.srcDir("src/test/kotlin")
+        java.filter.include(
+            "persona/feature/settings/AboutBuildSnapshot.kt",
+            "persona/feature/settings/generated/AboutBuildRow.kt",
+        )
     }
 }
 
@@ -46,9 +61,17 @@ dependencies {
     testImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("org.robolectric:robolectric:4.17")
     testImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
     implementation(project(":core:contracts"))
+    implementation(project(":core:data"))
     implementation(project(":core:hub"))
     implementation(project(":core:domain"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:navigation"))
+    implementation(project(":core:moduleapi"))
+    // The link card for the welcome page's public guide (PairingScreen.kt); feature:chat does not depend on this module.
+    implementation(project(":feature:chat"))
 }

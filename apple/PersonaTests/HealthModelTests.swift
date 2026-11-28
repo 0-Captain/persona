@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Health (docs/assistant/health.md) against a FakeHub: the space's conversations come from `GET /api/v1/assistant?space=health`,
 /// its memory from `?space=health`, a new one is started with `"space":"health"`; pushes go over the list, and the
@@ -61,6 +62,33 @@ struct HealthModelTests {
         let list = HealthModel.merge(fetched, live: live)
         #expect(list.map(\.sessionID) == ["a", "c"])
         #expect(list.first?.title == "new")
+    }
+
+    @Test func theHomeListsNewerPushedConversationsFirstAndSkipsArchivedOnes() {
+        let fetched = [Self.session("a", updated: 5)]
+        let live = [Self.session("b", updated: 9), Self.session("gone", archived: true, updated: 20), Self.session("main", space: nil, updated: 30)]
+        #expect(HealthModel.merge(fetched, live: live).map(\.sessionID) == ["b", "a"])
+    }
+
+    @Test func theHomeHasNoRowsWhenOnlyArchivedConversationsRemain() {
+        #expect(HealthModel.merge([], live: []).isEmpty)
+        #expect(HealthModel.merge([], live: [Self.session("gone", archived: true, updated: 3)]).isEmpty)
+    }
+
+    @Test func aListThatCantBeReadFallsBackToThePushedOnes() async {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant") { _ in throw APIError(status: 500, message: "hub down") }
+        let page = HealthModel(deps: deps(hub))
+        await page.load(machine: "m")
+        #expect(page.loaded)
+        #expect(page.error != nil)
+        #expect(HealthModel.merge(page.fetched, live: [Self.session("p", updated: 1)]).map(\.sessionID) == ["p"])
+    }
+
+    @Test func newInAHealthConversationOpensTheHealthPage() {
+        #expect(HealthModel.newOpensHealth(Self.session("h", updated: 1)))
+        #expect(!HealthModel.newOpensHealth(Self.session("main", space: nil, updated: 1)))
+        #expect(!HealthModel.newOpensHealth(nil))
     }
 
     @Test func theSidebarNeverListsAHealthConversation() {

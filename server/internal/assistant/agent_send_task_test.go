@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // secretary is an agent the main conversation did not hand out (a long-lived one the user opened), working on no todo.
@@ -48,6 +49,41 @@ func TestAgentSendTaskMakesATask(t *testing.T) {
 	if got := feedKinds(s, "conv1"); got != "task,routed" {
 		t.Fatalf("feed: %s", got)
 	}
+	// the agent was running before the task: its card says so (#5096, the clients' Already active)
+	if got := taskCardWake(s, "conv1", todo.ID); got != wakeActive {
+		t.Fatalf("card wake %q", got)
+	}
+}
+
+// An explicitly resumed, known non-user stop says Resumed, not Already active.
+func TestAgentSendTaskToAClosedAgentResumesIt(t *testing.T) {
+	s, f := newQuietService(t)
+	f.setSessions("box", stoppedBoxAgent("sec00001"))
+	resumingNode(f)
+	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下",
+		"resume": true, "resume_why": "The next step needs the existing context",
+		"task": map[string]any{"title": "拉周报数据"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskCardWake(s, "conv1", onlyTodo(s).ID); got != wakeResumed {
+		t.Fatalf("card wake %q", got)
+	}
+}
+
+// taskCardWake is the wake on task todoID's card in conversation conv ("" without one, or without a body).
+func taskCardWake(s *Service, conv, todoID string) string {
+	items, _, _ := s.feed(context.Background(), conv, time.Time{})
+	for _, it := range items {
+		if it.Kind != feedTask || it.Ref != todoID {
+			continue
+		}
+		var body taskCardBody
+		if len(it.Body) > 0 && json.Unmarshal(it.Body, &body) != nil {
+			return "unreadable"
+		}
+		return body.Wake
+	}
+	return ""
 }
 
 // A task handed without a title is named as task_plan's are (#3020): the instruction cleaned now, not its first 40
@@ -142,16 +178,72 @@ func TestAgentSendTaskAgainKeepsOneTask(t *testing.T) {
 	}
 }
 
-// An agent working for the user's own todo or another conversation's task stays theirs, and only the main conversation
-// hands out tasks: refused with why, nothing sent, no todo made.
+// A side conversation may hand new work to an existing agent. The card keeps that origin while main supervises it;
+// another hand-off of the same task and an ordinary reply do not create more cards (#5732).
+func TestAgentSendTaskFromSideIsSupervisedByMain(t *testing.T) {
+	s, f := newQuietService(t)
+	secretary(f)
+	args := map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下",
+		"task": map[string]any{"title": "拉周报数据", "done_when": []string{"表格链接贴回来"}}}
+	res, err := runJSON(t, s, "conv2", "agent_send", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res, "main conversation") {
+		t.Fatalf("the result does not name main supervision: %s", res)
+	}
+	todo := onlyTodo(s)
+	if todo.Origin != "conv2" || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
+		t.Fatalf("todo = %+v", todo)
+	}
+	if _, err := runJSON(t, s, "conv2", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "再加上上周对比",
+		"task": map[string]any{"title": "拉周报数据"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runJSON(t, s, "conv2", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "进展如何"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := todoNow(s, todo.ID).Supervision; got == nil || got.Supervisor != "conv1" {
+		t.Fatalf("a repeated side hand-off stole main supervision: %+v", got)
+	}
+	if _, err := runJSON(t, s, "conv2", "task_scope", map[string]any{"todo_id": todo.ID, "change": "do not let the origin accept", "why": "main remains the supervisor", "done_when": []string{"上周对比"}}); err == nil {
+		t.Fatal("the side conversation gained acceptance authority from agent_send")
+	}
+	if todoCount(s) != 1 || todoNow(s, todo.ID).ID != todo.ID {
+		t.Fatalf("duplicate task: %+v", todoNow(s, todo.ID))
+	}
+}
+
+// A direction lead owns its own hand-off even before a main conversation has been configured.
+func TestAgentSendTaskFromLeaderWithoutMainKeepsItsSupervisor(t *testing.T) {
+	s, f := newQuietService(t)
+	secretary(f)
+	f.known["lead1"] = true
+	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "", []string{"lead1"} })
+	_, err := runJSON(t, s, "lead1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下",
+		"task": map[string]any{"title": "拉周报数据", "done_when": []string{"表格链接贴回来"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	todo := onlyTodo(s)
+	if todo.Origin != "lead1" {
+		t.Fatalf("the hand-off lost its origin: %+v", todo)
+	}
+	if todo.Supervision == nil || todo.Supervision.Supervisor != "lead1" {
+		t.Errorf("the lead lost supervision without main: %+v", todo.Supervision)
+	}
+	if _, err := runJSON(t, s, "lead1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "cancelled", "note": "Cancel this task"}); err != nil {
+		t.Errorf("the planning lead could not cancel its task: %v", err)
+	}
+}
+
+// An agent working for the user's own todo or another conversation's task stays theirs: refused with why, nothing
+// sent, no todo made.
 func TestAgentSendTaskRefusesWhatIsNotItsOwn(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := t.Context()
 	secretary(f)
 	args := map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下", "task": map[string]any{"title": "拉周报数据"}}
-	if _, err := runJSON(t, s, "conv2", "agent_send", args); err == nil || !strings.Contains(err.Error(), "only the main conversation") {
-		t.Fatalf("from another conversation: %v", err)
-	}
 	for _, origin := range []string{"", "conv2"} { // the user's own todo, another conversation's task
 		theirs, err := s.createTodo(ctx, "别人的", "x", origin, "")
 		if err != nil {
@@ -196,13 +288,60 @@ func TestAgentSendTaskFailedSend(t *testing.T) {
 	}
 
 	f.setSessions("box", proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "秘书",
-		Status: proto.StatusOffline, UpdatedAt: time.Now()})
+		Status: proto.StatusOffline, UpdatedAt: time.Now(), Capabilities: &proto.SessionCapabilities{Read: true, Send: true}})
+	// A fresh, sendable fork can still start on its first message; this is not an unknown stopped terminal.
 	f.failSend = context.DeadlineExceeded
 	if _, err := runJSON(t, s, "conv1", "agent_send", args); err == nil || !strings.Contains(err.Error(), "may still arrive") {
 		t.Fatalf("unknown: %v", err)
 	}
 	if todo := onlyTodo(s); todo.DoneAt != nil || len(todo.Agents) != 1 || feedKinds(s, "conv1") != "task" {
 		t.Fatalf("unknown: %+v, feed %q", todo, feedKinds(s, "conv1"))
+	}
+}
+
+func TestAgentSendReportsUncertainDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		uncertain bool
+	}{
+		{"relayed deadline", relayedDeadline, true},
+		{"node failed after writing", nodeAfterWrite, true},
+		{"could not read the write receipt", nil, true},
+		{"node refused before writing", nodeRefused, false},
+		{"request never written", rpc.NotSent(context.DeadlineExceeded), false},
+	} {
+		for _, handoff := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/handoff=%t", tc.name, handoff), func(t *testing.T) {
+				s, f := newQuietService(t)
+				secretary(f)
+				failSends(f, tc.err)
+				if tc.err == nil {
+					f.answerNode(DeviceSessionSend, unreadableWriteReceipt)
+				}
+				args := map[string]any{"machine": "box", "session_id": "sec00001", "text": "Check the weekly figures"}
+				if handoff {
+					args["task"] = map[string]any{"title": "Weekly figures"}
+				}
+				_, err := runJSON(t, s, "conv1", "agent_send", args)
+				if err == nil || tc.err != nil && !errors.Is(err, tc.err) || strings.Contains(err.Error(), "check with agent_read before sending again") != tc.uncertain {
+					t.Errorf("agent_send returned %v; uncertain = %t", err, tc.uncertain)
+				}
+				if n := sessionSends(f); n != 1 {
+					t.Errorf("sent %d times", n)
+				}
+				_, kept := s.openTodoOfAgent("box", "sec00001")
+				if want := handoff && tc.uncertain; kept != want || (feedKinds(s, "conv1") == "task") != want {
+					t.Errorf("handoff kept = %v, feed = %q; want card = %v", kept, feedKinds(s, "conv1"), want)
+				}
+				if !tc.uncertain {
+					failSends(f, nil)
+					if _, err := runJSON(t, s, "conv1", "agent_send", args); err != nil || len(sentToAgent(f)) != 1 {
+						t.Errorf("retry after a definite refusal: %v; delivered = %v", err, sentToAgent(f))
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -295,7 +434,12 @@ func taskLedger(t *testing.T, s *Service, convs ...string) string {
 	s.todos.mu.RLock()
 	todos := make([]Todo, 0, len(s.todos.todos))
 	for _, td := range s.todos.todos {
-		todos = append(todos, copyTodoLocked(td))
+		copy := copyTodoLocked(td)
+		if copy.Supervision != nil {
+			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
+			copy.Supervision.FollowedUpAt = nil
+		}
+		todos = append(todos, copy)
 	}
 	s.todos.mu.RUnlock()
 	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
@@ -373,11 +517,10 @@ func TestAgentSendEmptyTaskIsAReply(t *testing.T) {
 			onBoxTask(t, s, "done0001", "conv2", true, "done criteria")  // another conversation's closed task
 			before := taskLedger(t, s, "conv1", "conv2")
 
-			side := prompts.RenderSideConversation(prompts.SideConversation{From: "conv1", Text: "A reply"})
+			side := prompts.RenderSideConversation("A reply")
 			for _, c := range []struct{ self, sid, receipt, sent string }{
 				{"conv1", "free0001", "Sent to free0001 on box.", "A reply"},
 				{"conv1", "peer0001", "Sent to peer0001 on box.", side},
-				{"conv1", "peeroff1", "Resumed peeroff1 on box (same session, directory and launcher) and sent.", side},
 				{"conv1", "user0001", "Sent to user0001 on box.", "A reply"},
 				{"conv1", "mine0001", "Sent to mine0001 on box.", "A reply"},
 				{"conv1", "manual01", "Sent to manual01 on box.", "A reply"},
@@ -394,6 +537,13 @@ func TestAgentSendEmptyTaskIsAReply(t *testing.T) {
 				}
 			}
 			n := len(sentToAgent(f))
+			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("peeroff1", "A reply", task)); err == nil {
+				t.Fatal("an empty task silently resumed an offline agent without provenance")
+			}
+			if len(sentToAgent(f)) != n {
+				t.Fatal("the unknown stopped agent received a message")
+			}
+			n = len(sentToAgent(f))
 			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("ro000001", "A reply", task)); err == nil ||
 				err.Error() != "这个 Agent 仅支持查看：read only" || len(sentToAgent(f)) != n {
 				t.Fatalf("read-only agent: %v", err)
@@ -406,10 +556,9 @@ func TestAgentSendEmptyTaskIsAReply(t *testing.T) {
 }
 
 // Any real value in title, done_when or expect_minutes makes it a hand-off, and so does anything that is not an object
-// of only those keys, with a hand-off's refusals (each before anything is sent, the tasks unchanged): only the main
-// conversation hands out tasks, the user's own todo stays theirs and another conversation's task stays that
-// conversation's. From the main conversation to an agent on no task it is a hand-off: a supervised task with its
-// receipt.
+// of only those keys, with a hand-off's refusals (each before anything is sent, the tasks unchanged): the user's own
+// todo stays theirs and another conversation's task stays that conversation's. A side conversation may hand out too,
+// with main supervising (#5732).
 func TestAgentSendTaskWithAnyFieldIsAHandOff(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := t.Context()
@@ -424,7 +573,6 @@ func TestAgentSendTaskWithAnyFieldIsAHandOff(t *testing.T) {
 	for i, task := range handOffTasks {
 		free := fmt.Sprintf("free%04d", i)
 		for _, c := range []struct{ self, sid, err string }{
-			{"conv2", free, "only the main conversation hands out tasks: send it without task"},
 			{"conv1", "peer0001", fmt.Sprintf("peer0001 works for task %q (%s) of another conversation: it stays that conversation's; "+
 				"nothing was sent (send it without task to only send it)", theirs.Title, theirs.ID)},
 			{"conv1", "user0001", fmt.Sprintf("user0001 is on the user's own todo %q (%s): it stays theirs; nothing was sent "+
@@ -479,11 +627,11 @@ func onlyOpen(t *testing.T, s *Service, sid string) Todo {
 	return todo
 }
 
-// A reply from the health space still asks on the phone before it goes (an empty task is no reason to refuse it):
+// A reply to an Agent in the same health space still asks on the phone before it goes (an empty task is no reason to refuse it):
 // declined, nothing is sent and the receipt says so; allowed, it goes, and neither makes a task or a feed line.
 func TestAgentSendEmptyTaskAsksBeforeItGoes(t *testing.T) {
 	f := healthHub()
-	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/src/app", Agent: "claude",
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/.persona/health/work", Agent: "claude",
 		Status: proto.StatusIdle, Title: "app"})
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
@@ -500,5 +648,174 @@ func TestAgentSendEmptyTaskAsksBeforeItGoes(t *testing.T) {
 	}
 	if n, feed := len(s.todosOf(context.Background(), "*")), feedKinds(s, "sleep-000-0000")+feedKinds(s, "main-0000-0000"); n != 0 || feed != "" {
 		t.Fatalf("%d todos, feed %q", n, feed)
+	}
+}
+
+// /exit or /quit sent as a reply to an agent on a task another conversation supervises is refused before anything is
+// sent (#3537), with the task left out, null or empty: wrapped as a side conversation it would only be typed in while
+// the tool said it went, and the agent that task runs on is not this conversation's to close. To an agent on no task,
+// on the conversation's own task, on the user's own todo or on another conversation's unsupervised task it still goes
+// bare (the node closes it), and the supervising conversation still closes its own.
+func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
+	for _, task := range []string{``, `null`, `{"title":"","done_when":[],"expect_minutes":0}`} {
+		t.Run(cmp.Or(task, "omitted"), func(t *testing.T) {
+			s, f := newQuietService(t)
+			ctx := t.Context()
+			offline := boxAgent("peeroff1")
+			offline.Status, offline.State = proto.StatusOffline, ""
+			f.setSessions("box", boxAgent("free0001"), boxAgent("peer0001"), boxAgent("user0001"), boxAgent("mine0001"),
+				boxAgent("manual01"), offline)
+			peer := onBoxTask(t, s, "peer0001", "conv2", false, "peer criteria")
+			peerOff := onBoxTask(t, s, "peeroff1", "conv2", false, "peer criteria")
+			onBoxTask(t, s, "user0001", "", false)
+			onBoxTask(t, s, "mine0001", "conv1", false, "my criteria")
+			onBoxTask(t, s, "manual01", "conv2", false)
+			before := taskLedger(t, s, "conv1", "conv2")
+
+			for _, c := range []struct {
+				sid, text string
+				todo      Todo
+			}{{"peer0001", "/exit", peer}, {"peer0001", " /quit\n", peer}} {
+				if res, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs(c.sid, c.text, task)); err == nil ||
+					err.Error() != exitRefusal(c.sid, c.todo, c.text) {
+					t.Fatalf("%q to %s: %q %v", c.text, c.sid, res, err)
+				}
+			}
+			if res, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("peeroff1", "/exit", task)); err != nil ||
+				res != "peeroff1 has already stopped: nothing was sent." {
+				t.Fatalf("stopped /exit: %q %v (task %s)", res, err, peerOff.ID)
+			}
+			if task == "" { // agent_interrupt's then is refused the same way, before the turn is stopped
+				args := json.RawMessage(`{"machine":"box","session_id":"peer0001","then":"/exit"}`)
+				if res, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || err.Error() != exitRefusal("peer0001", peer, "/exit") {
+					t.Fatalf("agent_interrupt then /exit: %q %v", res, err)
+				}
+				if got := f.interrupted(); len(got) != 0 {
+					t.Fatalf("interrupted %v", got)
+				}
+			}
+			if sent := sentToAgent(f); len(sent) != 0 {
+				t.Fatalf("a refused /exit was sent: %q", sent)
+			}
+			for _, sid := range []string{"free0001", "user0001", "mine0001", "manual01"} {
+				if res, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs(sid, "/exit", task)); err != nil || res != "Sent to "+sid+" on box." {
+					t.Fatalf("/exit to %s: %q %v", sid, res, err)
+				}
+			}
+			if res, err := s.runTool(ctx, "server", "conv2", "agent_send", sendArgs("peer0001", "/exit", task)); err != nil ||
+				res != "Sent to peer0001 on box." {
+				t.Fatalf("/exit from the supervisor: %q %v", res, err)
+			}
+			if sent := sentToAgent(f); !slices.Equal(sent, []string{"/exit", "/exit", "/exit", "/exit", "/exit"}) {
+				t.Fatalf("sent %q", sent)
+			}
+			// With an attachment the text is no command (the node closes nothing): it goes as any reply does.
+			newFakeFiles(f, map[string][]byte{"/x/conv1/images/1.png": []byte("png-bytes")})
+			args := json.RawMessage(strings.TrimSuffix(string(sendArgs("peer0001", "/exit", task)), "}") + `,"attachments":["/x/conv1/images/1.png"]}`)
+			if res, err := s.runTool(ctx, "server", "conv1", "agent_send", args); err != nil || !strings.HasPrefix(res, "Sent to peer0001 on box.") {
+				t.Fatalf("/exit with an attachment: %q %v", res, err)
+			}
+			if sent := sentToAgent(f); len(sent) != 6 || !strings.HasPrefix(sent[5], prompts.RenderSideConversation("/exit")) {
+				t.Fatalf("/exit with an attachment: sent %q", sent[5:])
+			}
+			if after := taskLedger(t, s, "conv1", "conv2"); after != before {
+				t.Fatalf("/exit changed the tasks:\n%s\nwas\n%s", after, before)
+			}
+		})
+	}
+}
+
+// exitRefusal is agent_send's and agent_interrupt's answer to /exit for agent sid on another conversation's task todo.
+func exitRefusal(sid string, todo Todo, text string) string {
+	return fmt.Sprintf("%s works for task %q (%s) of another conversation: %s asks to close the agent that task runs on, which is not "+
+		"this conversation's to do; nothing was sent or stopped. The user can close it in the app, or with agent_archive and close "+
+		"once it is idle and they confirm on the phone", sid, todo.Title, todo.ID, strings.TrimSpace(text))
+}
+
+// From the health space the refusal comes before the phone is asked: no card, nothing sent.
+func TestAgentSendExitToAnotherConversationsAgentAsksNothing(t *testing.T) {
+	f := healthHub()
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/.persona/health/work", Agent: "claude",
+		Status: proto.StatusIdle, Title: "app"})
+	s := newTestService(t, f)
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
+	ctx := t.Context()
+	todo, err := s.createTodo(ctx, "Chart the app", "notes", "main-0000-0000", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTodo(ctx, todo.ID, "main-0000-0000", []string{"a chart"}, 30)
+	if err := s.linkTodoAgent(ctx, todo.ID, "server", "code-0000-0000", todo.Title, "/home/me/.persona/health/work", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var out string
+	var isErr bool
+	go func() {
+		defer close(done)
+		out, isErr = spaceTool(t, s, "sleep-000-0000", "agent_send", `{"session_id":"code-0000-0000","text":"/exit"}`)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("waited for the phone: %+v", s.pendingQuestions())
+	}
+	if !isErr || !strings.Contains(out, "asks to close the agent that task runs on") || len(s.pendingQuestions()) != 0 ||
+		len(sentToAgent(f)) != 0 {
+		t.Fatalf("%s, sent %q", out, sentToAgent(f))
+	}
+}
+
+// The check is made again once the phone answered (#3537): an agent that became another conversation's task while the
+// user was asked is not closed by an approved /exit, nor sent it wrapped as a side conversation, from agent_send or as
+// agent_interrupt's then.
+func TestAgentSendExitRecheckedAfterThePhone(t *testing.T) {
+	for _, tc := range []struct{ tool, args string }{
+		{"agent_send", `{"session_id":"code-0000-0000","text":"/exit"}`},
+		{"agent_interrupt", `{"machine":"server","session_id":"code-0000-0000","then":"/exit"}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			f := healthHub()
+			f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/.persona/health/work",
+				Agent: "claude", Status: proto.StatusIdle, Title: "app"})
+			s := newTestService(t, f)
+			setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
+			ctx := t.Context()
+			done := make(chan struct{})
+			var out string
+			var isErr bool
+			go func() {
+				defer close(done)
+				out, isErr = spaceTool(t, s, "sleep-000-0000", tc.tool, tc.args)
+			}()
+			var qs []proto.Interaction
+			waitFor(t, "the card on the phone", func() bool { qs = s.pendingQuestions(); return len(qs) > 0 })
+			if len(qs) != 1 {
+				t.Fatalf("no card on the phone: %+v", qs)
+			}
+			// While the phone is asked, the main conversation takes the agent under its supervision.
+			todo, err := s.createTodo(ctx, "Chart the app", "notes", "main-0000-0000", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.superviseTodo(ctx, todo.ID, "main-0000-0000", []string{"a chart"}, 30)
+			if err := s.linkTodoAgent(ctx, todo.ID, "server", "code-0000-0000", todo.Title, "/home/me/.persona/health/work", "claude"); err != nil {
+				t.Fatal(err)
+			}
+			allow := true
+			raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
+			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: qs[0].ID, Answer: raw}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no answer after the phone")
+			}
+			if !isErr || !strings.Contains(out, "asks to close the agent that task runs on") || len(sentToAgent(f)) != 0 ||
+				len(f.interrupted()) != 0 {
+				t.Fatalf("%s, sent %q, interrupted %v", out, sentToAgent(f), f.interrupted())
+			}
+		})
 	}
 }

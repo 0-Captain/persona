@@ -9,8 +9,80 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+var nativeClaudeModel = lazyre.New(`(?i)(?:^|[/:.@_-])claude(?:[-_]|$)`)
+
+func nonClaudeDispatchModel(models ...string) string {
+	for _, model := range models {
+		if proto.ValidModelID(model) && !isTierAlias(model) && !nativeClaudeModel.MatchString(proto.TrimModelWindow(model)) {
+			return model
+		}
+	}
+	return "deepseek-chat"
+}
+
+func dispatchClaudeEnv(env map[string]any, aliases proto.ModelAliases, model string) string {
+	get := func(key string) string {
+		value, _ := env[key].(string)
+		return value
+	}
+	configured := nonClaudeDispatchModel(get("ANTHROPIC_MODEL"), model)
+	for _, key := range tierModelVars {
+		env[key] = nonClaudeDispatchModel(get(key), configured)
+	}
+	for key, value := range aliases.Env() {
+		env[key] = value
+	}
+	if aliases["subagent_model"] == "" {
+		env["CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL"] = get("CLAUDE_CODE_SUBAGENT_MODEL")
+	}
+	env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
+	return configured
+}
+
+func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, settings string, aliases proto.ModelAliases, requested string) (string, string, error) {
+	if err := aliases.Validate(); err != nil {
+		return "", "", err
+	}
+	if settings == "" {
+		if _, managed := n.managedLauncher(launcher); managed {
+			return "", "", errors.New("cannot prepare managed Claude dispatch settings")
+		}
+		settings = n.launcherOwnSettings(ctx, launcher)
+	}
+	merged := map[string]any{}
+	if settings != "" {
+		var err error
+		merged, err = readLauncherSettings(settings, cwd, n.home)
+		if err != nil {
+			return "", "", errors.New("cannot read Claude settings for model_aliases")
+		}
+	}
+	env, _ := merged["env"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	model, _ := merged["model"].(string)
+	configured := dispatchClaudeEnv(env, aliases, model)
+	selected := resolveTier(planTier(requested), func(key string) string {
+		value, _ := env[key].(string)
+		return value
+	})
+	if selected == "" || isTierAlias(selected) || strings.EqualFold(proto.TrimModelWindow(selected), "claude") {
+		selected = withMarker(requested, configured)
+	}
+	env["ANTHROPIC_MODEL"] = selected
+	merged["model"], merged["env"] = selected, env
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", "", errors.New("cannot encode Claude settings for model_aliases")
+	}
+	path, err := writeSettings(n.dir, "model-aliases-"+newUUID()+".json", raw)
+	return path, selected, err
+}
 
 // A launcher alias can bring its own settings (`alias work="claude --settings ~/.claude/settings.work.json …"`, with
 // the gateway, its token and the model in that file's env). Every claude start Persona makes adds its own --settings
@@ -24,11 +96,11 @@ import (
 // claudeSettings is the --settings a claude start of launcher passes: ours (a file in n.dir), or, when the launcher
 // is an alias with its own --settings, the two merged into launcher-settings/<launcher>-<ours>. cwd is where claude
 // runs (a relative path in the alias is from there). Anything wrong with the launcher's file: ours, as before.
-func (n *Node) claudeSettings(ctx context.Context, launcher, ours, cwd string) string {
+func (n *Node) claudeSettings(ctx context.Context, launcher, ours, cwd string, configDir ...string) string {
 	if m, ok := n.managedLauncher(launcher); ok {
 		// A managed launcher has no settings file of its own, but its gateway and key must beat the user's global
 		// settings env (another gateway): put them in ours.
-		if path, err := n.mergeManagedSettings(launcher, m, ours); err != nil {
+		if path, err := n.mergeManagedSettings(launcher, m, ours, configDir...); err != nil {
 			n.logf("launcher %s: its gateway not merged with Persona's settings: %v", launcher, err)
 			return ours
 		} else {
@@ -92,7 +164,7 @@ func (n *Node) mergeLauncherSettings(launcher, own, ours, cwd string) (string, e
 
 // mergeManagedSettings writes ours with the managed launcher's env on top and says where (see writeSettings). ours
 // "": the env alone, for a start whose hooks go in a plugin (hooksplugin.go).
-func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ours string) (string, error) {
+func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ours string, configDir ...string) (string, error) {
 	mine := map[string]any{}
 	name := launcher + "-env-settings.json"
 	if ours != "" {
@@ -127,7 +199,7 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 	// environment's, which `personad launch` fills from the shell, else the user's other spelling (withInheritedNoProxy),
 	// and which a pinned one here would replace (#6238). Any other list is pinned as it is.
 	if ours, _ := env["NO_PROXY"].(string); mergesNoProxy(l) && ours != "" {
-		user := n.userNoProxy(l)
+		user := n.userNoProxy(l, configDir...)
 		for _, k := range []string{"NO_PROXY", "no_proxy"} {
 			if theirs := user[k]; theirs != "" {
 				env[k] = mergeNoProxy(ours, theirs)
@@ -138,12 +210,24 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 	}
 	// A proxy the user's settings give every claude that no longer answers would hold this launcher's requests until
 	// they time out; one the launcher does not set itself is taken away (deadproxy.go, #5953).
-	for _, k := range n.deadSettingsProxies(env, l.BaseURL) {
+	if len(configDir) > 0 {
+		// Config selection precedes settings load. The caller supplies the real
+		// profile; do not turn that selection into a settings.env override.
+		delete(env, "CLAUDE_CONFIG_DIR")
+	}
+	for _, k := range n.deadSettingsProxies(env, l.BaseURL, configDir...) {
 		env[k] = ""
 		n.logf("launcher %s: the proxy in Claude's settings.json (%s) does not answer; it runs without it", launcher, k)
 	}
+	if l.AgentType() == "claude" && !l.Withheld {
+		env[managedSettingsConfigEnv] = managedClaudeFingerprint(l)
+	}
 	mine["env"] = env
 	mine["enableArtifact"] = false // artifactsOff: a gateway cannot carry them
+	// A managed launcher brings its own gateway key, so the computer's user-global apiKeyHelper (~/.claude/settings.json)
+	// can only authenticate it against the wrong gateway: Claude Code runs the helper and sends its token in the other
+	// auth header, and the launcher's gateway answers 401. An empty string disables the helper for this start.
+	mine["apiKeyHelper"] = ""
 	out, err := json.MarshalIndent(mine, "", "  ")
 	if err != nil {
 		return "", err

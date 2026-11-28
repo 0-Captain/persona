@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -203,7 +204,6 @@ func TestTodayCardReadsNoPlans(t *testing.T) {
 	loc := e.s.location(ctx)
 	now := time.Now().In(loc)
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	// task_plans and assistant_feed are not truncated between tests, so the names are fresh.
 	conversation := "today_" + randomHex(6)
 	planCard := func(i int, at time.Time) {
 		t.Helper()
@@ -327,5 +327,31 @@ func TestTodayCardConcurrentOpensMakeOne(t *testing.T) {
 	}
 	if n := s.tasks.todayLocks.len(); n != 0 {
 		t.Fatalf("%d conversation locks kept after the opens, want none", n)
+	}
+}
+
+// The "Today" card takes the meetings and the @-me chats from one ask of the connectors (#2885).
+func TestTodayCardAsksTheConnectorsOnce(t *testing.T) {
+	s, f := newTaskService(t)
+	ctx := context.Background()
+	now := time.Now()
+	f.liveStates = []any{connector.SnapshotData{
+		Chats:    &connector.SnapshotChats{AtMe: []connector.SnapshotChat{{Name: "发布群", Unread: 2}}, Other: []connector.SnapshotChat{{Name: "闲聊", Unread: 5}}},
+		Meetings: []connector.SnapshotMeeting{{Start: now.Add(time.Hour), End: now.Add(2 * time.Hour), Title: "周会"}},
+	}}
+	it, made, err := s.ensureToday(ctx, "conv1")
+	if err != nil || !made {
+		t.Fatalf("today = %+v made=%v err=%v", it, made, err)
+	}
+	f.mu.Lock()
+	asks := f.snapshotAsks
+	f.mu.Unlock()
+	if asks != 1 {
+		t.Fatalf("asked the connectors %d times for one card, want 1", asks)
+	}
+	var body todayBody
+	_ = json.Unmarshal(it.Body, &body)
+	if len(body.Meetings) != 1 || body.Meetings[0].Title != "周会" || len(body.AtMe) != 1 || body.AtMe[0].Name != "发布群" || body.Unread != 1 {
+		t.Fatalf("body = %+v", body)
 	}
 }

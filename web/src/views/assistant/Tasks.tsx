@@ -1,10 +1,14 @@
+import { conversationPage } from "../../lib/conversation-page";
 // The unified entry in the assistant's conversation (docs/assistant/unified-entry.md; iOS Views/Assistant/Tasks): the plan card,
-// task cards that follow their agents, the hub's lines (answered, receipt, routed), the "Today" card, message cards about
+// task cards that follow their agents, the hub's lines (answered, routed; receipts, reviews and reports are not drawn,
+// #8237), the "Today" card, message cards about
 // a task, quick results, the dock above the composer, the tasks' questions, the route chip, and a task's detail in the
 // side panel.
-import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { taskMeter, type TaskCardMetadata } from "../../lib/task-cards";
+import { agentRowKey, agentRowLabel, agentRowMark, agentRowTone, todoChipLabel, todoChipState } from "../../lib/task-row-status";
 import { assistantEntries, type NeedsYouItem } from "../../lib/assistant-entries";
+import { directUserInteraction, directUserWaiting, directWaitingCount, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import {
   answeredItems,
@@ -12,21 +16,17 @@ import {
   cardSent,
   dayLabel,
   dismissPlan,
-  draftPlaceholder,
   field,
   feedNotice,
   getFeedState,
-  receiptState,
-  isToday,
   sentByPersona,
-  later,
-  planEditsToSend,
   planUltracodeToSend,
   removeTask,
   retryKey,
   retryTask,
-  sendMessage,
+  routeTodoId,
   startFailure,
+  startInFlight,
   setRoute,
   startPlan,
   todayFailedRow,
@@ -37,45 +37,73 @@ import {
   type TaskPlan,
   type TodayBody,
 } from "../../lib/feed";
-import { runningWorkflows, workflowLine } from "../../lib/workflows";
-import { dockAgents, type DockAgent, interruption, isRemovable, mostUrgentAgent, openAsk, runningSubagents, taskNow, todoStatus, TODO_STATUS_INFO, waitingLine, type SessionLookup, type Todo, type TodoStatus } from "../../lib/todos";
-import { TodoAskLine } from "../TodoAsk";
-import { usageLimitContinues, usageLimitLabel } from "../../lib/usage-limit";
-import { parseAPIError } from "../../lib/api-errors";
-import { boardSections, type BoardSectionKey } from "../../lib/task-board";
-import { openPanel } from "../../lib/panel";
+import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
+import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, stoppedReason, taskNow, todoStatus, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type SessionLookup, type Todo, type TodoStatus } from "../../lib/todos";
+import { hasActiveAgentWork } from "../../lib/todo-triage";
+import { errorText } from "../../lib/api";
+import { usageLimitLabel } from "../../lib/usage-limit";
+import { openAgent, openTask } from "../../lib/handoff";
 import { navigate } from "../../lib/router";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { Markdown } from "../../ui/Markdown";
 import { LiveCard } from "../../ui/AssistantCard";
 import type { AssistantView } from "../../lib/extension-wire";
-import { getState, hubHas, taskSessionLookup, useStore, type State } from "../../lib/store";
-import type { AgentState, Interaction, Machine, Session } from "../../lib/types";
-import { Button, Collapse, cx, Dialog, IconButton, Menu, toast, useNow } from "../../ui/atoms";
+import { getState, hubHas, putTodo, refreshTodos, taskSessionLookup, useStore, type State } from "../../lib/store";
+import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
+import { Button, Collapse, cx, Loading, Menu, toast, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
-import { useClamped } from "../../ui/use-clamped";
 import { Icon, type IconName } from "../../ui/icons";
-import { ReportLine, ReviewBadge, ReviewLine } from "./Supervision";
-import { AcceptRow, BriefCard } from "./Brief";
-import { SentLine, TaskSentList } from "./Sent";
-import { latestReview, progressLine } from "../../lib/supervision";
-import { planLabel, planLine, planShown } from "../../lib/plan";
-import { AnsweredCard, InteractionCard } from "../chat/Interactions";
-import { MessageActions } from "../chat/MessageActions";
-import { clock, sessionTitle, stateOf } from "../../lib/format";
-import { formatDate, t } from "../../i18n";
+
+// A morning/evening briefing card (views/assistant/Brief.tsx) loads with the first `brief` item, not with the first
+// screen; a task's open acceptance ask loads its AcceptRow through NeedsYouPart (TaskDecision.tsx already imports it).
+const BriefCard = lazyPage(() => import("./Brief").then((m) => m.BriefCard));
+// A plan task's brief (#3822) comes with the first plan card that has one, as the decision row does.
+const PlanBrief = lazy(() => import("./TaskBrief").then((m) => ({ default: m.PlanBrief })));
+const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
+
+// A decision's row comes with the tray's first decision, not with the first screen (startup-preload's budget); the
+// same chunk has a suggested rule's line (#5802), which comes with the first card that carries one, and a task whose
+// Agent did not start (#10365), which comes with the first such row.
+const NeedsYouPart = lazy(() => import("./TaskDecision"));
+/** The suggested rule's line of a card, drawn right after it; nothing for a card without the field, unless Always
+ *  was answered on it here (the line then says what was made, though the hub sent the card again without the field). */
+const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
+underCard.line = ruleLine;
+import { SentLine } from "./Sent";
+import { feedWake, HandoffCard, HandoffCards, itemPlan, planTaskTodo, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
+import { acceptanceStands, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
+import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
+import { namedLauncher, providerIdNote, providerTitle, useProviderNames } from "../../lib/provider-names";
+import { sameManager, useChosenManager, useLinkManager, useShownManager } from "../../lib/manager-choice";
+import { AnsweredSummary, InteractionCard, underCard } from "../chat/Interactions";
+import type { RuleCard } from "../../lib/rule-suggestion";
+import { sessionTitle, stateOf } from "../../lib/format";
+import { formatDate, formatList, t } from "../../i18n";
 import { interactionAsk } from "../../lib/inbox";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
-import { Empty } from "./parts";
-import { PlanEditDialog } from "./PlanEdit";
-import { machineStartBlocked, todoUltracode, ULTRACODE_FEATURE } from "../../lib/ultracode";
-import { UltraMark, UltracodeChip } from "../chat/Ultracode";
+import { lazyPage } from "../../lib/lazy-page";
+const PlanEditDialog = lazyPage(() => import("./PlanEdit").then((m) => m.PlanEditDialog));
+// "All" opens it: its code and its lib/task-board load then, not with the first screen (#4656)
+const TaskBoard = lazyPage(() => import("./TaskBoard").then((m) => m.TaskBoard));
+export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
+const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
+// the Finished tray's rows, seeing one and its empty line come with its first opening, in the Parked rows' chunk (#10922)
+export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
+import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
+import type { TaskWorkspace } from "../../lib/feed";
+import { machineStartBlocked, ULTRACODE_FEATURE } from "../../lib/ultracode";
+import { UltracodeChip } from "../chat/Ultracode";
 import { byTime } from "../../lib/times";
-import { stateName } from "../../lib/state-labels";
+import { useStoreRows } from "../../lib/store-rows";
+import { decisionCards, decisionKey, type DecisionCard } from "../../lib/decision-pager";
+import { useDecisionPager } from "./decision-dock";
+import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
+import { stateName, waitSummary, type WaitReason } from "../../lib/state-labels";
+import { statusWord, todoLook, waitOf } from "../../lib/todo-wait-reason";
+import { EDITABLE } from "../../lib/shortcuts";
 
 // ── what a task is now ──
 
-function useTaskLookup() {
+export function useTaskLookup() {
   const sessions = useStore((s) => s.sessions);
   const sessionSummaries = useStore((s) => s.sessionSummaries);
   const taskRows = useStore((s) => s.taskRows);
@@ -91,60 +119,19 @@ function useTaskLookup() {
 // shallow compare skips the render. A push about its own agent, card or machine still draws it again.
 
 /** What a task is now, from the store: its status and its lead agent. */
-function taskNowIn(s: State, todo: Todo, plans: Record<string, TaskPlan>): { status: TodoStatus; lead?: Session } {
+function taskNowIn(s: State, todo: Todo, plans: Record<string, TaskPlan>): TaskNow {
   const lookup = answeredLookup(taskSessionLookup(s), s.interactions, s.answered);
-  return { status: statusOf(todo, lookup, plans), lead: mostUrgentAgent(todo, lookup)?.session };
+  const status = statusOf(todo, lookup, plans);
+  return { status, lead: mostUrgentAgent(todo, lookup)?.session, wait: waitOf(todo, status, lookup), active: hasActiveAgentWork(todo, lookup), supervisorLabel: todoSupervisorLabel(todo, status, lookup) };
 }
 
-/** A task's status (undefined without the task). */
-function useTaskStatus(todo: Todo | undefined): TodoStatus | undefined {
-  const plans = useFeed((s) => s.plans);
-  return useStore((s) => (todo ? statusOf(todo, answeredLookup(taskSessionLookup(s), s.interactions, s.answered), plans) : undefined));
-}
+/** A task's status, lead agent and, while it waits, what it waits on (#11090, lib/todo-wait-reason.ts waitOf). */
+type TaskNow = { status: TodoStatus; lead?: Session; wait?: WaitReason; active: boolean; supervisorLabel?: string };
 
 /** A task's status and lead agent (undefined without the task). */
-function useTaskNow(todo: Todo | undefined): { status: TodoStatus; lead?: Session } | undefined {
+export function useTaskNow(todo: Todo | undefined): TaskNow | undefined {
   const plans = useFeed((s) => s.plans);
   return useStore((s) => (todo ? taskNowIn(s, todo, plans) : undefined));
-}
-
-/** Whether a task shows the Agent list row's ultracode mark (#12, lib/ultracode todoUltracode): its agents', else its
- *  plan task's before any agent started. */
-function useTaskUltracode(todo: Todo | undefined): boolean {
-  const plans = useFeed((s) => s.plans);
-  const planned = todo?.plan_id ? plans[todo.plan_id]?.tasks.find((p) => p.todo_id === todo.id) : undefined;
-  return useStore((s) => (todo ? todoUltracode(todo, answeredLookup(taskSessionLookup(s), s.interactions, s.answered), planned) : false));
-}
-
-/** A task's title on its card and its folded line, with the Agent list row's ultracode mark right after it while on
- *  (#12); without it, the title is drawn as before. */
-function TaskTitle({ title, ultra, mark, className }: { title: string; ultra: boolean; mark: number; className: string }) {
-  if (!ultra) return <span className={cx("min-w-0 flex-1 truncate", className)}>{title}</span>;
-  return (
-    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <span className={cx("min-w-0 truncate", className)}>{title}</span>
-      <UltraMark size={mark} />
-    </span>
-  );
-}
-
-/** Two rows with the same fields, each the same value or object. */
-function sameRow(a: object, b: object): boolean {
-  const ka = Object.keys(a), kb = Object.keys(b);
-  return ka.length === kb.length && ka.every((k) => Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
-}
-
-/** useStore for a list of rows a selector builds: useStore compares one level down only, and rows made anew always
- *  differ, so the last list stands while every row has the same fields as before. */
-function useStoreRows<T extends object>(select: (s: State) => T[]): T[] {
-  const last = useRef<T[] | null>(null);
-  return useStore((s) => {
-    const rows = select(s);
-    const prev = last.current;
-    if (prev && prev.length === rows.length && rows.every((r, i) => sameRow(r, prev[i]))) return prev;
-    last.current = rows;
-    return rows;
-  });
 }
 
 export function useTodo(id: string | undefined): Todo | undefined {
@@ -152,7 +139,7 @@ export function useTodo(id: string | undefined): Todo | undefined {
 }
 
 /** A task's status, failed too when a hub from before #1077 left it open and only its plan says the start failed. */
-function statusOf(todo: Todo, lookup: SessionLookup, plans: Record<string, TaskPlan>): TodoStatus {
+export function statusOf(todo: Todo, lookup: SessionLookup, plans: Record<string, TaskPlan>): TodoStatus {
   const st = todoStatus(todo, lookup);
   return st === "not_started" && startFailure(todo, plans) ? "failed" : st;
 }
@@ -165,47 +152,19 @@ export function removeTaskNow(todo: Todo) {
   );
 }
 
-/** Right-click on a task's card, line or pill: "Remove task" when nothing of it runs (iOS: the long press). */
-function useTaskMenu(todo: Todo | undefined, status: TodoStatus | undefined) {
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const can = Boolean(todo && status && isRemovable(status));
-  return {
-    onContextMenu: (e: React.MouseEvent<HTMLElement>) => {
-      if (!can) return;
-      e.preventDefault();
-      setAnchor(e.currentTarget);
-    },
-    menu:
-      anchor && todo ? (
-        <Menu
-          anchor={anchor}
-          onClose={() => setAnchor(null)}
-          items={[{ key: "remove", label: t("assistant-tasks.remove_ellipsis"), icon: "trash", danger: true, onSelect: () => removeTaskNow(todo) }]}
-        />
-      ) : null,
-  };
+/** The task's state as an agent state, for its dot and tone. `starting`: a not-started task's Agent is being started
+ *  (startInFlight); one nobody dispatched is still, as on the To-dos page (#7552). */
+function dotState(st: TodoStatus, starting = true): AgentState {
+  return st === "needs_you" || st === "interrupted" ? "needs_you" : st === "usage_limit" ? "idle" : st === "working" || st === "waiting" || (st === "not_started" && starting) ? "working" : st === "unread" ? "unread" : st === "follow_up" ? "idle" : "offline"; // done, failed, not started
 }
 
-/** The task's state as an agent state, for its dot and tone. */
-function dotState(st: TodoStatus): AgentState {
-  return st === "needs_you" || st === "interrupted" ? "needs_you" : st === "usage_limit" ? "idle" : st === "working" || st === "waiting" || st === "not_started" ? "working" : st === "unread" ? "unread" : st === "follow_up" ? "idle" : "offline"; // done, failed
-}
-
-const TONE: Record<string, string> = {
-  red: "text-red",
-  green: "text-green",
-  amber: "text-orange",
-  idle: "text-ink-2",
-  off: "text-ink-3",
-};
-
-function TaskMark({ status, size = 9 }: { status: TodoStatus; size?: number }) {
+function TaskMark({ status, size = 9, starting }: { status: TodoStatus; size?: number; starting?: boolean }) {
   if (status === "usage_limit") return <Icon name="clock" size={size + 4} stroke={2.4} className="text-orange" />;
   if (status === "waiting") return <Icon name="clock" size={size + 4} stroke={2.4} className="text-ink-2" />;
   if (status === "failed" || status === "interrupted") return <Icon name="info" size={size + 4} stroke={2.4} className="text-red" />;
   if (status === "done" || status === "unread")
     return <Icon name="check" size={size + 4} stroke={2.4} className={status === "done" ? "text-ink-3" : "text-green"} />;
-  return <StatusMark state={dotState(status)} />;
+  return <StatusMark state={dotState(status, starting)} />;
 }
 
 /** Where a task runs: machine · folder · agent. `machines` and `plans` default to the stores' own; a selector passes
@@ -238,18 +197,23 @@ function since(iso?: string): string | undefined {
 }
 
 /** What a task's lead agent says or does now, in a line (lib/todos taskNow): its words, or the step it is on. */
-function progressOf(lead: Session | undefined) {
+export function progressOf(lead: Session | undefined) {
   const now = taskNow(lead, !!lead && stateOf(lead) === "working");
   return now && { text: now.kind === "words" ? plainMarkdown(now.text) : now.text, for: now.kind === "step" ? since(now.since) : undefined };
 }
 
-/** The card a task's agents wait on: its lead agent's first, else any of its other active agents'. */
+/** The user card a task's agents wait on: its lead agent's first, else any of its other active agents'. */
 export function taskInteraction(todo: Todo, interactions: Interaction[], lead?: Session): Interaction | undefined {
-  const mine = (ix: Interaction) => (todo.agents ?? []).some((a) => !a.released_at && a.machine_id === ix.machine_id && a.session_id === ix.session_id);
-  return (lead && interactions.find((ix) => ix.machine_id === lead.machine_id && ix.session_id === lead.session_id)) ?? interactions.find(mine);
+  // A card of a folded child belongs to its parent too (#5120).
+  const direct = (ix: Interaction, mid: string, sid: string) => ix.machine_id === mid && ix.session_id === sid;
+  const folded = (ix: Interaction, mid: string, sid: string) => requestHomeMachine(ix) === mid && requestHome(ix) === sid;
+  const owned = interactions.filter((ix) => !ix.delegating && !ix.mirror_of);
+  return (lead && (owned.find((ix) => direct(ix, lead.machine_id, lead.session_id))
+    ?? owned.find((ix) => folded(ix, lead.machine_id, lead.session_id)))) ??
+    owned.find((ix) => todo.agents?.some((a) => !a.released_at && (direct(ix, a.machine_id, a.session_id) || folded(ix, a.machine_id, a.session_id))));
 }
 
-/** What a waiting task needs, in a line (#3301): "Asking you: which framework?", "Needs permission: swift test", "Plan to approve", the words
+/** What a waiting task needs, in a line (#3301): "Has a question: which framework?", "Waiting for your approval: swift test", "Plan awaiting approval", the words
  *  the to-dos page's agent rows use; undefined without a card. */
 export function taskAsk(ix: Interaction | undefined): string | undefined {
   if (!ix) return undefined;
@@ -259,16 +223,6 @@ export function taskAsk(ix: Interaction | undefined): string | undefined {
   return ask ? `${t("todos.kicker_line", { kicker })}${ask}` : kicker;
 }
 
-/** Opens a task's detail beside the conversation: its agent's own chat (the side panel). */
-export function openTask(id: string) {
-  openPanel({ kind: "task", todo: id });
-}
-
-// Dev only: `?task=<todo id>` opens that task's panel (screenshots, docs/operations/testing.md).
-if (import.meta.env.DEV && typeof location !== "undefined") {
-  const id = new URLSearchParams(location.search).get("task");
-  if (id) setTimeout(() => openTask(id), 0);
-}
 
 /** "Retry" on a task that did not start, or "Continue" on one the model service cut off (lib/feed retryTask), saying why when the
  *  hub refused (the machine offline…). */
@@ -276,19 +230,6 @@ export function retryTaskNow(todo: Todo, verb: "retry" | "continue" = "retry") {
   retryTask(todo).catch((e) => toast(verb === "continue" ? t("assistant-tasks.continue_failed", { error: String(e instanceof Error ? e.message : e) }) : t("assistant-tasks.retry_failed", { error: String(e instanceof Error ? e.message : e) }), "error"));
 }
 
-
-/** Whether a conversation draws a task's full card (FeedLineView: a task line from today; older ones are a TaskLine with
- *  no reason or "Retry"). With its todo known, that card is the one place a failed start says why and offers "Retry" / "Remove"
- *  (#4145), so the plan and the receipt do not say it again. */
-export function taskCardDrawn(feed: FeedItem[] | undefined, todoId: string | undefined, now = new Date()): boolean {
-  return Boolean(todoId) && (feed ?? []).some((i) => i.kind === "task" && i.ref === todoId && isToday(i.at, now));
-}
-
-function useTaskCardShown(conversation: string, todoId: string | undefined): boolean {
-  const drawn = useFeed((s) => taskCardDrawn(s.feeds[conversation], todoId));
-  const known = useStore((s) => Boolean(todoId) && s.todos.some((t) => t.id === todoId));
-  return drawn && known;
-}
 
 /** A task's "Retry" is on its way to the hub. */
 export function useRetrying(todoId: string | undefined): boolean {
@@ -299,9 +240,8 @@ export function useRetrying(todoId: string | undefined): boolean {
 
 const PERMISSION: Record<string, string> = { acceptEdits: t("assistant-tasks.perm_accept_edits"), plan: t("assistant-tasks.perm_plan"), auto: t("assistant-tasks.perm_auto"), bypassPermissions: t("assistant-tasks.perm_bypass"), default: t("assistant-tasks.perm_default") };
 
-/** A task of a started plan that did not start: why, unless its task card right below says so already (#4145). */
-function PlanTaskFailed({ task, conversation }: { task: PlanTask; conversation: string }) {
-  if (useTaskCardShown(conversation, task.todo_id)) return null;
+/** A task of a started plan that did not start: why. */
+function PlanTaskFailed({ task }: { task: PlanTask }) {
   // A blank reason from the hub would leave the sentence hanging after the colon (#4809).
   const error = task.error?.trim() || t("assistant-tasks.unknown_reason");
   return <span className="text-red">{t("assistant-tasks.plan_task_failed", { title: task.title, error })}</span>;
@@ -319,23 +259,45 @@ function usePlanUltracodeBlocked(plan: TaskPlan): string[] | undefined {
 /** A computer can't start with ultracode now (what Start sends checks it as it goes). */
 const ultracodeBlockedNow = (machine: string) => Boolean(machineStartBlocked(getState(), machine));
 
+/** What "Start these directly" remembers, said on the card (#8095): each task that changes files, by its computer and
+ *  folder; the remembered kind then covers that folder's subfolders too. "" when every task only reads: those start
+ *  without asking anyway, so there is nothing to remember. */
+export function rememberScope(tasks: PlanTask[], machines: Machine[]): string {
+  const places = [...new Set(tasks.filter((task) => !task.readonly).map((task) =>
+    t("assistant-tasks.plan_remember_place", { machine: machines.find((m) => m.id === task.machine)?.name ?? task.machine, directory: task.cwd })))];
+  return places.length ? t("assistant-tasks.plan_remember", { places: formatList(places) }) : "";
+}
+
+/** The scheduled task whose own run planned this (#8045), named for the card's "Let … start these by itself"; null for
+ *  every other plan, which the card draws as before. */
+export function planSchedule(plan: TaskPlan): { id: string; name: string } | null {
+  const task = plan.tasks.find((task) => task.schedule);
+  if (!task?.schedule) return null;
+  return { id: task.schedule, name: task.schedule_title?.trim() || t("assistant-tasks.plan_schedule_unnamed") };
+}
+
 export function PlanCard({ plan }: { plan: TaskPlan }) {
   const busy = useFeed((s) => s.busy[plan.id]);
+  const machines = useStore((s) => s.machines);
   const [remember, setRemember] = useState(false);
+  const [scheduleGrant, setScheduleGrant] = useState(false);
+  const grantId = useId();
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
+  const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
   const blocked = usePlanUltracodeBlocked(plan);
   if (plan.state !== "open") {
     const failed = plan.tasks.filter((t) => t.error);
     return (
-      <div className="flex flex-col gap-1 text-[13px] text-ink-2">
+      <div className="flex flex-col gap-1 text-meta text-ink-2">
         <span className="flex items-center gap-1.5">
           <Icon name={plan.state === "started" ? "check" : "x"} size={13} />
           {plan.state === "started" ? t("assistant-tasks.plan_started", { count: plan.tasks.length }) : t("assistant-tasks.plan_dismissed", { count: plan.tasks.length })}
         </span>
         {failed.map((task) => (
-          <PlanTaskFailed key={task.title} task={task} conversation={plan.conversation} />
+          <PlanTaskFailed key={task.title} task={task} />
         ))}
+        {plan.tasks.map((task, i) => <TaskWorkspaceLine key={i} task={task} />)}
       </div>
     );
   }
@@ -343,21 +305,43 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
   // each task's choice, the card's own else the assistant's: the chip draws it (off where the computer can't), "Edit"
   // opens with it (so a task moved there to a computer that can has it again), and Start sends it, off where it can't
   const ultracode = plan.tasks.map((task, i) => ultraChoice[i] ?? task.ultracode === true);
+  const editedPlan = { ...plan, tasks: plan.tasks.map((task, i) => workspaceChoice[i] === undefined ? task : { ...task, workspace: workspaceChoice[i], workspace_resolved: undefined }) };
+  const scope = rememberScope(editedPlan.tasks, machines);
+  // offered where "Start these directly" is: a plan of only read-only tasks starts without asking anyway
+  const schedule = scope ? planSchedule(plan) : null;
+  const grant = Boolean(schedule) && scheduleGrant;
+  const startEdits = () => {
+    const edits = planUltracodeToSend(plan, ultracode, ultracodeBlockedNow) ?? plan.tasks.map(() => ({}));
+    const all = edits.map((e, i) => workspaceChoice[i] === undefined ? e : { ...e, workspace: workspaceChoice[i] });
+    return all.some((e) => Object.keys(e).length) ? all : undefined;
+  };
   return (
+    // an open plan may carry a suggested rule: its line goes under the card (#5802)
+    <>
     <div className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
-      <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink-2">
+      <div className="flex items-center gap-1.5 text-label font-medium text-ink-2">
         <Icon name="list" size={13} />
         {plan.tasks.length > 1 ? t("assistant-tasks.plan_split", { count: plan.tasks.length }) : t("assistant-tasks.plan_single")}
       </div>
-      {plan.tasks.map((t, i) => (
-        <PlanTaskRow key={i} n={i + 1} task={t} numbered={plan.tasks.length > 1} ultra={blocked && { on: ultracode[i], blocked: blocked[i] }} busy={busy} onUltra={(on) => setUltraChoice((c) => ({ ...c, [i]: on }))} />
+      {editedPlan.tasks.map((t, i) => (
+        <div key={i} className="flex min-w-0 flex-col gap-2">
+          <PlanTaskRow n={i + 1} task={t} numbered={plan.tasks.length > 1} ultra={blocked && { on: ultracode[i], blocked: blocked[i] }} busy={busy} onUltra={(on) => setUltraChoice((c) => ({ ...c, [i]: on }))} />
+          <TaskWorkspaceEditor plan={editedPlan} index={i} disabled={busy} onChange={(workspace) => setWorkspaceChoice((c) => ({ ...c, [i]: workspace }))} />
+        </div>
       ))}
-      <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink-2">
+      {scope && <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink-2">
         <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="accent-[var(--accent)]" />
-        {t("assistant-tasks.plan_remember")}
-      </label>
-      <div className="flex gap-2">
-        <Button tone="accent" busy={busy} onClick={() => run(() => startPlan(plan, remember, planUltracodeToSend(plan, ultracode, ultracodeBlockedNow)))} className="flex-1">
+        {scope}
+      </label>}
+      {schedule && <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-0.5">
+        <input id={grantId} type="checkbox" checked={scheduleGrant} onChange={(e) => setScheduleGrant(e.target.checked)} aria-describedby={`${grantId}-note`} className="accent-[var(--accent)]" />
+        <label htmlFor={grantId} className="cursor-pointer text-label text-ink-2">{t("assistant-tasks.plan_schedule_grant", { name: schedule.name })}</label>
+        <p id={`${grantId}-note`} className="col-start-2 text-label text-ink-3">{t("assistant-tasks.plan_schedule_grant_note")}</p>
+      </div>}
+      {/* Start stays in reach (#3822): a card taller than the tray it scrolls in (several tasks, an opened brief) keeps
+          its buttons at the tray's bottom edge; a card that fits looks as it did (the padding it takes it gives back) */}
+      <div data-plan-actions className="sticky bottom-0 z-[1] -mx-4 -mt-2 -mb-4 flex gap-2 rounded-b-card bg-surface px-4 pt-2 pb-4">
+        <Button tone="accent" busy={busy} onClick={() => run(() => startPlan(plan, remember, startEdits(), grant))} className="flex-1">
           {plan.tasks.length > 1 ? t("assistant-tasks.plan_start_n", { count: plan.tasks.length }) : t("assistant-tasks.plan_start")}
         </Button>
         <Button disabled={busy} onClick={() => setEditing(true)}>
@@ -367,259 +351,112 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
           {t("assistant-tasks.plan_dismiss")}
         </Button>
       </div>
-      {editing && (
+      {editing && <Suspense fallback={<Loading />}>
         <PlanEditDialog
-          plan={plan}
+          plan={editedPlan}
+          original={plan}
           ultracode={ultracode}
           onClose={() => setEditing(false)}
           onStart={(edits) => {
             setEditing(false);
-            void run(() => startPlan(plan, remember, planEditsToSend(plan, edits, ultracodeBlockedNow)));
+            void run(() => startPlan(plan, remember, edits, grant));
           }}
         />
-      )}
+      </Suspense>}
     </div>
+    {ruleLine(plan)}
+    </>
   );
+}
+
+function planDispatchReason(dispatch: PlanTask["dispatch"]): string {
+  if (!dispatch || !dispatch.reason || dispatch.reason === "only") return "";
+  const rawArgs = dispatch.args ?? {};
+  const args: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if (typeof v === "string" || typeof v === "number") args[k] = v;
+  }
+  // dispatch.candidate is the 0-based index into the tier's candidates (the same index as /candidates); people count from 1
+  const candidate = typeof dispatch.candidate === "number" && dispatch.candidate >= 0 ? dispatch.candidate + 1 : 1;
+  const tier = args.tier ?? dispatch.tier ?? "";
+  const base: Record<string, string | number> = { ...args, tier, candidate };
+  const detail = args.detail ?? args.cause ?? args.provider ?? "";
+
+  switch (dispatch.reason) {
+    case "first":
+      return t("assistant-tasks.dispatch_reason_first", base);
+    case "score":
+      if (args.minutes !== undefined && args.first_pass !== undefined && args.headroom !== undefined) {
+        return t("assistant-tasks.dispatch_reason_score", base);
+      }
+      return t("assistant-tasks.dispatch_reason_score_short", base);
+    case "quota":
+      return detail
+        ? t("assistant-tasks.dispatch_reason_quota_detail", { ...base, detail })
+        : t("assistant-tasks.dispatch_reason_quota", base);
+    case "unavailable":
+      return t("assistant-tasks.dispatch_reason_unavailable", base);
+    case "kept":
+      return t("assistant-tasks.dispatch_reason_kept", base);
+    case "switched":
+      return detail
+        ? t("assistant-tasks.dispatch_reason_switched_detail", { ...base, detail })
+        : t("assistant-tasks.dispatch_reason_switched", base);
+    case "over_pace":
+      return t("assistant-tasks.dispatch_reason_over_pace", base);
+    default:
+      return t("assistant-tasks.dispatch_reason_fallback", { ...base, reason: dispatch.reason });
+  }
 }
 
 function PlanTaskRow({ n, task, numbered, ultra, busy, onUltra }: { n: number; task: PlanTask; numbered: boolean; ultra?: { on: boolean; blocked: string }; busy?: boolean; onUltra: (on: boolean) => void }) {
   const machines = useStore((s) => s.machines);
   const machine = machines.find((m) => m.id === task.machine)?.name ?? task.machine;
-  const chips: { icon: IconName; text: string }[] = [
+  // its launcher by the provider's display name, the startup ID in the chip's tooltip (#5029): the providers of the
+  // assistant the chat belongs to, else the current one's
+  const chatManager = useLinkManager();
+  const chosen = useChosenManager();
+  const names = useProviderNames(chatManager ?? chosen ?? "");
+  const launcher = task.launcher && !task.model ? namedLauncher(task.launcher, names) : null;
+  const chips: { icon: IconName; text: string; title?: string }[] = [
     { icon: "machine", text: machine },
     { icon: "folder", text: task.cwd.split("/").filter(Boolean).at(-1) ?? task.cwd },
     // an explicit model wins over the preset's (resolved at the start, with the profile in use then); a launcher of its own
     // is said with it: a different one runs instead of the preset's
-    { icon: "agent", text: task.model || [task.launcher, task.tier && t("assistant-tasks.preset", { tier: task.tier })].filter(Boolean).join(" · ") || t("assistant-tasks.default_model") },
+    { icon: "agent", text: task.model || [launcher && providerTitle(launcher), task.tier && t("assistant-tasks.preset", { tier: task.tier })].filter(Boolean).join(" · ") || t("assistant-tasks.default_model"), title: (launcher && providerIdNote(launcher)) || undefined },
   ];
   return (
     <div className={cx("flex flex-col gap-1.5", n > 1 && "border-t border-line pt-3")}>
-      <div className="flex items-baseline gap-2 text-[14.5px] font-semibold">
+      <div className="flex items-baseline gap-2 text-card-title font-semibold">
         {numbered && <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-accent-tint text-[11px] font-bold text-accent">{n}</span>}
         {task.title}
       </div>
       <div className="flex flex-wrap gap-1.5">
         {chips.map((c) => (
-          <span key={c.icon} className="inline-flex h-6 items-center gap-1 rounded-full bg-field px-2 text-[12px] text-ink-2">
+          <span key={c.icon} title={c.title} className="inline-flex h-6 items-center gap-1 rounded-full bg-field px-2 text-label text-ink-2">
             <Icon name={c.icon} size={12} />
             {c.text}
           </span>
         ))}
-        <span className={cx("inline-flex h-6 items-center rounded-full px-2 text-[12px]", task.readonly ? "bg-accent-tint text-accent" : "bg-field text-ink-2")}>
+        <span className={cx("inline-flex h-6 items-center rounded-full px-2 text-label", task.readonly ? "bg-accent-tint text-accent" : "bg-field text-ink-2")}>
           {task.readonly ? t("assistant-tasks.readonly") : PERMISSION[task.permission || "default"] ?? task.permission}
         </span>
         {ultra && <UltracodeChip on={ultra.on} blocked={ultra.blocked} disabled={busy} onChange={onUltra} />}
       </div>
       {/* it is asked for where it can't run: say it starts without */}
-      {ultra?.blocked && ultra.on && <div className="text-[12px] text-orange">{t("ultracode.plan_blocked", { reason: ultra.blocked })}</div>}
-      {task.why && <div className="text-[12px] text-ink-2">{task.why}</div>}
-    </div>
-  );
-}
-
-// ── task cards ──
-
-/** What a task card draws from the store: the task, its status and lead agent, the card it waits on (only while it
- *  waits) and where it runs (with the machine's name, so a renamed or loaded machine draws it again). */
-function useTaskCard(todoId: string) {
-  const plans = useFeed((s) => s.plans);
-  const card = useStore((s) => {
-    const todo = s.todos.find((t) => t.id === todoId);
-    if (!todo) return undefined;
-    const { status, lead } = taskNowIn(s, todo, plans);
-    const ix = status === "needs_you" ? taskInteraction(todo, s.interactions, lead) : undefined;
-    return { todo, status, lead, ix, where: place(todo, lead, s.machines, plans) };
-  });
-  return { ...card, plans };
-}
-
-export function TaskCard({ todoId, conversation }: { todoId: string; conversation: string }) {
-  const { todo, status, lead, ix, where, plans } = useTaskCard(todoId);
-  const ultra = useTaskUltracode(todo);
-  const menu = useTaskMenu(todo, status);
-  const retrying = useRetrying(todoId);
-  useNow(30_000, status === "working" || status === "usage_limit"); // a step's age, and the limit's grace running out
-  // its turn ended to wait for a background workflow (#2935): the run's progress, under its own.
-  // Called before the early return: a card drawn before its todo arrives must call the same hooks once it has (#5422).
-  const wfNow = useNow(60_000, runningWorkflows(lead).length > 0);
-  if (!todo || !status) return null;
-  const info = TODO_STATUS_INFO[status];
-  const startError = todo.agents?.find((a) => a.start_error)?.start_error;
-  const cut = status === "interrupted" ? interruption(lead) : undefined;
-  const limitText = status === "usage_limit" ? (usageLimitLabel(lead) ?? t("lib-usage-limit.short")) : undefined;
-  const progress = progressOf(lead);
-  const now =
-    status === "needs_you"
-      ? (taskAsk(ix) ?? t("assistant-tasks.needs_answer"))
-      : limitText
-        ? limitText
-        : cut
-        ? t("assistant-tasks.interrupted_reason", { reason: cut.reason })
-        : status === "failed"
-        ? t("assistant-tasks.start_failed", { error: startFailure(todo, plans) ?? t("assistant-tasks.unknown_reason") })
-        : progress?.text || (startError ? t("assistant-tasks.start_failed", { error: startError }) : status === "not_started" ? t("assistant-tasks.starting_agent") : t("assistant-tasks.no_activity"));
-  const stepFor = now === progress?.text ? progress.for : undefined;
-  // Its subagents add to its own progress, below it, and never stand in for it.
-  const subagents = status === "working" || status === "waiting" || status === "needs_you" ? runningSubagents(lead) : [];
-  const workflow = status === "working" || status === "waiting" || status === "needs_you" ? workflowLine(lead, wfNow) : "";
-  // what its agent last told Persona (report_to_supervisor): while the task is open
-  const reported = status !== "done" && status !== "failed" ? progressLine(todo.supervision) : undefined;
-  // its agent's own task list (#5302), unless a report to Persona came after it: the report says more
-  const plan = status !== "done" && status !== "failed" && planShown(lead, todo.supervision) ? planLine(lead) : "";
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={() => openTask(todo.id)}
-      // Enter / Space on the card itself (not on its own buttons) opens it, as a click does
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
-        e.preventDefault();
-        openTask(todo.id);
-      }}
-      onContextMenu={menu.onContextMenu}
-      aria-label={t("assistant-tasks.card_label", { title: todo.title, status: info.label })}
-      className={cx("flex cursor-pointer flex-col gap-2 rounded-card bg-surface p-4 shadow-card transition-shadow hover:shadow-raised", status === "needs_you" && "ring-[1.5px] ring-red")}
-    >
-      <div className="flex items-center gap-2">
-        <TaskMark status={status} />
-        <TaskTitle title={todo.title} ultra={ultra} mark={12} className="text-[14.5px] font-semibold" />
-        {status !== "done" && status !== "failed" && <span className="shrink-0 text-[12px] text-ink-3">{since(todo.created_at)}</span>}
-      </div>
-      <div className="truncate text-[12px] text-ink-2">{where}</div>
-      <div className={cx("flex items-start gap-2 rounded-control bg-field px-3 py-2 text-[13px]", status === "needs_you" ? "text-attention" : (status === "failed" || cut) && "text-red")}>
-        <Icon name={status === "needs_you" ? "hand" : limitText ? "clock" : status === "failed" || cut ? "info" : "terminal"} size={13} className="mt-0.5 shrink-0 text-ink-2" />
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="line-clamp-2">
-            {now}
-            {stepFor && <span className="text-ink-3"> · {stepFor}</span>}
-          </span>
-          {subagents.length > 0 && (
-            <span className="truncate text-[12px] text-ink-3">
-              {subagents.length > 3
-                ? t("assistant-tasks.subagents_running_more", { names: subagents.slice(0, 3).join(t("assistant-tasks.list_separator")), count: subagents.length })
-                : t("assistant-tasks.subagents_running", { names: subagents.slice(0, 3).join(t("assistant-tasks.list_separator")) })}
-            </span>
-          )}
-          {plan && (
-            <span data-plan-line title={planLabel(lead)} aria-label={planLabel(lead)} className="flex min-w-0 items-center gap-1 text-[12px] text-ink-3">
-              <Icon name="list" size={11} stroke={2.2} className="shrink-0" />
-              <span className="truncate tabular-nums">{plan}</span>
-            </span>
-          )}
-          {reported && (
-            <span data-progress-line className="flex min-w-0 items-center gap-1 text-[12px] text-ink-3">
-              <Icon name="chat" size={11} stroke={2.2} className="shrink-0" />
-              <span className="truncate">{reported}</span>
-            </span>
-          )}
-          {workflow && (
-            <span data-workflow-line className="flex min-w-0 items-center gap-1 text-[12px] text-ai">
-              <Icon name="workflow" size={11} stroke={2.2} className="shrink-0" />
-              <span className="truncate tabular-nums">{workflow}</span>
-            </span>
-          )}
-        </span>
-      </div>
-      {/* what its result waits on from the user, and the one tap that answers it (#2056) */}
-      <TodoAskLine todo={todo} className="px-1" />
-      {/* what Persona sent its agent (#1542): the hand-off sent with this card is drawn only here */}
-      <TaskSentList todoId={todo.id} conversation={conversation} />
-      {status === "done" && todo.supervision && (
-        <div className="flex items-center text-[12.5px]">
-          <ReviewBadge todo={todo} />
-        </div>
+      {ultra?.blocked && ultra.on && <div className="text-label text-orange">{t("ultracode.plan_blocked", { reason: ultra.blocked })}</div>}
+      {task.why && <div className="text-label text-ink-2">{task.why}</div>}
+      {(() => {
+        const dispatchLine = planDispatchReason(task.dispatch);
+        return dispatchLine ? <div data-testid="plan-task-dispatch" className="text-label text-ink-3">{dispatchLine}</div> : null;
+      })()}
+      {/* what the task will be held to, shown before "Start" confirms it (#3822) */}
+      {task.brief && (
+        <Suspense fallback={null}>
+          <PlanBrief brief={task.brief} title={task.title} />
+        </Suspense>
       )}
-      {status !== "done" && (
-        <div className="flex items-center gap-2 text-[12.5px]">
-          <span className={cx("font-medium", TONE[info.tone])}>{info.label}</span>
-          <ReviewBadge todo={todo} />
-          <span className="flex-1" />
-          {status === "failed" ? (
-            // Nothing to say a word to: the ways out are on the card — start it again as it was, or let it go.
-            <span className="flex items-center gap-4">
-              <button
-                type="button"
-                disabled={retrying}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  retryTaskNow(todo);
-                }}
-                className="inline-flex items-center gap-1 whitespace-nowrap font-semibold text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline"
-              >
-                <Icon name="retry" size={12} />
-                {retrying ? t("assistant-tasks.retrying") : t("assistant-tasks.retry")}
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  removeTaskNow(todo);
-                }}
-                className="inline-flex items-center gap-1 whitespace-nowrap font-semibold text-red hover:underline"
-              >
-                <Icon name="trash" size={12} />
-                {t("assistant-tasks.remove")}
-              </button>
-            </span>
-          ) : (
-            <span className="flex items-center gap-4">
-              {(cut?.canContinue || (limitText && lead && !usageLimitContinues(lead))) && (
-                // The model service cut its turn off, or a usage limit nothing will take up: "Continue" tells its agent
-                // to go on. Hidden while the CLI or the hub will continue it (a message would cancel that).
-                <button
-                  type="button"
-                  disabled={retrying}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    retryTaskNow(todo, "continue");
-                  }}
-                  className="inline-flex items-center gap-1 whitespace-nowrap font-semibold text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline"
-                >
-                  <Icon name="retry" size={12} />
-                  {t("assistant-tasks.continue")}
-                </button>
-              )}
-              {!(limitText && lead && usageLimitContinues(lead)) && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setRoute(conversation, todo.id);
-                  }}
-                  className="inline-flex items-center gap-1 whitespace-nowrap font-semibold text-accent hover:underline"
-                >
-                  <Icon name="send" size={12} />
-                  {t("assistant-tasks.say_something")}
-                </button>
-              )}
-            </span>
-          )}
-        </div>
-      )}
-      {menu.menu}
     </div>
-  );
-}
-
-/** A task of another day, folded into a line. */
-export function TaskLine({ todoId }: { todoId: string }) {
-  const todo = useTodo(todoId);
-  const status = useTaskStatus(todo);
-  const menu = useTaskMenu(todo, status);
-  const ultra = useTaskUltracode(todo);
-  if (!todo || !status) return null;
-  const info = TODO_STATUS_INFO[status];
-  return (
-    <>
-    <button type="button" onClick={() => openTask(todo.id)} onContextMenu={menu.onContextMenu} className="flex w-full items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-[13px] hover:bg-hover">
-      <TaskMark status={status} />
-      <TaskTitle title={todo.title} ultra={ultra} mark={11} className="font-medium" />
-      <span className={cx("shrink-0 text-[12px]", TONE[info.tone])}>{info.label}</span>
-      <Icon name="chevronRight" size={13} className="text-ink-3" />
-    </button>
-    {menu.menu}
-    </>
   );
 }
 
@@ -629,53 +466,65 @@ export function TaskLine({ todoId }: { todoId: string }) {
 // changes (mergeInto); the plan, todo and "Later" it shows come through its own selectors.
 export const FeedLineView = memo(function FeedLineView({ item, simplified = false }: { item: FeedItem; simplified?: boolean }) {
   const plan = useFeed((s) => (item.kind === "plan" && item.ref ? s.plans[item.ref] : undefined));
-  const isLater = useFeed((s) => (item.ref ? s.later[item.ref] : false));
+  const isLater = useFeed((s) => !!s.later[item.id]);
   const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
   const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
   const planned = useFeed((s) => item.kind === "task" && Object.values(s.plans).some((p) => p.conversation === item.conversation && p.tasks.some((task) => task.todo_id === item.ref)));
+  // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
+  const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
+  const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
+  // how a task goes on (its receipts, its Agent's reports, its reviews) is its row in Needs you / In progress, never a
+  // card in the chat (#8237; displayLines leaves them out too)
+  if (item.kind === "receipt" || item.kind === "review" || item.kind === "report") return null;
   if (simplified) {
-    if (item.kind === "plan") return plan?.state === "started" ? <DispatchHint conversation={item.conversation} count={plan.tasks.length} /> : null;
-    if (item.kind === "task") return planned ? null : <DispatchHint conversation={item.conversation} count={1} />;
-    if (item.kind === "review" || item.kind === "receipt" || item.kind === "report") return null;
+    // the Agents a dispatch handed work to, a card each that opens its page (#5096, cindy's hand-off card); never the
+    // whole In progress tray (#3700)
+    // a plan not started yet is its card where it was made, Start / Edit / Dismiss included, as on iOS (FeedLine,
+    // #8193); it is in the Needs you tray as well. The item's own body draws it when the store has none (a missed event).
+    if (item.kind === "plan") {
+      const shown = plan ?? itemPlan(item);
+      if (!shown) return null;
+      return shown.state === "started" ? <PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /> : <PlanCard plan={shown} />;
+    }
+    if (item.kind === "task") return planned ? null : <TaskHandoffs item={item} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
   }
   switch (item.kind) {
-    case "plan":
-      return plan ? <PlanCard plan={plan} /> : null;
-    case "task":
-      return item.ref ? isToday(item.at) ? <TaskCard todoId={item.ref} conversation={item.conversation} /> : <TaskLine todoId={item.ref} /> : null;
     case "answered":
       return <AnsweredLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
-    case "receipt":
-      return <ReceiptCard item={item} />;
-    case "review":
-      return <ReviewLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
-    case "report":
-      return <ReportLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
     case "routed":
       // Persona's own message to the task's agent is folded, never the user's bubble (#1542)
       if (sentByPersona(item)) return <SentLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
       // what the user said straight to the task (its card's Message); interrupted: from a hub before #1542
       return (
-        <div className="flex flex-col items-end gap-1 pl-10">
-          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-accent">
-            <Icon name={item.body?.interrupted === true ? "stop" : "send"} size={11} />
-            {item.body?.interrupted === true ? t("assistant-tasks.said_to_interrupting", { title }) : t("assistant-tasks.say_to", { title })}
-          </span>
-          <div className="rounded-[18px] bg-field px-3.5 py-2 text-[14.5px]">{field(item, "text")}</div>
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-col items-end gap-1 pl-10">
+            <span className="inline-flex items-center gap-1 text-label font-medium text-accent">
+              <Icon name={item.body?.interrupted === true ? "stop" : "send"} size={11} />
+              {item.body?.interrupted === true ? t("assistant-tasks.said_to_interrupting", { title }) : t("assistant-tasks.say_to", { title })}
+            </span>
+            <div className="rounded-[18px] bg-field px-3.5 py-2 text-card-title">{field(item, "text")}</div>
+          </div>
+          {/* every Agent of the task had stopped, so the message started a new one for it (#4754): its hand-off card */}
+          {newAgent && <NewAgentHandoff sid={newAgent} mid={field(item, "new_agent_machine") || newAgentMachine} title={title} todo={known ? item.ref : undefined} />}
         </div>
       );
     case "today":
       return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} />;
     case "brief":
-      return <BriefCard item={item} />;
+      return <Suspense fallback={null}><BriefCard item={item} /></Suspense>;
     case "message":
       return item.ref && !isLater ? <MessageCard item={item} /> : null;
+    case "inbox_suggestion":
+      return item.ref ? <Suspense fallback={null}><LazyHandoffCard item={item} /></Suspense> : null;
+    case "urgent_call":
+      // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
+      return <Suspense fallback={null}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
       // a line the hub wrote (#4305): small and centered, as the chat's own notices
       const text = feedNotice(item);
       return text ? (
-        <p data-testid="feed-notice" className="px-6 text-center text-[12px] text-ink-2 [overflow-wrap:anywhere]">
+        <p data-testid="feed-notice" className="px-6 text-center text-label text-ink-2 [overflow-wrap:anywhere]">
           {text}
         </p>
       ) : null;
@@ -688,6 +537,12 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
   }
 });
 
+/** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
+ *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
+function NewAgentHandoff({ sid, mid, title, todo }: { sid: string; mid?: string; title: string; todo?: string }) {
+  return <HandoffCard handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />;
+}
+
 /** A card of a task's agent the user dealt with, kept as a line "✓ task · answer". Click it for every question with its
  *  answer in full (#1231), selectable, and again to fold it; the task's name opens the task. */
 export function AnsweredLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
@@ -695,7 +550,7 @@ export function AnsweredLine({ item, title, onOpenTask }: { item: FeedItem; titl
   const items = answeredItems(item);
   const expandable = items.length > 0;
   return (
-    <div className={cx("flex max-w-full flex-col self-start bg-field text-[12px] text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
+    <div className={cx("flex max-w-full flex-col self-start bg-field text-label text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
       <div className="flex min-w-0 items-center gap-1.5 px-3 py-1.5">
         <Icon name="check" size={12} className="shrink-0" />
         {onOpenTask ? (
@@ -723,192 +578,12 @@ export function AnsweredLine({ item, title, onOpenTask }: { item: FeedItem; titl
           {items.map((x, i) => (
             <div key={i} className="flex flex-col gap-0.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
               {x.question && <div className="font-medium text-ink-3">{x.question}</div>}
-              {x.answer && <div className="text-[13px] leading-[1.55] text-ink">{x.answer}</div>}
+              {x.answer && <div className="text-meta leading-[1.55] text-ink">{x.answer}</div>}
             </div>
           ))}
         </div>
       </Collapse>
     </div>
-  );
-}
-
-function ReceiptCard({ item }: { item: FeedItem }) {
-  const state = receiptState(item);
-  if (state === "interrupted") return <InterruptedReceipt item={item} />;
-  return <OutcomeReceipt item={item} failed={state === "failed"} />;
-}
-
-/** A task the model service cut off (#1516): red, why in words, "Continue" while it is still cut off; once its agent went on,
- *  a quiet line that opens the task (a later receipt says how it ended). */
-function InterruptedReceipt({ item }: { item: FeedItem }) {
-  const todo = useTodo(item.ref);
-  const task = useTaskNow(todo);
-  const clock = useNow(30_000, task?.status === "usage_limit");
-  const retrying = useRetrying(todo?.id);
-  const status = task?.status;
-  const title = field(item, "title") ?? t("assistant-tasks.task_fallback");
-  if (todo && task?.status === "usage_limit") {
-    const goesOn = task.lead ? usageLimitContinues(task.lead) : false;
-    return (
-      <div className="flex gap-3 rounded-card bg-field p-4">
-        <Icon name="clock" size={18} stroke={2.4} className="text-orange" />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="text-[14.5px] font-semibold">{title}</div>
-          <div className="text-[13px] text-ink-2">{usageLimitLabel(task.lead, clock) ?? t("lib-usage-limit.short")}</div>
-          <div className="mt-1 flex gap-2">
-            {!goesOn && (
-              <Button icon="retry" busy={retrying} disabled={retrying} onClick={() => retryTaskNow(todo, "continue")}>
-                {t("assistant-tasks.continue")}
-              </Button>
-            )}
-            {item.ref && <Button onClick={() => openTask(item.ref!)}>{t("assistant-tasks.look")}</Button>}
-          </div>
-        </div>
-      </div>
-    );
-  }
-  if (todo && status && status !== "interrupted") {
-    return (
-      <button type="button" onClick={() => openTask(todo.id)} className="flex items-center gap-1.5 self-start text-left text-[13px] text-ink-2 hover:text-ink">
-        <Icon name={status === "done" ? "check" : "retry"} size={13} />
-        {status === "done" ? t("assistant-tasks.receipt_done", { title }) : t("assistant-tasks.receipt_continued", { title })}
-      </button>
-    );
-  }
-  const cut = todo ? interruption(task?.lead) : undefined;
-  const raw = field(item, "error") ?? field(item, "summary");
-  const reason = cut?.reason ?? parseAPIError(raw)?.reason;
-  const canContinue = todo && (cut ? cut.canContinue : true);
-  return (
-    <div className="flex gap-3 rounded-card bg-red-tint p-4">
-      <Icon name="info" size={18} stroke={2.4} className="text-red" />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="text-[14.5px] font-semibold">{t("assistant-tasks.interrupted_title", { title })}</div>
-        <Clamped className="text-[13px] text-ink-2">{reason ? t("assistant-tasks.interrupted_reason", { reason }) : t("assistant-tasks.interrupted")}</Clamped>
-        <div className="mt-1 flex gap-2">
-          {canContinue && (
-            <Button icon="retry" busy={retrying} disabled={retrying} onClick={() => retryTaskNow(todo, "continue")}>
-              {t("assistant-tasks.continue")}
-            </Button>
-          )}
-          {item.ref && <Button onClick={() => openTask(item.ref!)}>{t("assistant-tasks.look")}</Button>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function OutcomeReceipt({ item, failed }: { item: FeedItem; failed: boolean }) {
-  // A failed start's banner follows its task: "Retry" while it is still failed (with its latest error), a quiet line once
-  // it was started again, so no stale error stays in the conversation (#1396).
-  const linked = useTodo(item.ref);
-  const todo = failed ? linked : undefined;
-  // A done receipt ends a stretch of work, not the task: while its todo is open (the agent stopped unfinished, waits on
-  // the user…) it says so, not "done"; it turns green once the todo is done (#6153). One gone from the list stands on its receipt.
-  const stopped = !failed && !!linked && !linked.done_at;
-  // A receipt is historical. Only the current todo can say it actually awaits acceptance now.
-  const review = stopped ? item.body?.review as { state?: string; criteria?: number } | undefined : undefined;
-  const awaitingReview = stopped && linked?.supervision?.state === "pending_review";
-  const criteria = review?.criteria ?? linked?.supervision?.done_when?.length ?? 0;
-  const plans = useFeed((s) => s.plans);
-  const retrying = useRetrying(todo?.id);
-  const status = useTaskStatus(todo);
-  const cardShown = useTaskCardShown(item.conversation, todo?.id);
-  const pr = field(item, "pr");
-  const prN = pr?.split("/").at(-1);
-  const title = field(item, "title") ?? t("assistant-tasks.task_fallback");
-  if (failed && todo && status && status !== "failed") {
-    const again = status === "not_started" ? t("assistant-tasks.receipt_restarting", { title }) : t("assistant-tasks.receipt_restarted", { title });
-    return (
-      <button type="button" onClick={() => openTask(todo.id)} className="flex items-center gap-1.5 self-start text-left text-[13px] text-ink-2 hover:text-ink">
-        <Icon name={status === "not_started" ? "retry" : "check"} size={13} />
-        {again}
-      </button>
-    );
-  }
-  // Still failed with its task card drawn above: that card says why and has "Retry" / "Remove", so this is one line pointing
-  // there, not the same error and a second "Retry" again (#4145). No "Copy" / "Quote" on it: the card is what to quote.
-  if (failed && todo && status === "failed" && cardShown) {
-    return (
-      <button type="button" onClick={() => openTask(todo.id)} className="flex items-center gap-1.5 self-start text-left text-[13px] text-red hover:underline">
-        <Icon name="info" size={13} />
-        {t("assistant-tasks.receipt_failed_above", { title })}
-      </button>
-    );
-  }
-  const failure = failed && todo ? startFailure(todo, plans) : undefined;
-  const summary = failure ? t("assistant-tasks.start_failed", { error: failure }) : field(item, "summary");
-  const heading = failed
-    ? t("assistant-tasks.outcome_failed", { title })
-    : stopped
-      ? t("assistant-tasks.outcome_stopped", { title })
-      : t("assistant-tasks.outcome_done", { title });
-  // "Copy" / "Quote" like a reply's (#2462): the quote names the task and its todo id for the assistant
-  return (
-    <MessageActions text={summary?.trim() ? summary : heading} ts={item.at} task={{ title, ...(item.ref ? { id: item.ref } : {}) }} corner>
-      <div className={cx("flex gap-3 rounded-card p-4", failed ? "bg-red-tint" : stopped ? "bg-field" : "bg-green-tint")} data-receipt>
-        <Icon name={failed ? "info" : stopped ? "clock" : "check"} size={18} stroke={2.4} className={failed ? "text-red" : stopped ? "text-ink-2" : "text-green"} />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="text-[14.5px] font-semibold">{heading}</div>
-          {summary && <ReceiptSummary text={summary} plain={failed} />}
-          <div className="mt-1 flex gap-2">
-            {failed && todo && (
-              <Button icon="retry" busy={retrying} disabled={retrying} onClick={() => retryTaskNow(todo)}>
-                {t("assistant-tasks.retry")}
-              </Button>
-            )}
-            {pr && (
-              <Button icon="git" onClick={() => window.open(pr, "_blank", "noopener")}>
-                PR #{prN}
-              </Button>
-            )}
-            {!failed && item.ref && <Button onClick={() => openTask(item.ref!)}>{t("assistant-tasks.look")}</Button>}
-          </div>
-          {!awaitingReview && (review?.state === "checking" || review?.state === "awaiting") && <div className="text-xs text-ink-3">{t("assistant-tasks.receipt_review_followup")}</div>}
-          {awaitingReview && (
-            <div className="text-xs text-ink-3">
-              {criteria > 0
-                ? t("assistant-tasks.receipt_review_criteria", { count: criteria })
-                : t("assistant-tasks.receipt_review_awaiting")}
-            </div>
-          )}
-        </div>
-      </div>
-    </MessageActions>
-  );
-}
-
-/** What the task's agent said last, as Markdown (a start error is plain text), in about four lines (#1508); "Show all"
- *  shows the rest in place when it is cut (#4715). */
-export function ReceiptSummary({ text, plain }: { text: string; plain?: boolean }) {
-  if (plain) return <Clamped className="text-[13px] text-ink-2">{text}</Clamped>;
-  return (
-    <Clamped className="text-ink-2">
-      <Markdown text={text} compact />
-    </Clamped>
-  );
-}
-
-/** Four lines of a card's text; when they cut it, a "Show all" / "Hide" under them opens the rest in place (#4715). */
-function Clamped({ className, children }: { className: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const { ref, cut: long } = useClamped<HTMLDivElement>(open);
-  return (
-    <>
-      <div ref={ref} className={cx(className, !open && "line-clamp-4")} data-clamped={open ? undefined : ""}>
-        {children}
-      </div>
-      {long && (
-        <button
-          type="button"
-          onClick={() => setOpen((o) => !o)}
-          aria-expanded={open}
-          className="-ml-1 w-fit rounded-[6px] px-1 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2"
-        >
-          {open ? t("assistant-tasks.summary_collapse") : t("assistant-tasks.summary_expand")}
-        </button>
-      )}
-    </>
   );
 }
 
@@ -921,7 +596,7 @@ export function QuickResultCard({ result }: { result: QuickResult }) {
       </span>
       <div className="min-w-0 flex-1">
         <div className="text-[13.5px] font-semibold">{result.kind === "reminder" ? t("assistant-tasks.reminder_added") : t("assistant-tasks.calendar_added")}</div>
-        <div className="truncate text-[12px] text-ink-2">{[when, result.title, result.place].filter(Boolean).join(" · ")}</div>
+        <div className="truncate text-label text-ink-2">{[when, result.title, result.place].filter(Boolean).join(" · ")}</div>
       </div>
       <span className="shrink-0 text-[11.5px] text-ink-3">{t("assistant-tasks.on_iphone")}</span>
     </div>
@@ -931,7 +606,7 @@ export function QuickResultCard({ result }: { result: QuickResult }) {
 // ── Today ──
 
 /** The "Today" card's "Needs you" row's lines under its title (#4478), one per task, each truncated on its own: what its task
- *  waits on ("Asking you: …"), or for several, up to three "<title>: <what it waits on>" (the title alone when the store
+ *  waits on ("Has a question: …"), or for several, up to three "<title>: <what it waits on>" (the title alone when the store
  *  has no card) and "N more" past them. A card just answered here is not one it waits on (answeredLookup). */
 const TODAY_WAITING_MAX = 3;
 function todayWaitingLines(s: State, waiting: { id: string; title: string }[]): string[] {
@@ -986,11 +661,11 @@ function TodayCard({ body, conversation }: { body: TodayBody; conversation: stri
     });
   return (
     <div className="flex flex-col rounded-card bg-surface p-4 shadow-card">
-      <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink-2">
+      <div className="mb-2 flex items-center gap-1.5 text-label font-medium text-ink-2">
         <Icon name="sun" size={13} />
         {t("assistant-tasks.today_title")}
       </div>
-      {rows.length === 0 && <div className="text-[13px] text-ink-2">{t("assistant-tasks.today_empty")}</div>}
+      {rows.length === 0 && <div className="text-meta text-ink-2">{t("assistant-tasks.today_empty")}</div>}
       {rows.map((r, i) => (
         <div key={i} className={cx("flex items-center gap-3 py-2", i > 0 && "border-t border-line")}>
           <span className={cx("flex size-8 shrink-0 items-center justify-center rounded-control", r.tint)}>
@@ -998,9 +673,9 @@ function TodayCard({ body, conversation }: { body: TodayBody; conversation: stri
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px] font-medium">{r.title}</div>
-            {r.detail && <div className="line-clamp-2 whitespace-pre-line text-[12px] text-ink-2">{r.detail}</div>}
+            {r.detail && <div className="line-clamp-2 whitespace-pre-line text-label text-ink-2">{r.detail}</div>}
             {r.lines?.map((l, j) => (
-              <div key={j} data-today-line className="truncate text-[12px] text-ink-2" title={l}>
+              <div key={j} data-today-line className="truncate text-label text-ink-2" title={l}>
                 {l}
               </div>
             ))}
@@ -1008,7 +683,7 @@ function TodayCard({ body, conversation }: { body: TodayBody; conversation: stri
           {r.action && r.run && <Button onClick={r.run}>{r.action}</Button>}
         </div>
       ))}
-      {board && <TaskBoard open conversation={conversation} onClose={() => setBoard(false)} />}
+      {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
     </div>
   );
 }
@@ -1025,75 +700,14 @@ function useSayToPersona(conversation: string) {
 
 // ── message cards ──
 
+const LazyMessageDraft = lazy(() => import("./MessageDraft"));
+// a hand-off conversation's write-back (#5932): loaded with the first such card
+const LazyHandoffCard = lazy(() => import("./HandoffCard").then((m) => ({ default: m.HandoffCard })));
+const LazyUrgentCallLine = lazy(() => import("./UrgentCallLine").then((m) => ({ default: m.UrgentCallLine })));
+export const draftTasks = { useTodo, useTaskNow, progressOf, TaskMark, openTask };
+
 function MessageCard({ item }: { item: FeedItem }) {
-  const todo = useTodo(field(item, "todo_id"));
-  const now = useTaskNow(todo);
-  const sent = cardSent(item);
-  // handled without a reply from here: nothing left to edit or send
-  const filed = cardFiled(item);
-  const busy = useFeed((s) => !!s.busy[item.id]);
-  const [text, setText] = useState<string | null>(null);
-  const headingId = useId();
-  const draft = text ?? field(item, "draft") ?? "";
-  const blank = sent || filed ? undefined : draftPlaceholder(draft);
-  const send = async () => {
-    try {
-      await sendMessage(item, draft);
-      toast(t("assistant-tasks.sent_done"), "ok");
-    } catch (e) {
-      toast(t("assistant-tasks.send_failed", { error: String(e instanceof Error ? e.message : e) }), "error");
-    }
-  };
-  const status = now?.status;
-  return (
-    <div className="flex flex-col gap-2.5 rounded-card bg-surface p-4 shadow-card" data-testid="message-card">
-      <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink-2">
-        <Icon name={field(item, "source") === "mail" ? "mail" : "chat"} size={13} className="text-accent" />
-        {[field(item, "sender"), field(item, "chat")].filter(Boolean).join(" · ")}
-      </div>
-      <div className="border-l-[3px] border-accent pl-3 text-[14.5px]">{field(item, "text")}</div>
-      {todo && status && (
-        <button type="button" onClick={() => openTask(todo.id)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-[12.5px] hover:bg-hover">
-          <TaskMark status={status} />
-          <span className="font-semibold">{todo.title}</span>
-          <span className="min-w-0 flex-1 truncate text-ink-2">{progressOf(now?.lead)?.text || TODO_STATUS_INFO[status].label}</span>
-          <Icon name="chevronRight" size={13} className="text-ink-3" />
-        </button>
-      )}
-      {/* handled elsewhere: no longer a draft waiting on you, so not drawn like one (#5095) */}
-      <div className={cx("flex flex-col gap-1 rounded-control p-3", sent ? "bg-green-tint" : filed ? "bg-field" : "bg-accent-tint")}>
-        <span id={headingId} className={cx("flex items-center gap-1 text-[12px] font-semibold", sent ? "text-green" : filed ? "text-ink-2" : "text-accent")}>
-          <Icon name={sent ? "check" : filed ? "archive" : "pencil"} size={12} />
-          {sent ? t("assistant-tasks.replied_as_you") : filed ? t("assistant-tasks.filed_title") : t("assistant-tasks.draft_from_progress")}
-          {sent && <span className="ml-auto font-normal text-ink-3">{clock(sent.at)}</span>}
-        </span>
-        {!sent && !filed ? (
-          // Named by the visible heading above it; the global focus ring covers only buttons and links, so it draws its own.
-          <textarea
-            value={draft}
-            onChange={(e) => setText(e.target.value)}
-            aria-labelledby={headingId}
-            rows={Math.min(6, Math.max(2, draft.split("\n").length))}
-            className="-mx-1.5 resize-none rounded-control bg-transparent px-1.5 text-[14.5px] outline-none focus-visible:ring-2 focus-visible:ring-accent"
-          />
-        ) : (
-          <div className="whitespace-pre-line text-[14.5px]">{sent ? sent.text : draft}</div>
-        )}
-      </div>
-      {blank && <div className="text-[12px] text-red">{t("assistant-tasks.draft_blank", { blank })}</div>}
-      {filed && <div className="text-[12px] text-ink-2">{t("assistant-tasks.filed_not_sent")}</div>}
-      {!sent && !filed && (
-        <div className="flex gap-2">
-          <Button tone="accent" busy={busy} disabled={!!blank || !draft.trim()} onClick={send} className="flex-1">
-            {t("assistant-tasks.send")}
-          </Button>
-          <Button disabled={busy} onClick={() => later(item.ref!)}>
-            {t("assistant-tasks.later")}
-          </Button>
-        </div>
-      )}
-    </div>
-  );
+  return <Suspense fallback={null}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
 }
 
 // ── above the composer ──
@@ -1123,12 +737,10 @@ export const TaskQuestions = memo(function TaskQuestions({ conversation }: { con
   if (!first && !answered.length) return null;
   return (
     <div className="flex flex-col gap-1">
-      {answered.map((a) => (
-        <AnsweredCard key={a.ix.id} card={a} />
-      ))}
+      {answered.length > 0 && <AnsweredSummary answered={answered} />}
       {first && (
         <>
-          <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold text-attention">
+          <div className="flex items-center gap-1.5 px-1 text-label font-semibold text-attention">
             <Icon name="hand" size={13} />
             <span className="truncate">{first.todo.title}</span>
             <span className="flex-1" />
@@ -1151,80 +763,164 @@ export const DOCK_CAPSULE = "inline-flex h-8 shrink-0 items-center whitespace-no
 const DOCK_RANK: Partial<Record<TodoStatus, number>> = { needs_you: 0, interrupted: 0, usage_limit: 0, working: 1, waiting: 1, not_started: 1, unread: 2 };
 
 /** The dock's task pills, waiting first: each task going on, its status and what it waits on (#3463). */
-function dockTasksIn(s: State, conversation: string, plans: Record<string, TaskPlan>): { t: Todo; st: TodoStatus; ask?: string; limit?: string }[] {
-  const lookup = answeredLookup(taskSessionLookup(s), s.interactions, s.answered);
+function dockTasksIn(s: State, conversation: string, plans: Record<string, TaskPlan>, manager?: string): { t: Todo; st: TodoStatus; ask?: string; limit?: string; supervisorLabel?: string }[] {
+  const interactions = manager ? s.interactions.filter((ix) => sameManager(ix.manager, manager)) : s.interactions;
+  const lookup = answeredLookup(taskSessionLookup(s), interactions, s.answered);
   return s.todos
-    .filter((t) => t.origin === conversation)
+    .filter((t) => t.origin === conversation && (!manager || sameManager(t.manager, manager)))
     .map((t) => ({ t, st: statusOf(t, lookup, plans) }))
-    .filter((x) => DOCK_RANK[x.st] !== undefined)
+    // a to-do nobody dispatched is not going on (#7552)
+    .filter((x) => DOCK_RANK[x.st] !== undefined && (x.st !== "not_started" || startInFlight(x.t, plans)))
     .sort((a, b) => DOCK_RANK[a.st]! - DOCK_RANK[b.st]! || byTime(b.t.created_at, a.t.created_at))
     .map(({ t: todo, st }) => {
       const lead = mostUrgentAgent(todo, lookup)?.session;
       return {
         t: todo,
         st,
-        ask: st === "needs_you" ? taskAsk(taskInteraction(todo, s.interactions, lead)) : undefined,
-        limit: st === "usage_limit" ? (usageLimitLabel(lead) ?? t("lib-usage-limit.short")) : undefined,
+        supervisorLabel: todoSupervisorLabel(todo, st, lookup),
+        ask: st === "needs_you" ? taskAsk(taskInteraction(todo, interactions, lead)) : undefined,
+        limit: todo.wait != null ? waitSummary(todo.wait) : st === "usage_limit" ? (usageLimitLabel(lead) ?? t("lib-usage-limit.short")) : undefined,
       };
     });
 }
 
-type AssistantTray = "needs" | "running";
-/** Each entry's mark: Needs you waits on the user, In progress is work under way. */
-const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-attention", running: "bg-accent" };
+export type AssistantTray = "needs" | "verify" | "running" | "parked" | "review" | "finished";
+/** Each entry's mark: Needs you waits on the user, In progress is work under way; To verify (`user_check`) is calm
+ *  orange apart from red Needs you; Persona reviewing is neutral, since nothing in it is the user's (#8678); Finished
+ *  is the green of a finished row's check (#10922). */
+const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-attention", verify: "bg-orange", running: "bg-accent", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green" };
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
-function DispatchHint({ conversation, count }: { conversation: string; count: number }) {
-  return (
-    <button type="button" data-dispatch-hint onClick={() => window.dispatchEvent(new CustomEvent("persona:task-progress", { detail: conversation }))} className="inline-flex max-w-full items-center gap-2 self-start rounded-full bg-field px-3 py-1.5 text-sm text-ink-2 hover:bg-hover">
-      <span className="truncate">{t("assistant-tasks.dispatch_hint", { count })}</span>
-      <Icon name="chevronRight" className="shrink-0" />
-    </button>
+/** A started plan's tasks in the conversation (#3700, #5096): a hand-off card for each Agent they started (one per task
+ *  while its Agent is starting, or says why it did not start), in plan order; live to-do titles over the plan's. `since`:
+ *  the plan line's time, so each card keeps the Agents this plan started (#11854). */
+function PlanHandoffs({ plan, since, groupKey }: { plan: TaskPlan; since?: string; groupKey?: string }) {
+  const plans = useFeed((s) => s.plans);
+  const handoffs = useStoreRows((s) =>
+    plan.tasks.flatMap((task, i) => {
+      const id = planTaskTodo(plan, i, s.todos);
+      // a later plan that continued the to-do holds it now; this plan's todo_id was cleared then (tasks_start.go)
+      const superseded = Boolean(id && !task.todo_id && Object.values(plans).some((p) => p.id !== plan.id && p.tasks.some((x) => x.todo_id === id)));
+      return taskHandoffs(id ? s.todos.find((x) => x.id === id) : undefined, { key: `${plan.id}/${i}`, title: task.title, error: task.error, todoId: id, superseded }, task.continues ? "continuation" : "created", plans, s.todosLoaded, since);
+    }),
   );
+  return <HandoffCards handoffs={handoffs} groupKey={groupKey ?? plan.id} />;
 }
 
-/** One slot, one row: live task/session state wins over historical feed metadata. */
-function ProgressTaskRow({ card, conversation }: { card: TaskCardMetadata; conversation: string }) {
+/** A task the conversation dispatched on its own (agent_start), or one made of an Agent already running
+ *  (`body.wake` "active": agent_supervise, agent_send with a task): its Agents' hand-off cards. */
+function TaskHandoffs({ item }: { item: FeedItem }) {
+  const plans = useFeed((s) => s.plans);
+  const wake = feedWake(field(item, "wake"));
+  const handoffs = useStoreRows((s) => (item.ref ? taskHandoffs(s.todos.find((x) => x.id === item.ref), { key: item.id, title: "", todoId: item.ref }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS) : []));
+  return <HandoffCards handoffs={handoffs} groupKey={item.id} />;
+}
+
+/** One slot, one row: live task/session state wins over historical feed metadata. `fresh`: a Finished row the owner has
+ *  not opened since it finished (#10922), drawn as new with Just finished's mark and word, as the To-dos page names it. */
+export function ProgressTaskRow({ card, conversation, activity, countsOpen, supervisorReview, inFinished, fresh = false, onOpen }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; supervisorReview?: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void }) {
   const todo = useTodo(card.todo_id);
   const task = useTaskNow(todo);
   const plans = useFeed((s) => s.plans);
   const feed = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
   const planned = card.plan_id !== undefined && card.index !== undefined ? plans[card.plan_id]?.tasks[card.index] : undefined;
   const title = todo?.title ?? planned?.title ?? t("assistant-tasks.task_fallback");
-  const accepted = !!todo?.done_at && todo.supervision?.state === "accepted";
+  const accepted = !!todo && ((!!todo.done_at && todo.supervision?.state === "accepted") || acceptedAtRest(todo, task?.status ?? "not_started"));
   let state = task?.status ?? (card.state === "followup" ? "follow_up" : card.state);
   if (todo && accepted) state = "accepted";
   else if (todo?.done_at && todo.supervision?.state === "cancelled") state = "cancelled";
   else if (!todo && card.plan_id && plans[card.plan_id]?.state === "dismissed") state = "cancelled";
   const finished = state === "done" || state === "accepted";
+  const clock = useNow(30_000, state === "usage_limit"); // the limit's grace running out
   const blocked = ["needs_you", "interrupted", "usage_limit", "failed"].includes(state) || (!finished && todo?.supervision?.progress?.kind === "blocked");
   const meter = taskMeter(todo, task?.lead);
-  const report = feed.find((it) => it.id === card.report_id);
+  const rawReport = feed.find((it) => it.id === card.report_id && it.kind === "report");
+  const report = rawReport && !(field(rawReport, "kind") === "progress" && isLegacyCodexRouteNotice(field(rawReport, "text"))) ? rawReport : undefined;
   const receipt = feed.find((it) => it.id === card.receipt_id);
   const pr = todo?.pr_url ?? (receipt && field(receipt, "pr"));
   const prNumber = pr ? /\/(\d+)\/?$/.exec(pr)?.[1] : undefined;
   const toStart = !todo && !!card.plan_id && plans[card.plan_id]?.state === "open";
-  const statusLabel = accepted || (!todo && state === "accepted") ? t("assistant-tasks.review_accepted") : state === "cancelled" ? t("assistant-tasks.review_cancelled") : toStart ? t("assistant-tasks.plan_waiting") : TODO_STATUS_INFO[state as TodoStatus]?.label ?? t("assistant-tasks.no_activity");
-  // the mark tells the state at a glance, in the colors the dock and the board use (TaskMark)
-  const mark: TodoStatus = accepted || state === "accepted" ? "done" : state === "cancelled" ? "done" : toStart ? "needs_you" : (TODO_STATUS_INFO[state as TodoStatus] ? state as TodoStatus : "not_started");
+  // Starting only while an Agent is being started for it; an accepted concern still waits for its report, not a start.
+  const starting = !todo || (!(todo.kind === "concern" && acceptanceStands(todo)) && startInFlight(todo, plans));
+  const liveWork = !finished && state !== "cancelled" ? activity : undefined;
+  const liveLine = backgroundWorkLine(liveWork);
+  const agentActive = !finished && state !== "cancelled" && task?.active;
+  const active = liveWork || agentActive || ["working", "waiting", "unread"].includes(state);
+  // parked by its supervisor (#3804): the row says so, until when and why, ahead of what its agent last did
+  const parked = todo?.wait != null || active || finished || state === "cancelled" ? undefined : parkedLine(todo);
+  // the status column is the Agent's own state, drawn with the Agents' marks; the to-do's own state is its chip (#6492)
+  const agentKey = agentRowKey({ live: !!liveWork, status: state, lead: task?.lead, todo: !!todo, starting });
+  const rowIsFinished = !countsOpen && finished;
+  // a Finished row nobody has opened since it finished (#10922): Just finished's mark and word in the unread green, as the
+  // To-dos page and the Agents list name it, whatever it ended as (its chip says that); once seen, the finished row's own
+  const isNew = fresh && !countsOpen;
+  const chip = todoChipState({ toStart, status: active ? "working" : state, done: finished, stage: todo?.stage, pr, todo });
+  // judged finished and with its supervisor for review (the Persona reviewing tray, lib/assistant-entries `review`): the row says whose turn it is
+  const reviewing = !!supervisorReview && !liveWork && !finished && state !== "cancelled";
   const ask = useStore((s) => taskAsk(todo ? taskInteraction(todo, s.interactions, task?.lead) : undefined));
   // what a waiting task waits for (#3274): its agent's own line for it
-  const waits = useStore((s) => (todo && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
-  const detail = finished || state === "cancelled"
-    ? latestReview(todo?.supervision)?.note ?? todo?.done_reason ?? (receipt && field(receipt, "summary"))
-    : waits ?? progressLine(todo?.supervision) ?? ask ?? task?.lead?.plan?.current ?? progressOf(task?.lead)?.text ?? (report && field(report, "text"));
-  return (
-    <button type="button" data-task-slot={card.id} disabled={!todo && !card.plan_id} onClick={() => card.todo_id ? openTask(card.todo_id) : window.dispatchEvent(new CustomEvent("persona:task-start", { detail: conversation }))} className="flex w-full min-w-0 items-center gap-3 px-3 py-2.5 text-left hover:bg-hover disabled:cursor-default">
-      <span data-task-mark={mark} className="flex w-4 shrink-0 justify-center"><TaskMark status={mark} size={8} /></span>
+  const waits = useStore((s) => (todo && todo.wait == null && state === "waiting" ? waitingLine(todo, taskSessionLookup(s)) : undefined));
+  // stopped and not done: the hub's completion check says why (#3180); an agent's open question or waiting line says more
+  const why = ask || waits ? undefined : stoppedReason(todo, state);
+  const stopped = why === undefined ? undefined : why ? t("assistant-tasks.progress_stopped_reason", { reason: why }) : t("assistant-tasks.progress_stopped");
+  // nobody is working on it (#3618): said ahead of why it stopped and of its agent's last report
+  const orphan = todo && !ask ? orphanedLine(todo) : undefined;
+  const nobody = orphan && (orphan.reason ? `${orphan.lead} · ${orphan.reason}` : orphan.lead);
+  // a usage limit says what stopped it and when it goes on (the status word on the right says only that it did)
+  const limit = todo?.wait == null && state === "usage_limit" ? usageLimitLabel(task?.lead, clock) : undefined;
+  const review = latestReview(todo?.supervision);
+  const progress = todo?.supervision?.progress;
+  const progressText = progressLine(todo?.supervision);
+  const resultReady = finished || inFinished || reviewing || (!liveWork && todo && task && awaitsReview(todo, task.status));
+  const explicitConclusion = resultReady
+    ? (review?.verdict === "accepted" && review.note?.trim())
+      || todo?.done_reason?.trim()
+      || (progress?.kind === "done" && progressText)
+      || (report && field(report, "kind") === "done" && field(report, "text")?.trim())
+      || (receipt && field(receipt, "state") === "done" && field(receipt, "summary")?.trim())
+      || undefined
+    : undefined;
+  const lastReply = resultReady ? plainMarkdown(task?.lead?.last_text?.trim() ?? "") || undefined : undefined;
+  const progressAt = progress?.at ? Date.parse(progress.at) : NaN;
+  const replyAt = task?.lead?.updated_at ? Date.parse(task.lead.updated_at) : NaN;
+  const progressNewerThanReply = Boolean(progressText) && Number.isFinite(progressAt) && Number.isFinite(replyAt) && progressAt > replyAt;
+  const reportBeatsReply = Boolean(progressText) && (progress?.kind === "question" || progress?.kind === "blocked" || progressNewerThanReply);
+  const conclusion = explicitConclusion || (!reportBeatsReply ? lastReply : undefined);
+  const finishedDetail = explicitConclusion || lastReply;
+  const todoFinished = Boolean((inFinished || finished) && (!todo || todo.done_at || accepted));
+  const detail = state === "cancelled" ? review?.note ?? todo?.done_reason ?? (receipt && field(receipt, "summary"))
+    : todoFinished ? finishedDetail
+    : conclusion ?? limit ?? liveLine ?? parked ?? waits ?? nobody ?? stopped ?? progressText ?? ask ?? task?.lead?.plan?.current ?? progressOf(task?.lead)?.text ?? (report && field(report, "text"));
+  const row = (
+    <button type="button" data-task-slot={card.id} data-counts-open={countsOpen ? "true" : "false"} disabled={!todo && !card.plan_id} onClick={() => {
+      onOpen?.();
+      if (card.todo_id) openTask(card.todo_id);
+      else window.dispatchEvent(new CustomEvent("persona:task-start", { detail: conversation }));
+    }} className="flex w-full min-w-0 items-center gap-3 px-3 py-2.5 text-left hover:bg-hover disabled:cursor-default">
+      <span data-task-mark={isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "follow_up" : agentKey} className="flex w-4 shrink-0 justify-center">
+        {isNew ? <StatusMark state="idle" finished size="sm" /> : rowIsFinished ? <TaskMark status="done" size={8} /> : reviewing ? <TaskMark status="follow_up" size={8} /> : <StatusMark state={agentRowMark(agentKey)} size="sm" />}
+      </span>
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2"><span className="truncate text-sm font-semibold" title={title}>{title}</span><span className={cx("shrink-0 text-xs", toStart || state === "needs_you" ? "text-attention" : "text-ink-2")}>{statusLabel}</span></div>
-        <div className="truncate text-xs text-ink-2" title={detail}>{[detail, prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined].filter(Boolean).join(" · ")}</div>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-sm font-semibold" title={title}>{title}</span>
+          {chip && <span data-task-todo-state className="max-w-1/2 shrink-0 truncate rounded-full bg-field px-1.5 text-xs text-ink-2">{todoChipLabel(chip)}</span>}
+        </div>
+        {(todo?.wait == null || liveWork) && <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={detail} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} todo={todo?.wait == null && active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>}
         {!finished && state !== "cancelled" && meter && <TaskProgressMeter value={meter.value} total={meter.total} blocked={blocked} title={title} />}
       </div>
-      {finished ? <Icon name="check" className="shrink-0 text-green" /> : blocked ? <Icon name="info" className="shrink-0 text-orange" /> : <Icon name="chevronRight" className="shrink-0 text-ink-3" />}
+      {/* the status in its own right-aligned column (the rows' states scan down it), then the row's end: › where it opens
+          something, ✓ once finished, ⓘ for a usage limit (#5569) */}
+      <span data-task-status={isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "review" : agentKey} data-task-wait={!isNew && agentKey === "waiting" ? task?.wait ?? "unknown" : undefined} className={cx("max-w-[40%] shrink-0 truncate text-right text-xs", isNew ? "text-green" : rowIsFinished || reviewing ? "text-ink-2" : agentRowTone(agentKey, task?.wait))}>
+        {isNew ? stateName("just_finished") : rowIsFinished ? (accepted ? t("assistant-tasks.review_accepted") : TODO_STATUS_INFO.done.label) : reviewing ? t("assistant-tasks.review_supervisor") : task?.supervisorLabel ?? (agentKey === "not_started" && todo ? todoLook(todo, "not_started", task?.wait).label : agentRowLabel(agentKey, task?.wait))}
+      </span>
+      <span className="flex w-4 shrink-0 justify-center">
+        {finished ? <Icon name="check" className="text-green" /> : state === "usage_limit" ? <Icon name="info" className="text-orange" /> : <Icon name="chevronRight" className="text-ink-3" />}
+      </span>
     </button>
   );
+  if (todo?.wait == null) return row;
+  return <div>{row}<div className="px-3 pb-2.5"><Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense></div></div>;
 }
 
 /** An honest count meter with a readable value and a larger hover target on its task row. */
@@ -1240,58 +936,195 @@ function TaskProgressMeter({ value, total, blocked, title }: { value: number; to
   );
 }
 
-/** The task's line in Needs you when no card of its agent stands for it: what it waits for. */
-function waitsLabel(todo: Todo, status: TodoStatus): string {
+/** The task's line in Needs you when no card of its agent stands for it: what it waits for (a waiting one's, `wait`,
+ *  #11090). */
+export function waitsLabel(todo: Todo, status: TodoStatus, wait?: WaitReason): string {
+  if (todo.wait != null) return waitSummary(todo.wait);
   if (todo.supervision?.state === "pending_review") return t("assistant-tasks.review_pending");
   if (todo.supervision?.state === "needs_user") return t("assistant-tasks.review_needs_user");
-  return TODO_STATUS_INFO[status]?.label ?? t("assistant-tasks.review_needs_user");
+  return TODO_STATUS_INFO[status] ? statusWord(status, wait) : t("assistant-tasks.review_needs_user");
 }
 
-/** One row of Needs you (lib/assistant-entries): a task or an Agent with the cards it asks, a plan to start, a task to
- *  decide on or review, a message to send. */
-function NeedsYouRow({ item }: { item: NeedsYouItem }) {
-  if (item.kind === "plan") return <PlanCard plan={item.plan} />;
-  if (item.kind === "message") return <MessageCard item={item.item} />;
-  if (item.kind === "agent") {
-    const { session, asks } = item;
-    const open = () => openPanel({ kind: "agent", mid: session.machine_id, sid: session.session_id });
-    if (!asks.length) return <button type="button" data-needs-row={item.key} onClick={open} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm"><StatusMark state="needs_you" /><span className="min-w-0 flex-1 truncate">{sessionTitle(session)}</span><span className="shrink-0 text-xs text-ink-2">{stateName("needs_you")}</span></button>;
-    return <div data-needs-row={item.key}><button type="button" onClick={open} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{sessionTitle(session)}</button>{asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}</div>;
-  }
-  const { todo, asks, status } = item;
-  if (asks.length) return <div data-needs-row={item.key}><button type="button" onClick={() => openTask(todo.id)} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{todo.title}</button>{asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}</div>;
-  const ask = openAsk(todo);
-  if (ask) return <div data-needs-row={item.key}><AcceptRow stacked key={todo.id + ask.asked_at} row={{ id: todo.id, title: todo.title, waited_s: Math.max(0, (Date.now() - Date.parse(ask.asked_at)) / 1000), ...ask }} /></div>;
-  return <button type="button" data-needs-row={item.key} onClick={() => openTask(todo.id)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm"><Icon name="hand" className="shrink-0 text-attention" /><span className="min-w-0 flex-1 truncate">{todo.title}</span><span className="shrink-0 text-xs text-ink-2">{waitsLabel(todo, status)}</span></button>;
+/** A decision or review the task waits on, as the row has it (a decision with options, or a review only the user can settle). */
+export function isDecision(todo: Todo): boolean {
+  return openAsk(todo)?.outcome === "decide" || todo.supervision?.state === "needs_user";
 }
 
-/** An Agent that belongs to no task, working: one row of In progress that opens its chat. */
-function RunningAgentRow({ session }: { session: Session }) {
+
+/** An additional way to the task or Agent page at the end of an opened Needs you row. */
+export function OpenEntry({ title, onOpen }: { title: string; onOpen: () => void }) {
   return (
-    <button type="button" data-running-agent={`${session.machine_id}/${session.session_id}`} onClick={() => openPanel({ kind: "agent", mid: session.machine_id, sid: session.session_id })} className="flex w-full min-w-0 items-center gap-3 px-3 py-2.5 text-left hover:bg-hover">
-      <span className="flex w-4 shrink-0 justify-center"><StatusMark state="working" /></span>
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2"><span className="truncate text-sm font-semibold">{sessionTitle(session)}</span><span className="shrink-0 text-xs text-ink-2">{stateName("working")}</span></div>
-        {session.activity?.trim() && <div className="truncate text-xs text-ink-2">{session.activity.trim()}</div>}
-      </div>
-      <Icon name="chevronRight" className="shrink-0 text-ink-3" />
-    </button>
+    <div className="flex justify-end px-1 pt-1">
+      <button type="button" data-needs-open-entry onClick={onOpen} title={t("assistant-brief.open_row", { title })} className="inline-flex min-h-8 items-center text-xs font-semibold text-accent hover:underline [@media(pointer:coarse)]:min-h-10">
+        {t("assistant-brief.open")}
+      </button>
+    </div>
   );
 }
 
-/** The conversation's two upward trays (#3387): Needs you, everything waiting on the user, and In progress, everything
- *  running that does not; each thing in one of them only (lib/assistant-entries). Finished things are on the board. */
-export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownPending, ownCount = 0 }: { conversation: string; ownPending?: ReactNode; ownCount?: number }) {
-  const [tray, setTray] = useState<AssistantTray | null>(null);
+/** One-click Pass row for a `user_check` task whose ask payload is absent (e.g. recovered or legacy ledger). */
+function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: string; countsOpenAttr: { "data-counts-open"?: string } }) {
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const note = todo.supervision?.reviews?.at(-1)?.note;
+  const pass = () => {
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    updateTodo(todo.id, { done: true }).then(
+      (updated) => {
+        putTodo({ ...updated, ask: updated.ask });
+        void refreshTodos();
+        toast(t("assistant-brief.accepted"), "ok");
+      },
+      (e) => {
+        submitting.current = false;
+        setBusy(false);
+        toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
+      },
+    );
+  };
+  return (
+    <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
+      {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
+      <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
+      <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
+    </div>
+  );
+}
+
+/** The whole card of a Needs you row, or the one line it is. `nested`: inside its opened row, which carries the row's key.
+ *  `calmVerify`: rendered from the calm To verify tray (#15680), so a verification with no Pass round yet offers the
+ *  one-click Pass fallback instead of the urgent Needs-you tray's open-task line (#16002). */
+export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenChat }: { item: NeedsYouItem; nested?: boolean; calmVerify?: boolean; onOpenChat?: () => void }) {
+  const rowKey = nested ? undefined : item.key;
+  if (item.kind === "plan") return <div><PlanCard plan={item.plan} /><OpenEntry title={t("assistant-tasks.needs_group_another")} onOpen={() => navigate(conversationPage(item.plan.conversation, undefined, item.plan.manager))} /></div>;
+  if (item.kind === "message") return <MessageCard item={item.item} />;
+  const taskOpenAttr = item.kind === "task" && !nested ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
+  if (item.asks.length) {
+    const title = item.kind === "agent" ? sessionTitle(item.session) : item.todo.title;
+    const open = () => item.kind === "agent" ? openAgent(item.session.machine_id, item.session.session_id) : openTask(item.todo.id);
+    return <div data-needs-row={rowKey} {...taskOpenAttr}>
+      {!nested && <button type="button" onClick={open} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{title}</button>}
+      {item.asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}
+      {nested && <OpenEntry title={title} onOpen={open} />}
+    </div>;
+  }
+  if (item.kind === "agent") {
+    const { session } = item;
+    return <button type="button" data-needs-row={rowKey} onClick={() => openAgent(session.machine_id, session.session_id)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">
+      <StatusMark state="needs_you" /><span className="min-w-0 flex-1 truncate">{sessionTitle(session)}</span><span className="shrink-0 text-xs text-ink-2">{stateName("needs_you")}</span>
+    </button>;
+  }
+  const { todo, status } = item;
+  const verifying = reviewState(todo) === "user_check";
+  const listedAsk = openAsk(todo);
+  // #16002's open Pass round carries no outcome yet; #15680's acceptance round is the outcome:"done" ask. Both render
+  // the same Accept/Pass row, while an unrelated ask must not stand in for the verification round.
+  const ask = verifying
+    ? (personalVerificationAsk(todo) ?? (listedAsk?.outcome === "done" ? listedAsk : undefined))
+    : listedAsk;
+  // The urgent Needs-you tray keeps #16002's one-line link to a verification whose Pass round has not arrived. The
+  // calm To verify tray falls through to VerifyPassRow's one-click Pass instead.
+  if (verifying && !ask && !calmVerify) return (
+    <button type="button" data-needs-row={rowKey} {...taskOpenAttr} onClick={() => openTask(todo.id)} className="flex min-w-0 items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm hover:bg-hover">
+      <StatusMark state="needs_you" />
+      <span className="min-w-0 flex-1 truncate">{todo.title}</span>
+      <span className="shrink-0 text-xs text-ink-2">{t("assistant-tasks.review_user_check")}</span>
+    </button>
+  );
+  // Both structured decisions and older review-only decisions have the same deferral controls.
+  if (isDecision(todo))
+    return (
+      <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className="truncate rounded-control bg-field px-3 py-2.5 text-label text-ink-2">{todo.title}</div>}>
+        <NeedsYouPart key={todo.id + (todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || ask?.asked_at)} rowKey={rowKey} hideTitle={nested} decision={todo} onOpenChat={onOpenChat} />
+      </Suspense>
+    );
+  if (ask)
+    return (
+      <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className="truncate rounded-control bg-field px-3 py-2.5 text-label text-ink-2">{todo.title}</div>}>
+        <NeedsYouPart key={todo.id + ask.asked_at} rowKey={rowKey} hideTitle={nested} accept={todo} ask={ask} countsOpenAttr={taskOpenAttr} />
+      </Suspense>
+    );
+  if (reviewState(todo) === "user_check") return <VerifyPassRow todo={todo} rowKey={rowKey} countsOpenAttr={taskOpenAttr} />;
+  if (status === "failed")
+    return (
+      <Suspense fallback={<div data-needs-row={item.key} {...taskOpenAttr} className="truncate rounded-control bg-danger-wash px-3 py-2 text-sm">{todo.title}</div>}>
+        <NeedsYouPart rowKey={item.key} failed={todo} countsOpenAttr={taskOpenAttr} />
+      </Suspense>
+    );
+  return (
+    <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className={cx("truncate rounded-control px-3 py-2 text-sm", item.status === "failed" ? "bg-danger-wash" : "bg-field")}>{item.todo.title}</div>}>
+      <NeedsYouPart task={item.todo} status={item.status} rowKey={rowKey} hideTitle={nested} countsOpenAttr={taskOpenAttr} onOpenChat={onOpenChat} />
+    </Suspense>
+  );
+}
+
+/** The buttons under a Needs you task row's words (Continue; Retry and Remove), lined up with them. */
+export const ROW_ACTIONS = "flex items-center gap-4 pl-6 text-[12.5px]";
+
+/** The conversation's upward trays (#3387): Needs you, everything waiting on the user, and In progress, everything
+ *  running that does not; each thing in one of them only (lib/assistant-entries). What finished in the last 24 hours is
+ *  under Finished (#10922), everything finished on the board (All). */
+const NO_ASKS: Interaction[] = [];
+const NO_DECISIONS: readonly DecisionCard[] = [];
+const LazyDecisionPager = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionPager));
+const LazyDecisionEntry = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionEntry));
+const LazyAssistantTray = lazyPage(() => import("./AssistantTrayContents").then((module) => module.AssistantTrayContents));
+
+export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
+  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false }: {
+  conversation: string; ownAsks?: Interaction[]; turnAsks?: readonly Interaction[]; taskDecisions?: readonly DecisionCard[]; focusDecision?: string; inCall?: boolean;
+  turnItems?: readonly Item[]; openDecisionSource?: (card: DecisionCard, target?: string) => void; sourceOpen?: boolean;
+}) {
+  const [tray, setTrayNow] = useState<AssistantTray | null>(null);
+  // the open tray filling the chat column (#4656), for going through many cards; closing or switching trays undoes it
+  const [expanded, setExpanded] = useState(false);
+  // the Needs you rows opened in place (#5569), by key; every row is folded again when the tray changes
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
+  const bar = useRef<HTMLDivElement>(null);
+  const lastOwn = useRef<string | null>(null);
+  const setTray = (next: AssistantTray | null) => {
+    setTrayNow(next);
+    setExpanded(false);
+    setOpenRows(new Set());
+    if (next) entryButtons.current[next]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  const toggleRow = (key: string) => setOpenRows((rows) => {
+    const next = new Set(rows);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const [board, setBoard] = useState(false);
   const [showShelved, setShowShelved] = useState(false);
   const trayId = useId();
+  const decisionId = useId();
+  const cards = useMemo(() => decisionCards(turnAsks, taskDecisions), [turnAsks, taskDecisions]);
+  const pager = useDecisionPager(cards);
+  const focusedDecision = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!focusDecision) focusedDecision.current = undefined;
+    else if (focusedDecision.current !== focusDecision && pager.reveal(focusDecision)) {
+      focusedDecision.current = focusDecision;
+      setTrayNow(null);
+    }
+  }, [focusDecision, pager]);
+  const showPager = !sourceOpen && pager.count > 0 && (inCall || !tray && !pager.collapsed);
+  const decisionPanel = showPager && (
+    <Suspense fallback={<div className="flex h-11 shrink-0 items-center justify-center"><Loading /></div>}>
+      <LazyDecisionPager pager={pager} id={decisionId} items={turnItems} openSource={(card, target) => {
+        if (card.taskTitle === undefined && !inCall) pager.collapse();
+        openDecisionSource(card, target);
+      }} inCall={inCall} />
+    </Suspense>
+  );
+  const manager = useShownManager();
   const plans = useFeed((s) => s.plans);
   const feed = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
   const metadata = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const deferred = useFeed((s) => s.later);
   const todos = useStore((s) => s.todos);
-  const sessionsByMachine = useStore((s) => s.sessions);
+  const sessionRows = useStoreRows<Session>((s) => s.features.includes("sessions_list") ? s.sessionSummaries : Object.values(s.sessions).flat());
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
   const main = useStore((s) => s.assistant?.main);
@@ -1304,70 +1137,149 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     return () => window.clearInterval(id);
   }, []);
   const entries = useMemo(
-    () => assistantEntries({ conversation, main, todos, sessions: answeredSessions(Object.values(sessionsByMachine).flat(), interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, now: Date.now() }),
+    () => assistantEntries({ conversation, main, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
-    [conversation, main, todos, sessionsByMachine, interactions, answered, plans, feed, metadata, deferred, lookup, restored, tick],
+    [conversation, main, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, tick],
   );
-  const asking = entries.needsYou.filter((item) => (item.kind === "task" || item.kind === "agent") && item.asks.length > 0);
-  const rest = entries.needsYou.filter((item) => !asking.includes(item));
-  const counts: Record<AssistantTray, number> = { needs: ownCount + entries.needsYou.length, running: entries.running.length };
+  const directWaiting = main === conversation;
+  const waiting = useMemo(() => directWaiting ? directUserWaiting(entries.needsYou, deferred) : entries.needsYou, [directWaiting, entries.needsYou, deferred]);
+  const countedOwnAsks = useMemo(() => directWaiting ? ownAsks.filter(directUserInteraction) : ownAsks, [directWaiting, ownAsks]);
+  const stackedAsks = useMemo(() => {
+    const paged = new Set(cards.map(({ interaction }) => decisionKey(interaction)));
+    return countedOwnAsks.filter((ix) => !paged.has(decisionKey(ix)));
+  }, [cards, countedOwnAsks]);
+  // The badge and the rows it opens share directUserWaiting: current direct questions, owner-only decisions,
+  // explicit acceptance, and escalated or hub-projected task cards. Unstarted/failed work, unescalated Agent
+  // permissions/terminal dialogs, delegating cards and generic retries stay out.
+  // Other trays keep the existing To-dos open-work rule (#3331).
+  const badgeOf = (items: { kind: string; countsOpen?: boolean }[]) =>
+    items.reduce((n, item) => n + (item.kind === "task" ? (item.countsOpen ? 1 : 0) : 1), 0);
+  // Finished counts its rows (#10922): finished work, never open work, so no To-dos count to agree with
+  const counts: Record<AssistantTray, number> = { needs: directWaiting ? directWaitingCount(waiting, ownAsks) : countedOwnAsks.length + badgeOf(waiting), verify: entries.verify.length, running: badgeOf(entries.running), parked: badgeOf(entries.parked), review: badgeOf(entries.review), finished: entries.finished.length };
+  // the card is in the chat already: close the tray onto it and bring it into view. A folded stack shows only its first
+  // card, so use its existing expander before looking for another one (#10347).
+  const scrollOwn = (id: string, keepBar = false) => {
+    const scope = bar.current?.closest("[data-chat-dock]") ?? document;
+    const card = [...scope.querySelectorAll<HTMLElement>("[data-card]")].find((el) => el.dataset.card === id);
+    if (!card) return false;
+    card.firstElementChild?.scrollIntoView?.({ block: "nearest" });
+    // Revealing another card can scroll the capsule row out of the dock's own scroll box; keep Next clickable for the
+    // following card and the wrap to the first (#10347). A Needs you row keeps its existing landing.
+    if (keepBar) bar.current?.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+  const openOwn = (id: string, keepBar = false) => {
+    setTray(null);
+    if (pager.reveal(id)) return;
+    requestAnimationFrame(() => {
+      if (scrollOwn(id, keepBar)) return;
+      const dock = bar.current?.closest("[data-chat-dock]");
+      // On a narrow screen a keyboard or short height first folds the whole stack to one row; that row is the first
+      // expander, then the position chip opens the other cards. Desktop starts at the position-chip step.
+      dock?.querySelector<HTMLButtonElement>("[data-chat-cards-position][aria-expanded='false'], [data-chat-cards-fold]")?.click();
+      requestAnimationFrame(() => {
+        if (scrollOwn(id, keepBar)) return;
+        const queue = dock?.querySelector<HTMLButtonElement>("[data-chat-cards-position][aria-expanded='false']");
+        if (!queue) return;
+        queue.click();
+        requestAnimationFrame(() => scrollOwn(id, keepBar));
+      });
+    });
+  };
+  const openNextOwn = () => {
+    if (!stackedAsks.length) return;
+    const previous = stackedAsks.findIndex((ix) => ix.id === lastOwn.current);
+    const next = stackedAsks[(previous + 1) % stackedAsks.length];
+    lastOwn.current = next.id;
+    openOwn(next.id, true);
+  };
   useEffect(() => {
-    const running = (event: Event) => { if ((event as CustomEvent).detail === conversation) setTray("running"); };
-    const needs = (event: Event) => { if ((event as CustomEvent).detail === conversation) setTray("needs"); };
-    window.addEventListener("persona:task-progress", running);
+    const openRequested = () => { if (takeDirectWaitingRequest(conversation)) setTray("needs"); };
+    openRequested();
+    const needs = (event: Event) => {
+      if ((event as CustomEvent).detail !== conversation) return;
+      takeDirectWaitingRequest(conversation);
+      setTray("needs");
+    };
+    const followUp = (event: Event) => {
+      if ((event as CustomEvent).detail === conversation) setTray(null);
+    };
+    window.addEventListener("persona:verification-follow-up", followUp);
     window.addEventListener("persona:task-pending", needs);
     window.addEventListener("persona:task-start", needs);
     return () => {
-      window.removeEventListener("persona:task-progress", running);
+      window.removeEventListener("persona:verification-follow-up", followUp);
       window.removeEventListener("persona:task-pending", needs);
       window.removeEventListener("persona:task-start", needs);
     };
   }, [conversation]);
-  const labels: Record<AssistantTray, string> = { needs: t("assistant-tasks.tray_needs_you"), running: t("assistant-tasks.tray_running") };
-  const entryKeys: AssistantTray[] = ["needs", "running"];
+  const labels: Record<AssistantTray, string> = { needs: t("assistant-tasks.tray_needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t("assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished") };
+  // Parked is a peer, not folded inside In progress; keep an emptied tray reachable until it closes. To verify
+  // (`user_check`) sits beside In progress as a calm non-attention entry while present. Finished comes last, as what
+  // just finished comes after the unfinished work on the To-dos page (#10922).
+  const entryKeys: AssistantTray[] = ["needs", "running", ...(entries.verify.length > 0 || tray === "verify" ? ["verify" as const] : []), ...(entries.parked.length > 0 || tray === "parked" ? ["parked" as const] : []), ...(entries.review.length > 0 || tray === "review" ? ["review" as const] : []), ...(entries.finished.length > 0 || tray === "finished" ? ["finished" as const] : [])];
+  const entryButtons = useRef<Partial<Record<AssistantTray, HTMLButtonElement | null>>>({});
+  // Esc closes the open tray from its entry, its header and its rows, and hands the focus back to the entry; it stops
+  // there, never on to the window, where the chat's Esc would stop a working turn. Not while a menu or dialog is open
+  // over it (theirs), and not from a field being typed in or a waiting card in the tray: a card's Esc goes back to the
+  // composer (lib/card-keys.ts) and closing the tray under it would throw away an answer being written.
+  const onTrayKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Escape" || !tray || e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || !e.currentTarget.contains(e.target as Node)) return;
+    if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    if (target && (target.isContentEditable || target.closest(`${EDITABLE}, [data-card-keys]`))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const entry = entryButtons.current[tray];
+    setTray(null);
+    entry?.focus();
+  };
+  if (inCall) return decisionPanel;
   return (
     // shrinks with the dock (ChatView's DOCK_MAX): an open tray gives up its height and scrolls inside, instead of
-    // standing taller than the dock and leaving its bottom (a card's answer row) and the entries under the composer
-    <div className="flex min-h-0 shrink flex-col gap-2" data-assistant-actionbar>
+    // standing taller than the dock and leaving its bottom (a card's answer row) and the entries under the composer;
+    // closed it is the capsules alone, which never give way to the cards over them (#10347, #11794)
+    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !showPager ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
+      {decisionPanel}
       {tray && (
-        <section id={trayId} aria-label={labels[tray]} className="assistant-action-tray min-h-0 overflow-y-auto overscroll-contain rounded-card bg-surface shadow-card">
-          <div className="sticky top-0 z-10 flex items-center gap-2 bg-surface px-3 py-2 text-sm"><h2 className="min-w-0 flex-1 truncate font-semibold">{labels[tray]}</h2><Button onClick={() => setBoard(true)}>{t("assistant-tasks.all")}</Button><IconButton icon="x" label={t("ui-atoms.close")} onClick={() => setTray(null)} /></div>
-          {tray === "running" && <div className="divide-y divide-line">
-            {entries.running.map((item) => item.kind === "task" ? <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} /> : <RunningAgentRow key={item.key} session={item.session} />)}
-            {!entries.running.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_progress")}</p>}
-            {entries.shelved.length > 0 && (
-              <button type="button" data-progress-shelved aria-expanded={showShelved} onClick={() => setShowShelved((v) => !v)} title={t("assistant-tasks.tray_shelved_hint")} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-ink-2 hover:bg-hover">
-                <Icon name={showShelved ? "chevron" : "chevronRight"} size={12} className="shrink-0" />
-                <span className="whitespace-nowrap">{t("assistant-tasks.tray_shelved", { count: entries.shelved.length })}</span>
-              </button>
-            )}
-            {showShelved && entries.shelved.map((item) => item.kind === "task" && <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} />)}
-          </div>}
-          {tray === "needs" && <div className="flex flex-col gap-2 p-2">
-            {asking.map((item) => <NeedsYouRow key={item.key} item={item} />)}
-            {ownPending}
-            {rest.map((item) => <NeedsYouRow key={item.key} item={item} />)}
-            {!counts.needs && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_pending")}</p>}
-          </div>}
-        </section>
+        <Suspense fallback={<Loading />}>
+          <LazyAssistantTray tray={tray} id={trayId} label={labels[tray]} expanded={expanded}
+            toggleExpanded={() => setExpanded((value) => !value)} openBoard={() => setBoard(true)} close={() => setTray(null)}
+            conversation={conversation} entries={entries} waiting={waiting} directWaiting={directWaiting}
+            needsCount={counts.needs} ownAsks={countedOwnAsks} openRows={openRows} toggleRow={toggleRow}
+            openOwn={openOwn} showShelved={showShelved} toggleShelved={() => setShowShelved((value) => !value)} />
+        </Suspense>
       )}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the
           open tray is the selected capsule. The scroller pads by the focus ring's width and takes it back, as the
           dock's did, so a large font scrolls sideways instead of clipping the ring. */}
       <div className="scrollbar-none -my-1 flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto py-1">
+        {pager.count > 0 && <Suspense fallback={null}>
+          <LazyDecisionEntry pager={pager} expanded={showPager} controls={decisionId} capsule={DOCK_CAPSULE} onToggle={() => {
+            if (showPager) pager.collapse();
+            else { setTray(null); pager.open(); }
+          }} />
+        </Suspense>}
+        {stackedAsks.length > 0 && (
+          <button type="button" data-next-own-ask onClick={openNextOwn} className={cx(DOCK_CAPSULE, "gap-2 bg-field font-medium text-ink hover:bg-hover")}>
+            <span className="whitespace-nowrap">{t("assistant-tasks.next_unanswered")}</span>
+            <span className="tabular-nums text-ink-2">{stackedAsks.length}</span>
+          </button>
+        )}
         {entryKeys.map((key) => {
           const open = tray === key;
-          // An empty Needs you is drawn quiet (grey) but still opens "All caught up".
-          const quiet = key === "needs" && !counts.needs;
+          // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
+          const quiet = !counts[key];
           return (
             <button
               key={key}
+              ref={(el) => void (entryButtons.current[key] = el)}
               type="button"
               data-tray-entry={key}
               aria-expanded={open}
               aria-controls={open ? trayId : undefined}
               onClick={() => setTray(open ? null : key)}
-              className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-ink text-surface" : quiet ? "bg-field text-ink-3 hover:bg-hover" : "bg-field text-ink hover:bg-hover")}
+              className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-ink text-surface" : quiet ? "bg-field text-ink-3 hover:bg-hover" : key === "verify" || key === "review" || key === "parked" || key === "finished" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover")}
             >
               <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3" : TRAY_DOT[key])} />
               <span>{labels[key]}</span>
@@ -1376,19 +1288,29 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
           );
         })}
       </div>
-      {board && <TaskBoard open conversation={conversation} onClose={() => setBoard(false)} />}
+      {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
     </div>
   );
 });
 
 export const TaskDock = memo(function TaskDock({ conversation }: { conversation: string }) {
+  const manager = useShownManager();
   const plans = useFeed((s) => s.plans);
   const [menuFor, setMenuFor] = useState<{ todo: Todo; el: HTMLElement } | null>(null);
   const [board, setBoard] = useState(false);
   // rows of strings and the store's own objects: a push about an agent or a card none of them shows draws nothing
-  const agents = useStoreRows<DockAgent>((s) => dockAgents(answeredSessions(Object.values(s.sessions).flat(), s.interactions, s.answered), s.todos, conversation, s.assistant?.main));
-  const going = useStoreRows((s) => dockTasksIn(s, conversation, plans));
-  const mine = useStore((s) => s.todos.filter((t) => t.origin === conversation).length);
+  const agents = useStoreRows<DockAgent>((s) => dockAgents(
+    answeredSessions(
+      Object.values(s.sessions).flat().filter((row) => sameManager(row.manager, manager)),
+      s.interactions.filter((ix) => sameManager(ix.manager, manager)),
+      s.answered,
+    ),
+    s.todos.filter((t) => sameManager(t.manager, manager)),
+    conversation,
+    s.assistant?.main,
+  ));
+  const going = useStoreRows((s) => dockTasksIn(s, conversation, plans, manager));
+  const mine = useStore((s) => s.todos.filter((t) => t.origin === conversation && sameManager(t.manager, manager)).length);
   if (mine === 0 && agents.length === 0) return null;
   const capsule = DOCK_CAPSULE;
   const pill = cx(capsule, "max-w-[240px] gap-2 font-semibold");
@@ -1408,7 +1330,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
         // The scroller pads by the focus ring's width and takes it back, so the ring is not clipped and the row
         // stays a pill high.
         <div className="scrollbar-none -my-1 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1">
-          {going.map(({ t: todo, st, ask, limit }) => {
+          {going.map(({ t: todo, st, ask, limit, supervisorLabel }) => {
             // a waiting task says what it waits on when hovered or read out (#3463)
             const label = ask ? t("assistant-tasks.dock_task_asks", { title: todo.title, ask }) : limit ? `${todo.title} · ${limit}` : undefined;
             return (
@@ -1428,6 +1350,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
               <TaskMark status={st} size={8} />
               <span className="truncate">{todo.title}</span>
               {st === "needs_you" && <span className="shrink-0">{stateName("needs_you")}</span>}
+              {supervisorLabel && <span className="shrink-0">{supervisorLabel}</span>}
               {st === "interrupted" && <span className="shrink-0">{stateName("interrupted")}</span>}
               {st === "usage_limit" && <span className="shrink-0">{t("lib-usage-limit.short")}</span>}
             </button>
@@ -1438,7 +1361,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
               key={`${s.machine_id}/${s.session_id}`}
               type="button"
               aria-label={t("assistant-tasks.dock_agent", { title: sessionTitle(s), state: stateName(state === "needs_you" ? "needs_you" : "working") })}
-              onClick={() => openPanel({ kind: "agent", mid: s.machine_id, sid: s.session_id })}
+              onClick={() => openAgent(s.machine_id, s.session_id)}
               className={cx(pill, state === "needs_you" ? "bg-field text-attention" : "bg-field text-ink hover:bg-hover")}
             >
               <StatusMark state={state} />
@@ -1457,172 +1380,41 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
           items={[{ key: "remove", label: t("assistant-tasks.remove_ellipsis"), icon: "trash", danger: true, onSelect: () => removeTaskNow(menuFor.todo) }]}
         />
       )}
-      {board && <TaskBoard open conversation={conversation} onClose={() => setBoard(false)} />}
+      {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
     </div>
   );
 });
 
 /** "Talking to "xx"" while the next message goes straight to a task; × gives it back to Persona. */
 export const RouteChip = memo(function RouteChip({ conversation }: { conversation: string }) {
-  const todoId = useFeed((s) => s.routes[conversation]);
+  const route = useFeed((s) => s.routes[conversation]);
+  const todoId = routeTodoId(route);
   const todo = useTodo(todoId);
   if (!todo) return null;
   return (
-    <div className="flex">
-      <span className="inline-flex h-7 items-center gap-1.5 rounded-full bg-accent-tint pl-3 pr-1 text-[12.5px] font-semibold text-accent">
+    <div className="flex flex-col items-start gap-1">
+      <span title={typeof route === "object" ? t("todos.ask_chat_hint") : undefined} className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full bg-accent-tint pl-3 pr-1 text-[12.5px] font-semibold text-accent">
         <Icon name="send" size={12} />
-        {t("assistant-tasks.say_to", { title: todo.title })}
+        <span className="min-w-0 truncate">{t(typeof route === "object" ? "todos.ask_chat_route" : "assistant-tasks.say_to", { title: todo.title })}</span>
         <button type="button" aria-label={t("assistant-tasks.give_back")} onClick={() => setRoute(conversation, null)} className="flex size-5 items-center justify-center rounded-full hover:bg-hover">
           <Icon name="x" size={11} />
         </button>
       </span>
+      {typeof route === "object" && <span className="text-xs text-ink-2">{t("todos.ask_chat_hint")}</span>}
     </div>
   );
 });
 
 export function DayLine({ date }: { date: Date }) {
-  return <div className="py-1 text-center text-[12px] text-ink-3">{dayLabel(date)}</div>;
+  return <div className="py-1 text-center text-label text-ink-3">{dayLabel(date)}</div>;
 }
 
 /** A task's state for other views (the side panel's header). */
-export function useTaskState(todo?: Todo): { status: TodoStatus; lead?: Session; failure?: string } | undefined {
+export function useTaskState(todo?: Todo): (TaskNow & { failure?: string }) | undefined {
   const now = useTaskNow(todo);
   const plans = useFeed((s) => s.plans);
   if (!todo || !now) return undefined;
   return { ...now, failure: now.status === "failed" ? startFailure(todo, plans) : undefined };
-}
-
-// ── "All": the task board ──
-
-const BOARD_TITLE: Record<BoardSectionKey, string> = {
-  waiting: stateName("needs_you"),
-  review: t("assistant-tasks.review_pending"),
-  working: stateName("working"),
-  unread: stateName("unread"),
-  stopped: stateName("follow_up"),
-  done: stateName("done"),
-  failed: stateName("failed"),
-};
-
-/** What a manual agent on the board is doing: machine · project · agent · its last words (iOS agentSubtitle). */
-function agentLine(s: Session): string {
-  const machine = getState().machines.find((m) => m.id === s.machine_id)?.name ?? s.machine_id;
-  const folder = s.cwd ? (s.cwd.split("/").filter(Boolean).at(-1) ?? s.cwd) : undefined;
-  const last = s.last_text?.trim() ? plainMarkdown(s.last_text.trim()) : undefined;
-  return [machine, folder, s.agent, last].filter(Boolean).join(" · ");
-}
-
-/**
- * "All" on the dock and on the "Today" card (iOS TaskBoardSheet): this conversation's tasks, and the agents its dock shows,
- * by where they are. A row opens the task (or the agent) beside the conversation; one nothing of runs can be removed.
- */
-// Mounted only while open (TodayCard / TaskDock render it conditionally), so the store subscriptions and the
-// session lookup below don't run for every "Today" card in the history on each session update.
-export function TaskBoard({ open, conversation, onClose }: { open: boolean; conversation: string; onClose: () => void }) {
-  const todos = useStore((s) => s.todos);
-  const sessions = useStore((s) => s.sessions);
-  const main = useStore((s) => s.assistant?.main);
-  const lookup = useTaskLookup();
-  const plans = useFeed((s) => s.plans);
-  const interactions = useStore((s) => s.interactions);
-  const answered = useStore((s) => s.answered);
-  const [menuFor, setMenuFor] = useState<{ todo: Todo; el: HTMLElement } | null>(null);
-  const sections = useMemo(() => {
-    if (!open) return [];
-    const rows = todos.filter((td) => td.origin === conversation).map((todo) => ({ todo, status: statusOf(todo, lookup, plans) }));
-    return boardSections(rows, dockAgents(answeredSessions(Object.values(sessions).flat(), interactions, answered), todos, conversation, main));
-  }, [open, todos, sessions, conversation, main, lookup, plans, interactions, answered]);
-  const subtitle = (todo: Todo, status: TodoStatus) => {
-    const lead = mostUrgentAgent(todo, lookup)?.session;
-    const where = place(todo, lead);
-    const failure = status === "failed" ? startFailure(todo, plans) : undefined;
-    const ask = status === "needs_you" ? taskAsk(taskInteraction(todo, interactions, lead)) : undefined;
-    const limit = status === "usage_limit" ? (usageLimitLabel(lead) ?? t("lib-usage-limit.short")) : undefined;
-    // what its result waits on from the user (#2056), before its agent's last step
-    const verdict = openAsk(todo)?.verdict;
-    const now = failure ?? ask ?? limit ?? verdict ?? progressOf(lead)?.text;
-    return [where, now].filter(Boolean).join(" · ");
-  };
-  return (
-    <Dialog open={open} onClose={onClose} title={t("assistant-tasks.board_title")} width={480}>
-      {sections.length === 0 ? (
-        <Empty icon="todo" title={t("assistant-tasks.board_empty_title")}>
-          {t("assistant-tasks.board_empty_body")}
-        </Empty>
-      ) : (
-        <div className="flex flex-col gap-4" data-testid="task-board">
-          {sections.map((sec) => (
-            <section key={sec.key} aria-label={BOARD_TITLE[sec.key]}>
-              <h3 className="mb-1 px-1 text-[12px] font-medium text-ink-3">
-                {t("assistant-tasks.board_section", { title: BOARD_TITLE[sec.key], count: sec.rows.length + sec.agents.length })}
-              </h3>
-              <div className="divide-y divide-line overflow-hidden rounded-card bg-field">
-                {sec.rows.map(({ todo, status }) => (
-                  <div key={todo.id} className="flex items-center hover:bg-hover">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        openTask(todo.id);
-                      }}
-                      onContextMenu={(e) => {
-                        if (!isRemovable(status)) return;
-                        e.preventDefault();
-                        setMenuFor({ todo, el: e.currentTarget });
-                      }}
-                      className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left"
-                    >
-                      <span className="flex w-4 shrink-0 justify-center">
-                        <TaskMark status={status} />
-                      </span>
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="truncate text-[13.5px] font-medium text-ink">{todo.title}</span>
-                        <span className="truncate text-[12px] text-ink-3">{subtitle(todo, status)}</span>
-                      </span>
-                      <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
-                    </button>
-                    {isRemovable(status) && (
-                      <IconButton icon="trash" label={t("assistant-tasks.board_remove", { title: todo.title })} onClick={() => removeTaskNow(todo)} className="mr-1.5" />
-                    )}
-                  </div>
-                ))}
-                {sec.agents.map(({ session: s, state }) => (
-                  <button
-                    key={`${s.machine_id}/${s.session_id}`}
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      openPanel({ kind: "agent", mid: s.machine_id, sid: s.session_id });
-                    }}
-                    className="flex w-full min-w-0 items-center gap-3 px-3 py-2.5 text-left hover:bg-hover"
-                  >
-                    <span className="flex w-4 shrink-0 justify-center">
-                      <StatusMark state={state} />
-                    </span>
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="truncate text-[13.5px] font-medium text-ink">{sessionTitle(s)}</span>
-                      <span className="flex min-w-0 items-center gap-1 text-[12px] text-ink-3">
-                        <Icon name="agent" size={11} className="shrink-0" />
-                        <span className="truncate">{agentLine(s)}</span>
-                      </span>
-                    </span>
-                    <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
-                  </button>
-                ))}
-              </div>
-            </section>
-          ))}
-        </div>
-      )}
-      {menuFor && (
-        <Menu
-          anchor={menuFor.el}
-          onClose={() => setMenuFor(null)}
-          items={[{ key: "remove", label: t("assistant-tasks.remove_ellipsis"), icon: "trash", danger: true, onSelect: () => removeTaskNow(menuFor.todo) }]}
-        />
-      )}
-    </Dialog>
-  );
 }
 
 export { TaskMark, place };

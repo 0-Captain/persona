@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,25 +55,28 @@ func (m *Market) get(ctx context.Context, u, accept string, w io.Writer, limit i
 	defer res.Body.Close()
 	switch {
 	case res.StatusCode == http.StatusNotFound && m.Token == "":
-		return notFound{errors.New("找不到（404）：地址不对，或者是私有的，要填 token")}
+		return notFound{i18n.Err("extension-market_read.not_found")}
 	case res.StatusCode == http.StatusNotFound:
-		return notFound{errors.New("没有权限（HTTP 404）：token 不对或没有读这个仓库的权限")}
+		return notFound{i18n.Err("extension-market_read.not_found_token")}
 	case rateLimited(res):
-		msg := fmt.Sprintf("被限流了（HTTP %d）：%s再试", res.StatusCode, retryIn(res.Header, time.Now()))
-		if !sent && m.Spec.Kind == "github" {
-			msg += "；填一个 GitHub token 额度更高（公开仓库也适用）"
+		key := "extension-market_read.rate_limited"
+		switch {
+		case m.Spec.Kind == "github" && !sent:
+			key = "extension-market_read.rate_limited_github_add_token" // a token raises the limit, public repositories too
+		case m.Spec.Kind == "github":
+			key = "extension-market_read.rate_limited_github"
 		}
-		return errOfKind(ErrRateLimited, "%s", msg)
+		return messageOfKind(ErrRateLimited, key, i18n.Args{"status": res.StatusCode, "retry": retryIn(res.Header, time.Now())})
 	case (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden) && !sent:
-		return fmt.Errorf("要登录才能读（HTTP %d）：填一个能读它的 token", res.StatusCode)
+		return i18n.Err("extension-market_read.sign_in", i18n.Args{"status": res.StatusCode})
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("没有权限（HTTP %d）：token 不对或没有读这个仓库的权限", res.StatusCode)
+		return i18n.Err("extension-market_read.no_permission", i18n.Args{"status": res.StatusCode})
 	case res.StatusCode != http.StatusOK:
-		return fmt.Errorf("HTTP %d", res.StatusCode)
+		return i18n.Err("extension-market_read.http_status", i18n.Args{"status": res.StatusCode})
 	}
 	n, err := io.Copy(w, io.LimitReader(res.Body, limit+1))
 	if err == nil && n > limit {
-		err = fmt.Errorf("大于 %d 字节", limit)
+		err = i18n.Err("extension-market_read.too_large", i18n.Args{"bytes": limit})
 	}
 	return err
 }
@@ -94,20 +98,20 @@ func rateLimited(res *http.Response) bool {
 }
 
 // retryIn says when a rate-limited request may be tried again, from Retry-After (seconds) or X-RateLimit-Reset
-// (Unix seconds); "in a while" (in Chinese) when neither says.
-func retryIn(h http.Header, now time.Time) string {
+// (Unix seconds); "later" when neither says. It is a sentence of its own, read in the reader's language.
+func retryIn(h http.Header, now time.Time) error {
 	var wait time.Duration
 	if s, err := strconv.ParseInt(strings.TrimSpace(h.Get("Retry-After")), 10, 64); err == nil && s >= 0 {
 		wait = time.Duration(s) * time.Second
 	} else if s, err := strconv.ParseInt(strings.TrimSpace(h.Get("X-RateLimit-Reset")), 10, 64); err == nil && s > 0 {
 		wait = time.Unix(s, 0).Sub(now)
 	} else {
-		return "过一会儿"
+		return i18n.Err("extension-market_read.retry_later")
 	}
 	if wait <= time.Minute {
-		return "1 分钟后"
+		return i18n.Err("extension-market_read.retry_minute")
 	}
-	return fmt.Sprintf("约 %d 分钟后", int((wait+time.Minute-1)/time.Minute))
+	return i18n.Err("extension-market_read.retry_minutes", i18n.Args{"count": int((wait + time.Minute - 1) / time.Minute)})
 }
 
 // notFound is a catalog or package that the origin could not find.
@@ -118,7 +122,24 @@ func (e notFound) Unwrap() error { return e.error }
 func sameOrigin(a, b string) bool {
 	ua, err1 := url.Parse(a)
 	ub, err2 := url.Parse(b)
-	return err1 == nil && err2 == nil && ua.Scheme == ub.Scheme && strings.EqualFold(ua.Host, ub.Host)
+	if err1 != nil || err2 != nil || ua.Scheme == "" || ua.Hostname() == "" || !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname()) && canonicalPort(ua) == canonicalPort(ub)
+}
+
+func canonicalPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 // ErrRateLimited: the market refused a request for its rate limit, not for rights.
@@ -195,6 +216,8 @@ type Fetched struct {
 	Index        *MarketIndex
 	Warnings     []string
 	Raw, Payload []byte
+	// SignedBy is the trusted key ("ed25519:…") whose signature verified the catalog; "" when it was not verified.
+	SignedBy string
 }
 
 func (m *Market) Fetch(ctx context.Context) (*MarketIndex, []string, error) {
@@ -229,7 +252,7 @@ func (m *Market) FetchSigned(ctx context.Context) (*Fetched, error) {
 		err := anonymous.get(mirrorCtx, m.CatalogMirror, "application/json", &b, IndexMost)
 		stop()
 		if err == nil {
-			if f, err := ParseCatalog([]byte(b.String()), key); err == nil {
+			if f, err := ParseCatalogKeysForBuild([]byte(b.String()), []string{key}, m.HubBuild); err == nil {
 				return f, nil
 			}
 		}
@@ -240,7 +263,16 @@ func (m *Market) FetchSigned(ctx context.Context) (*Fetched, error) {
 	if err != nil {
 		return nil, catalogFailure(ErrCatalogUnavailable, err)
 	}
-	return ParseCatalog(raw, key)
+	return ParseCatalogKeysForBuild(raw, m.VerifyKeys(), m.HubBuild)
+}
+
+// VerifyKeys are the keys a catalog of m must be signed by (any one of them): the compiled-in key for the official
+// market, the owner's keys for a private market that has them, none for an unsigned market.
+func (m *Market) VerifyKeys() []string {
+	if IsOfficialMarket(m.Spec.String()) {
+		return []string{Official.SigningKey}
+	}
+	return slices.Clone(m.TrustedKeys)
 }
 
 // fetchRaw never reads an adjacent signature or another catalog filename.

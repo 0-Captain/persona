@@ -37,10 +37,12 @@ func buildInfo() update.Build {
 // usage: the hub's commands without "hub " (persona-hub hub <command> works too: what the edge and older scripts run).
 const usage = `usage:
   persona-hub [run]         run the hub (config ~/.persona/hub.json); behind its edge on Linux and macOS
-  persona-hub switch [--binary <path>] [--prev <path>] [--timeout 8m] | --status
+  persona-hub switch [--binary <path>] [--prev <path>] [--timeout 8m] [--hub-only] | --status
                            have the running edge switch to another binary, or say what serves now (docs/operations/hub-restart.md)
   persona-hub setup [--yes] [--listen :18660] [--tls :18662] [--outside] [--no-service | --manager-service] [--json]
-                           set this machine up as the hub (docs/assistant/onboarding.md); --manager-service: an existing
+                    [--lang en|zh-Hans|ja]
+                           set this machine up as the hub (docs/assistant/onboarding.md); --lang: a new hub's language
+                           until a device says one (default PERSONA_INSTALL_LANG, set by install.sh); --manager-service: an existing
                            hub's built-in manager becomes a service of its own; PERSONA_SPLIT_PROGRAMS=0 keeps
                            its services on personad until setup runs again without it (an installed Mac stays on personad)
   persona-hub pair [--legacy | --android] | --machine <id> [--add [--name <name>]] | --peer

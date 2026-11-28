@@ -52,7 +52,7 @@ internal fun NotebookFile(text: String, base: String, contentPadding: PaddingVal
     }
     val side = pagePadding
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = contentPadding.calculateTopPadding(),
-        bottom = contentPadding.calculateBottomPadding() + Tokens.Space.xxl)) {
+        bottom = contentPadding.calculateBottomPadding() + Tokens.Space.xl)) {
         header()
         when (val state = load) {
             NotebookLoad.Reading -> item { JLoading() }
@@ -81,8 +81,9 @@ private fun NotebookCell(cell: Notebooks.Cell, language: String, base: String, o
     val palette = PersonaTheme.palette
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         when (cell.type) {
-            Notebooks.CellType.Markdown -> if (cell.source.isNotBlank())
+            Notebooks.CellType.Markdown -> if (cell.source.isNotBlank()) ReadingContent {
                 MarkdownText(cell.source, base, onOpenPath, loadImage, attachments = cell.attachments)
+            }
             Notebooks.CellType.Raw -> if (cell.source.isNotEmpty()) JCodeBlock(cell.source, small = true)
             Notebooks.CellType.Code -> {
                 Text(if (cell.count != null) "In [${cell.count}]" else "In [ ]", style = PersonaTheme.type.caption, color = palette.ink3, maxLines = 1)

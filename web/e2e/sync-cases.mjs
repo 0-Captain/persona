@@ -57,10 +57,15 @@ function project(sent) {
   const text = (el) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
   const messages = [];
   let live = null;
-  for (const el of document.querySelectorAll("[data-user-bubble], [data-answer]")) {
+  for (const el of document.querySelectorAll("[data-user-bubble], [data-answer], [data-queue-row]")) {
     if (el.hasAttribute("data-answer")) {
       if (el.dataset.answer === "streaming") live = text(el);
       else messages.push({ from: "agent", text: text(el) });
+      continue;
+    }
+    if (el.hasAttribute("data-queue-row")) {
+      const words = el.querySelector("[data-queue-row-body]");
+      messages.push({ from: "user", text: text(words), state: "pending" });
       continue;
     }
     const state = el.dataset.sendState;
@@ -95,15 +100,18 @@ function differences(got, want) {
 /** The requests since the last check, matched in order against what the case names (others may come between). */
 function matchRequests(want, seen, before) {
   let at = 0;
+  // one_of: any one of these, where the protocol allows several ways (#2770); an op's receipt goes by the write's id
+  const one = (w, s) => {
+    if (w.one_of) return w.one_of.some((o) => one(o, s));
+    if (w.get === "/ops") return s.get === "/ops" && s.key === w.id;
+    if (w.get) return s.get === w.get && (w.after_seq === undefined || s.after_seq === w.after_seq);
+    if (w.ws) return s.ws === w.ws && (w.since_seq === undefined || s.since_seq === w.since_seq);
+    if (w.post !== s.post) return false;
+    if (w.new_op) return s.op !== undefined && !before.has(s.op);
+    return s.key === w.id;
+  };
   for (const w of want) {
-    const k = seen.findIndex((s, i) => {
-      if (i < at) return false;
-      if (w.get) return s.get === w.get && (w.after_seq === undefined || s.after_seq === w.after_seq);
-      if (w.ws) return s.ws === w.ws && (w.since_seq === undefined || s.since_seq === w.since_seq);
-      if (w.post !== s.post) return false;
-      if (w.new_op) return s.op !== undefined && !before.has(s.op);
-      return s.key === w.id;
-    });
+    const k = seen.findIndex((s, i) => i >= at && one(w, s));
     if (k < 0) return `no ${JSON.stringify(w)} in ${JSON.stringify(seen.slice(at))}`;
     at = k + 1;
   }

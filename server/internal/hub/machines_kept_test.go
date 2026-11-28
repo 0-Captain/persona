@@ -168,6 +168,10 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 		m := h.machineByID("box")
 		return m != nil && m.snapshot().Online
 	})
+	// Out of hub.json but kept: the admin page shows it running, not removed at the next restart.
+	if s := adminStates(h); s["box"] != "active" {
+		t.Fatalf("box on the admin page after it moved out of hub.json: %v", s)
+	}
 
 	// The admin page's add goes to the manager's own list, not hub.json.
 	if err := h.addMachine(&MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink}, "admin"); err != nil {
@@ -255,18 +259,19 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 
 // fakeKeeper is a manager that keeps its own list in memory (devices.machines.*).
 type fakeKeeper struct {
-	id   string
-	peer *rpc.Peer
-	stop context.CancelFunc
-	mu   sync.Mutex
-	list map[string]json.RawMessage
+	id      string
+	peer    *rpc.Peer
+	stop    context.CancelFunc
+	mu      sync.Mutex
+	list    map[string]json.RawMessage
+	clients chan assistantwire.Clients
 	// putDelay is how long a put takes (a slow manager); set it under mu.
 	putDelay time.Duration
 }
 
 func connectKeeper(t *testing.T, h *Hub, srv *httptest.Server, id string, list ...json.RawMessage) *fakeKeeper {
 	t.Helper()
-	f := &fakeKeeper{id: id, list: map[string]json.RawMessage{}}
+	f := &fakeKeeper{id: id, list: map[string]json.RawMessage{}, clients: make(chan assistantwire.Clients, 64)}
 	for _, e := range list {
 		f.list[machineEntryID(e)] = e
 	}
@@ -280,6 +285,15 @@ func connectKeeper(t *testing.T, h *Hub, srv *httptest.Server, id string, list .
 	t.Cleanup(func() { _ = ws.CloseNow() })
 	conn := bus.NewConn(ctx, ws)
 	f.peer = rpc.New("k", conn)
+	f.peer.OnEvent = func(method string, params json.RawMessage) {
+		var clients assistantwire.Clients
+		if method == assistantwire.EventClients && json.Unmarshal(params, &clients) == nil {
+			select {
+			case f.clients <- clients:
+			default:
+			}
+		}
+	}
 	f.peer.OnRequest = func(rctx context.Context, method string, params json.RawMessage) (any, error) {
 		var ref devicewire.MachineRef
 		var put devicewire.MachinePut
@@ -352,7 +366,7 @@ func TestKeptMachinesMove(t *testing.T) {
 	}
 	h.startDevices(ctx)
 	srv := newHubServer(t, h)
-	far := json.RawMessage(`{"id":"far","name":"Far","kind":"ssh","ssh_host":"far.example","tailcat_addr":"tc-s3cret"}`)
+	far := json.RawMessage(`{"id":"far","name":"Far","kind":"ssh","ssh_host":"far.example","tailcat_addr":"tc-s3cret","future_field":{"priority":2}}`)
 	a := connectKeeper(t, h, srv, "m-0a0a0a", far)
 	b := connectKeeper(t, h, srv, "m-0b0b0b")
 	h.devices.moving.Lock()
@@ -364,7 +378,7 @@ func TestKeptMachinesMove(t *testing.T) {
 	if from, err := h.moveMachine(ctx, "far", b.id); err != nil || from != a.id {
 		t.Fatalf("move to b: %s %v", from, err)
 	}
-	if e := b.has("far"); !strings.Contains(string(e), "tc-s3cret") || a.has("far") != nil || h.keptBy("far") != b.id {
+	if e := b.has("far"); string(e) != string(far) || a.has("far") != nil || h.keptBy("far") != b.id {
 		t.Fatalf("after the move: b %s, a %s, kept by %q", e, a.has("far"), h.keptBy("far"))
 	}
 
@@ -642,5 +656,40 @@ func TestAKeptMachineMissingFromAReportStaysAsReported(t *testing.T) {
 	h.takeMachineEntries("m-0a0a0a", devicewire.States{})
 	if mc := h.knownEntry("far"); mc == nil || mc.Kind != kindLink || mc.Name != "Far" {
 		t.Fatalf("far after a report without it: %+v", mc)
+	}
+}
+
+// adminStates is each machine's state on the admin page, by id.
+func adminStates(h *Hub) map[string]string {
+	out := map[string]string{}
+	for _, m := range h.adminMachines() {
+		out[m.ID] = m.State
+	}
+	return out
+}
+
+// The admin page goes by hub.json plus the machines their managers keep: one moved out of hub.json into its
+// manager's own list is active, while one taken out of hub.json that no manager keeps is still removed at the restart.
+func TestAdminMachinesShowKeptMachinesActive(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHub(t)
+	if err := os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.startDevices(ctx)
+	kept := newMachine(h, MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink})
+	gone := newMachine(h, MachineConfig{ID: "old", Name: "Old", Kind: kindLink})
+	h.fleet.mu.Lock()
+	h.machines = []*Machine{kept, gone}
+	h.byID["lap"], h.byID["old"] = kept, gone
+	h.fleet.mu.Unlock()
+	h.devices.moving.Lock()
+	err := h.setKept(ctx, "lap", "m-0a0a0a")
+	h.devices.moving.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := adminStates(h); s["lap"] != "active" || s["old"] != "pending_remove" {
+		t.Fatalf("admin page states: %v (want lap active, old pending_remove)", s)
 	}
 }

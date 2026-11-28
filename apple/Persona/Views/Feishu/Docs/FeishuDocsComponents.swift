@@ -1,7 +1,6 @@
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
+import PersonaWire
 
 // MARK: - API
 
@@ -12,10 +11,11 @@ extension APIClient {
     func feishuDocsGet<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self) async throws -> T {
         let path = "/api/v1/lark/raw/" + path
         var req = URLRequest(url: url(path, query: query), timeoutInterval: 60)
-        req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+        config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await session.data(for: req, delegate: HubRedirects.shared)
+        try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw FeishuDocsFailure(status: status, code: FeishuDocsFailure.code(from: data)) }
         return try JSON.decoder.decode(T.self, from: data)
@@ -30,11 +30,7 @@ extension Error {
             switch e.code {
             case .notConnectedToInternet, .networkConnectionLost: return String(localized: "No network connection")
             case .timedOut: return String(localized: "The request timed out. Try again later.")
-            #if os(macOS)
-            case .cannotConnectToHost, .cannotFindHost: return String(localized: "Can't reach the hub. Make sure this Mac can reach it.")
-            #else
             case .cannotConnectToHost, .cannotFindHost: return String(localized: "Can't reach the hub. Make sure your phone can reach it.")
-            #endif
             default: break
             }
         }

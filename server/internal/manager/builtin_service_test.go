@@ -53,9 +53,13 @@ func joinCounter(t *testing.T) (*httptest.Server, func() int) {
 	n := 0
 	joins := builtinJoins()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		n++
-		mu.Unlock()
+		// Only a trade counts: a Persona node on the machine running these tests probes this server among an agent's
+		// ports with a GET / of its own (node/ports.go), which is no join.
+		if r.Method == http.MethodPost && r.URL.Path == bus.JoinPath {
+			mu.Lock()
+			n++
+			mu.Unlock()
+		}
 		joins.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -286,6 +290,14 @@ const goodBinary = "#!/bin/sh\necho personad test\n"
 // times the manager ran, and RunBuiltin's error.
 func runBuiltin(t *testing.T, idle assistant.Idle, during func(run int), done <-chan struct{}) (string, int, error) {
 	t.Helper()
+	var out syncBuffer
+	runs, err := runBuiltinTo(t, &out, idle, during, done)
+	return out.String(), runs, err
+}
+
+// runBuiltinTo is runBuiltin writing to out, for a test that waits on a line while RunBuiltin runs.
+func runBuiltinTo(t *testing.T, out *syncBuffer, idle assistant.Idle, during func(run int), done <-chan struct{}) (int, error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancelAfterRestart = cancel
@@ -318,9 +330,8 @@ func runBuiltin(t *testing.T, idle assistant.Idle, during func(run int), done <-
 		<-run.Done()
 		return nil
 	}
-	var out syncBuffer
-	err := RunBuiltin(ctx, update.Build{}, &out)
-	return out.String(), int(runs.Load()), err
+	err := RunBuiltin(ctx, update.Build{}, out)
+	return int(runs.Load()), err
 }
 
 // syncBuffer is a strings.Builder for writers on several goroutines.
@@ -379,13 +390,28 @@ func TestBuiltinNewBinaryWaitsForIdle(t *testing.T) {
 	}
 }
 
-// (a) Busy for longer than idleMost: it starts again anyway, and says so.
-func TestBuiltinNewBinaryIdleBound(t *testing.T) {
+// Work continues even after the former forced-restart deadline.
+func TestBuiltinNewBinaryKeepsWaitingWhileBusy(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	idleMost = 50 * time.Millisecond
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { return false, "answering 1 request(s) of the hub's" },
-		func(int) { write(goodBinary+"# new\n", 0o755) }, nil)
-	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "still not idle after 50ms (answering 1 request(s) of the hub's): starting again on the new binary anyway") {
+	checked := make(chan struct{}, 1)
+	var idle atomic.Bool
+	out, _, err := runBuiltin(t, func(context.Context) (bool, string) {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		return idle.Load(), "answering a Hub request"
+	}, func(int) {
+		write(goodBinary+"# new\n", 0o755)
+		<-checked
+		<-time.After(2 * idleMost)
+		if restarts.Load() != 0 {
+			t.Error("restarted before the manager was idle")
+		}
+		idle.Store(true)
+	}, nil)
+	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "answering a Hub request") {
 		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out)
 	}
 }
@@ -470,13 +496,16 @@ func TestBuiltinBinaryAtStartNotTried(t *testing.T) {
 func TestBuiltinStopsWhileWaitingForIdle(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	release := make(chan struct{})
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { return false, "busy" }, func(int) {
+	var out syncBuffer
+	waiting := func() bool { return strings.Contains(out.String(), "waiting to start again") }
+	_, err := runBuiltinTo(t, &out, func(context.Context) (bool, string) { return false, "busy" }, func(int) {
 		write(goodBinary+"# new\n", 0o755)
-		time.Sleep(100 * time.Millisecond)
+		// Said only once the new binary passed its check, which can take a while (a Mac's first exec of a new file).
+		waitFor(t, "the manager to say it waits for idle", waiting)
 		close(release)
 	}, release)
-	if err != nil || restarts.Load() != 0 || !strings.Contains(out, "waiting to start again") {
-		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out)
+	if err != nil || restarts.Load() != 0 || !waiting() {
+		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out.String())
 	}
 }
 
@@ -507,16 +536,24 @@ func TestBuiltinNewBinaryHangs(t *testing.T) {
 	}
 }
 
-// (a) An Idle that does not answer (its database stuck) counts as busy; idleMost still holds.
+// An Idle that does not answer counts as busy until it recovers.
 func TestBuiltinIdleThatHangs(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	idleMost = 100 * time.Millisecond
 	stuck := make(chan struct{})
-	defer close(stuck)
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { <-stuck; return true, "" },
-		func(int) { write(goodBinary+"# new\n", 0o755) }, nil)
-	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "does not answer") || !strings.Contains(out, "anyway") {
-		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out)
+	var out syncBuffer
+	_, err := runBuiltinTo(t, &out, func(context.Context) (bool, string) { <-stuck; return true, "" },
+		func(int) {
+			write(goodBinary+"# new\n", 0o755)
+			waitFor(t, "an unresponsive idle check", func() bool { return strings.Contains(out.String(), "does not answer") })
+			<-time.After(2 * idleMost)
+			if restarts.Load() != 0 {
+				t.Error("restarted while the idle check was unresponsive")
+			}
+			close(stuck)
+		}, nil)
+	if err != nil || restarts.Load() != 1 || !strings.Contains(out.String(), "does not answer") {
+		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out.String())
 	}
 }
 

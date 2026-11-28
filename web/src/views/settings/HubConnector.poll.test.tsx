@@ -12,7 +12,7 @@ vi.mock("../../lib/connectors", async (original) => ({
   ...(await original<typeof import("../../lib/connectors")>()),
   listConnectors: () => new Promise<HubConnector[]>((resolve) => reads.push({ resolve })),
 }));
-import { ConnectorDetail } from "./HubConnector";
+import { ConnectorDetail, ConnectorList } from "./HubConnector";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,10 +42,22 @@ afterEach(() => {
 });
 
 describe("a connector's page while it starts", () => {
+  it("keeps lark-cli out of More connectors while reporting it to the Lark group", async () => {
+    const onLarkCli = vi.fn();
+    act(() => root.render(<ConnectorList onOpen={() => {}} onLarkCli={onLarkCli} />));
+    await answer(0, [
+      { id: "larkcli", name: "Lark via lark-cli", status: "ok", account: "me" },
+      running("github"),
+    ]);
+    expect(text()).toContain("示例 github");
+    expect(text()).not.toContain("Lark via lark-cli");
+    expect(onLarkCli).toHaveBeenCalledWith(expect.objectContaining({ id: "larkcli" }));
+  });
+
   it("keeps the newest status when an older read answers last, and stops polling", async () => {
     draw("x");
     await answer(0, [starting("x")]);
-    expect(text()).toContain("启动后就能登录");
+    expect(text()).toContain("启动完成后即可登录");
 
     await tick(); // the poll's first read, still on its way
     expect(reads).toHaveLength(2);
@@ -59,7 +71,7 @@ describe("a connector's page while it starts", () => {
     await answer(1, [starting("x")]); // the older one, late
     expect(text()).toContain("已连接");
     expect(text()).toContain("账号 x");
-    expect(text()).not.toContain("启动后就能登录");
+    expect(text()).not.toContain("启动完成后即可登录");
 
     await tick(20_000);
     expect(reads).toHaveLength(3); // no longer starting: no more polling

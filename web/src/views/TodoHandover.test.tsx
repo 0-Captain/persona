@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
+import { SESSIONS_LIST_FEATURE } from "../lib/session-list";
 
 vi.hoisted(() => {
   window.matchMedia = ((query: string) => ({
@@ -24,6 +25,21 @@ const api = vi.fn(async (_path: string, _init?: unknown): Promise<unknown> => ({
 vi.mock("../lib/api", async (orig) => ({
   ...(await orig<typeof import("../lib/api")>()),
   api: (path: string, init?: unknown) => api(path, init),
+}));
+const toastMock = vi.hoisted(() => vi.fn());
+vi.mock("../ui/atoms", async (orig) => ({
+  ...(await orig<typeof import("../ui/atoms")>()),
+  toast: (...a: unknown[]) => toastMock(...a),
+}));
+const launchedMock = vi.hoisted(() => vi.fn((..._a: unknown[]) => "local-1"));
+vi.mock("../lib/new-agent", async (orig) => ({
+  ...(await orig<typeof import("../lib/new-agent")>()),
+  launchAgent: (...a: unknown[]) => launchedMock(...a),
+}));
+const openFromPageMock = vi.hoisted(() => vi.fn((..._a: unknown[]) => undefined));
+vi.mock("../lib/handoff", async (orig) => ({
+  ...(await orig<typeof import("../lib/handoff")>()),
+  openFromPage: (...a: unknown[]) => openFromPageMock(...a),
 }));
 
 const { getState, upsertSession, dropSession } = await import("../lib/store");
@@ -52,8 +68,8 @@ const typeInto = async (el: HTMLTextAreaElement, value: string) => {
   });
 };
 const agentRow = (title: string) =>
-  [...dialog().querySelectorAll<HTMLElement>("div.cursor-pointer")].find((r) => r.textContent?.includes(title));
-const picked = () => [...dialog().querySelectorAll<HTMLElement>("div.cursor-pointer")].find((r) => r.className.includes("bg-accent"))?.textContent ?? "";
+  [...dialog().querySelectorAll<HTMLElement>("[role=radio]")].find((r) => r.textContent?.includes(title));
+const picked = () => [...dialog().querySelectorAll<HTMLElement>("[role=radio]")].find((r) => r.className.includes("bg-accent"))?.textContent ?? "";
 
 const iso = (agoMs: number) => new Date(Date.now() - agoMs).toISOString();
 const todo: Todo = { id: "t1", title: "整理发布清单", created_at: iso(7_200_000), updated_at: iso(3_600_000) };
@@ -65,6 +81,9 @@ const before = { ...getState() };
 
 beforeEach(() => {
   api.mockReset();
+  toastMock.mockReset();
+  launchedMock.mockReset();
+  openFromPageMock.mockReset();
   api.mockImplementation(async (path: string) => (path.endsWith("/launchers") ? { launchers: [] } : {}));
   seed({
     todos: [todo],
@@ -88,10 +107,111 @@ const openHandover = async () => {
   await act(async () => root.render(<TodosView selectedId="t1" />));
   await flush();
   await click(button("交给 Agent"));
-  await click(button("交给已有的 Agent"));
+  await click(button("已有 Agent"));
 };
 
 describe("交给 Agent 对话框开着时", () => {
+  it("loads complete metadata on paging hubs instead of relying on the bounded summary list", async () => {
+    const closed = session("closed", "Paged closed agent", { status: "offline", state: "offline", source_kind: "claude_cli", capabilities: { send: true } });
+    seed({
+      loaded: true,
+      features: [SESSIONS_LIST_FEATURE],
+      sessionSummaries: [session("s1", "Only summary")],
+      todos: [{ ...todo, agents: [{ machine_id: "m1", session_id: "closed", linked_at: iso(1000) }] }],
+    });
+    api.mockImplementation(async (path: string) => path.startsWith("/sessions?")
+      ? { sessions: [closed], remove: [], has_more: false, total: 1, revision: "handover-1" }
+      : path.endsWith("/launchers") ? { launchers: [] } : {});
+    await openHandover();
+    expect(picked()).toContain("Paged closed agent");
+    expect(agentRow("Only summary")).toBeUndefined();
+    expect(api).toHaveBeenCalledWith("/sessions?summary=0&limit=200", expect.anything());
+  });
+
+  it("includes closed sendable agents only on online computers, preferring unreleased task agents", async () => {
+    seed({
+      todos: [{ ...todo, agents: [
+        { machine_id: "m1", session_id: "closed", linked_at: iso(1000) },
+        { machine_id: "m1", session_id: "released", linked_at: iso(2000), released_at: iso(1000) },
+      ] }],
+      machines: [{ id: "m1", name: "Online", online: true }, { id: "m2", name: "Offline", online: false }],
+      sessions: {
+        m1: [
+          session("old", "Older", { updated_at: iso(3000) }),
+          session("closed", "Closed task agent", { state: "offline", status: "offline", updated_at: iso(10000) }),
+          session("released", "Released", { updated_at: iso(2000) }),
+          session("recent", "Recent", { updated_at: iso(1000) }),
+          session("readonly", "Read only", { source_kind: "codex_history", capabilities: { read: true } }),
+          session("assistant", "Assistant", { assistant: true }),
+        ],
+        m2: [session("offline-host", "Offline host", { machine_id: "m2" })],
+      },
+    });
+    await openHandover();
+    const rows = [...dialog().querySelectorAll<HTMLElement>("[role=radio]")];
+    expect(rows.map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Closed task agent"),
+      expect.stringContaining("Recent"),
+      expect.stringContaining("Released"),
+      expect.stringContaining("Older"),
+    ]);
+    expect(picked()).toContain("Closed task agent");
+    expect(agentRow("Closed task agent")?.textContent).toContain("已关闭，发送后恢复");
+  });
+
+  it("keeps the user's selection and text when its process closes or another task agent arrives", async () => {
+    seed({ todos: [{ ...todo, agents: [{ machine_id: "m1", session_id: "linked", linked_at: iso(1000) }] }] });
+    await openHandover();
+    await click(agentRow("第二个 Agent"));
+    await typeInto(box(), "Keep this draft");
+    await act(async () => {
+      upsertSession(session("s2", "第二个 Agent", { status: "offline", state: "offline" }));
+      upsertSession(session("linked", "Linked later", { updated_at: iso(0) }));
+    });
+    await flush();
+    expect(picked()).toContain("第二个 Agent");
+    expect(box().value).toBe("Keep this draft");
+  });
+
+  it("falls back when the selected computer disconnects and clears a vanished selection", async () => {
+    seed({
+      machines: [{ id: "m1", name: "First", online: true }, { id: "m2", name: "Second", online: true }],
+      sessions: { m1: [session("s1", "First")], m2: [session("s2", "Second", { machine_id: "m2" })] },
+    });
+    await openHandover();
+    await typeInto(box(), "Keep this draft");
+    await act(async () => {
+      seed({ machines: [{ id: "m1", name: "First", online: false }, { id: "m2", name: "Second", online: true }] });
+      upsertSession(session("s2", "Second", { machine_id: "m2", status: "working" }));
+    });
+    await flush();
+    expect(picked()).toContain("Second");
+    expect(box().value).toBe("Keep this draft");
+    await act(async () => dropSession("m2", "s2"));
+    await flush();
+    expect(picked()).toBe("");
+    expect(dialog().textContent).toContain("在线电脑上暂无可用 Agent");
+  });
+
+  it("scopes the default and submission to the linked computer when session ids collide", async () => {
+    seed({
+      todos: [{ ...todo, agents: [{ machine_id: "m2", session_id: "same", linked_at: iso(1000) }] }],
+      machines: [{ id: "m1", name: "First", online: true }, { id: "m2", name: "Second", online: true }],
+      sessions: {
+        m1: [session("same", "Unrelated", { updated_at: iso(0) })],
+        m2: [session("same", "Linked closed", { machine_id: "m2", status: "offline", state: "offline" })],
+      },
+    });
+    await openHandover();
+    expect(picked()).toContain("Linked closed");
+    const send = [...dialog().querySelectorAll<HTMLButtonElement>("button:not([role=radio])")].find((b) => b.textContent?.includes("发送") && !b.disabled);
+    await click(send);
+    expect(api).toHaveBeenCalledWith("/sessions/m2/same/messages", expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({ todo_id: "t1", client_msg_id: expect.any(String) }),
+    }));
+  });
+
   it("会话推送不清空输入、不改选中的 Agent", async () => {
     await openHandover();
     await click(agentRow("第二个 Agent"));
@@ -116,7 +236,7 @@ describe("交给 Agent 对话框开着时", () => {
 
     await click(button("取消"));
     await click(button("交给 Agent"));
-    await click(button("交给已有的 Agent"));
+    await click(button("已有 Agent"));
     expect(box().value).toBe("");
   });
 
@@ -126,7 +246,7 @@ describe("交给 Agent 对话框开着时", () => {
     await typeInto(box(), "这句不发了");
     await click(button("取消"));
     await click(button("交给 Agent"));
-    await click(button("交给已有的 Agent"));
+    await click(button("已有 Agent"));
     expect(box().value).toBe("");
     expect(picked()).toContain("第一个 Agent");
   });
@@ -138,5 +258,96 @@ describe("交给 Agent 对话框开着时", () => {
     await act(async () => root.render(<TodosView selectedId="t2" />));
     await flush();
     expect(box()?.value ?? "").toBe("");
+  });
+
+  it("guards rapid double-click on existing-agent handover so POST /messages is sent only once", async () => {
+    let finishPost!: () => void;
+    api.mockImplementation(async (path: string, init?: unknown) => {
+      if (path.endsWith("/launchers")) return { launchers: [] };
+      if ((init as { method?: string })?.method === "POST") {
+        await new Promise<void>((r) => { finishPost = r; });
+        return {};
+      }
+      return {};
+    });
+    await openHandover();
+    const sendBtn = [...dialog().querySelectorAll<HTMLButtonElement>("button:not([role=radio])")].find((b) => b.textContent?.includes("发送"))!;
+    // Two clicks in the same tick before React applies busy=true.
+    await act(async () => {
+      sendBtn.click();
+      sendBtn.click();
+    });
+    const postCalls = api.mock.calls.filter(([p, init]) => p.includes("/messages") && (init as { method?: string })?.method === "POST");
+    expect(postCalls).toHaveLength(1);
+    await act(async () => { finishPost(); });
+    await flush();
+  });
+
+  it("releases lock and allows retry when POST /messages fails, and suppresses stale completion after close or todo switch", async () => {
+    let attempt = 0;
+    api.mockImplementation(async (path: string, init?: unknown) => {
+      if (path.endsWith("/launchers")) return { launchers: [] };
+      if (path === "/todos") return { todos: [todo] };
+      if ((init as { method?: string })?.method === "POST") {
+        attempt += 1;
+        if (attempt === 1) throw new Error("hub 500");
+        return {};
+      }
+      return {};
+    });
+    await openHandover();
+    const sendBtn = () => [...dialog().querySelectorAll<HTMLButtonElement>("button:not([role=radio])")].find((b) => b.textContent?.includes("发送"))!;
+    await click(sendBtn());
+    expect(toastMock).toHaveBeenCalledWith(expect.stringContaining("hub 500"), "error");
+    expect(dialog()).toBeTruthy();
+    expect(sendBtn().disabled).toBe(false);
+
+    // Retry succeeds after failure unlocked the guard.
+    await click(sendBtn());
+    expect(attempt).toBe(2);
+    expect(openFromPageMock).toHaveBeenCalledTimes(1);
+
+    // Closing dialog while POST /messages is in flight suppresses stale toast/onClose/openFromPage when POST resolves.
+    toastMock.mockReset();
+    openFromPageMock.mockReset();
+    seed({
+      todos: [todo],
+      todosLoaded: true,
+      machines: [{ id: "m1", name: "示例电脑", online: true }],
+      sessions: { m1: [session("s1", "第一个 Agent"), session("s2", "第二个 Agent")] },
+    });
+    let finishInFlight!: () => void;
+    api.mockImplementation(async (path: string, init?: unknown) => {
+      if (path.endsWith("/launchers")) return { launchers: [] };
+      if (path === "/todos") return { todos: [todo] };
+      if ((init as { method?: string })?.method === "POST") {
+        await new Promise<void>((r) => { finishInFlight = r; });
+        return {};
+      }
+      return {};
+    });
+    await click(button("交给 Agent"));
+    await click(button("已有 Agent"));
+    await act(async () => { sendBtn().click(); });
+    await click(button("取消"));
+    expect(typeof finishInFlight).toBe("function");
+    await act(async () => { finishInFlight(); });
+    await flush();
+    expect(toastMock).not.toHaveBeenCalled();
+    expect(openFromPageMock).not.toHaveBeenCalled();
+  });
+
+  it("guards rapid double-click and Cmd+Enter+click on submitNew so launchAgent runs only once", async () => {
+    await act(async () => root.render(<TodosView selectedId="t1" />));
+    await flush();
+    await click(button("交给 Agent"));
+    const launchBtn = [...dialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("启动并交给"))!;
+    await act(async () => {
+      box().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+      launchBtn.click();
+      launchBtn.click();
+    });
+    await flush();
+    expect(launchedMock).toHaveBeenCalledTimes(1);
   });
 });

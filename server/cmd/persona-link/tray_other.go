@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// The tray is Windows' (tray_windows.go); the Mac has its menu bar app, Linux servers have no taskbar.
+// The tray is Windows' (tray_windows.go); the Mac has its menu bar app (apple/PersonaLink), Linux servers have no taskbar.
 
 func trayCmd(*env, []string) error {
-	return errors.New("托盘图标只在 Windows 上有：Mac 上是菜单栏 App「Persona Link」，Linux 上看 persona-link status")
+	return errors.New(terminalText("link-cli.tray_windows_only"))
 }
 
 var errNoTray = errors.New("no tray here")

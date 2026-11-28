@@ -15,7 +15,7 @@ import (
 
 func taskRecoveryDatabase(t *testing.T) *db.DB {
 	t.Helper()
-	database, err := db.Open(context.Background(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,10 +140,10 @@ type stopOnRecoveryPush struct {
 	cancel context.CancelFunc
 }
 
-func (h stopOnRecoveryPush) NotifyRequest(ctx context.Context, p NotifyRequest) error {
-	err := h.fakeHub.NotifyRequest(ctx, p)
+func (h stopOnRecoveryPush) NotifyRequest(ctx context.Context, p NotifyRequest) (NotifyResult, error) {
+	res, err := h.fakeHub.NotifyRequest(ctx, p)
 	h.cancel()
-	return err
+	return res, err
 }
 
 func TestRunRecoversTaskStarts(t *testing.T) {
@@ -158,7 +158,7 @@ func TestRunRecoversTaskStarts(t *testing.T) {
 	restarted, hub := newTaskServiceOn(t, database)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	restarted.hub = stopOnRecoveryPush{fakeHub: hub, cancel: cancel}
+	setHub(restarted, stopOnRecoveryPush{fakeHub: hub, cancel: cancel})
 	restarted.Run(ctx)
 	if ctx.Err() != context.Canceled {
 		t.Fatalf("Run did not report the interrupted start before its deadline: %v", ctx.Err())
@@ -168,6 +168,42 @@ func TestRunRecoversTaskStarts(t *testing.T) {
 	}
 	if receipts := recoveryReceipts(t, restarted, pt.TodoID); len(receipts) != 1 || receipts[0].State != "failed" {
 		t.Fatalf("Run did not persist the failed receipt: %+v", receipts)
+	}
+}
+
+func TestRecoverTaskStartsUsesWorkspaceBudgetAndKeepsLiveStart(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newTaskService(t)
+	before := time.Now()
+	updated := before.Add(-6 * time.Minute)
+	p := &TaskPlan{ID: "plan_workspace_start", Conversation: "conv1", State: planStarted, CreatedAt: updated, UpdatedAt: updated}
+	interrupted := pendingRecoveryTask(t, s, p.ID)
+	live := pendingRecoveryTask(t, s, p.ID)
+	ordinary := pendingRecoveryTask(t, s, p.ID)
+	for _, pt := range []*PlanTask{&interrupted, &live} {
+		pt.Workspace = &TaskWorkspace{Mode: workspaceContainer}
+		pt.WorkspaceResolved = &TaskWorkspaceResolved{Repositories: []BackendLaunchRepository{{}}}
+	}
+	p.Tasks = []PlanTask{interrupted, live, ordinary}
+	if err := s.savePlan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	claim, ok := s.claimTaskStart(live.TodoID)
+	if !ok {
+		t.Fatal("could not claim the live start")
+	}
+	t.Cleanup(func() { s.endTaskStart(live.TodoID, claim, proto.Session{}) })
+
+	if err := s.recoverTaskStarts(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	if todo := todoNow(s, interrupted.TodoID); todo.StartError == "" {
+		t.Error("interrupted workspace start was outside the recovery window")
+	}
+	for _, id := range []string{live.TodoID, ordinary.TodoID} {
+		if todo := todoNow(s, id); !unstartedTodo(todo) {
+			t.Errorf("recovery modified task %s: start error %q", id, todo.StartError)
+		}
 	}
 }
 

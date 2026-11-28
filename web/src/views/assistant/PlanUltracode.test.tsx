@@ -4,8 +4,9 @@
 // old starts it without; a hub without ultracode shows nothing. To-do cards, lines and rows carry the Agent list row's mark.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlanTask, TaskPlan } from "../../lib/feed";
+import { loadPages } from "../../lib/lazy-page";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 
@@ -16,8 +17,9 @@ vi.mock("../../lib/feed", async (orig) => ({
 }));
 
 const { getState } = await import("../../lib/store");
-const { PlanCard, TaskCard, TaskLine } = await import("./Tasks");
+const { PlanCard } = await import("./Tasks");
 const { TodosView } = await import("../Todos");
+beforeAll(() => loadPages(), 60_000);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -76,7 +78,7 @@ describe("ultracode on the plan card", () => {
   it("shows each task's choice and starts the plan as it is when nothing changed", async () => {
     await render(<PlanCard plan={plan([task(), task({ title: "重构", ultracode: true })])} />);
     expect(chips().map((c) => c.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
-    await click(byText("开始 2 个任务")[0]);
+    await click(byText("启动 2 个任务")[0]);
     expect(startPlan).toHaveBeenCalledTimes(1);
     expect(sent()).toBeUndefined();
   });
@@ -86,7 +88,7 @@ describe("ultracode on the plan card", () => {
     await click(chips()[0]);
     await click(chips()[1]);
     expect(chips().map((c) => c.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
-    await click(byText("开始 3 个任务")[0]);
+    await click(byText("启动 3 个任务")[0]);
     expect(sent()).toEqual([{ ultracode: true }, { ultracode: false }, {}]);
   });
 
@@ -96,7 +98,7 @@ describe("ultracode on the plan card", () => {
     expect(chip.disabled).toBe(true);
     expect(chip.getAttribute("aria-pressed")).toBe("false");
     expect(chip.title).toContain("2.1.284");
-    expect(document.body.textContent).toContain("不开 ultracode 开始");
+    expect(document.body.textContent).toContain("不开启 ultracode 启动");
     await click(byText("开始")[0]);
     expect(sent()).toEqual([{ ultracode: false }]);
   });
@@ -112,7 +114,7 @@ describe("ultracode on the plan card", () => {
   it("opens 改一下 with the card's choice and sends only what differs from the assistant's", async () => {
     await render(<PlanCard plan={plan([task(), task({ title: "重构", ultracode: true })])} />);
     await click(chips()[0]); // on, from the card
-    await click(byText("改一下")[0]);
+    await click(byText("编辑")[0]);
     expect(editSwitches().map((s) => s.getAttribute("aria-checked"))).toEqual(["true", "true"]);
     await click(editSwitches()[1]); // off, in the dialog
     await click(startInDialog());
@@ -121,7 +123,7 @@ describe("ultracode on the plan card", () => {
 
   it("keeps the choice in 改一下 for a task moved off a computer that can't", async () => {
     await render(<PlanCard plan={plan([task({ machine: "m2", ultracode: true })])} />);
-    await click(byText("改一下")[0]);
+    await click(byText("编辑")[0]);
     expect(editSwitches()[0].getAttribute("aria-checked")).toBe("false"); // drawn off on the old computer
     await pickMachine("m1");
     expect(editSwitches()[0].getAttribute("aria-checked")).toBe("true"); // the assistant's choice again
@@ -131,16 +133,26 @@ describe("ultracode on the plan card", () => {
 
   it("starts without it from 改一下 where the task stays on a computer that can't", async () => {
     await render(<PlanCard plan={plan([task({ machine: "m2", ultracode: true })])} />);
-    await click(byText("改一下")[0]);
+    await click(byText("编辑")[0]);
     await click(startInDialog());
     expect(sent()?.[0]?.ultracode).toBe(false);
+  });
+
+  it("keeps an omitted permission omitted when starting from the lazy plan editor", async () => {
+    const proposed = plan([task(), task({ permission: "default" })]);
+    await render(<PlanCard plan={proposed} />);
+    await click(byText("编辑")[0]);
+    await click(startInDialog());
+    expect(startPlan.mock.calls[0]?.[0]).toBe(proposed);
+    expect(sent()?.[0]).not.toHaveProperty("permission");
+    expect(sent()?.[1]).toHaveProperty("permission", "default");
   });
 
   it("does not count the card's own choice as a change to throw away in 改一下", async () => {
     const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
     await render(<PlanCard plan={plan([task()])} />);
     await click(chips()[0]);
-    await click(byText("改一下")[0]);
+    await click(byText("编辑")[0]);
     await click(byText("取消")[0]);
     expect(ask).not.toHaveBeenCalled();
     expect(chips()[0].getAttribute("aria-pressed")).toBe("true"); // the card keeps it
@@ -154,21 +166,6 @@ describe("ultracode on to-dos", () => {
     agents: [{ machine_id: "m1", session_id: "s1", linked_at: new Date().toISOString() }], ...o,
   });
   const marks = () => document.querySelectorAll("[data-ultracode-mark]").length;
-
-  it("puts the mark on the task card while its agent runs with it, not once it is off", async () => {
-    seed({ todos: [todo()], sessions: { m1: [session({ ultracode: true })] } });
-    await render(<TaskCard todoId="t1" conversation="c1" />);
-    expect(marks()).toBe(1);
-    await act(async () => seed({ sessions: { m1: [session({ ultracode: false })] } }));
-    await render(<TaskCard todoId="t1" conversation="c1" />);
-    expect(marks()).toBe(0);
-  });
-
-  it("puts the mark on another day's folded task line too", async () => {
-    seed({ todos: [todo()], sessions: { m1: [session({ ultracode: true })] } });
-    await render(<TaskLine todoId="t1" />);
-    expect(marks()).toBe(1);
-  });
 
   it("puts the mark on the to-do's row on the to-dos page", async () => {
     seed({ todos: [todo()], todosLoaded: true, sessions: { m1: [session({ ultracode: true })] } });

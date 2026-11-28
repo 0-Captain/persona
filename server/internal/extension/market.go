@@ -5,12 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -54,10 +54,10 @@ func ParseMarket(s string) (MarketSpec, error) {
 		repo, ref, _ := strings.Cut(rest, "@")
 		owner, name, ok := strings.Cut(repo, "/")
 		if !ok || !githubName.MatchString(owner) || !githubName.MatchString(name) || strings.Contains(name, "/") {
-			return MarketSpec{}, errors.New("GitHub 市场写成 github:owner/repo 或 github:owner/repo@分支")
+			return MarketSpec{}, i18n.Err("extension-market_read.github_form")
 		}
 		if ref != "" && (strings.ContainsAny(ref, " \t\n?#") || strings.Contains(ref, "..") || len(ref) > 200) {
-			return MarketSpec{}, errors.New("分支名不对")
+			return MarketSpec{}, i18n.Err("extension-market_read.bad_ref")
 		}
 		return MarketSpec{Kind: "github", Owner: owner, Repo: strings.TrimSuffix(name, ".git"), Ref: ref}, nil
 	}
@@ -72,13 +72,13 @@ func ParseMarket(s string) (MarketSpec, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return MarketSpec{}, errors.New("市场的地址是 https://… 或 github:owner/repo")
+		return MarketSpec{}, i18n.Err("extension-market_read.address_form")
 	}
 	if u.Scheme != "https" {
-		return MarketSpec{}, errors.New("市场只能用 https")
+		return MarketSpec{}, i18n.Err("extension-market_read.https_only")
 	}
 	if u.User != nil {
-		return MarketSpec{}, errors.New("地址里不能带账号密码：私有市场填 token")
+		return MarketSpec{}, i18n.Err("extension-market_read.no_credentials")
 	}
 	u.Fragment = ""
 	if !strings.HasSuffix(u.Path, ".json") {
@@ -115,8 +115,13 @@ func MarketID(s MarketSpec) string {
 // Market is a registered market with what reading it needs.
 type Market struct {
 	Spec MarketSpec
+	// HubBuild selects the compatible releases when the market is read.
+	HubBuild int64
 	// TrustedKey is supplied by the hub to pin the market's trust at preview time; it is not a download credential.
 	TrustedKey string
+	// TrustedKeys are a private market's owner-configured public keys (MarketRecord.TrustedKeys); ignored for the
+	// official market, whose key is compiled in.
+	TrustedKeys []string
 	// Token, when set, is sent to the market's own origin only (a private repository or site).
 	Token string
 	// Client, GitHubAPI, GitHubRaw and GitHubWeb: tests replace them. With GitHubAPI replaced and GitHubRaw not, a
@@ -125,6 +130,8 @@ type Market struct {
 	GitHubAPI string
 	GitHubRaw string
 	GitHubWeb string
+	// UpstreamProxy also configures a git market's HTTPS clone. Client carries the same proxy for HTTP market reads.
+	UpstreamProxy *url.URL
 	// Dir is where git markets' clones are kept (the hub's data directory).
 	Dir string
 	// Cache is where downloaded packages are kept by their sha256 ("": none), docs/protocol/protocol.md "Extension install, upgrade and uninstall progress".
@@ -200,6 +207,10 @@ type MarketRecord struct {
 	// SigningKey is a legacy stored official pin. Unofficial pins are cleared on load;
 	// official verification uses the compiled-in key and quarantines unrecognized pins.
 	SigningKey string `json:"-"`
+	// TrustedKeys are the public keys ("ed25519:<base64>") the owner configured for a private market: when there are
+	// any, its catalog must be signed by one of them, and installs and upgrades from it are verified like the official
+	// market's (docs/extensions/extensions.md "Private market keys"). Always empty for the official market.
+	TrustedKeys []string `json:"-"`
 	// Signature is the state of the index last read.
 	Signature MarketSignature `json:"signature"`
 }
