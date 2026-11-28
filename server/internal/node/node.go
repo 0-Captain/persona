@@ -2954,6 +2954,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.screenPhone(ctx, params)
 	case "port.probe":
 		return n.portProbeRPC(ctx, params)
+	case "desktop.status": // a Linux desktop's VNC: the loopback RFB handshake, never a sign-in (#18142, desktop.go)
+		return desktopStatus(ctx), nil
 	case methodPreviewServers: // a session folder's dev servers, from its .claude/launch.json (preview_launch.go)
 		return n.previewServersRPC(ctx, params)
 	case methodPreviewStart: // run one of them in a new terminal tab, after the user confirmed its command

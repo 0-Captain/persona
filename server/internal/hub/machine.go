@@ -212,6 +212,7 @@ func (m *Machine) setKind(kind string) { m.kindNow.Store(&kind) }
 
 func (m *Machine) snapshot() proto.Machine {
 	computer, browser, iphone := m.hub.extrasOf(m) // before m.mu: it takes it
+	desktop := m.hub.desktopOf(m)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	warm := m.warmLocked(time.Now())
@@ -254,7 +255,15 @@ func (m *Machine) snapshot() proto.Machine {
 		s.EngineHosts, s.EngineDefault = c.Hosts, c.Default
 	}
 	s.Computer, s.Browser, s.IPhone = computer, browser, iphone // the system is in the manager's report (its monitoring)
+	s.Desktop = desktop
 	return s
+}
+
+// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none. Whether
+// its screen may be opened is the report's ScreenPort (screenAllowed), which follows whether the VNC answers, so a
+// change the apps must see goes out with that.
+func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
+	return decodeExtra[proto.Desktop](h.extReport().Machines[m.cfg.ID].Desktop)
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,
