@@ -12,13 +12,13 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
-import persona.core.navigation.ChatRoute
 import persona.core.navigation.Navigator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import persona.core.inbox.*
 
 /**
  * What "AI draft" / "AI revise" asks the hub for (the old app's wording): the user's request, then "Revise this version: <current draft>"
@@ -98,12 +98,15 @@ internal fun InboxDraftSheet(
                 Text(stringResource(R.string.inbox_reply_ai_basis, agent.basis), style = PersonaTheme.type.callout, color = palette.ink2)
             }
             if (agent?.machineId != null && agent.sessionId != null) {
-                JButton(stringResource(R.string.inbox_reply_view_process), { onDismiss(); navigator?.navigate(ChatRoute(agent.machineId, agent.sessionId)) },
+                JButton(stringResource(R.string.inbox_reply_view_process), {
+                    onDismiss()
+                    navigator?.navigate(inboxConversationRoute(agent.machineId!!, agent.sessionId!!, record.item.id))
+                },
                     kind = JButtonKind.Secondary, size = JButtonSize.Small, icon = PhIcons.ListChecks)
             }
             ReplyComposerField(state, composer::update, onSend = {
                 if (!state.checksResult && state.draft.ai) confirming = true else composer.send()
-            }, placeholder = stringResource(R.string.inbox_reply_placeholder))
+            }, placeholder = stringResource(R.string.inbox_reply_placeholder), probePage = record.item.title)
             InboxAiDraftRow(repository, record.item.id, composer)
         }
         }

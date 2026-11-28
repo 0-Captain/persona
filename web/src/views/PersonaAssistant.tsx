@@ -3,34 +3,40 @@ import { api, errorText } from "../lib/api";
 // The Persona tab: the headless assistant on the hub's machine (docs/assistant/assistant.md). `/` (and the old `/persona`) is the main
 // conversation, `/persona/<id>` one of them, `/persona/new` a new one-off conversation. With no main conversation yet, the first
 // message on `/` starts it.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { MentionSource } from "./chat/MentionMenu";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MentionSource } from "./chat/ComposerPanel";
 import { startConversation } from "../lib/assistant-start";
-import { feedCacheScope, readFeedCache } from "../lib/feed-cache";
+import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
 import { startOfDay } from "../lib/feed";
-import { ago, uuid } from "../lib/format";
+import { uuid } from "../lib/format";
 import { codedFailure, helpTopic, passesBySelf, refreshReadiness, type CodedFailure } from "../lib/readiness";
 import { conversationPage } from "../lib/conversation-page";
 import { navigate } from "../lib/router";
-import { refreshAssistant, useStore } from "../lib/store";
-import { effectiveLauncher, NEW_CONVERSATION, pickedLauncher, pickLauncher } from "../lib/assistant-chat";
+import { hubHas, refreshAssistant, useStore } from "../lib/store";
+import { effectiveLauncher, NEW_CONVERSATION, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickEffort, pickLauncher, pickServiceTier, usePickedLauncher } from "../lib/assistant-chat";
+import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
 import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
+import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
 import { Button, cx, EASE, IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { ChatView, Header } from "./chat/ChatView";
+import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
 import { UserBubble } from "./chat/SegmentView";
 import { Composer, type Outgoing } from "./chat/Composer";
-import { StarterLauncherChip } from "./assistant/AssistantChat";
+import { AssistantModelPill } from "./chat/ModelPill";
 import { PersonaAvatar, usePersona } from "./assistant/Persona";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate } from "./assistant/Readiness";
 import { DayLine } from "./assistant/Tasks";
 import { ShellHeaderSlots, ShellSwitch } from "./ShellSwitch";
+import { StartSessionButton } from "./StartSessionButton";
 import { conversationTitle } from "./assistant/conversations";
-import { formatList, t } from "../i18n";
+import { t } from "../i18n";
 import { useAssistantTitle, useShownOffline } from "./ManagerParts";
-import { chosenManager, noteConversation, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../lib/manager-choice";
-import { useScopedMachines } from "../lib/current-assistant";
+import { chosenManager, defaultManager, noteConversation, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../lib/manager-choice";
 import type { AssistantInfo, Session } from "../lib/types";
+
+/** Every computer's tokens a day under the things to ask (#9506): a lazy chunk, not on the first screen. */
+const TokenCalendar = lazy(() => import("./assistant/TokenCalendar"));
 
 /** The example questions of a hub without readiness (its `suggestions` replace them, docs/assistant/onboarding.md 4.7). */
 const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassistant.suggestion_agents"), t("personaassistant.suggestion_lark"), t("personaassistant.suggestion_projects")];
@@ -45,7 +51,6 @@ const NO_SESSIONS: never[] = [];
 const noop = () => {};
 
 // @ in a new conversation: other sessions as context; no chat yet, so no files it touched (typed / and ~ paths still browse)
-const NEW_MENTION: MentionSource = { self: "persona-new", files: () => [], workspaces: true };
 
 /** What a conversation's address says of it (lib/conversation-page.ts): the computer it runs on, its manager when
  *  another than the default. */
@@ -110,7 +115,7 @@ function useAssistantMachine(manager: string | undefined): { machine: string; er
   return manager && state.manager === manager ? state : { machine: "", error: "" };
 }
 
-export function PersonaAssistant({ sid, fresh, routed, onToggleSidebar }: { sid?: string; fresh?: boolean; routed?: RoutedConversation; onToggleSidebar: () => void }) {
+export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { sid?: string; fresh?: boolean; routed?: RoutedConversation; at?: string; onToggleSidebar: () => void }) {
   const assistant = useStore((s) => s.assistant);
   const assistantError = useStore((s) => s.assistantError);
   const loaded = useStore((s) => s.loaded);
@@ -141,7 +146,7 @@ export function PersonaAssistant({ sid, fresh, routed, onToggleSidebar }: { sid?
   const manager = chosenManager() ?? "";
   // A reloaded conversation link needs its machine before the socket reconnects, so its saved outbox can appear.
   useEffect(() => {
-    if (sid && !fresh && !assistant && !assistantError) void refreshAssistant().catch(() => {});
+    if (sid && !fresh && !assistant && !assistantError) void refreshAssistant({ coalesce: true }).catch(() => {});
   }, [sid, fresh, assistant, assistantError, manager]);
   const cached = useMemo(() => {
     if (sid || fresh || assistant) return null;
@@ -149,7 +154,10 @@ export function PersonaAssistant({ sid, fresh, routed, onToggleSidebar }: { sid?
     return page && (page.manager ?? "") === manager ? page : null;
   }, [scope, manager, sid, fresh, assistant]);
   const main = assistant?.main ?? cached?.sessionID;
-  const machine = home ? homeMachine || read.machine : (assistant?.machine_id ?? cached?.machineID);
+  // this tab cleared the main conversation's context (/clear, lib/main-clear.ts): until the next one starts, its page
+  // keeps the conversation's layout
+  const cleared = useMainCleared(manager);
+  const machine = home ? homeMachine || read.machine : ((sid && sid !== main ? assistant?.machine_id : mainConversationMachine(assistant)) ?? cached?.machineID);
   if (fresh) return <Starter onToggleSidebar={onToggleSidebar} />;
   const id = sid ?? main;
   if (id) {
@@ -164,19 +172,24 @@ export function PersonaAssistant({ sid, fresh, routed, onToggleSidebar }: { sid?
     }
     // the main conversation is the phone's assistant page: "Assistant | Agents" in its top bar (ChatView's `topCenter`, narrow only)
     const topCenter = id === main ? <ShellSwitch page="assistant" /> : undefined;
+    // keyed by the conversation, not its computer: the cached first view's computer giving way to the hub's answer is the
+    // same chat, and a new key would take the typing person's words, pictures and focus with the old page (#11237)
     return (
       <ChatView
-        key={`${scope}/${manager}/${machine}/${id}`}
+        key={`${scope}/${manager}/${id}`}
         mid={machine}
         sid={id}
         assistant
+        assistantManager={homeOther ? routedManager ?? defaultManager() : shown}
         starting={starting.has(id)}
         onToggleSidebar={onToggleSidebar}
         topCenter={topCenter}
+        headerActions={id === main ? <StartSessionButton compact /> : undefined}
         mainCache={id === main && scope ? { scope, manager } : undefined}
         refreshError={id === main ? assistantError ?? undefined : undefined}
         onRefresh={id === main ? () => void refreshAssistant().catch(() => {}) : undefined}
         offline={offline?.composer}
+        landAt={at}
       />
     );
   }
@@ -184,7 +197,7 @@ export function PersonaAssistant({ sid, fresh, routed, onToggleSidebar }: { sid?
   if (!sid && assistantError && !assistant && !offline) {
     return <AssistantLoadFailed error={assistantError} onToggleSidebar={onToggleSidebar} />;
   }
-  return <Starter main onToggleSidebar={onToggleSidebar} />;
+  return <Starter main cleared={cleared} onToggleSidebar={onToggleSidebar} />;
 }
 
 function AssistantLoadFailed({ error, onToggleSidebar }: { error: string; onToggleSidebar: () => void }) {
@@ -218,10 +231,15 @@ function Centered({ children }: { children: React.ReactNode }) {
   return <div className="flex h-full items-center justify-center">{children}</div>;
 }
 
-function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: () => void }) {
+/** A new conversation's page: the centered box with the example questions, or, for the main conversation this tab just
+ *  cleared (`cleared`, as Cindy's /clear leaves an empty chat), the conversation's own layout with nothing in it yet. */
+function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?: boolean; onToggleSidebar: () => void }) {
   const assistant = useStore((s) => s.assistant);
-  // the starter names the current assistant's computers, the ones it can work on
-  const machines = useScopedMachines();
+  const manager = useShownManager();
+  const selectedLauncher = usePickedLauncher(NEW_CONVERSATION);
+  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager,
+    skills: { manager, launcher: selectedLauncher, environment: assistant?.launcher ?? "" },
+  }), [manager, selectedLauncher, assistant?.launcher]);
   const persona = usePersona();
   const [seed, setSeed] = useState(0);
 
@@ -233,6 +251,13 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
   const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
   const slow = useSlowStart(Boolean(sending));
+  // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
+  // way, and in place of the main conversation just cleared, so nothing moves when it empties or when it starts again
+  const docked = Boolean(sending) || Boolean(main && cleared);
+  // /clear on the main conversation's page while there is none: nothing to clear, and never its first message
+  const clearable = useStore((s) => Boolean(main) && hubHas(s.features, CLEAR_MAIN_FEATURE));
+  const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
+  const commands = useMemo(() => (clearable && docked ? mainCommands() : []), [clearable, docked]);
   // the box is the same element in both layouts (a refused start gets its words and pictures back in it): it moves
   const box = useRef<HTMLDivElement>(null);
   const boxFrom = useRef<number | null>(null);
@@ -250,6 +275,7 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
   }, [sending]);
 
   const start = async (out: Outgoing): Promise<boolean> => {
+    if (clearable && isClearCommand(out.text, out.images.length)) return true;
     setFailure(null);
     moveBox({ out, launcher: effectiveLauncher({ isNew: true, picked: pickedLauncher(NEW_CONVERSATION), config: assistant?.launcher }), at: Date.now() });
     const sent = await startOnce(out);
@@ -259,10 +285,11 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
   };
 
   const startOnce = async (out: Outgoing): Promise<boolean> => {
+    // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
     const launcher = pickedLauncher(NEW_CONVERSATION);
-    const body = { prompt: out.text, images: out.images.length ? out.images : undefined, launcher, main: main || undefined };
     // written for the manager shown now: its retries go there even if the switcher moves meanwhile
     const chosen = chosenManager() ?? undefined;
+    const body = { prompt: out.text, images: out.images.length ? out.images : undefined, launcher, model: launcher ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: startServiceTier && !chosen ? pickedServiceTier() : undefined, main: main || undefined };
     const headers = ownerHeaders(chosen);
     const from = shownManager();
     // one op id for this message, its quiet retries included (#1382); sent again after a refusal, it gets a new one
@@ -276,6 +303,8 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
         // the prompt shows in the conversation at once (it started with it), until its transcript has it
         noteSent(r.session.machine_id, r.session.session_id, out);
         if (launcher) pickLauncher(NEW_CONVERSATION, undefined);
+        pickEffort(NEW_CONVERSATION, undefined);
+        pickServiceTier(undefined);
         void refreshAssistant().catch(() => {});
         navigate(conversationPage(r.session.session_id, r.session.machine_id, from));
         return true;
@@ -300,7 +329,6 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
     setSeed((x) => x + 1);
   };
 
-  const online = machines.filter((m) => m.online);
   // the hub's example questions when it gives them: a local one opens help here and is not sent (4.4)
   const hubSuggestions = gate.readiness?.suggestions;
   const suggestions: { key: string; title: string; onClick: () => void; hint?: string }[] = hubSuggestions
@@ -316,40 +344,42 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
   return (
     // data-new-conversation: the page the shared sync scenarios start a conversation from (spec/fixtures/sync, #1382)
     <div className="flex h-full flex-col" data-new-conversation>
-      {sending ? (
+      {docked ? (
         // the conversation page's own header, as it will read once the conversation is there
         <Header
           title={main ? mainTitle : conversationTitle({ title: "" })}
-          subtitle={main ? undefined : [sending.launcher, ago(new Date(sending.at).toISOString())].join(" · ")}
           machineName=""
           assistant
           main={main}
           siblings={NO_SESSIONS}
           onToggleSidebar={onToggleSidebar}
           onInterrupt={noop}
-          onStopLoop={noop}
           topCenter={main ? <ShellSwitch page="assistant" /> : undefined}
+          actions={main ? <StartSessionButton compact /> : undefined}
         />
       ) : (
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
         {/* a phone's assistant page: "Assistant | Agents" between the same side slots as ChatView's and the Agents page's */}
         {main ? (
-          <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} />} />
+          <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<><StartSessionButton compact /><IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} /></>} />
         ) : (
           <IconButton icon="sidebar" label={t("personaassistant.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         )}
         <span className={cx("flex-1", main && "max-lg:hidden")} />
+        {main && <StartSessionButton className="max-lg:hidden" />}
         <button type="button" onClick={() => navigate({ name: "profile" })} className={cx("flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium whitespace-nowrap text-ink-2 shadow-btn hover:bg-hover hover:text-ink", main && "max-lg:hidden")}>
           <PersonaAvatar size={16} fallback={<Icon name="info" size={13} />} /> {t("personaassistant.profile")}
         </button>
       </header>
       )}
-      <div className={sending ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
-        <div className={sending ? "contents" : "w-full max-w-[640px]"} style={sending ? undefined : { animation: `fade-up 450ms ${EASE} both` }}>
+      <MainRuntimeSlot starting={Boolean(main && sending)} />
+      <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
+        <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
           {sending ? (
-            // the conversation page's middle (ChatView): the message where its bubble will be, "Preparing" where the answer comes
+            // the conversation page's middle (ChatView): match ChatView's [data-chat-content] padding and gap so the
+            // first bubble stays at the same vertical position when ChatView takes over
             <div className="relative min-h-0 flex-1 overflow-y-auto" data-start-pending>
-              <div className="mx-auto flex w-full max-w-[880px] flex-col gap-7 px-5 pt-6 pb-10 sm:px-8" style={{ animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
+              <div className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8" style={main && cleared ? undefined : { animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
                 {/* what the conversation page opens with, before and after its transcript comes (ChatView's `opening`) */}
                 <div className="text-center text-[11.5px] text-ink-3">{t("chat-chatview.chat_start")}</div>
                 <DayLine date={startOfDay(sending.at)} />
@@ -361,6 +391,9 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
                 </div>
               </div>
             </div>
+          ) : docked ? (
+            // the cleared main conversation: an empty chat, as Cindy's /clear leaves it
+            <div className="min-h-0 flex-1" data-main-cleared />
           ) : (
           <div className="mb-6 flex flex-col items-center text-center">
             <PersonaAvatar
@@ -374,23 +407,24 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
             />
             <h1 className="text-[22px] font-semibold tracking-tight text-ink">{t("personaassistant.empty_title")}</h1>
             <p className="mt-1.5 text-[13px] text-ink-2">
-              {offline ? offline.body : setup ? t("personaassistant.empty_body_setup") : online.length ? t("personaassistant.empty_body_machines", { machines: formatList(online.map((m) => m.name), { type: "conjunction", style: "narrow" }) }) : t("personaassistant.empty_body")}
+              {/* no computers named: the calendar under the questions took their place (#9506) */}
+              {offline ? offline.body : setup ? t("personaassistant.empty_body_setup") : t("personaassistant.empty_body")}
             </p>
           </div>
           )}
           {/* files go to the assistant's machine, as in its conversations (iOS StarterComposer) */}
           {!sending && (gate.step || failure || gate.readiness?.mode === "chat_only") && (
-            <div className="mb-2.5 flex flex-col gap-2">
+            <div className={cx("mb-2.5 flex flex-col gap-2", docked && "mx-auto w-full max-w-[880px] px-4 sm:px-7")}>
               {failure ? <FailureCard failure={failure} onClose={() => setFailure(null)} onHelp={gate.help} onConfirm={gate.confirm} /> : <ReadinessCard gate={gate} />}
               <ChatOnlyNote gate={gate} />
             </div>
           )}
           {gate.dialog}
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
-          <div ref={box} className={sending ? "mx-auto flex w-full max-w-[880px] flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
-            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={assistant?.machine_id} mention={NEW_MENTION} onSend={start} autoFocus commands={[]} footer={assistant && !sending ? <StarterLauncherChip /> : undefined} />
+          <div ref={box} className={docked ? "mx-auto flex w-full max-w-[880px] flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
+            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={assistant?.machine_id} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
           </div>
-          {!sending && (
+          {!docked && (
           <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             {/* an offline manager takes nothing: no questions to fill in */}
             {!offline && suggestions.map((x, i) => (
@@ -408,6 +442,11 @@ function Starter({ main, onToggleSidebar }: { main?: boolean; onToggleSidebar: (
               </button>
             ))}
           </div>
+          )}
+          {!docked && !offline && !setup && !sending && (
+            <Suspense fallback={null}>
+              <TokenCalendar />
+            </Suspense>
           )}
         </div>
       </div>

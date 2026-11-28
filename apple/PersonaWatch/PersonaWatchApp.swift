@@ -1,8 +1,12 @@
 import SwiftUI
 import WatchKit
+import WidgetKit
+import PersonaWire
 
 @main
 struct PersonaWatchApp: App {
+    /// The notification delegate for all-day recording's notices: set before launch finishes.
+    @WKApplicationDelegateAdaptor(WatchAppDelegate.self) private var appDelegate
     @State private var model = WatchModel()
     @Environment(\.scenePhase) private var phase
 
@@ -10,22 +14,53 @@ struct PersonaWatchApp: App {
         WindowGroup {
             WatchRootView()
                 .onOpenURL { url in
-                    // The Meeting Recording complication (persona://record?meeting=1): straight into a meeting recording.
-                    if WatchModel.isMeetingLink(url) { model.meetingAsked = true } else { model.openExtensionSurface(url) }
+                    // The All-Day Recording complication (persona://allday?action=…): start, continue or show it. The
+                    // Record one (persona://record?meeting=1): straight into a meeting recording.
+                    if HubNaming.accepts(scheme: url.scheme), let action = AllDayLink.action(of: url) {
+                        WatchAllDay.shared.open(action)
+                    } else if WatchModel.isMeetingLink(url) {
+                        model.meetingAsked = true
+                    } else {
+                        model.openExtensionSurface(url)
+                    }
                 }
                 .environment(model)
                 .tint(Theme.accent)
+                #if DEBUG
+                .largeTextIfAsked()
+                #endif
         }
         .onChange(of: phase) { _, p in
             if p == .active {
+                // First: the microphone can open only now (a recording a call paused, a start a link asked for).
+                WatchAllDay.shared.becameActive()
                 Task { await model.refresh() }
                 Task { await model.refreshExtensionSurfaces() }
             }
         }
-        // The watch face's frog stays current while the app is not open (docs/apple/persona.md).
-        .backgroundTask(.appRefresh(WatchModel.petRefresh)) { await model.backgroundRefresh() }
+        // The watch face's frog stays current while the app is not open (docs/apple/persona.md), and all-day recording
+        // closes a day left open just after midnight: one request shared between them (`WatchBackgroundRefresh`).
+        .backgroundTask(.appRefresh(WatchBackgroundRefresh.Job.pet.rawValue)) {
+            await WatchBackgroundRefresh.run(.pet, model: model)
+        }
+        .backgroundTask(.appRefresh(WatchBackgroundRefresh.Job.allDay.rawValue)) {
+            await WatchBackgroundRefresh.run(.allDay, model: model)
+        }
+        // What the phone sends a suspended or closed app (all-day recording's commands and acknowledgements) arrives
+        // here: without this handler it would wait for the next time the app is opened.
+        .backgroundTask(.watchConnectivity) { await WatchAllDay.shared.receiveConnectivity() }
     }
 }
+
+#if DEBUG
+extension View {
+    /// `-showLargeText YES`: an accessibility text size from the root down, for screenshots at large text that don't
+    /// depend on the simulator applying `-UIPreferredContentSizeCategoryName` to a watch app.
+    @ViewBuilder func largeTextIfAsked() -> some View {
+        if UserDefaults.standard.bool(forKey: "showLargeText") { dynamicTypeSize(.accessibility3) } else { self }
+    }
+}
+#endif
 
 /// Watch state: seeded by the phone over WatchConnectivity, refreshed from the hubs directly while open. With several
 /// groups of hubs on the phone (docs/protocol/multi-hub.md「Watch, Siri, Mac, and demo mode」) the watch gets each group's credential and shows them merged;
@@ -48,6 +83,9 @@ final class WatchModel {
     var groups: [String] { configs.keys.sorted { ($0.isEmpty ? 0 : 1, $0) < ($1.isEmpty ? 0 : 1, $1) } }
     var sessions: [Session] = []
     var interactions: [Interaction] = []
+    /// Non-muted pending cards (including delegating questions) plus supervisor-held cards so `WatchPet.status` knows
+    /// which `needs_you` sessions are held only by their supervisor.
+    private var petInteractions: [Interaction] = []
     /// The inbox's Needs You (Feishu messages, mail and connectors' items the AI says need the user), newest first.
     var inbox: [InboxItem] = []
     var machines: [Machine] = []
@@ -62,7 +100,8 @@ final class WatchModel {
     /// A meeting recording asked for from outside the app (the complication): the home page opens it.
     var meetingAsked = false
 
-    /// persona://record (the complication's link).
+    /// persona://record (the Record complication's link); the All-Day Recording complication's is
+    /// persona://allday, a host of its own, read first (`AllDayLink`).
     static func isMeetingLink(_ url: URL) -> Bool {
         HubNaming.accepts(scheme: url.scheme) && url.host() == "record"
     }
@@ -70,7 +109,6 @@ final class WatchModel {
     let pet = WatchPetPack()
     /// The Milk Frog on the watch face.
     @ObservationIgnored private let complication = WatchPetComplication()
-    static let petRefresh = "pet"
     private static let petRefreshEvery: TimeInterval = 30 * 60
     private static let personaKey = "persona"
     private var petWanted: Bool { WatchPet.supports(persona) }
@@ -84,7 +122,7 @@ final class WatchModel {
             return WatchPetStatus(state: state, count: 3)
         }
         #endif
-        return WatchPet.status(sessions: sessions, interactions: interactions, unreachable: error != nil,
+        return WatchPet.status(sessions: sessions, interactions: petInteractions, unreachable: error != nil,
                                partlyUnreachable: !groupFailures.isEmpty)
     }
 
@@ -119,6 +157,7 @@ final class WatchModel {
             missing.forEach { names[$0] = $0 }
         }
         WatchMeetingSamples.install(self) // `-showMeetingSample recording|minutes` (screenshots)
+        WatchAllDaySamples.installIfAsked() // `-showAllDaySample recording|paused|interrupted|stopped|off|consent|deleted` (screenshots)
         #endif
         WatchSync.shared.onConfig = { [weak self] c in
             guard let self else { return }
@@ -154,8 +193,16 @@ final class WatchModel {
             Task { await self?.fetchPet() }
         }
         WatchSync.shared.onMinutes = { [weak self] m in self?.minutes = m }
+        // The phone's word on its hub's recording module changed (#15214): the Record complication draws it.
+        WatchSync.shared.onRecordingAllowance = {
+            WidgetCenter.shared.reloadTimelines(ofKind: PhoneRecordingAllowance.recordWidgetKind)
+        }
         WatchSync.shared.onSummary = { [weak self] s in
             guard let self, WatchGroupRefresh.acceptsSummary(at: s.at, lastUpdate: self.lastUpdate) else { return }
+            // Which hubs fold side sessions (#7944): the watch reads no hello, so its own reads of them fold as the phone said.
+            if let folding = s.sideFold {
+                for g in Set(self.groups).union(folding) { SideFold.remember(folding.contains(g), group: g) }
+            }
             // The phone's summary is every group merged; split it back so a later failed direct fetch keeps the right
             // group's data, and take the phone's word that the groups it covers are reachable (#4369).
             var byGroup: [String: WatchGroupData] = [:]
@@ -172,23 +219,23 @@ final class WatchModel {
         }
         syncExtensionSurfaces()
         WatchRecordingTransfer.shared.start()
+        // All-day recording's hooks and the phone's commands before WatchConnectivity activates: what it delivers at
+        // once (a command queued while the app was closed) finds them.
+        WatchAllDay.shared.install()
         WatchSync.shared.activate()
         Task { await refreshExtensionSurfaces() }
         Task { await poll() }
     }
 
     private func apply(sessions: [Session], interactions: [Interaction], machines: [Machine], at: Date = .now) {
-        // Agents of quiet tasks and their questions are the main conversation's to tell (#1731), by the hub's word.
-        let (sessions, interactions) = QuietTasks.leavingOut(sessions: sessions, interactions: interactions, quiet: \.quiet)
-        // A muted agent's or space's card never reaches the wrist (#4360): it is neither shown nor buzzed for.
-        let shown = WatchInteractions.leavingMuted(interactions)
+        let applied = WatchGroupRefresh.apply(sessions: sessions, interactions: interactions,
+                                              sideFoldGroups: SideFold.rememberedGroups(groups))
         // Only a card seen for the first time buzzes: one that vanished with a failed group and came back with it is
         // already in the persisted record (#4369).
-        let freshUids = WatchGroupRefresh.newHapticUids(seen: Set(seenInteractionUids), current: shown)
-        func rank(_ s: Session) -> Int { s.state.priority }
-        self.sessions = sessions.filter { $0.state.isLive && !$0.assistant || $0.state == .needsYou || $0.state == .working }
-            .sorted { rank($0) != rank($1) ? rank($0) < rank($1) : $0.sortDate > $1.sortDate }
-        self.interactions = shown
+        let freshUids = WatchGroupRefresh.newHapticUids(seen: Set(seenInteractionUids), current: applied.interactions)
+        self.sessions = applied.sessions
+        self.interactions = applied.interactions
+        self.petInteractions = applied.petInteractions
         if !machines.isEmpty { self.machines = machines }
         lastUpdate = at
         guard !freshUids.isEmpty else { return }
@@ -261,14 +308,14 @@ final class WatchModel {
     /// The watch face's frog follows what this refresh learned; a face from before the frog was chosen goes away.
     private func publishPet() {
         complication.publish(petWanted ? petStatus : nil, at: lastUpdate, pack: pet)
-        if petWanted { schedulePetRefresh() }
+        schedulePetRefresh()
     }
 
     /// Wakes the app in the background now and then, so the face does not go stale while the app is closed. watchOS
-    /// decides when; past an hour without one the face says it does not know (WatchPetSnapshot.staleAfter).
+    /// decides when; past an hour without one the face says it does not know (WatchPetSnapshot.staleAfter). The request
+    /// is shared with all-day recording (`WatchBackgroundRefresh`): watchOS keeps one per app.
     private func schedulePetRefresh() {
-        WKApplication.shared().scheduleBackgroundRefresh(withPreferredDate: .now.addingTimeInterval(Self.petRefreshEvery),
-                                                         userInfo: Self.petRefresh as NSString) { _ in }
+        WatchBackgroundRefresh.want(.pet, at: petWanted ? .now.addingTimeInterval(Self.petRefreshEvery) : nil)
     }
 
     func backgroundRefresh() async {
@@ -295,13 +342,15 @@ final class WatchModel {
         // To the hub of the interaction's own group.
         guard canAnswer(ix), let api = api(ix.group) else { return }
         do {
-            _ = try await api.resolve(ix.id, r)
-            interactions.removeAll { $0.uid == ix.uid }
+            _ = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire)
+            interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
+            petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
             WKInterfaceDevice.current().play(.success)
         } catch let e as APIError where e.status == 410 {
             // Already ended on server: remove interaction cleanly without error
-            interactions.removeAll { $0.uid == ix.uid }
+            interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
+            petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
             WKInterfaceDevice.current().play(.directionDown)
         } catch {
@@ -374,6 +423,7 @@ final class WatchModel {
 
 struct WatchRootView: View {
     @Environment(WatchModel.self) private var model
+    @State private var allDay = WatchAllDay.shared
     @State private var openedItem: InboxItem?
     @State private var recordingOpen = false
     @State private var meetingOpen = false
@@ -416,10 +466,8 @@ struct WatchRootView: View {
                             }
                         }
                     }
-                    WatchMeetingEntries(open: { meetingOpen = true })
-                    NavigationLink { WatchRecordingView() } label: {
-                        Label("Record [Recordings Section ef2821]", systemImage: Theme.Icon.recording).font(Theme.Font.secondaryMedium).lineLimit(1)
-                    }.watchCard()
+                    WatchAllDayCard()
+                    WatchMeetingEntries()
                     // A group the phone could not get the watch a credential for: none of its agents is below (#1185).
                     if !model.missing.isEmpty {
                         Section {
@@ -515,10 +563,30 @@ struct WatchRootView: View {
                     for _ in 0..<20 where model.inbox.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
                     openedItem = model.inbox.first
                 }
-                // `-openWatchItem pet|complication`: the Milk Frog's page, or the watch face's frog in every family
-                // (screenshots). One destination: two isPresented ones on this stack left both closed.
+                // `-openWatchItem pet|complication|allday-complication|record-complication`: the Milk Frog's page, the
+                // watch face's frog in every family, all-day recording's faces in every family and state, or the Record
+                // complication in every family (screenshots). One destination: two isPresented ones on this stack left
+                // both closed.
                 .navigationDestination(item: $openedPetPage) { page in
-                    if page == "complication" { PetComplicationPreview() } else { WatchPetView() }
+                    switch page {
+                    case "complication": PetComplicationPreview()
+                    case "allday-complication": AllDayComplicationPreview()
+                    case "record-complication": MeetingRecordingComplicationPreview()
+                    case "intake-complication": WatchIntakePreview()
+                    case "tell-health": TellHealthPreview(api: model.api)
+                    default: WatchPetView()
+                    }
+                }
+                // `-openWatchItem allday` (with `-showAllDaySample …`): all-day recording's page, as a link opens it.
+                .task {
+                    switch UserDefaults.standard.string(forKey: "openWatchItem") {
+                    case "allday": allDay.pageRequested = true
+                    case "allday-complication": openedPetPage = "allday-complication"
+                    case "record-complication": openedPetPage = "record-complication"
+                    case "intake-complication": openedPetPage = "intake-complication"
+                    case "tell-health": openedPetPage = "tell-health"
+                    default: break
+                    }
                 }
                 // `-openWatchItem minutes|minutes-writing` (with `-showMeetingSample minutes`): a meeting's short minutes, or
                 // one still being written.
@@ -554,8 +622,26 @@ struct WatchRootView: View {
                 #endif
             }
         }
-        .sheet(isPresented: $recordingOpen) { NavigationStack { WatchRecordingView() } }
-        .sheet(isPresented: $meetingOpen) { NavigationStack { WatchRecordingView(startsMeeting: true) } }
+        .sheet(isPresented: $recordingOpen) {
+            NavigationStack { WatchRecordingView() }
+                #if DEBUG
+                .largeTextIfAsked() // a sheet doesn't take the root's text size
+                #endif
+        }
+        // The Record complication's one-tap start (`model.meetingAsked`): the recording page, recording a meeting at once.
+        .sheet(isPresented: $meetingOpen) {
+            NavigationStack { WatchRecordingView(startsMeeting: true) }
+                #if DEBUG
+                .largeTextIfAsked()
+                #endif
+        }
+        // All-day recording's page, asked for by the complication or a notification (`WatchAllDay.open`).
+        .sheet(isPresented: Binding(get: { allDay.pageRequested }, set: { allDay.pageRequested = $0 })) {
+            NavigationStack { WatchAllDayView() }
+                #if DEBUG
+                .largeTextIfAsked() // a sheet doesn't take the root's text size
+                #endif
+        }
         .onChange(of: model.meetingAsked, initial: true) { _, asked in
             guard asked else { return }
             model.meetingAsked = false
@@ -747,8 +833,10 @@ struct WatchInteractionView: View {
                 case .elicitation: // an MCP form or link is answered on the phone, which keeps it off the watch: its message only
                     Text(interaction.watchSummary).font(.footnote)
                 }
-                Button("Handle on Computer") { act(.dismissed) }
-                    .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
+                if interaction.noHandBack != true {
+                    Button("Handle on Computer") { act(.dismissed) }
+                        .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         .buttonStyle(.bordered)
@@ -932,6 +1020,11 @@ struct WatchSessionView: View {
 /// phone's.
 struct WatchPairView: View {
     @Environment(WatchModel.self) private var model
+    @State private var allDay = WatchAllDay.shared
+    /// The phone's `recordingDay`: absent from a phone that doesn't take day recordings, 0 until its user agrees.
+    @AppStorage(WatchSync.phoneDayKey) private var phoneDay: Int?
+    /// The phone's word on its hub's recording module (`PhoneRecordingAllowance`, #15214); absent means allowed.
+    @AppStorage(WatchSync.phoneRecordingKey) private var phoneRecording: String?
 
     var body: some View {
         ScrollView {
@@ -947,15 +1040,19 @@ struct WatchPairView: View {
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 WatchSyncButton()
-                // In the scroll view: beside it, it squeezed the page until the sync button was out of sight.
-                NavigationLink { WatchRecordingView(startsMeeting: true) } label: {
-                    Label("Meeting Recording", systemImage: Theme.Icon.recording).lineLimit(1)
-                }
+                // In the scroll view: beside it, it squeezed the page until the sync button was out of sight. A place, as
+                // on the home list: Record is on the page it opens.
+                NavigationLink { WatchRecordingView() } label: { WatchRecordingsLabel() }
                 .padding(.top, Theme.Space.s)
-                NavigationLink { WatchRecordingView() } label: {
-                    Label("Record [Recordings Section ef2821]", systemImage: Theme.Icon.recording).lineLimit(1)
+                // Recording needs the phone, not the hub: all-day recording too, once the phone takes it (its page
+                // points to the phone's consent until the user agreed there).
+                if AllDayAlertPolicy.listed(allDay.access(phoneDay: phoneDay, recording: PhoneRecordingAllowance(wire: phoneRecording)),
+                                            state: allDay.state) {
+                    NavigationLink { WatchAllDayView() } label: {
+                        Label("All-Day Recording", systemImage: Theme.Icon.allDay).lineLimit(1)
+                    }
+                    .padding(.top, Theme.Space.s)
                 }
-                .padding(.top, Theme.Space.s)
             }
             .padding()
         }

@@ -21,7 +21,9 @@ const ManifestMost = 256 << 10
 const SecretsMost = 32
 
 var (
-	idPattern     = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	idPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	// textLookupID is an extension-point item id that may be longer than a manifest id (up to 64).
+	textLookupID  = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	secretPattern = lazyre.New(`^[a-z][a-z0-9_]{0,31}$`)
 	envPattern    = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	platformKey   = lazyre.New(`^[a-z0-9]+-[a-z0-9]+$`)
@@ -39,6 +41,8 @@ type Manifest struct {
 	Description     string `json:"description,omitempty"`
 	Publisher       string `json:"publisher,omitempty"`
 	Homepage        string `json:"homepage,omitempty"`
+	// Icon is source-only catalog metadata, omitted by PackagedManifest.
+	Icon string `json:"icon,omitempty"`
 	// Tags are what the market shows and searches (docs/extensions/extensions.md "Extension market"). Packages and indexes carry the
 	// manifest without them (PackagedManifest): hubs before tags read manifests strictly and would refuse it.
 	Tags             []string                   `json:"tags,omitempty"`
@@ -65,6 +69,45 @@ type Manifest struct {
 	// Hubs before them refuse the manifest (strict), so an extension using them asks for a newer hub in engines.
 	Tools []ToolSpec `json:"tools,omitempty"`
 	Auth  *AuthSpec  `json:"auth,omitempty"`
+	// HostIntegrations declares typed, read-only access to a configured host
+	// CLI. Unlike Tools, it never installs a program or accepts a command line.
+	HostIntegrations []HostIntegrationSpec `json:"host_integrations,omitempty"`
+	// Upgrade is what the extension asks of the hub around an automatic upgrade: a backup it may not go without, a
+	// prepare call to the old program, a health check of the new one (docs/extensions/extensions.md "Backup before an
+	// upgrade"). Hubs before it refuse the manifest (strict).
+	Upgrade *upgradeSpec `json:"upgrade,omitempty"`
+}
+
+// upgradeSpec is a manifest's upgrade object; it is read through BackupRequired, UpgradePrepare and
+// UpgradeHealthCheck.
+type upgradeSpec struct {
+	// Backup is BackupAuto (the default: the hub snapshots the data and upgrades even when the snapshot fails) or
+	// BackupRequired (no snapshot, no upgrade).
+	Backup string `json:"backup,omitempty"`
+	// Prepare: before the snapshot the hub calls upgrade.prepare on the program of the installed version; an error
+	// stops the upgrade.
+	Prepare bool `json:"prepare,omitempty"`
+	// HealthCheck: once the new version is up the hub calls its upgrade.health; an error rolls the upgrade back.
+	HealthCheck bool `json:"health_check,omitempty"`
+}
+
+// Backup choices of a manifest's upgrade.backup.
+const (
+	BackupAuto     = "auto"
+	BackupRequired = "required"
+)
+
+// BackupRequired says whether m may not be upgraded without a snapshot of its data.
+func (m *Manifest) BackupRequired() bool {
+	return m != nil && m.Upgrade != nil && m.Upgrade.Backup == BackupRequired
+}
+
+// UpgradePrepare says whether m's program answers upgrade.prepare.
+func (m *Manifest) UpgradePrepare() bool { return m != nil && m.Upgrade != nil && m.Upgrade.Prepare }
+
+// UpgradeHealthCheck says whether m's program answers upgrade.health.
+func (m *Manifest) UpgradeHealthCheck() bool {
+	return m != nil && m.Upgrade != nil && m.Upgrade.HealthCheck
 }
 
 // Engines are what the extension runs on.
@@ -176,6 +219,9 @@ func Parse(data []byte) (*Manifest, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
+	if !ValidIconPath(m.Icon) {
+		m.Icon = ""
+	}
 	return &m, nil
 }
 
@@ -205,18 +251,20 @@ func checkTags(tags []string) error {
 	return nil
 }
 
-// PackagedManifest is the manifest as a package and a market index carry it: data without tags, which the market
-// entry carries instead. A hub from before tags reads manifests strictly (no unknown fields) and would refuse one
-// with them; the same bytes go in as persona-extension.json and as LegacyManifestFile.
+// PackagedManifest removes source-only tags and icon metadata for strict older hubs.
+// Catalog entries carry these fields instead; both package manifest names use the same bytes.
 func PackagedManifest(data []byte) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := strict(data, &fields); err != nil {
 		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
 	}
-	if _, ok := fields["tags"]; !ok {
+	_, tags := fields["tags"]
+	_, icon := fields["icon"]
+	if !tags && !icon {
 		return data, nil
 	}
 	delete(fields, "tags")
+	delete(fields, "icon")
 	out, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {
 		return nil, err

@@ -7,9 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / 'android/core/designsystem/tools/token-baseline.json'
-CATEGORIES = ('color', 'font', 'dp', 'material3')
+CATEGORIES = ('color', 'font', 'dp', 'material3', 'icon')
 # Production Kotlin of every app module; build-logic holds Gradle plugins, not app code.
-MODULE_GROUPS = ('app', 'core', 'feature', 'platform')
+MODULE_GROUPS = ('app', 'core', 'feature', 'module', 'platform')
 DESIGN_SYSTEM = 'android/core/designsystem/'
 # Generated from spec/tokens, which scripts/assets/gen_tokens.py checks: its literals are the tokens themselves.
 GENERATED = {'android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt'}
@@ -37,7 +37,7 @@ PATTERNS = {
 }
 TOKEN_PATTERNS = {
     'color': r'\b(?:Tokens\.(?:Common|Status|System|Semantic)|(?:PersonaTheme|PersonaTheme)\.(?:colors|palette)|MaterialTheme\.colorScheme)\.[\w.]+',
-    'font': r'\b(?:Tokens\.Type|(?:PersonaTypography|PersonaTypography)|(?:PersonaTheme|PersonaTheme)\.type|MaterialTheme\.typography)\.[\w.]+',
+    'font': r'\b(?:Tokens\.Type(?:Glass)?|(?:PersonaTypography|PersonaTypography)|(?:PersonaTheme|PersonaTheme)\.type|MaterialTheme\.typography)\.[\w.]+',
     'dp': r'\b(?:Tokens\.(?:Space|Size|Radius|MinTouch|Shape|Surface)|(?:PersonaTheme|PersonaTheme)\.shapes|MaterialTheme\.shapes)\.[\w.]+',
 }
 
@@ -118,12 +118,15 @@ def count(source, pages=True):
     counts = {category: {
         'hardcoded': len(re.findall(PATTERNS[category], code)),
         'token': len(re.findall(TOKEN_PATTERNS[category], code)),
-    } for category in CATEGORIES if category != 'material3'}
+    } for category in ('color', 'font', 'dp')}
     # A call or a trailing lambda, by its imported name or written out in full; design-system components are the tokens.
     calls = len(re.findall(rf'(?<![\w.])(?:{"|".join(map(re.escape, sorted(denied)))})(?=\s*[({{])', code)) if denied else 0
     calls += 0 if not pages else len(re.findall(
         rf'\bandroidx\.compose\.material3\.(?:{"|".join(sorted(MATERIAL3_DENIED))})(?=\s*[({{])', code))
     counts['material3'] = {'hardcoded': calls, 'token': 0}
+    # Icons by meaning (#4209): pages name what an icon means (PersonaIcons), not which glyph draws it (PhIcons).
+    counts['icon'] = {'hardcoded': len(re.findall(r'\bPhIcons\.[A-Z]\w*', code)) if pages else 0,
+                      'token': len(re.findall(r'\bPersonaIcons\.\w+', code))}
     return counts
 
 
@@ -191,6 +194,18 @@ def regressions(current, baseline):
     return failures
 
 
+def lowerable(current, baseline):
+    """Files under the baseline in some category: they pass, and lowering the baseline for them is tidying."""
+    lower = []
+    for path, limits in sorted(baseline['files'].items()):
+        counts = current['files'].get(path)
+        for category, limit in sorted(limits.items()):
+            actual = counts[category]['hardcoded'] if counts and category in counts else 0
+            if actual < limit:
+                lower.append(f'{path}: {actual} hard-coded {category}, baseline {limit}')
+    return lower
+
+
 def main():
     parser = argparse.ArgumentParser(description='Count Android design-token adoption and reject hard-coded values above the baseline')
     parser.add_argument('--root', type=Path, default=ROOT, help='repository root')
@@ -221,6 +236,9 @@ def main():
             if category == 'material3':
                 parts.append(f"material3 components {values['hardcoded']}")
                 continue
+            if category == 'icon':
+                parts.append(f"icons by glyph {values['hardcoded']} / by meaning {values['token']}")
+                continue
             ratio = values['token_ratio']
             rate = 'unused' if ratio is None else f'{ratio:.1%}'
             parts.append(f"{category} {rate} (token {values['token']} / hard-coded {values['hardcoded']})")
@@ -229,6 +247,11 @@ def main():
     if failures:
         print('\nAbove the baseline:\n' + '\n'.join(failures))
         return 1
+    lower = lowerable(current, baseline)
+    if lower:
+        # Only a rise fails (docs/operations/testing.md, "Count ratchets"); a count under its baseline is a notice.
+        print(f'\n{len(lower)} count(s) under the baseline; lowering it is tidying anyone can do, not this change\'s job: '
+              'python3 scripts/ci/lower_baselines.py')
     print('token baseline check passed')
     return 0
 

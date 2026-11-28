@@ -7,6 +7,7 @@ import persona.core.contracts.api.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -18,12 +19,27 @@ class HttpChatActions internal constructor(
     /** For a rewind (null: [request]): the node walks Claude's /rewind for up to 90 s and the hub waits 100 s to hear why. */
     private val slowRequest: (suspend (String, String, RequestBody?) -> Response)? = null,
     private val request: suspend (String, String, RequestBody?) -> Response,
+    /** Slow lane with custom headers (e.g. `X-Persona-Op-Id` on idempotent session starts); falls back to [slowRequest]. */
+    private val slowRequestWithHeaders: (suspend (String, String, RequestBody?, Map<String, String>) -> Response)? = null,
+    private val crossMachineHierarchy: () -> Boolean = { false },
 ) : ChatActions {
+    internal constructor(
+        slowRequest: (suspend (String, String, RequestBody?) -> Response)? = null,
+        request: suspend (String, String, RequestBody?) -> Response,
+    ) : this(slowRequest, request, null, { false })
+
     constructor(connection: OkHttpHubConnection) : this(
-        { path, method, body -> connection.request(path, method, body, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS) },
-        connection::request)
+        slowRequest = { path, method, body -> connection.request(path, method, body, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS) },
+        request = connection::request,
+        slowRequestWithHeaders = { path, method, body, headers ->
+            connection.request(path, method, body, headers = headers, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS)
+        },
+        crossMachineHierarchy = { SESSIONS_CROSS_MACHINE_HIERARCHY in connection.serverFeatures.value },
+    )
 
     private val slow get() = slowRequest ?: request
+    private suspend fun slowWithHeaders(path: String, method: String, body: RequestBody?, headers: Map<String, String>): Response =
+        slowRequestWithHeaders?.invoke(path, method, body, headers) ?: slow(path, method, body)
 
     private val lock = Mutex()
     private val uncertain = mutableMapOf<Pair<SessionKey, String>, ChatAction>()
@@ -51,9 +67,13 @@ class HttpChatActions internal constructor(
                 }
                 is ChatAction.Rename -> buildJsonObject { put("title", action.title.trim()) }
                 is ChatAction.Modes -> buildJsonObject {
+                    action.launcher?.let { put("launcher", it) }
+                    action.from?.let { put("from", it) }
+                    action.model?.let { put("model", it) }
                     action.permissionMode?.let { put("permission_mode", it) }
                     action.effort?.let { put("effort", it) }
                     action.ultracode?.let { put("ultracode", it) }
+                    action.dismissUltracodeLost?.let { put("ultracode_dismiss_lost", it) }
                 }
                 else -> buildJsonObject { }
             }
@@ -82,14 +102,49 @@ class HttpChatActions internal constructor(
         }
     }
 
-    override suspend fun editQueue(session: Session, keep: List<Int>): List<String> {
+    override suspend fun continueStart(session: Session, choice: String): Session {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        val body = buildJsonObject { put("choice", choice) }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        // The hub may wait 20 seconds for the kept terminal; only a completed 2xx is an answer.
+        return slow(api("sessions", session.machineId, session.sessionId, "start", "continue"), "POST", body).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+            val answer = JsonCodec.parseToJsonElement(it.body?.string().orEmpty()).jsonObject
+            JsonCodec.decodeFromJsonElement(answer["session"] ?: error("no session in the answer"))
+        }
+    }
+
+    override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit {
         // An empty keep list is meaningful (delete the only queued message), so the body is written out explicitly.
         val body = buildJsonObject { put("keep", JsonArray(keep.map(::JsonPrimitive))) }
         return request(api("sessions", session.machineId, session.sessionId, "queue"), "POST",
             body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
-            (JsonCodec.parseToJsonElement(it.body!!.string()).jsonObject["queue"] as? JsonArray).orEmpty()
-                .mapNotNull { item -> (item as? JsonPrimitive)?.takeIf { value -> value.isString }?.content }
+            val answer = JsonCodec.parseToJsonElement(it.body!!.string()).jsonObject
+            // A queue entry that is not text drops alone; the photos (a Persona conversation's, base64) ride beside it.
+            val queue = (answer["queue"] as? JsonArray).orEmpty().filter { item -> item is JsonPrimitive && item.isString }
+            JsonCodec.decodeFromJsonElement<QueueEdit>(JsonObject(answer + ("queue" to JsonArray(queue))))
+        }
+    }
+
+    override suspend fun sendQueuedNow(session: Session) {
+        // The node presses the keys and waits for the queue to leave the screen (iOS gives it 30 s): the slow client's timeout covers it.
+        slow(api("sessions", session.machineId, session.sessionId, "queue", "send-now"), "POST", ByteArray(0).toRequestBody()).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+        }
+    }
+
+    override suspend fun retryUndelivered(session: Session, messageId: String) {
+        require(session.sessionId.isNotBlank() && messageId.isNotBlank())
+        val body = buildJsonObject { }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        request(api("assistant", "conversations", session.sessionId, "undelivered", messageId, "retry"), "POST", body).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+        }
+    }
+
+    override suspend fun deleteUndelivered(session: Session, messageId: String) {
+        require(session.sessionId.isNotBlank() && messageId.isNotBlank())
+        request(api("assistant", "conversations", session.sessionId, "undelivered", messageId), "DELETE", null).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
         }
     }
 
@@ -130,11 +185,165 @@ class HttpChatActions internal constructor(
         else -> failure
     }
 
+    override suspend fun restoreModel(session: Session) {
+        // The hub waits up to 30 s for the node: the slow client's timeout covers it.
+        slow(api("sessions", session.machineId, session.sessionId, "restore-model"), "POST", ByteArray(0).toRequestBody()).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+        }
+    }
+
+    override suspend fun catalogPrices(ids: List<String>): Map<String, ModelPrice?> {
+        if (ids.isEmpty()) return emptyMap()
+        val body = buildJsonObject { put("ids", JsonArray(ids.map(::JsonPrimitive))) }
+        return request(api("launchers", "catalog"), "POST",
+            body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            val models = (JsonCodec.parseToJsonElement(response.body!!.string()).jsonObject["models"] as? JsonArray).orEmpty()
+            buildMap {
+                for (row in models) {
+                    val obj = row as? JsonObject ?: continue
+                    val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: continue
+                    val price = obj["price"]
+                    put(id, if (price == null || price is JsonNull) null else JsonCodec.decodeFromJsonElement<ModelPrice>(price))
+                }
+            }
+        }
+    }
+
+    override suspend fun codexTakeoverInfo(session: Session): CodexTakeoverInfo {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        return request(api("machines", session.machineId, "codex", session.sessionId, "takeover"), "GET", null).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            JsonCodec.decodeFromString<CodexTakeoverInfo>(response.body?.string().orEmpty())
+        }
+    }
+
+    override suspend fun codexTakeover(session: Session, token: String, confirmStop: Boolean): Session {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        val body = JsonCodec.encodeToString(CodexTakeoverRequest(token = token, confirmStop = confirmStop))
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        return slow(api("machines", session.machineId, "codex", session.sessionId, "takeover"), "POST", body).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            val adopted = JsonCodec.decodeFromString<CodexTakeoverResponse>(response.body?.string().orEmpty()).session
+            if (adopted.machineId.isBlank()) adopted.copy(machineId = session.machineId) else adopted
+        }
+    }
+
+    override suspend fun startCodexContinuation(session: Session, info: CodexTakeoverInfo, operationId: String): AgentStartResult {
+        require(session.machineId.isNotBlank() && info.cwd.isNotBlank())
+        val body = CodexContinuationReceipt.startBody(session.machineId, info, session.todo?.id)
+        return CodexContinuationReceipt.startWithReconciliation(
+            machineId = session.machineId,
+            operationId = operationId,
+            post = { headers ->
+                slowWithHeaders(api("sessions"), "POST", body, headers).use { response ->
+                    if (!response.isSuccessful) throw HubFailure.from(response)
+                    JsonCodec.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
+                }
+            },
+            fetchOperation = { opId -> codexContinuationOperation(session, opId) },
+        )
+    }
+
+    override suspend fun codexContinuationOperation(session: Session, operationId: String): AgentStartResult {
+        java.util.UUID.fromString(operationId)
+        val receipt = try {
+            request(api("ops", operationId), "GET", null).use { response ->
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                JsonCodec.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
+            }
+        } catch (failure: HubFailure) {
+            CodexContinuationReceipt.operationFailure(failure)?.let { return it }
+            throw failure
+        }
+        return CodexContinuationReceipt.receiptOutcome(receipt, session.machineId)
+    }
+
     override suspend fun info(session: Session): SessionInfo =
         request(api("sessions", session.machineId, session.sessionId, "info"), "GET", null).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
             JsonCodec.decodeFromString<SessionInfo>(it.body!!.string())
         }
+
+    override suspend fun completeRow(session: Session): Session? {
+        val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
+            .addQueryParameter("summary", "0").addQueryParameter("limit", "1")
+            .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId).build()
+        return request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+            JsonCodec.decodeFromString<SessionsResponse>(it.body!!.string()).sessions
+                .firstOrNull { row -> row.sessionId == session.sessionId }?.copy(machineId = session.machineId)
+        }
+    }
+
+    override suspend fun childRows(session: Session): List<Session> = childPage(session).sessions
+
+    override suspend fun childPage(session: Session, since: String?): SessionListPage {
+        val rows = mutableListOf<Session>()
+        val removed = linkedSetOf<String>()
+        val cursors = mutableSetOf<String>()
+        var cursor: String? = null
+        var revision: String? = null
+        var total = 0
+        val cross = crossMachineHierarchy()
+        do {
+            val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
+                .addQueryParameter("summary", "1").addQueryParameter("limit", "200")
+                .apply {
+                    if (cross) {
+                        addQueryParameter("parent_machine_id", session.machineId)
+                        addQueryParameter("parent_session_id", session.sessionId)
+                    } else {
+                        addQueryParameter("machine_id", session.machineId)
+                        addQueryParameter("parent_session_id", session.sessionId)
+                    }
+                    cursor?.let { addQueryParameter("cursor", it) }
+                    since?.let { addQueryParameter("since", it) }
+                }.build()
+            val page = request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
+                if (!it.isSuccessful) {
+                    val failure = HubFailure.from(it)
+                    if (failure.status == 409 && failure.code in setOf("cursor_expired", "revision_expired")) throw SessionListExpired()
+                    throw failure
+                }
+                JsonCodec.decodeFromString<SessionListPage>(it.body!!.string())
+            }
+            if (revision != null && revision != page.revision) throw HubFailure(HubError.Protocol, retryable = false)
+            revision = page.revision
+            total = page.total
+            rows += page.sessions.map { row ->
+                if (row.machineId.isBlank()) row.copy(machineId = session.machineId) else row
+            }.filter { row ->
+                if (cross) {
+                    row.foldedUnderKey == session.key ||
+                        (row.foldedUnder.isNullOrBlank() && row.parentKey == session.key)
+                } else {
+                    row.foldedUnder == session.sessionId && row.machineId == session.machineId
+                }
+            }
+            removed += page.remove
+            cursor = if (page.hasMore) {
+                page.nextCursor?.takeIf { it.isNotBlank() && cursors.add(it) }
+                    ?: throw HubFailure(HubError.Protocol, retryable = false)
+            } else null
+        } while (cursor != null)
+        return SessionListPage(sessions = rows.associateBy { it.key }.values.toList(), remove = removed.toList(),
+            revision = revision.orEmpty(), total = total)
+    }
+
+    override suspend fun interactionHistory(session: Session): List<InteractionRecord> {
+        val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/interactions/history")
+            .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId)
+            .addQueryParameter("limit", HISTORY_LIMIT.toString())
+            .apply { session.manager?.takeIf(String::isNotEmpty)?.let { addQueryParameter("manager", it) } }.build()
+        return request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use { response ->
+            if (response.code == 403 || response.code == 404) return emptyList()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            // One row the app can't read leaves the others (iOS decodes each lossily).
+            val rows = (JsonCodec.parseToJsonElement(response.body!!.string()) as? JsonObject)?.get("interactions") as? JsonArray
+            rows.orEmpty().mapNotNull { row -> runCatching { JsonCodec.decodeFromJsonElement<InteractionRecord>(row) }.getOrNull() }
+        }
+    }
 
     override suspend fun verify(session: Session, action: ChatAction): ChatActionResult = lock.withLock {
         verifyLocked(session, uncertain[session.key to kind(action)] ?: action)
@@ -150,11 +359,7 @@ class HttpChatActions internal constructor(
                 val current = all.firstOrNull { it.key == session.key }
                 when (action) {
                     is ChatAction.Rename -> current?.title == action.title.trim()
-                    is ChatAction.Modes -> current != null &&
-                        (action.permissionMode == null || current.permissionMode == action.permissionMode) &&
-                        (action.effort == null || current.effort == action.effort) &&
-                        // a queued switch went through too: the node applies it after the turn
-                        (action.ultracode == null || current.ultracode == action.ultracode || current.ultracodePending)
+                    is ChatAction.Modes -> current != null && modesApplied(current, action)
                     ChatAction.Close -> current == null || !current.isLive
                     ChatAction.Interrupt -> current != null && current.status in listOf("idle", "done", "offline")
                     ChatAction.Attach -> current?.attached == true
@@ -191,3 +396,30 @@ class HttpChatActions internal constructor(
 }
 
 private const val REWIND_READ_TIMEOUT_SECONDS = 110L
+/** As many of a session's cards as the hub gives (iOS `Delegated.historyLimit`): its limit counts permissions too. */
+private const val HISTORY_LIMIT = 500
+
+/**
+ * Whether [current] shows [action] went through. A switch to another launcher (`launcher_switch`) waits on the row as its
+ * `pending_switch` (or was carried out by now), its model and effort being the switch's; the session's own launcher
+ * drops the one that waited, and the rest then apply to the session as without it.
+ */
+internal fun modesApplied(current: Session, action: ChatAction.Modes): Boolean {
+    val own = current.effectiveLauncher
+    if (action.launcher != null && action.launcher != own) {
+        val pending = current.pendingSwitch ?: return false
+        return pending.launcher == action.launcher &&
+            pending.model.orEmpty().equals(action.model.orEmpty(), ignoreCase = true) &&
+            pending.effort.orEmpty() == action.effort.orEmpty()
+    }
+    return (action.launcher == null || current.pendingSwitch == null) &&
+        (action.model == null || current.model.equals(action.model, ignoreCase = true)) &&
+        // a queued bypass restart keeps the running mode with bypassPending; cancelling it clears bypassPending
+        (action.permissionMode == null ||
+            (action.permissionMode == "bypassPermissions" && current.bypassPending) ||
+            (current.permissionMode == action.permissionMode && !current.bypassPending)) &&
+        (action.effort == null || current.effort == action.effort) &&
+        // a queued switch went through too: the node applies it after the turn
+        (action.ultracode == null || current.ultracode == action.ultracode || current.ultracodePending) &&
+        (action.dismissUltracodeLost == null || current.ultracodeLostAt == null)
+}

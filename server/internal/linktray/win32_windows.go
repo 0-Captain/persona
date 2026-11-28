@@ -115,10 +115,7 @@ const (
 	nifMessage    = 0x01
 	nifIcon       = 0x02
 	nifTip        = 0x04
-	nifInfo       = 0x10
 	nifShowTip    = 0x80
-	niifNone      = 0x00
-	niifRespectQT = 0x80
 	notifyVersion = 4
 
 	mfString    = 0x0000
@@ -316,4 +313,12 @@ func shellOpen(target string) error {
 		return syscall.Errno(r)
 	}
 	return nil
+}
+
+// showMessage tells the user something the tray cannot show in its own windows (WebView2 missing), in a plain
+// message box: the tray posts no notifications.
+func showMessage(hwnd uintptr, title, text string) {
+	t, _ := windows.UTF16PtrFromString(text)
+	c, _ := windows.UTF16PtrFromString(title)
+	_, _ = windows.MessageBox(windows.HWND(hwnd), t, c, windows.MB_OK|windows.MB_ICONINFORMATION)
 }

@@ -12,26 +12,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // Defined in the contract package kbwire (docs/server/architecture.md "Contract packages"); the old names stay.
 type (
+	Source        = kbwire.Source
 	SourceChat    = kbwire.SourceChat
 	SourceMessage = kbwire.SourceMessage
 )
-
-// Source is where chats come from (Feishu through the Lark extension).
-type Source interface {
-	Name() string // "lark"
-	Chats(ctx context.Context, limit int) ([]SourceChat, error)
-	// Messages returns messages newer than after (the latest page when after is ""), oldest first,
-	// with the cursor to continue from.
-	Messages(ctx context.Context, chat SourceChat, after string, limit int) (msgs []SourceMessage, newer string, more bool, err error)
-	// Download saves one media path to dst.
-	Download(ctx context.Context, media, dst string) error
-}
 
 // attributeChat keeps a connector's ownership separate from its archive-source name.
 // Once attributed, another connector cannot append to or take over that chat.
@@ -66,25 +58,44 @@ type Engine struct {
 	Index func(kind, id, name string, t Tagging, oneLine string, updated time.Time)
 	// Unindex removes index rows (recordings deleted or past their retention; optional).
 	Unindex func(kind string, ids []string)
-	// RecordingDaysFunc is how many days recordings are kept (the assistant's recording_days; nil or <= 0: 14).
+	// Align says whether a message Ingest is handed is one the knowledge base already has from another source (the
+	// Lark user sync reading a message the Lark gateway archived: NewGatewayAligner). Such a message is received (its
+	// ID joins the chat's receipts, so it is not asked about again) but not written. Called under the ingest lock,
+	// once per message not received before; optional.
+	Align func(src Source, sc SourceChat, m SourceMessage) (dup bool)
+	// RecordingDaysFunc is how many days a recording's text (transcript, summary, live log) is kept (the assistant's
+	// recording_text_days; <= 0: forever; nil: DefaultRecordingDays).
 	RecordingDaysFunc func() int
+	// AudioDaysFunc is how many days a recording's audio is kept (the assistant's recording_audio_days, formerly
+	// recording_days; <= 0: forever; nil: AudioDays' fallback): the phone's window and the tombstones'.
+	AudioDaysFunc func() int
 	// MinutesDaysFunc is how many days a meeting's minutes are kept once its transcript went (the assistant's
 	// minutes_days; nil or <= 0: forever); finite windows are never fewer than RecordingDaysFunc's (MinutesDays).
 	MinutesDaysFunc func() int
-	// EarlierMeetingsInAnswers stays false until #3862 phase 1 adds a per-meeting private mark.
-	// Only tests opt in for now, preserving retrieval coverage without exposing earlier minutes in answers.
+	// EarlierMeetingsInAnswers lets the material of an answer (MeetingMaterial) and the room's meeting_earlier hold
+	// earlier meetings: only those marked not private (meeting.go, "The private mark"). The manager turns it on.
 	EarlierMeetingsInAnswers bool
-	// MinutesWritten is told when a recording's minutes for its current revision are written (minutes.go): the
-	// assistant pushes them. Called from the loop, outside the store's locks.
-	MinutesWritten func(ctx context.Context, r Recording, m Minutes)
-	// LiveChanged is told of recording id when what the attending feeder does may have changed (live.go): a stored
-	// upload of a recording that attends or attended until then, and sentences LiveAppend stored. Called outside the
-	// store's locks; optional.
-	LiveChanged func(id string)
+	// MeetingChanged is told of recording id's meeting parts that changed (PartRoom, PartAsks, PartPrivate,
+	// PartFollowup, PartPhotos, PartLines, PartTopics, PartHighlights): the manager's meeting_live event. Called
+	// outside the store's locks; optional.
+	MeetingChanged func(id string, parts []string)
+	// DayRecapClock is the evening routine's time of day (whether or not the routine is on); the recap time is 30
+	// minutes before it, in the owner's zone (Store.Zone, the routine's). Nil, or a time that is not one: 21:30.
+	DayRecapClock func() (hour, minute int)
+	// DayRecordingName is a day recording's name in the owner's language for its day (YYYY-MM-DD), unless the user
+	// titled it; nil or "": the knowledge base's own.
+	DayRecordingName func(day string) string
+	// OwnerLanguage is the owner's language on the hub (an i18n code) for new knowledge explanations
+	// and the fallback for recordings without a language (language.go). Nil or invalid: zh-Hans.
+	OwnerLanguage func() i18n.Lang
 	// HandleKey is the hub's key for the senders' identity hints (handles.go); without it none are kept.
 	HandleKey []byte
 	// TopicsOn says whether the knowledge points curation runs (topics.go; assistant.kb_topics). nil: it does.
 	TopicsOn func() bool
+	// TranscriptionReady says whether the manager can transcribe on the hub now (meeting_transcription_ready): asked
+	// only when the first upload naming a mode names hub, so it must answer at once (a cached value). nil: never
+	// ready, and such an upload is device mode with TranscriptionUnavailable.
+	TranscriptionReady func() bool
 
 	// Limits (zero: defaults).
 	ChatsPerRun  int // how many recently active chats an archive run looks at (100)
@@ -118,6 +129,12 @@ type Engine struct {
 	// ownerNow is how the owner is called as the knowledge base loop last read it (SetOwner); its lanes read it while
 	// it is set (#4247), so it is not the Owner field. Nil: Owner.
 	ownerNow atomic.Pointer[string]
+
+	// clock is what the day recordings take for now (tests); nil: time.Now.
+	clock func() time.Time
+	// recordings is the recording module's write side (recording_port.go: RecordingProvider, SetRecordingProvider); nil
+	// without the module.
+	recordings recordingwire.Provider
 }
 
 // Retries are the knowledge base steps' failures and when each may be tried again (retrySet, one per step).
@@ -220,7 +237,12 @@ func (e *Engine) AttachmentDaysFor(source string) int {
 // textCutoff and line stop writing. With a selection, each line's days are its deciding rule's (PruneSelected), and
 // documents past the days the user set for them go too (pruneDocs); a selection that cannot be read now
 // (Selection.Stopgap) prunes nothing: the next round tries again. The count is of day files, attachment days and documents.
-func (e *Engine) Prune(now time.Time) int {
+func (e *Engine) Prune(now time.Time) (removed int) {
+	defer func() {
+		if removed > 0 {
+			e.Store.SearchIndexPurge() // what retention removed leaves the search index at its next update
+		}
+	}()
 	if sel := e.selection(); sel != nil {
 		if sel.Stopgap() {
 			return 0
@@ -383,7 +405,10 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	return nil
 }
 
-var docLink = lazyre.New(`https?://[\w.-]+\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:docx|docs|wiki|sheets|base|mindnotes|slides)/[A-Za-z0-9]+`)
+// docLink is a link to a Feishu or Lark document, wiki page or minutes in a message: each becomes a stub item
+// (noteDoc) keyed by its token, which a source that reads the content itself (the Lark user sync) later fills in
+// (CollectItems' link-token alignment, items_canonical.go).
+var docLink = lazyre.New(`https?://[\w.-]+\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:docx|docs|wiki|sheets|base|mindnotes|slides|minutes)/[A-Za-z0-9]+`)
 
 // DownloadFunc saves one media path of a message to dst (Source.Download, or a connector's attachments).
 type DownloadFunc func(ctx context.Context, media, dst string) error
@@ -577,8 +602,10 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 				attributed = true
 			}
 		}
-		if m.SenderName != "" {
+		nameChanged := false
+		if m.SenderName != "" && p.Name != m.SenderName {
 			p.Name = m.SenderName
+			nameChanged = true
 		}
 		before, seen := len(p.Chats), p.LastSeen
 		p.Chats = addUnique(p.Chats, c.ID)
@@ -587,7 +614,7 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 		}
 		e.addHandles(pid, m.SenderHandles)
 		// Only write when something a reader cares about changed (not on every message of a busy group).
-		return !p.persisted || attributed || len(p.Chats) != before || p.LastSeen.Sub(seen) > time.Hour
+		return !p.Persisted || attributed || nameChanged || len(p.Chats) != before || p.LastSeen.Sub(seen) > time.Hour
 	})
 	if linked {
 		c.People = addUnique(c.People, pid)
@@ -602,11 +629,17 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 // has no signals), so neither an excluded nor a pruned document comes back through an old message that links it.
 func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 	id := SafeID(u[strings.LastIndex(u, "/")+1:])
-	if _, ok := e.Store.Item(KindDoc, id); ok {
+	// A minutes link is a meeting: the Lark user sync files the minutes themselves under meetings with the same token,
+	// so the stub and the synced minutes are one item.
+	kind := KindDoc
+	if strings.Contains(u, "/minutes/") {
+		kind = KindMeeting
+	}
+	if _, ok := e.Store.Item(kind, id); ok {
 		return
 	}
 	now := time.Now().UTC()
-	it := &Item{Kind: KindDoc, ID: id, URL: u, At: at, Where: chat.ID, Source: chat.Connector, Seen: now}
+	it := &Item{Kind: kind, ID: id, URL: u, At: at, Where: chat.ID, Source: chat.Connector, Seen: now}
 	if sel := e.selection(); sel != nil {
 		if x := sel.Item(chat.Connector, ItemDoc, id); x != nil && !x.Read {
 			return

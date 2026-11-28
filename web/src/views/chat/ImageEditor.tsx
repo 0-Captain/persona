@@ -1,203 +1,157 @@
-// A small markup editor (iOS ImageEditor.swift): a box or a freehand pen in a few colors, undo, clear. The marks
-// are kept in image pixels and burned into the bitmap at its own resolution on "Done".
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+// The image editor (iOS ImageEditor.swift, #4963 / #4991), over the picture on black: Box (the tool it opens on, as it
+// always has) and Pen in six inks and three widths, Crop (free or a fixed shape, Rotate a quarter left, Reset), and Undo
+// / Redo over all of it. The source is never changed: Done hands back the picture drawn from the edits at the source's
+// own resolution, and the edits with their history (lib/image-edit.ts), so one handed in again carries on where it
+// stopped.
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { imagePayload, MAX_IMAGE } from "../../lib/attachments";
 import type { DraftImage } from "../../lib/drafts";
-import { boxRect, burnWidth, fitRect, keepMark, toImage, toScreen, type Mark, type MarkTool, type Rect } from "../../lib/image-edit";
+import {
+  handleCursor,
+  IMAGE_EDIT,
+  isFramedAsIs,
+  resetFrame,
+  reshape,
+  turnLeft,
+  type EditState,
+  type Ink,
+} from "../../lib/image-edit";
 import { cx, Spinner, toast } from "../../ui/atoms";
-import { Icon, type IconName } from "../../ui/icons";
 import { useModalFocus } from "../../ui/overlay";
 import { t } from "../../i18n";
+import {
+  BarIcon,
+  EditorMenu,
+  IconAction,
+  InkSwatches,
+  LineSample,
+  renderEditedImage,
+  shapeName,
+  ToolButton,
+  useFitsWords,
+  useImageEditorCore,
+  widthName,
+  type EditorMenuState,
+  type EditorTool,
+} from "./image-editor-shared";
 
-const COLORS = ["red", "yellow", "green", "blue", "white", "black"] as const;
-const COLOR_NAME: Record<(typeof COLORS)[number], string> = {
-  red: t("chat-imageeditor.color_red"),
-  yellow: t("chat-imageeditor.color_yellow"),
-  green: t("chat-imageeditor.color_green"),
-  blue: t("chat-imageeditor.color_blue"),
-  white: t("chat-imageeditor.color_white"),
-  black: t("chat-imageeditor.color_black"),
-};
-
-function markColor(name: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(`--mark-${name}`).trim() || name;
-}
-
-function drawMark(ctx: CanvasRenderingContext2D, m: Mark, map: (p: { x: number; y: number }) => { x: number; y: number }) {
-  const pts = m.points.map(map);
-  if (pts.length < 2) return;
-  ctx.strokeStyle = m.color;
-  ctx.beginPath();
-  if (m.tool === "box") {
-    const r = boxRect(pts[0], pts[pts.length - 1]);
-    ctx.rect(r.x, r.y, r.width, r.height);
-  } else {
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (const p of pts.slice(1)) ctx.lineTo(p.x, p.y);
-  }
-  ctx.stroke();
-}
-
-export function ImageEditor({ src, doneTitle = t("chat-imageeditor.done"), onDone, onCancel }: { src: string; doneTitle?: string; onDone: (img: DraftImage) => void; onCancel: () => void }) {
-  const [img, setImg] = useState<HTMLImageElement | null>(null);
-  const [tool, setTool] = useState<MarkTool>("box");
-  const [color, setColor] = useState<(typeof COLORS)[number]>("red");
-  const [marks, setMarks] = useState<Mark[]>([]);
-  const [current, setCurrent] = useState<Mark | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
+export function ImageEditor({
+  src,
+  start,
+  doneTitle = t("chat-imageeditor.done"),
+  onDone,
+  onCancel,
+}: {
+  /** The picture as it came (never changed). */
+  src: string;
+  /** Where an earlier edit of `src` stopped: its edits and their history, carried on. */
+  start?: EditState;
+  doneTitle?: string;
+  onDone: (img: DraftImage, state: EditState) => void;
+  onCancel: () => void;
+}) {
+  const [tool, setTool] = useState<EditorTool>("box");
+  const [ink, setInk] = useState<Ink>("red");
+  const [lineWidth, setLineWidth] = useState<number>(IMAGE_EDIT.defaultLineWidth);
+  const [menu, setMenu] = useState<EditorMenuState>(null);
   const [busy, setBusy] = useState(false);
-  const area = useRef<HTMLDivElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  const toolsRow = useRef<HTMLDivElement>(null);
+  const cropRow = useRef<HTMLDivElement>(null);
+
+  const editor = useImageEditorCore({
+    src,
+    stateKey: src,
+    start,
+    tool,
+    ink,
+    lineWidth,
+    disabled: busy,
+    canvasActive: true,
+    onDecodeError: () => {
+      toast(t("chat-imageeditor.unreadable"), "error");
+      onCancel();
+    },
+  });
+
+  const { img, natural, edits, history, dragging, cropping, cursor, areaRef, canvasRef, change, stepBack, stepForward } = editor;
+  const toolWords = useFitsWords(toolsRow, tool);
+  const cropWords = useFitsWords(cropRow, `${tool}${edits.shape}`);
   // focus in, Tab kept in, back to the button that opened it (the viewer's "Edit", the composer's) on close
   useModalFocus(root);
 
-  useEffect(() => {
-    let live = true;
-    const el = new Image();
-    el.src = src;
-    el.decode().then(
-      () => live && setImg(el),
-      () => {
-        if (!live) return;
-        toast(t("chat-imageeditor.unreadable"), "error");
-        onCancel();
-      },
-    );
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src]);
-
-  useLayoutEffect(() => {
-    const el = area.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setSize({ width: el.clientWidth, height: el.clientHeight }));
-    ro.observe(el);
-    setSize({ width: el.clientWidth, height: el.clientHeight });
-    return () => ro.disconnect();
-  }, []);
-
-  const natural = img ? { width: img.naturalWidth, height: img.naturalHeight } : { width: 0, height: 0 };
-  const fit: Rect = fitRect(natural, size);
-
-  // the picture and the marks, at the screen's pixel density
-  useEffect(() => {
-    const c = canvas.current;
-    if (!c || !img || !size.width) return;
-    const dpr = devicePixelRatio || 1;
-    c.width = Math.round(size.width * dpr);
-    c.height = Math.round(size.height * dpr);
-    const ctx = c.getContext("2d")!;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size.width, size.height);
-    ctx.drawImage(img, fit.x, fit.y, fit.width, fit.height);
-    ctx.lineWidth = 3.5;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    for (const m of current ? [...marks, current] : marks) drawMark(ctx, m, (p) => toScreen(p, fit, natural));
-  });
-
+  // read by the key handler, registered once
+  const keys = useRef({ menu: false, dragging: false, stepBack, stepForward, onCancel });
+  keys.current = { menu: menu !== null, dragging, stepBack, stepForward, onCancel };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      const k = keys.current;
+      if (k.menu) return; // an open menu takes its own keys (Esc closes it, not the editor)
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onCancel();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        k.onCancel();
+      } else if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === "z" || (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "y"))) {
         e.preventDefault();
         e.stopPropagation();
-        setMarks((ms) => ms.slice(0, -1));
+        if (k.dragging) return;
+        if (e.key.toLowerCase() === "y" || e.shiftKey) k.stepForward();
+        else k.stepBack();
       }
     };
     addEventListener("keydown", key, true);
     return () => removeEventListener("keydown", key, true);
-  }, [onCancel]);
-
-  const at = (e: React.PointerEvent) => {
-    const r = canvas.current!.getBoundingClientRect();
-    return toImage({ x: e.clientX - r.left, y: e.clientY - r.top }, fit, natural);
-  };
+  }, []);
 
   const finish = async () => {
-    if (!img) return;
-    if (!marks.length) {
-      // nothing drawn: the picture as it is
-      setBusy(true);
-      try {
-        const blob = await (await fetch(src)).blob();
-        onDone({ name: "image.png", ...(await imagePayload(new File([blob], "image", { type: blob.type || "image/png" }))) });
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
+    if (!img || busy) return;
+    const state: EditState = { edits, history };
     setBusy(true);
     try {
-      const out = document.createElement("canvas");
-      out.width = natural.width;
-      out.height = natural.height;
-      const ctx = out.getContext("2d")!;
-      ctx.drawImage(img, 0, 0);
-      ctx.lineWidth = burnWidth(natural);
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      for (const m of marks) drawMark(ctx, m, (p) => p);
-      const blob = (await encode(out, "image/png")) ?? null;
-      // a big screenshot as PNG can pass the 8 MB a message takes: JPEG then
-      const fitting = blob && blob.size <= MAX_IMAGE ? blob : await encode(out, "image/jpeg", 0.9);
-      if (!fitting || fitting.size > MAX_IMAGE) {
-        toast(t("chat-imageeditor.too_large"), "error");
+      const res = await renderEditedImage(img, src, edits, natural);
+      if (!res.ok) {
+        toast(t(res.reason === "too_large" ? "chat-imageeditor.too_large" : "chat-imageeditor.save_failed"), "error");
         return;
       }
-      const name = fitting.type === "image/jpeg" ? "image.jpg" : "image.png";
-      onDone({ name, ...(await imagePayload(new File([fitting], name, { type: fitting.type }))) });
-    } catch {
-      toast(t("chat-imageeditor.save_failed"), "error");
+      onDone(res.image, state);
     } finally {
       setBusy(false);
     }
   };
 
+  const off = !img || busy;
+
   return createPortal(
-    <div ref={root} role="dialog" aria-modal="true" aria-label={t("chat-imageeditor.title")} tabIndex={-1} className="fixed inset-0 z-[60] flex flex-col bg-black text-white outline-none" style={{ animation: "fade-in 150ms ease-out both" }}>
-      <div className="flex h-14 shrink-0 items-center gap-2 px-3">
-        <button type="button" onClick={onCancel} className="h-9 rounded-full px-3 text-[13.5px] whitespace-nowrap text-white/85 transition-colors hover:bg-white/15 hover:text-white">
+    // dark whatever the page's appearance, as the image viewer: its menus (put inside it) take the dark look too
+    <div ref={root} role="dialog" aria-modal="true" aria-label={t("chat-imageeditor.title")} tabIndex={-1} className="dark fixed inset-0 z-[60] flex flex-col bg-black text-white outline-none" style={{ animation: "fade-in 150ms ease-out both" }}>
+      <div className="grid h-14 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3">
+        <button type="button" onClick={onCancel} className="h-9 justify-self-start rounded-full px-3 text-[13.5px] whitespace-nowrap text-white/85 transition-colors hover:bg-white/15 hover:text-white">
           {t("common.cancel")}
         </button>
-        <span className="flex-1 truncate text-center text-[14px] font-semibold">{t("chat-imageeditor.title")}</span>
+        {/* Undo and Redo up top, as iOS and Photos have them: the rows below stay one line on a phone */}
+        <div className="flex items-center gap-1">
+          <BarIcon icon="undo" label={t("chat-imageeditor.undo")} disabled={off || !history.past.length} onClick={stepBack} />
+          <BarIcon icon="redo" label={t("chat-imageeditor.redo")} disabled={off || !history.future.length} onClick={stepForward} />
+        </div>
         <button
           type="button"
           onClick={() => void finish()}
-          disabled={!img || busy}
-          className="flex h-9 items-center gap-1.5 rounded-full bg-white px-4 text-[13.5px] font-semibold whitespace-nowrap text-black transition-[opacity,transform] active:scale-[0.97] disabled:opacity-50"
+          disabled={off}
+          className="flex h-9 min-w-0 items-center gap-1.5 justify-self-end rounded-full bg-white px-4 text-[13.5px] font-semibold whitespace-nowrap text-black transition-[opacity,transform] active:scale-[0.97] disabled:opacity-50"
         >
           {busy && <Spinner />}
           {doneTitle}
         </button>
       </div>
-      <div ref={area} className="relative min-h-0 flex-1">
+      <div ref={areaRef} className="relative min-h-0 flex-1">
         <canvas
-          ref={canvas}
-          className="absolute inset-0 size-full cursor-crosshair"
-          style={{ touchAction: "none" }}
-          onPointerDown={(e) => {
-            if (!img || e.button !== 0) return;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setCurrent({ tool, color: markColor(color), points: [at(e)] });
-          }}
-          onPointerMove={(e) => {
-            if (!current) return;
-            const p = at(e);
-            setCurrent((c) => (c ? { ...c, points: c.tool === "box" ? [c.points[0], p] : [...c.points, p] } : c));
-          }}
-          onPointerUp={() => {
-            if (current && keepMark(current)) setMarks((ms) => [...ms, current]);
-            setCurrent(null);
-          }}
-          onPointerCancel={() => setCurrent(null)}
+          ref={canvasRef}
+          className={cx("absolute inset-0 size-full", tool !== "crop" && "cursor-crosshair")}
+          style={{ touchAction: "none", cursor: tool === "crop" ? (cropping ? handleCursor(cropping.handle) : cursor) : undefined }}
+          onPointerDown={editor.onPointerDown}
+          onPointerMove={editor.onPointerMove}
+          onPointerUp={editor.onPointerUp}
+          onPointerCancel={editor.onPointerCancel}
         />
         {!img && (
           <div className="absolute inset-0 flex items-center justify-center">
@@ -205,62 +159,54 @@ export function ImageEditor({ src, doneTitle = t("chat-imageeditor.done"), onDon
           </div>
         )}
       </div>
-      <div className="flex shrink-0 flex-col gap-3 px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))]">
-        <div className="flex items-center justify-center gap-3">
-          {COLORS.map((c) => (
-            <button
-              key={c}
-              type="button"
-              aria-label={COLOR_NAME[c]}
-              aria-pressed={color === c}
-              onClick={() => setColor(c)}
-              className={cx("size-7 rounded-full transition-[box-shadow,transform] active:scale-90", color === c ? "ring-3 ring-white" : "ring-1 ring-white/40")}
-              style={{ background: `var(--mark-${c})` }}
+      <div className="@container flex shrink-0 flex-col gap-3 px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))]">
+        {tool === "crop" ? (
+          <div ref={cropRow} className="flex min-w-0 items-center gap-2 overflow-hidden">
+            <ToolButton icon="rotateLeft" label={t("chat-imageeditor.rotate")} words={cropWords} disabled={off} onClick={() => change(turnLeft)} />
+            <ToolButton
+              icon="ratio"
+              label={t("chat-imageeditor.aspect_ratio")}
+              text={shapeName(edits.shape)}
+              words={cropWords}
+              disabled={off}
+              menu={menu?.kind === "shape"}
+              onClick={(el) => setMenu((m) => (m ? null : { kind: "shape", anchor: el }))}
             />
-          ))}
-        </div>
-        <div className="flex items-center gap-2">
-          <ToolButton icon="square" active={tool === "box"} onClick={() => setTool("box")}>
-            {t("chat-imageeditor.box")}
-          </ToolButton>
-          <ToolButton icon="write" active={tool === "pen"} onClick={() => setTool("pen")}>
-            {t("chat-imageeditor.pen")}
-          </ToolButton>
+            <div className="flex-1" />
+            <ToolButton label={t("chat-imageeditor.reset")} words disabled={off || isFramedAsIs(edits)} onClick={() => change(resetFrame)} />
+          </div>
+        ) : (
+          <div className="flex items-center justify-center gap-3">
+            <InkSwatches ink={ink} onSelect={setInk} />
+            <IconAction
+              icon={<LineSample width={lineWidth} />}
+              label={t("chat-imageeditor.line_width")}
+              value={widthName(lineWidth)}
+              menu={menu?.kind === "width"}
+              disabled={off}
+              onClick={(el) => setMenu((m) => (m ? null : { kind: "width", anchor: el }))}
+            />
+          </div>
+        )}
+        <div ref={toolsRow} className="flex min-w-0 items-center gap-2 overflow-hidden">
+          <ToolButton icon="square" label={t("chat-imageeditor.box")} words={toolWords} active={tool === "box"} onClick={() => setTool("box")} />
+          <ToolButton icon="write" label={t("chat-imageeditor.pen")} words={toolWords} active={tool === "pen"} onClick={() => setTool("pen")} />
+          <ToolButton icon="crop" label={t("chat-imageeditor.crop")} words={toolWords} active={tool === "crop"} disabled={!img} onClick={() => setTool("crop")} />
           <div className="flex-1" />
-          <IconAction icon="undo" label={t("chat-imageeditor.undo")} disabled={!marks.length} onClick={() => setMarks((ms) => ms.slice(0, -1))} />
-          <IconAction icon="trash" label={t("chat-imageeditor.clear")} disabled={!marks.length} onClick={() => setMarks([])} />
+          {tool !== "crop" && <IconAction icon="trash" label={t("chat-imageeditor.clear")} disabled={off || !edits.marks.length} onClick={() => change((e) => ({ ...e, marks: [] }))} />}
         </div>
       </div>
+      <EditorMenu
+        menu={menu}
+        lineWidth={lineWidth}
+        shape={edits.shape}
+        container={root.current}
+        side="top"
+        onSelectWidth={setLineWidth}
+        onSelectShape={(s) => change((e) => reshape(e, s, natural))}
+        onClose={() => setMenu(null)}
+      />
     </div>,
     document.body,
-  );
-}
-
-function encode(c: HTMLCanvasElement, type: string, quality?: number): Promise<Blob | null> {
-  return new Promise((ok) => c.toBlob(ok, type, quality));
-}
-
-function ToolButton({ icon, active, onClick, children }: { icon: IconName; active: boolean; onClick: () => void; children: React.ReactNode }) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={cx(
-        "flex h-9 items-center gap-1.5 rounded-full px-4 text-[13px] font-medium whitespace-nowrap transition-[background-color,color]",
-        active ? "bg-white text-black" : "bg-white/15 text-white hover:bg-white/25",
-      )}
-    >
-      <Icon name={icon} size={14} />
-      {children}
-    </button>
-  );
-}
-
-function IconAction({ icon, label, disabled, onClick }: { icon: IconName; label: string; disabled: boolean; onClick: () => void }) {
-  return (
-    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="flex size-9 items-center justify-center rounded-full bg-white/15 transition-colors hover:bg-white/25 disabled:opacity-40">
-      <Icon name={icon} size={15} />
-    </button>
   );
 }

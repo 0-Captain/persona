@@ -178,12 +178,13 @@ func TestRestoredWorkCardGainsCancellation(t *testing.T) {
 	s, f, ix := deferredCardFixture(t, st)
 	s.waitWorkEvents()
 	ix.CanCancel = false
+	ix.Questions[0].Options[1] = proto.QuestionOption{Label: answerSkip} // a built-in defer from before option actions
 	f.hubCards = []proto.Interaction{ix}
 	s = newServiceOn(t, f, st)
 	if !s.loadWork(context.Background()) {
 		t.Fatal("load failed")
 	}
-	if cards := s.workCards(); len(cards) != 1 || !cards[0].CanCancel {
+	if cards := s.workCards(); len(cards) != 1 || !cards[0].CanCancel || cards[0].Questions[0].Options[1].Action != proto.QuestionOptionDefer {
 		t.Fatalf("legacy card not upgraded: %+v", cards)
 	}
 }
@@ -240,7 +241,7 @@ func TestWorkCardCancelSerializesWithOlderWrites(t *testing.T) {
 	s.waitWorkEvents()
 	old := entryOf(t, s, "s1")
 	blocked := &blockedWorkWriteStore{failingDeferredWorkStore: st, started: make(chan struct{}), release: make(chan struct{})}
-	s.store = func() Store { return blocked }
+	s.setStore(func() Store { return blocked })
 	oldDone := make(chan struct{})
 	go func() { s.saveWork(old); close(oldDone) }()
 	<-blocked.started
@@ -282,7 +283,7 @@ func TestWorkCardCancelMergesConcurrentSameTurnWithdrawal(t *testing.T) {
 	s, _, ix := deferredCardFixture(t, st)
 	s.waitWorkEvents()
 	blocked := &blockedWorkWriteStore{failingDeferredWorkStore: st, started: make(chan struct{}), release: make(chan struct{})}
-	s.store = func() Store { return blocked }
+	s.setStore(func() Store { return blocked })
 	cancelDone := make(chan error, 1)
 	go func() {
 		_, err := s.workAnswer(context.Background(), ix.ID, proto.Resolution{Cancel: true})

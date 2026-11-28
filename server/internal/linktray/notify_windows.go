@@ -57,18 +57,6 @@ func (n *notifyIcon) set(icon uintptr, tip string) {
 	}
 }
 
-// balloon shows a notification from the icon, quietly when the user is busy (presenting, full screen, focus).
-func (n *notifyIcon) balloon(title, body string) {
-	if !n.added {
-		return
-	}
-	d := n.data(nifInfo)
-	copyUTF16(d.InfoTitle[:], title)
-	copyUTF16(d.Info[:], body)
-	d.InfoFlags = niifNone | niifRespectQT
-	shellNotify(nimModify, &d)
-}
-
 func (n *notifyIcon) remove() {
 	if n.added {
 		d := n.data(0)

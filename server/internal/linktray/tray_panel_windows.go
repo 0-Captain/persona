@@ -25,7 +25,7 @@ func (a *app) togglePanel() {
 
 func (a *app) openPanel() {
 	if !webViewInstalled() {
-		a.icon.balloon("Persona Link", i18n.T(a.lang, "link-tray.no_webview"))
+		showMessage(a.hwnd, "Persona Link", i18n.T(a.lang, "link-tray.no_webview"))
 		r, _ := a.icon.rect()
 		a.showMenu(r.Left, r.Top)
 		return

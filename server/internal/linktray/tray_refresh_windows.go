@@ -39,7 +39,6 @@ func (a *app) refresh(forceTask bool) {
 	a.snap = s
 	a.view = Build(a.lang, s)
 	a.updateIcon()
-	a.notifications()
 	if a.panel != nil && a.panel.visible() {
 		a.pushView()
 	}
@@ -100,34 +99,6 @@ func smallIconSize(dpi uint32) int {
 		}
 	}
 	return int(16 * dpi / 96)
-}
-
-// notifications: once when the hub starts waiting for the user's OK, once when a link that was up has been down a
-// minute. Nothing at sign-in before the link was ever up: the network may still be coming.
-func (a *app) notifications() {
-	look := a.view.Look
-	if look == LookAwaitingConfirm {
-		if !a.awaitingNotified {
-			n := AwaitingNotification(a.lang)
-			a.icon.balloon(n.Title, n.Body)
-			a.awaitingNotified = true
-		}
-	} else {
-		a.awaitingNotified = false
-	}
-	switch look {
-	case LookConnected, LookListening, LookAwaitingConfirm, LookNodeMissing:
-		a.connectedOnce, a.downSince, a.downNotified = true, time.Time{}, false
-	case LookDown:
-		if a.downSince.IsZero() {
-			a.downSince = time.Now()
-		}
-		if a.connectedOnce && !a.downNotified && time.Since(a.downSince) >= offlineAfter {
-			n := OfflineNotification(a.lang)
-			a.icon.balloon(n.Title, n.Body)
-			a.downNotified = true
-		}
-	}
 }
 
 func (a *app) themeChanged() {

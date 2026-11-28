@@ -12,7 +12,7 @@
   // rename is the name field while it is open: what is typed, and whether the hub is being asked.
   let rename = null;
 
-  $("mark").appendChild(icon("hotspot", "large"));
+  $("mark").appendChild(el("img", { class: "helper", src: lt.boot.helper, alt: "" }));
 
   function render(v) {
     view = v;

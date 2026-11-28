@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// How an Agents row with the agent's latest words is drawn (#2530; Settings › Appearance › Layout, the Agents ⋯ menu's
-/// Display): By Project, By Status, By Machine, By To-do, Recently Used and Pinned. By Repository draws its own lines
-/// (`WorkspaceAgentRow`), the BeautifulUI style its own capsules, Compact List one line each.
+/// Display): in every grouping, By Repository included (#3753), and Pinned. The BeautifulUI style draws its own capsules,
+/// Compact List one line each; the Mac's and Apple Vision Pro's By Repository cards their own rows (`WorkspaceAgentRow`).
 enum AgentRowStyle: String, CaseIterable, Identifiable {
     /// A: the agent's avatar, its state on the avatar's corner; the title and the time on a line, two lines of its latest
     /// words with Needs You at their end, where it runs. In a regular-width sidebar the words take one line.
@@ -96,6 +96,7 @@ struct AgentAvatar: View {
     var dense = false
     /// Off where something else beside the row says the state (`SlotRow.dot`).
     var dot = true
+    var muted = false
 
     var body: some View {
         let side = dense ? Theme.Size.wellS : Theme.Size.wellL
@@ -104,7 +105,7 @@ struct AgentAvatar: View {
             .background(Theme.Fill.well, in: Circle())
             .overlay(alignment: .bottomTrailing) {
                 if dot {
-                    StatusDot(state: session.state, size: dense ? Theme.Size.dot : Theme.Size.dotXL, waiting: session.waitsInBackground)
+                    StatusDot(state: session.state, size: dense ? Theme.Size.dot : Theme.Size.dotXL, waiting: session.waitsInBackground, justFinished: session.showsJustFinished(muted: muted))
                         .padding(Theme.Size.rule)
                         .background(Theme.card, in: Circle())
                         .offset(x: Theme.Size.rule, y: Theme.Size.rule)
@@ -132,7 +133,7 @@ extension SlotRow {
     }
 
     @MainActor private var titleText: some View {
-        UltracodeMark.after(session.displayTitle, on: ultracodeMark)
+        UltracodeMark.after(rowTitle, on: ultracodeMark)
             .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
             .lineLimit(1)
             .animation(UltracodeMark.motion, value: ultracodeMark)
@@ -145,16 +146,31 @@ extension SlotRow {
     /// Where it runs, one line: the source first (its tag, a tap away for a Lark group), then what `placeText` says, its
     /// to-do, a muted agent's bell. `states`: with Awaiting Reply and Waiting in the Background, unless the row spells
     /// its state out already (C).
+    /// The place line: whole when it fits the row; the to-do as an icon, then the model chip dropped, when it does not; and the place text cut short
+    /// last. Its chips never shrink, so at a large text size they pushed the row wider than its card, the time and the
+    /// preview running off the edge; the choice is by measured width (`ViewThatFits`), not text size.
     @MainActor private func placeLine(states: Bool = true) -> some View {
+        ViewThatFits(in: .horizontal) {
+            placeLineItems(states: states, model: true, todoChip: true, cut: false)
+            placeLineItems(states: states, model: true, todoChip: false, cut: false)
+            placeLineItems(states: states, model: false, todoChip: false, cut: false)
+            placeLineItems(states: states, model: false, todoChip: false, cut: true)
+        }
+        .font(Theme.Font.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    @MainActor private func placeLineItems(states: Bool, model: Bool, todoChip: Bool, cut: Bool) -> some View {
         HStack(spacing: Theme.Space.xs) {
             sourceLabel
-            placeText(states: states).lineLimit(1)
-            if !session.modelShortName.isEmpty {
+            placeText(states: states).lineLimit(1).fixedSize(horizontal: !cut, vertical: false)
+            if model, !session.modelShortName.isEmpty {
                 Chip(text: session.modelShortName, look: .outline, compact: true)
             }
             if let todo = session.todo {
-                ViewThatFits(in: .horizontal) {
+                if todoChip {
                     Chip(text: todo.title, symbol: Theme.Icon.todo, look: .outline)
+                } else {
                     ThemedIcon(Theme.Icon.todo).help(todo.title).accessibilityLabel(String(localized: "To-do: \(todo.title)"))
                 }
             }
@@ -162,22 +178,20 @@ extension SlotRow {
                 ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).accessibilityLabel("Notifications muted")
             }
         }
-        .font(Theme.Font.caption)
-        .foregroundStyle(.secondary)
     }
 
     // MARK: A · Avatar
 
     @MainActor private func avatarRow(dense: Bool) -> some View {
         HStack(alignment: .top, spacing: dense ? Theme.Space.s : Theme.Space.m) {
-            AgentAvatar(session: session, dense: dense, dot: dot)
+            AgentAvatar(session: session, dense: dense, dot: dot, muted: muted)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 TimeBesideOrUnder {
                     titleText.frame(maxWidth: .infinity, alignment: .leading)
                 } time: {
                     timeText
                 }
-                if let words = session.listPreview(muted: muted) {
+                if let words = rowPreview {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         Text(words)
                             .font(dense ? Theme.Font.caption : Theme.Font.secondary)
@@ -189,7 +203,9 @@ extension SlotRow {
                 } else if needsYouPill {
                     needsYouChip
                 }
+                if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
                 if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
+                RunningChildrenCaption(session: session)
                 if hasPlaceLine { placeLine().padding(.top, Theme.Space.xxs) }
             }
         }
@@ -200,7 +216,7 @@ extension SlotRow {
 
     @MainActor private var twoLineRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            if dot { StatusDot(state: session.state, size: Theme.Size.dot, waiting: session.waitsInBackground) }
+            if dot { StatusDot(state: session.state, size: Theme.Size.dot, waiting: session.waitsInBackground, justFinished: session.showsJustFinished(muted: muted)) }
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 TimeBesideOrUnder {
                     HStack(spacing: Theme.Space.xs) {
@@ -211,20 +227,27 @@ extension SlotRow {
                 } time: {
                     timeText
                 }
-                HStack(spacing: Theme.Space.xs) {
-                    if needsYouPill { needsYouChip }
-                    let words = Text(session.listPreview(muted: muted) ?? placeString)
-                    (stateWords.map { $0 + Text(verbatim: " · ") + words } ?? words)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if muted {
-                        ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
+                if sideUnread?.replacesPreview != true || needsYouPill || stateWords != nil || muted || rowSource != nil {
+                    HStack(spacing: Theme.Space.xs) {
+                        if needsYouPill { needsYouChip }
+                        let detailLine = rowPreview.map { preview in
+                            titleDetail.map { "\($0) · \(preview)" } ?? preview
+                        } ?? placeString
+                        let words = Text(detailLine)
+                        (stateWords.map { $0 + Text(verbatim: " · ") + words } ?? words)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if muted {
+                            ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
+                        }
+                        sourceLabel
                     }
-                    sourceLabel
                 }
+                if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
                 if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
+                RunningChildrenCaption(session: session)
             }
         }
         .padding(.vertical, Theme.Space.xxs)
@@ -236,7 +259,7 @@ extension SlotRow {
         let tone = session.stateTone(muted: muted)
         let waits = session.state == .needsYou && !muted
         // Its state in words, but not a quiet one's (Seen) nor where the section says it.
-        let word = hideState || muted || (session.state == .idle && !session.awaitsYourReply(muted: muted)) ? nil : session.stateLabel(muted: muted)
+        let word = hideState || muted || (session.state == .idle && !showsReviewWord) ? nil : session.stateLabel(muted: muted)
         return VStack(alignment: .leading, spacing: Theme.Space.xs) {
             TimeBesideOrUnder {
                 HStack(spacing: Theme.Space.xs) {
@@ -247,11 +270,13 @@ extension SlotRow {
             } time: {
                 timeText
             }
-            if let words = session.listPreview(muted: muted) {
+            if let words = rowPreview {
                 Text(words).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let sideUnread { SideUnreadLine(parent: session.key, summary: sideUnread) }
             if !session.runningWorkflows.isEmpty { WorkflowLine(runs: session.runningWorkflows) }
+            RunningChildrenCaption(session: session)
             HStack(spacing: Theme.Space.s) {
                 if dot, let word {
                     Text(word).font(Theme.Font.captionMedium).foregroundStyle(tone.text).lineLimit(1).fixedSize()

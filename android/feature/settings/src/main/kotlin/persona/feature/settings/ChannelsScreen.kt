@@ -1,7 +1,5 @@
 package persona.feature.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.res.Resources
@@ -120,7 +118,13 @@ private fun ChannelNote(text: String) = SettingsCaption(text, Modifier.padding(h
  * page when Android has one ([onOpen]). Persona's own apps, /agent in Feishu and voice are set up elsewhere: only shown.
  */
 @Composable
-internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null) {
+internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null,
+    larkBot: LarkBotEntry = LarkBotEntry.Offered) {
+    // The Lark bot's channel on a hub whose Lark module is off (#15995): its switch, linking and test cannot work.
+    if (larkBot.hides(channelId)) {
+        LarkBotOffPage(stringResource(R.string.settings_feishu_bot_title), onBack)
+        return
+    }
     if (channels == null) {
         JListPage(title = stringResource(R.string.settings_src_channels_title), onBack = onBack) { item { JNotice(stringResource(R.string.settings_src_channels_demo)) } }
         return
@@ -268,6 +272,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
     val context = LocalContext.current
     val res = LocalResources.current
     val feedback = LocalAppFeedback.current
+    val copy = rememberCopy()
     val uri = LocalUriHandler.current
     Column(Modifier.fillMaxWidth().padding(top = Tokens.Space.xs), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
         // Words line up with the notes and rows' text (the style's row padding); the buttons span the page like the others.
@@ -282,7 +287,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
             StepView.QrCode -> {
                 // The page the code points at, opened directly: on the phone that has the chat app.
                 prompt.link?.takeIf { StepView.isWebLink(it) }?.let { link ->
-                    JButton(prompt.linkText?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_src_open_web), { runCatching { uri.openUri(link) } },
+                    JButton(prompt.linkText?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(link) } },
                         Modifier.fillMaxWidth(), icon = PhIcons.ArrowSquareOut)
                 }
                 JQrCode(rows, Modifier.align(Alignment.CenterHorizontally), label = stringResource(R.string.settings_src_channel_qr_label, channel.label))
@@ -303,15 +308,12 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
                 if (code.isNotEmpty()) Row(Modifier.padding(start = rowPadding), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                     JCodeDisplay(code, Modifier.weight(1f))
-                    JIconButton(PhIcons.Copy, stringResource(R.string.settings_src_channel_copy_code), {
-                        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(res.getString(R.string.settings_src_channel_code_clip), code))
-                        feedback?.notice(res.getString(R.string.settings_src_copied))
-                    })
+                    JIconButton(PhIcons.Copy, stringResource(R.string.settings_src_channel_copy_code), { copy(code, null) })
                 }
                 Waiting(if (prompt.kind == "pair_code") stringResource(R.string.settings_src_channel_waiting_send, channel.label) else stringResource(R.string.settings_src_channel_waiting_authorize))
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     prompt.url?.takeIf { prompt.kind == "device_code" && StepView.isWebLink(it) }?.let { url ->
-                        JButton(stringResource(R.string.settings_src_open_web), { runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
+                        JButton(stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
                     }
                     JButton(stringResource(R.string.settings_src_cancel), model::cancelBind, Modifier.weight(1f), kind = JButtonKind.Secondary)
                 }

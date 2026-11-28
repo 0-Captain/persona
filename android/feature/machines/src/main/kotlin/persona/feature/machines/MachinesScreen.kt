@@ -1,5 +1,6 @@
 package persona.feature.machines
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -8,8 +9,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -20,8 +23,16 @@ import persona.core.contracts.*
 import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.ManagerRoster
 import persona.core.designsystem.*
+import persona.core.designsystem.dense
 import persona.core.designsystem.icons.PhIcons
 import persona.core.navigation.*
+
+@Composable
+internal fun machineSummaryText(summary: MachineSummary): String {
+    val attention = pluralStringResource(R.plurals.machines_attention, summary.attention, summary.attention)
+    val agents = pluralStringResource(R.plurals.machines_agents_needs_you, summary.needsYou, summary.needsYou)
+    return stringResource(R.string.machines_summary_with_agents, summary.online, summary.total, attention, agents)
+}
 
 @Composable
 internal fun MachinesScreen(
@@ -52,6 +63,9 @@ internal fun MachinesScreen(
     }
     val machine = machines.firstOrNull { it.id == machineId }
     val acting = actions?.state?.collectAsStateWithLifecycle()?.value ?: MachineActionsState()
+    val linkAttempt = machineId?.let { acting.linkSwitches[it] }
+    val linkSwitchBusy = linkSwitchConnectionBusy(machine?.linkSwitch, linkAttempt)
+    if (actions != null && machineId != null) LaunchedEffect(actions, machineId) { actions.observeLinkSwitch(machineId) }
     // An offline machine has no launchers; they are read again when it comes online (after "Reconnect").
     if (actions != null && machineId != null) LaunchedEffect(actions, machineId, machine?.online) {
         actions.loadLaunchers(machineId, machine?.online == true)
@@ -61,18 +75,28 @@ internal fun MachinesScreen(
     val deployLine: @Composable (Machine?) -> Unit = { info ->
         if (info != null && showsDeploy(info)) MachineDeployLine(info, info.id in acting.deployStarting, actions?.let { { it.deploy(info.id) } })
     }
-    var selection by rememberSaveable(machineId, state.range) { mutableStateOf<Long?>(null) }
+    var selection by rememberSaveable(machineId) { mutableStateOf<Long?>(null) }
+    val activeSelection = retainedMetricSelection(selection, state.now, state.range.seconds)
+    LaunchedEffect(selection, activeSelection) {
+        if (selection != activeSelection) selection = activeSelection
+    }
     // The dashboard's are every manager's: only the ones of a listed computer, or of one the list doesn't know at all.
     val known = remember(allMachines) { allMachines.mapTo(HashSet()) { it.id } }
     val listed = remember(machines) { machines.mapTo(HashSet()) { it.id } }
     val metrics = state.dashboard?.machines.orEmpty().filter { it.machineId in listed || it.machineId !in known }
         .associate { it.machineId to it.live(machines.firstOrNull { m -> m.id == it.machineId }) }
-    val ids = (machines.map { it.id } + metrics.keys).distinct()
-    val online = ids.count { metrics[it]?.online ?: machines.firstOrNull { m -> m.id == it }?.online ?: false }
-    val attention = metrics.values.count { alerts(it.current(state.now), it.system?.cores).isNotEmpty() }
+    val baseIds = machineListIds(machines, metrics)
+    val entries = remember(baseIds, machines, metrics, sessions, state.now) {
+        machineListEntries(baseIds, machines, metrics, sessions, state.now) { model.sessions.supportsFeature(it, "sessions_hierarchy") }
+    }
+    val ids = entries.map { it.id }
+    val listSummary = machineSummary(entries)
     val locale = currentLocale
     val healthState = health?.state?.collectAsStateWithLifecycle()?.value ?: MachineHealthState()
+    val subscriptionUsage = LocalSidebarUsage.current?.value ?: healthState.usage
+    val (hiddenUsage, showUsage) = rememberHiddenUsageProviders()
     var allChecks by rememberSaveable(machineId) { mutableStateOf(false) }
+    var allAgents by rememberSaveable(machineId) { mutableStateOf(false) }
     var confirmFix by remember { mutableStateOf(false) }
     if (health != null && machineId != null) {
         LaunchedEffect(health, machineId, machine?.online) { health.open(machineId, machine?.online == true) }
@@ -104,10 +128,16 @@ internal fun MachinesScreen(
         val current = r.ownerOf(machines.firstOrNull { it.id == machineId }?.manager)
         MoveToManagerSheet(r, current, onMove = { m -> actions.moveTo(machineId, m.id, m.shownName) }, onDismiss = { choosingManager = false })
     }
+    MachineGridWidth { contentWidth ->
+    if (machineId == null) AdaptiveMachineGridProbe(stringResource(R.string.machines_title), machineGridColumns(contentWidth))
+    val listState = rememberMachineGridListState(ids, machineGridColumns(contentWidth))
+    val chargingLabel = stringResource(R.string.machines_metric_charging)
     JListPage(
         title = if (machineId == null) stringResource(R.string.machines_title) else machine?.displayName ?: stringResource(R.string.machines_title_detail),
-        summary = if (machineId == null) stringResource(R.string.machines_summary, online, ids.size, attention) else null,
-        onBack = navigator::back, largeTitle = machineId == null,
+        summary = if (machineId == null) machineSummaryText(listSummary) else null,
+        onBack = if (LocalIsSidebarRoot.current) null else navigator::back,
+        largeTitle = machineId == null,
+        state = listState,
         actions = {
             if (machineId == null && adds && canAdd) JIconButton(PhIcons.Plus, stringResource(ReadinessActionId.AddComputer.label), addComputer)
             JIconButton(PhIcons.ArrowClockwise, stringResource(R.string.machines_refresh), model::refresh)
@@ -117,7 +147,11 @@ internal fun MachinesScreen(
         state.failure?.let { failure -> item("failure") { JNotice(stringResource(failure.text)) } }
         if (state.sessionsFailure) item("sessions-failure") { JNotice(stringResource(R.string.machines_sessions_failure)) }
         if (machineId == null) {
-            usageWindows(healthState.usage, java.time.Instant.ofEpochSecond(state.now))
+            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now), hiddenUsage, showUsage)
+            val tokenShares = entries.mapNotNull { entry ->
+                entry.metrics.usage?.let { (entry.machine?.displayName ?: entry.id) to it }
+            }
+            if (tokenShares.isNotEmpty()) item("today-tokens") { TodayTokensCard(tokenShares) }
             // An offline assistant with no computer the hub still keeps: out of reach, not a first run (no Add).
             if (!state.loading && ids.isEmpty() && assistant.offline != null) item("offline") { JAssistantOffline(assistant) }
             else if (!state.loading && ids.isEmpty()) item("empty") {
@@ -128,34 +162,63 @@ internal fun MachinesScreen(
                         JButton(stringResource(ReadinessActionId.AddComputer.label), addComputer, kind = JButtonKind.Secondary)
                     }) else null)
             }
-            val card: @Composable (String) -> Unit = { id ->
-                val info = machines.firstOrNull { it.id == id }
-                val metric = metrics[id] ?: MachineMetrics(id, info?.online ?: false, info?.system)
-                MachineCard(info, metric, machineSessions(sessions, id), state.now, state.dashboard?.step ?: 60, deploy = deployLine,
+            val entriesById = entries.associateBy { it.id }
+            machineGrid(ids, contentWidth) { id, cardModifier ->
+                val entry = entriesById.getValue(id)
+                MachineCard(entry.machine, entry.metrics, entry.tally, state.now, state.dashboard?.step ?: 60,
+                    modifier = cardModifier, fillsRow = true, deploy = deployLine,
                     onConfirm = if (adds) confirmComputer else null) {
                     navigator.navigate(MachineDetailRoute(id))
                 }
             }
-            items(ids, key = { it }, contentType = { "machine" }) { card(it) }
+            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now))
+            if (entries.any { entry ->
+                val cores = (entry.metrics.system ?: entry.machine?.system)?.cores
+                loadPerCore(entry.metrics.current(state.now)?.load, cores) != null
+            }) item("load-definition") { MachineLoadDefinition() }
         } else {
             val metric = state.history?.metrics?.live(machine) ?: MachineMetrics(machineId, machine?.online ?: false, machine?.system)
             val system = metric.system ?: machine?.system
             val current = metric.current(state.now)
-            val agents = machineSessions(sessions, machineId)
+            val agents = machineSessions(sessions, machineId, model.sessions.supportsFeature(machineId, "sessions_hierarchy"))
             item("machine") {
-                MachineCard(machine, metric, agents, state.now, state.history?.step ?: state.range.step, deploy = deployLine,
-                    onConfirm = if (adds) confirmComputer else null)
+                MachineCard(machine, metric, AgentTally(agents), state.now, state.history?.step ?: state.range.step, deploy = deployLine,
+                    onConfirm = if (adds) confirmComputer else null, linkSwitchExpected = linkSwitchBusy, showLoadReading = false)
+            }
+            if (machine != null && actions != null) item("link-switch") {
+                MachineLinkSwitchSection(machine, linkAttempt,
+                    onStart = { actions.startLinkSwitch(machine.id) }, onCheck = { actions.checkLinkSwitch(machine.id) })
             }
             if (machine == null && machines.isNotEmpty()) item("gone") { JNotice(stringResource(R.string.machines_gone)) }
             // Move to… with several managers, for this hub's own computers (a linked hub's is that hub's to give).
             val owner = machine?.takeIf { roster?.isMulti == true && movable(it, managerGroup) }?.let { roster?.ownerOf(it.manager) }
             if (machine != null && actions != null) machineControls(machine, acting.reconnecting,
                 // Reconnect goes through its manager: not while that one is offline
-                canReconnect = offlineManagerOf(roster, machine, managerGroup) == null,
+                canReconnect = offlineManagerOf(roster, machine, managerGroup) == null && !linkSwitchBusy,
                 onEngine = { navigator.navigate(EngineRoute(machine.id)) }, onReconnect = { actions.reconnect(machine.id) },
                 botmux = acting.botmux, botmuxSaving = acting.botmuxSaving, onBotmux = { actions.setBotmux(machine.id, it) },
                 move = owner?.let { id -> MachineMoveRow(roster?.manager(id)?.shownName ?: id, acting.moving) { choosingManager = true } },
                 rename = MachineRenameRow(acting.renaming) { renaming = true }.takeIf { renames && machine.kind != "hub" })
+            item("sessions-title") { JSectionHeader(stringResource(R.string.machines_sessions_title), count = agents.size) }
+            if (agents.isEmpty()) item("no-sessions") { JNotice(stringResource(R.string.machines_no_sessions)) }
+            val shownAgents = visibleMachineAgents(agents, allAgents)
+            items(shownAgents, key = { "session-${it.sessionId}" }, contentType = { "session" }) { session ->
+                val status = when (session.agentState) {
+                    AgentState.NeedsYou -> Status.NeedsYou; AgentState.Working -> Status.Working
+                    AgentState.Unread -> Status.Unread; AgentState.Idle -> Status.Idle
+                    AgentState.Offline -> Status.Offline; AgentState.Unknown -> Status.Unknown
+                }
+                JCard(Modifier.padding(bottom = Tokens.Space.m), onClick = { navigator.navigate(ChatRoute(machineId, session.sessionId)) }, status = status) {
+                    JRow(session.displayTitle, leading = { JStatusDot(status) }, trailing = { JTag(status.localizedLabel, status = status) })
+                    Text(session.agentLabel, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                    Text(session.cwd, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (agents.size > MACHINE_AGENTS_PREVIEW) item("sessions-toggle") {
+                val toggleText = if (allAgents) stringResource(R.string.machines_agents_show_less)
+                else stringResource(R.string.machines_agents_show_all, agents.size)
+                JTextButton(toggleText, { allAgents = !allAgents }, Modifier.fillMaxWidth())
+            }
             // As iOS: what the computer can do and its browser come before the monitoring.
             if (machine != null && health != null) {
                 machineHealth(machine, healthState, allChecks, { allChecks = !allChecks }, { health.check(machine.id) }, { confirmFix = true },
@@ -164,22 +227,39 @@ internal fun MachinesScreen(
                     { health.recheckBrowser(machine.id) })
             }
             item("now") {
-                JSectionHeader(stringResource(R.string.machines_now),
+                JSectionHeader(stringResource(R.string.machines_now), modifier = Modifier.testTag("machine-now"),
                     trailing = uptimeText(system?.bootTime, state.now)?.takeIf { metric.online }?.let { stringResource(R.string.machines_up_for, it) })
             }
             // Keyed by the label's resource, so the list keeps its rows when the language changes.
             val swapOff = current?.swapTotal == 0L
-            val values = listOf(
-                R.string.machines_metric_cpu to MetricFormat.percent(current?.cpu, locale),
-                R.string.machines_metric_memory to "${MetricFormat.bytes(current?.memUsed, locale)} / ${MetricFormat.bytes(current?.memTotal, locale)}",
-                R.string.machines_metric_network to "↓ ${MetricFormat.rate(current?.netRx, locale)}  ↑ ${MetricFormat.rate(current?.netTx, locale)}",
-                R.string.machines_metric_load to MetricFormat.number(current?.load, locale),
-                R.string.machines_metric_disk to "${MetricFormat.bytes(current?.diskUsed, locale)} / ${MetricFormat.bytes(current?.diskTotal, locale)}",
-                R.string.machines_metric_swap to if (swapOff) null else "${MetricFormat.bytes(current?.swapUsed, locale)} / ${MetricFormat.bytes(current?.swapTotal, locale)}",
-            )
+            val chargingSuffix = if (current?.batteryCharging == true) " · $chargingLabel" else ""
+            val values = buildList {
+                add(R.string.machines_metric_cpu to MetricFormat.percent(current?.cpu, locale))
+                add(R.string.machines_metric_memory to "${MetricFormat.bytes(current?.memUsed, locale)} / ${MetricFormat.bytes(current?.memTotal, locale)}")
+                add(R.string.machines_metric_network to "↓ ${MetricFormat.rate(current?.netRx, locale)}  ↑ ${MetricFormat.rate(current?.netTx, locale)}")
+                add(R.string.machines_metric_load to MetricFormat.number(current?.load, locale))
+                add(R.string.machines_metric_disk to "${MetricFormat.bytes(current?.diskUsed, locale)} / ${MetricFormat.bytes(current?.diskTotal, locale)}")
+                add(R.string.machines_metric_swap to if (swapOff) null else "${MetricFormat.bytes(current?.swapUsed, locale)} / ${MetricFormat.bytes(current?.swapTotal, locale)}")
+                current?.batteryPercent?.takeIf { it.isFinite() }?.let { pct ->
+                    val label = MetricFormat.percent(pct, locale) + chargingSuffix
+                    add(R.string.machines_metric_battery to label)
+                }
+                current?.tempC?.takeIf { it.isFinite() }?.let { temp ->
+                    add(R.string.machines_metric_temperature to "${MetricFormat.number(temp, locale)}°C")
+                }
+            }
             itemsIndexed(values, key = { _, it -> "now-${it.first}" }, contentType = { _, _ -> "value" }) { index, value ->
                 JGroupItem(GroupPosition.of(index, values.size)) {
-                    JRow(stringResource(value.first), value = value.second ?: stringResource(R.string.machines_swap_off))
+                    val label = stringResource(value.first)
+                    val reading = value.second ?: stringResource(R.string.machines_swap_off)
+                    val perCore = if (value.first == R.string.machines_metric_load) loadPerCoreText(current?.load, system?.cores, locale) else null
+                    if (perCore == null) JRow(label, value = reading)
+                    else JRow(label, trailing = {
+                        Column(Modifier.widthIn(max = Tokens.Size.cardColumn / 2), horizontalAlignment = Alignment.End) {
+                            Text(reading, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink3)
+                            Text(perCore, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, textAlign = TextAlign.End)
+                        }
+                    })
                 }
             }
             if (current == null) item("no-current") { JNotice(stringResource(if (metric.online) R.string.machines_no_sample else R.string.machines_offline_history)) }
@@ -187,10 +267,10 @@ internal fun MachinesScreen(
                 JSectionHeader(stringResource(R.string.machines_history))
                 JSegmented(MetricRange.entries.map { JSegment(stringResource(R.string.machines_range_hours, when (it) {
                     MetricRange.Hour -> 1; MetricRange.SixHours -> 6; MetricRange.Day -> 24
-                })) }, MetricRange.entries.indexOf(state.range), { selection = null; model.selectRange(MetricRange.entries[it]) })
-                Text(stringResource(R.string.machines_long_press_hint), Modifier.padding(vertical = 8.dp), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3)
+                })) }, MetricRange.entries.indexOf(state.range), { model.selectRange(MetricRange.entries[it]) })
+                Text(stringResource(R.string.machines_long_press_hint), Modifier.padding(vertical = 8.dp.dense), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3)
             }
-            if (selection != null) item("selection") { JTextButton(stringResource(R.string.machines_back_to_now), { selection = null }) }
+            if (activeSelection != null) item("selection") { JTextButton(stringResource(R.string.machines_back_to_now), { selection = null }) }
             // Disk history is in bytes; the chart reads it against the disk's size, so only when that is known.
             val diskTotal = (current?.diskTotal ?: metric.latest?.diskTotal)?.takeIf { it > 0 }
             val chartKinds = listOf(listOf(MetricKind.Cpu), listOf(MetricKind.Memory), listOf(MetricKind.Rx, MetricKind.Tx), listOf(MetricKind.Load)) +
@@ -207,24 +287,11 @@ internal fun MachinesScreen(
                         MetricKind.Cpu -> current?.cpu; MetricKind.Memory -> current?.memUsed?.toDouble()
                         MetricKind.Rx -> current?.netRx; MetricKind.Tx -> current?.netTx; MetricKind.Load -> current?.load
                         MetricKind.Disk -> percent(current?.diskUsed, current?.diskTotal)
-                    } }, state.now, state.range.seconds, state.history?.step ?: state.range.step, selection, { selection = it },
-                    reference = system?.cores?.takeIf { kinds.first() == MetricKind.Load && it > 0 }?.toDouble())
+                    } }, state.now, state.range.seconds, state.history?.step ?: state.range.step, activeSelection, { selection = it },
+                    loadCores = system?.cores?.takeIf { kinds.first() == MetricKind.Load })
             }
             if (system?.os == "linux" && !current?.cores.isNullOrEmpty()) item("cores") { CoreBars(current.cores!!) }
-            item("sessions-title") { JSectionHeader(stringResource(R.string.machines_sessions_title), count = agents.size) }
-            if (agents.isEmpty()) item("no-sessions") { JNotice(stringResource(R.string.machines_no_sessions)) }
-            items(agents, key = { "session-${it.sessionId}" }, contentType = { "session" }) { session ->
-                val status = when (session.agentState) {
-                    AgentState.NeedsYou -> Status.NeedsYou; AgentState.Working -> Status.Working
-                    AgentState.Unread -> Status.Unread; AgentState.Idle -> Status.Idle
-                    AgentState.Offline -> Status.Offline; AgentState.Unknown -> Status.Unknown
-                }
-                JCard(Modifier.padding(bottom = 12.dp), onClick = { navigator.navigate(ChatRoute(machineId, session.sessionId)) }, status = status) {
-                    JRow(session.displayTitle, leading = { JStatusDot(status) }, trailing = { JTag(status.localizedLabel, status = status) })
-                    Text(session.agentLabel, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-                    Text(session.cwd, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            item("load-definition") { MachineLoadDefinition() }
             if (machine != null && actions != null) machineLaunchers(machine.online, acting,
                 onLauncher = if (launcherPages) ({ name -> navigator.navigate(LauncherRoute(machine.id, name)) }) else null)
             item("system") { JSectionHeader(stringResource(R.string.machines_system_title)) }
@@ -247,19 +314,26 @@ internal fun MachinesScreen(
                 JGroupItem(GroupPosition.of(index, systemValues.size)) { JRow(label, value = text?.takeIf { it.isNotBlank() } ?: "—") }
             }
             item("method") { Text(stringResource(R.string.machines_method),
-                Modifier.padding(vertical = 12.dp), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3) }
+                Modifier.padding(vertical = 12.dp.dense), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3) }
             extensionSections?.invoke(this)
         }
+    }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MachineCard(
-    machine: Machine?, metrics: MachineMetrics, sessions: List<Session>, now: Long, step: Int,
+internal fun MachineCard(
+    machine: Machine?, metrics: MachineMetrics, tally: AgentTally, now: Long, step: Int,
+    modifier: Modifier = Modifier,
+    fillsRow: Boolean = false,
     deploy: (@Composable (Machine?) -> Unit)? = null,
     /** "Confirm computer" for a computer that waits to be confirmed; null where the phone cannot (demo mode). */
     onConfirm: ((String) -> Unit)? = null,
+    /** A confirmed or listed Link switch makes this computer's temporary offline state expected. */
+    linkSwitchExpected: Boolean = false,
+    /** The detail page shows load in its monitoring section instead. */
+    showLoadReading: Boolean = true,
     onClick: (() -> Unit)? = null,
 ) {
     val current = metrics.current(now)
@@ -267,12 +341,26 @@ private fun MachineCard(
     val alerts = alerts(current, system?.cores)
     val locale = currentLocale
     val pending = machine?.pending == true
-    val status = when {
-        pending -> Status.NeedsYou
-        !metrics.online -> Status.Offline; alerts.isNotEmpty() || machine?.nodeMismatch == true -> Status.NeedsYou; else -> Status.Unread
+    val switching = linkSwitchExpected || linkSwitchRunning(machine?.linkSwitch)
+    val concern = machineConcern(machine, metrics.online, alerts, tally.needsYou)
+    val status = when (concern) {
+        MachineConcern.Pending, MachineConcern.Critical, MachineConcern.Warning,
+        MachineConcern.NeedsYou, MachineConcern.Mismatch -> Status.NeedsYou
+        MachineConcern.Offline -> Status.Offline
+        MachineConcern.None -> Status.Unread
     }
-    JCard(Modifier.padding(bottom = 12.dp), onClick = onClick, status = status) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    val glass = PersonaTheme.style == AppStyle.Glass
+    val glassAlertBorder = if (glass) when (concern) {
+        MachineConcern.Critical -> PersonaTheme.palette.danger.dot.copy(alpha = 0.6f)
+        MachineConcern.Warning -> PersonaTheme.palette.working.dot.copy(alpha = 0.6f)
+        else -> null
+    } else null
+    val cardModifier = modifier.padding(bottom = Tokens.Space.m).let { base ->
+        if (glassAlertBorder != null) base.border(Tokens.Size.line, glassAlertBorder, PersonaTheme.shapes.cardShape) else base
+    }
+    // On Glass, offline and healthy cards keep a clean neutral surface (matching iOS); only alert cards carry an edge.
+    JCard(cardModifier, onClick = onClick, status = if (glass) null else status) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp.dense)) {
             OsBadge(system)
             Column(Modifier.weight(1f)) {
                 Text(machine?.displayName ?: metrics.machineId, style = PersonaTheme.type.title, color = PersonaTheme.palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -298,7 +386,7 @@ private fun MachineCard(
             val goneWith = offlineManagerOf(LocalManagerRoster.current, machine, LocalManagerGroup.current)
             if (goneWith != null) {
                 Text(stringResource(R.string.machines_manager_offline, goneWith.shownName), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-            } else {
+            } else if (!switching) {
                 // A known error_code in plain words; else why and what to do as read from the hub's error, its own words
                 // after in a quieter colour; else the hub's error alone (#4463).
                 val coded = machineErrorText(machine?.errorCode)
@@ -310,11 +398,10 @@ private fun MachineCard(
                 }
             }
         } else {
-            Text(stringResource(R.string.machines_card_sessions, sessions.size, sessions.count { it.agentState == AgentState.Working },
-                sessions.count { it.agentState == AgentState.NeedsYou }),
+            Text(stringResource(R.string.machines_card_sessions, tally.total, tally.working, tally.needsYou),
                 style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp.dense)) {
             listOfNotNull(machine?.herdrVersion?.let { "herdr $it" }, machine?.claudeVersion?.let { "Claude $it" }).forEach {
                 Text(it, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3)
             }
@@ -322,6 +409,13 @@ private fun MachineCard(
         if (deploy != null && showsDeploy(machine)) deploy(machine)
         else if (machine?.nodeMismatch == true) Warning(stringResource(R.string.machines_node_mismatch))
         alerts.forEach { Warning(stringResource(it.label)) }
+        if (showLoadReading) loadPerCoreText(current?.load, system?.cores, locale)?.let { load ->
+            Row(Modifier.fillMaxWidth().padding(top = Tokens.Space.s), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                Text(stringResource(R.string.machines_metric_load), Modifier.weight(1f), style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink2)
+                Text(load, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink, textAlign = TextAlign.End)
+            }
+        }
+        if (fillsRow) Spacer(Modifier.weight(1f))
         val groups = listOf(listOf(MetricKind.Cpu), listOf(MetricKind.Memory), listOf(MetricKind.Rx, MetricKind.Tx))
         groups.forEach { kinds ->
             val value = when (kinds.first()) {
@@ -329,7 +423,7 @@ private fun MachineCard(
                 MetricKind.Memory -> MetricFormat.percent(percent(current?.memUsed, current?.memTotal), locale)
                 else -> "↓ ${MetricFormat.rate(current?.netRx, locale)}  ↑ ${MetricFormat.rate(current?.netTx, locale)}"
             }
-            Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp.dense), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(if (kinds.size > 1) R.string.machines_metric_network else kinds.first().label), style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink2)
                 Text(value, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink)
             }
@@ -339,8 +433,14 @@ private fun MachineCard(
 }
 
 @Composable
+private fun MachineLoadDefinition() {
+    Text(stringResource(R.string.machines_load_definition), Modifier.padding(bottom = Tokens.Space.m),
+        style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+}
+
+@Composable
 private fun Warning(text: String) {
-    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.padding(top = 8.dp.dense), horizontalArrangement = Arrangement.spacedBy(6.dp.dense)) {
         JIcon(PhIcons.Warning, null, size = 18.dp, tint = PersonaTheme.palette.danger.dot)
         Text(text, color = PersonaTheme.palette.danger.text, style = PersonaTheme.type.caption)
     }
@@ -356,9 +456,9 @@ private fun OsBadge(system: MachineSystem?) {
 @Composable
 private fun CoreBars(cores: List<Double>) {
     val locale = currentLocale
-    JCard(Modifier.padding(bottom = 12.dp)) {
+    JCard(Modifier.padding(bottom = 12.dp.dense)) {
         Text(stringResource(R.string.machines_per_core), style = PersonaTheme.type.title, color = PersonaTheme.palette.ink)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp.dense), verticalArrangement = Arrangement.spacedBy(10.dp.dense)) {
             cores.forEachIndexed { index, usage ->
                 Column(Modifier.width(76.dp)) {
                     Text(stringResource(R.string.machines_core_n, index + 1), style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink2)

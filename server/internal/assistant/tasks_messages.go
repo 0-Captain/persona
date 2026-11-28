@@ -144,9 +144,7 @@ func cardSentAt(it FeedItem) *time.Time {
 	return b.SentAt
 }
 
-// settleCards fills in the cards among items whose item was replied to after they were put in but which do not say
-// so: cards from before it was recorded on them (the reply went out, the card still offered "Send"). When the items
-// were replied to is the inbox's (inboxRepliedAt).
+// settleCards restores a missing send time from the Inbox's send record. A source reply only files the draft.
 func (s *Service) settleCards(ctx context.Context, items []FeedItem) {
 	var ids []string
 	for _, it := range items {
@@ -157,12 +155,12 @@ func (s *Service) settleCards(ctx context.Context, items []FeedItem) {
 	if len(ids) == 0 {
 		return
 	}
-	replied := s.inboxRepliedAt(ctx, ids)
+	sent := s.inboxSentAt(ctx, ids)
 	for _, it := range items {
 		if it.Kind != feedMessage || cardSentAt(it) != nil {
 			continue
 		}
-		at, ok := replied[it.Ref]
+		at, ok := sent[it.Ref]
 		if !ok || at.Before(it.At) {
 			continue
 		}
@@ -244,12 +242,15 @@ func (s *Service) feedItem(ctx context.Context, id string) (*FeedItem, error) {
 // activeTasks are the tasks going on, as the inbox's judge and AI twin see them.
 func (s *Service) activeTasks(ctx context.Context) []prompts.InboxTask {
 	var out []prompts.InboxTask
-	for _, t := range s.snapshotTasks(ctx, "") {
-		if t.State == taskStateLabel("done") || t.State == taskStateLabel("auto_done") || t.State == taskStateLabel("failed") ||
-			t.State == taskStateLabel("cancelled") {
+	for _, t := range s.todosOf(ctx, "*") {
+		if t.Origin == "" || t.DoneAt != nil || t.Cancelled() {
 			continue
 		}
-		out = append(out, prompts.InboxTask{ID: t.ID, Title: t.Title, State: t.State, Last: t.Last})
+		agents := s.taskAgents(ctx, t)
+		task := snapshotTask(t, taskState(t, agents), agents, time.Now())
+		out = append(out, prompts.InboxTask{ID: t.ID, Title: t.Title, State: task.State, Last: task.Last, Notes: clip(t.Notes, 1200)})
 	}
+	// The assistant's brief is capped and age-filtered; the task judge must see every open candidate.
+	slices.SortFunc(out, func(a, b prompts.InboxTask) int { return cmp.Compare(a.ID, b.ID) })
 	return out
 }

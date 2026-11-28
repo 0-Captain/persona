@@ -1,11 +1,14 @@
 import SwiftUI
+import PersonaWire
 
 /// Settings › Extensions: every plugin of the hub's (built in, from hub.json, installed on the hub's machine), its state, and
 /// the way to its page. Extensions are installed on the hub's side only (docs/extensions/extensions.md「Install, upgrade, roll back, uninstall」): with `personad plugin` on
 /// its machine or in its admin UI (/admin); the footer says how.
 struct ExtensionsView: View {
+    @Environment(AppModel.self) private var app
     @State private var page = ExtensionsModel()
     @State private var cardLink: LinkTarget?
+    @State private var settingsSlots: ExtensionSlots?
 
     var body: some View {
         SettingsForm {
@@ -22,28 +25,14 @@ struct ExtensionsView: View {
                     .bareListRow()
                 }
             }
-            #if os(macOS)
-            // The plugins' overview cards (docs/extensions/extensions.md「UI slots」): the Mac has no Overview, they lead the installed ones (their
-            // pages are in the sidebar). The iPhone has them on Settings itself.
-            ExtensionCardsSection(link: $cardLink)
-            #endif
+            if let settingsSlots {
+                ExtensionSlotsSettingsSection(link: $cardLink, slots: settingsSlots)
+            }
             if let plugins = page.plugins, plugins.isEmpty {
                 Section {
                     EmptyStateView(symbol: Theme.Icon.plugins, title: String(localized: "No Extensions"),
                                    message: String(localized: "Install extensions in the hub's admin page (/admin) or on the hub machine with personad extension install, then turn them on and set them up here."))
                         .listRowBackground(Color.clear)
-                }
-            } else if let groups = page.groups {
-                // Several managers (docs/assistant/managers.md "Grouping"): each one's under its name, the default first.
-                ForEach(groups) { group in
-                    Section {
-                        Group { rows(group.items) }
-                            .bareListRow()
-                    } header: {
-                        ManagerHeading(manager: group.manager, count: group.items.count)
-                    } footer: {
-                        if group.id == groups.last?.id { footer }
-                    }
                 }
             } else if let plugins = page.plugins {
                 Section {
@@ -54,39 +43,28 @@ struct ExtensionsView: View {
                 }
             }
             if let error = page.error {
-                #if os(macOS)
-                // A page's empty state, not the request's error in red (#2113).
-                Section {
-                    EmptyStateView(symbol: Theme.Icon.plugins, title: page.missing ? String(localized: "No Extensions") : String(localized: "Couldn't Load Extensions"),
-                                   message: page.missing
-                                       ? (AppModel.shared.isDemo ? String(localized: "Demo mode has no extensions. Connect your own hub to turn on and set up installed extensions here.")
-                                                                 : String(localized: "This hub's version doesn't support extensions yet. Update the hub and check back."))
-                                       : error,
-                                   action: page.missing ? nil : (String(localized: "Retry [Components b8784c]"), { Task { await page.load() } }))
-                        .listRowBackground(Color.clear)
-                }
-                #else
                 Section { Text(error).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled) }
-                #endif
             }
         }
         .accessibilityIdentifier("extensions-list")
         .themedPage()
-        #if os(macOS)
         .pluginLinks($cardLink)
-        #endif
+        .extensionPushes(settingsSlots?.cardPages ?? [])
         .overlay { if page.plugins == nil && page.loading { ProgressView() } }
         .detailTitle(String(localized: "Extensions"))
         .navigationBarTitleDisplayMode(.inline)
-        .task { await page.load() }
-        #if os(macOS)
-        .task { await ExtensionSlots.shared.reload() }
-        #endif
+        .task(id: "\(app.assistantManagerID ?? "")|\(app.managersRevision)|\(app.settingsPath.count)|\(app.config?.url.absoluteString ?? "")") { await page.load() }
+        .task(id: "\(app.assistantManagerID ?? "")|\(app.config?.url.absoluteString ?? "")") {
+            let scope = AssistantSettingsRequestScope(app)
+            let slots = ExtensionSlots(deps: .init(api: { scope.api(app) }, connection: { app.socket(scope.group) }),
+                                       manager: scope.manager)
+            settingsSlots = slots
+            await slots.reload()
+        }
         .refreshable {
             await page.load()
-            await ExtensionSlots.shared.reload()
+            await settingsSlots?.reload()
         }
-        .onChange(of: AppModel.shared.managersRevision) { Task { await page.load() } }
     }
 
     /// The rows of a list, each opening its manager's copy: an id is listed once per manager (each one's built-ins).
@@ -113,7 +91,7 @@ private struct ExtensionRowLabel: View {
 
     var body: some View {
         if AppStyle.current.usesBeautifulUI {
-            SettingsRow(title: plugin.name, symbol: Theme.Icon.plugins, tint: ExtensionStateDot.tone(plugin), value: ExtensionText.summary(plugin, auth: auth))
+            SettingsRow(title: plugin.name, symbol: Theme.Icon.plugins, tint: ExtensionStateDot.tone(plugin), value: ExtensionText.summary(plugin, auth: auth), iconURL: plugin.iconURL)
         } else {
             LabeledContent {
                 HStack(spacing: Theme.Space.sm) {
@@ -124,7 +102,11 @@ private struct ExtensionRowLabel: View {
                 Label {
                     Text(plugin.name).lineLimit(1)
                 } icon: {
-                    ThemedIcon(Theme.Icon.plugins)
+                    if ExtensionImageCache.url(plugin.iconURL) != nil {
+                        ExtensionLogo(url: plugin.iconURL, side: Theme.Size.iconL)
+                    } else {
+                        ThemedIcon(Theme.Icon.plugins)
+                    }
                 }
             }
         }
@@ -171,10 +153,23 @@ private struct ExtensionStateDot: View {
 /// secrets (set here, never shown again), what it contributes and what it may do. A plugin written in hub.json is only
 /// looked at here.
 struct ExtensionDetailView: View {
+    private struct EditingSecret: Identifiable {
+        var secret: ExtensionSecret
+        var title: String
+        var id: String { secret.id }
+    }
+
     @State private var page: ExtensionModel
-    @State private var editingSecret: ExtensionSecret?
+    @FocusState private var focusedNumber: String?
+    @State private var editingSecret: EditingSecret?
+    /// An entry the user asked to remove: confirmed first, kept during dismissal so the title cannot blank.
+    @State private var removingEntry: PendingEntryRemoval?
+    @State private var removeEntryPresented = false
+    /// An Always rule the user asked to remove: confirmed first.
     @State private var declarations = ExtensionTextContributions()
     @State private var connectorInbox: ExtensionConnectorsModel
+    /// Its connectors' source subscriptions (#2041): the entry row's counts, nil while it is hidden.
+    @State private var subscriptions: SubscriptionCounts?
     @Environment(\.scenePhase) private var phase
 
     @State private var signIn: ExtensionSignInModel
@@ -182,20 +177,39 @@ struct ExtensionDetailView: View {
     /// Its updates and the managers: the page's, not a row's (`ExtensionSettingsPageWork`, #2988).
     @State private var lifecycle: ExtensionSettingsLifecycle
     @State private var roster: ManagerRoster?
+    /// What it may read of the user's personal information (#13500): the default manager's page only.
+    @State private var trust: ExtensionTrustModel
 
     /// `manager`: another manager's copy (docs/assistant/managers.md "Grouping"): everything the page reads and changes is
     /// that manager's, and so are the pages and connectors it opens. nil: the default manager's.
     init(id: String, manager: String? = nil) {
+        let manager = manager ?? AppModel.shared.assistantManagerID
         _page = State(initialValue: ExtensionModel(id: id, manager: manager))
         _signIn = State(initialValue: ExtensionSignInModel(id: id, manager: manager))
         _connectorInbox = State(initialValue: ExtensionConnectorsModel(manager: manager))
         _lifecycle = State(initialValue: ExtensionSettingsLifecycle(id: id, manager: manager))
+        _trust = State(initialValue: ExtensionTrustModel(extensionID: id))
     }
 
     /// Its sign-in, with a hub that has them (#4507): the latest of the page's and the pushes'.
     private var auth: ExtensionAuth? {
         guard ExtensionAuthStore.available(AppModel.shared.hubFeatures), let d = page.detail else { return nil }
         return authStore.auth(d.plugin.id, manager: page.manager, else: d.plugin.auth)
+    }
+
+    private var disableDialogTitle: String {
+        switch page.disableDialog {
+        case .some(.dependents): return String(localized: "Also Turn Off Extensions That Depend on It?")
+        case .some(.pack(let confirmation)): return confirmation.title
+        case .none: return ""
+        }
+    }
+
+    private var disableDialogPresented: Binding<Bool> {
+        let generation = page.disableDialogGeneration
+        return Binding(get: { page.disableDialogPresented }, set: {
+            if !$0 { page.dismissDisableConfirmation(generation: generation) }
+        })
     }
 
     private struct ConnectorSectionsKey: Equatable {
@@ -218,6 +232,10 @@ struct ExtensionDetailView: View {
                                       hasConfiguration: hasConfiguration(d)) {
                     configuration(d)
                 } advancedInformation: {
+                    // Grants are the default manager's (docs/apple/ios.md "Domain spaces"): another manager's copy leaves it out.
+                    if page.manager == nil {
+                        ExtensionInfoAccessSection(page: trust, editable: ExtensionInfoAccessSection.editable(d))
+                    }
                     contributions(d)
                     dependencies(d)
                     permissions(d)
@@ -225,27 +243,79 @@ struct ExtensionDetailView: View {
             }
         }
         .modifier(ExtensionSettingsPageWork(page: page, lifecycle: lifecycle, roster: $roster))
+        .task(id: page.manager == nil) { if page.manager == nil { await trust.load() } }
         .themedPage()
         .detailTitle(page.detail?.plugin.name ?? String(localized: "Extensions"))
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Also Turn Off Extensions That Depend on It?", isPresented: Binding(
-            get: { page.disableConfirmation != nil },
-            set: { if !$0 { page.disableConfirmation = nil } }), titleVisibility: .visible) {
-            Button(role: .destructive) { Task { await page.confirmDisable() } } label: { Text("Turn Off All").lineLimit(1) }
-                .accessibilityIdentifier("extension-cascade-confirm")
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(page.disableConfirmation?.message ?? "")
+        #if os(iOS)
+        .toolbar {
+            NumberKeyboardActions(focused: focusedNumber != nil, canSave: page.canSave, saving: page.saving,
+                                  configurationBusy: lifecycle.busy,
+                                  save: {
+                                      // A successful save ends editing, unless another field took focus while it ran; a refused one keeps the field focused.
+                                      let editing = focusedNumber
+                                      Task { if await page.save(), focusedNumber == editing { focusedNumber = nil } }
+                                  }, done: { focusedNumber = nil })
         }
-        .sheet(item: $editingSecret) { secret in
+        #endif
+        .accessibleConfirmationDialog(disableDialogTitle, isPresented: disableDialogPresented, titleVisibility: .visible, hasCancel: true) {
+            switch page.disableDialog {
+            case .some(.dependents):
+                Button(role: .destructive) { Task { await page.confirmDisable() } } label: { Text("Turn Off All").lineLimit(1) }
+                    .accessibilityIdentifier("extension-cascade-confirm")
+                Button("Cancel", role: .cancel) {}
+            case .some(.pack):
+                Button(role: .destructive) { Task { await page.confirmPackDisable() } } label: {
+                    Text("Turn Off All [Extension Pack]").lineLimit(1)
+                }
+                .accessibilityIdentifier("extension-pack-disable-confirm")
+                Button(role: .cancel) {} label: { Text("Cancel").lineLimit(1) }
+                    .accessibilityIdentifier("extension-pack-disable-cancel")
+            case .none:
+                EmptyView()
+            }
+        } message: {
+            switch page.disableDialog {
+            case .some(.dependents(let confirmation)):
+                Text(confirmation.message)
+            case .some(.pack(let confirmation)):
+                Text(confirmation.message)
+            case .none:
+                EmptyView()
+            }
+        }
+        .accessibleConfirmationDialog(
+            removingEntry.map { String(localized: "Remove “\($0.title)”?") } ?? "",
+            isPresented: $removeEntryPresented,
+            titleVisibility: .visible,
+            hasCancel: true
+        ) {
+            Button(role: .destructive) {
+                if let target = removingEntry {
+                    page.removeEntry(from: target.listName, key: target.key)
+                }
+                removeEntryPresented = false
+            } label: {
+                Text("Remove entry").lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .accessibilityIdentifier("plugin-entry-remove-confirm")
+            Button("Cancel", role: .cancel) { removeEntryPresented = false }
+                .accessibilityIdentifier("plugin-entry-remove-cancel")
+        } message: {
+            Text("The entry and its saved secret are deleted when you save.")
+        }
+        .sheet(item: $editingSecret) { editing in
             // Closed by clearing the item it is shown for, so the page and the sheet cannot disagree about whether it is
             // open (tapping the same secret again must open it).
-            ExtensionSecretSheet(secret: secret, save: { await page.setSecret(secret.name, value: $0) },
-                              clear: { await page.clearSecret(secret.name) }, close: { editingSecret = nil })
+            ExtensionSecretSheet(secret: editing.secret, title: editing.title, save: { await page.setSecret(editing.secret.name, value: $0) },
+                                 saveReference: { await page.setSecretReference(editing.secret.name, reference: $0) },
+                                 clear: { await page.clearSecret(editing.secret.name) }, close: { editingSecret = nil })
         }
         .task { await page.load() }
         // A launcher field's choices (format launcher): the hub asks every machine for them, so apart from the page.
         .task(id: page.detail?.plugin.id) { await page.loadLaunchersIfNeeded() }
+        // Its own manager's subscriptions (the current assistant's in Settings), as everything else on the page.
+        .subscriptionCounts($subscriptions, manager: page.manager) { [id = page.id] in $0.extensionID == id }
         // Again when the connector's page closes (its switch may have changed there) or the extension is switched.
         // Also once paired (opened at launch, before the hub's address is known) or paired to another hub.
         .task(id: ConnectorSectionsKey(ids: connectorIDs, depth: AppModel.shared.settingsPath.count,
@@ -255,7 +325,7 @@ struct ExtensionDetailView: View {
         .tabActiveTask(id: ExtensionTextSource(group: AppModel.shared.hub?.group ?? "", features: AppModel.shared.hubFeatures,
                                                hub: AppModel.shared.api?.config.url.absoluteString, active: phase == .active)) {
             guard phase == .active else { return }
-            await declarations.refreshWhileActive(api: AppModel.shared.api)
+            await declarations.refreshWhileActive(api: AppModel.shared.api?.manager(page.manager))
         }
         .refreshable { await page.load() }
         // What the page read is the hub's latest word on the sign-in too; an install that ended waiting for a sign-in
@@ -276,8 +346,7 @@ struct ExtensionDetailView: View {
     @ViewBuilder private var header: some View {
         Section {
             HStack(spacing: Theme.Space.m) {
-                Image(systemName: Theme.Icon.plugins).resizable().scaledToFit().foregroundStyle(Theme.accent)
-                    .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
+                ExtensionLogo(url: page.detail?.plugin.iconURL)
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     Text(page.detail?.plugin.name ?? page.id).font(Theme.Font.heading).lineLimit(1)
                     HStack(spacing: Theme.Space.sm) {
@@ -302,7 +371,21 @@ struct ExtensionDetailView: View {
                 }
             }
             if let needs = page.detail?.plugin.needsSetup, !needs.isEmpty {
-                Text(String(localized: "Still needs: \(ExtensionText.list(needs))")).font(Theme.Font.label).foregroundStyle(Theme.caution)
+                let line = Text(String(localized: "Still needs: \(ExtensionText.list(needs))")).font(Theme.Font.label).foregroundStyle(Theme.caution)
+                if let d = page.detail, !d.readOnly, let target = ExtensionText.setupSecret(needs: needs, secrets: d.secrets) {
+                    // What is missing is a secret to set here: the line opens it (#8853).
+                    Button { editingSecret = EditingSecret(secret: target, title: ExtensionText.secretSheetTitle(target)) } label: {
+                        HStack(spacing: Theme.Space.xs) {
+                            line
+                            ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(Theme.caution)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("plugin-needs-setup")
+                } else {
+                    line
+                }
             }
             if let e = page.detail?.plugin.error ?? page.error, !e.isEmpty {
                 Text(e).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled)
@@ -316,9 +399,13 @@ struct ExtensionDetailView: View {
         return [ExtensionText.state(p), page.managerName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    private func fixedSecrets(_ d: HubExtensionDetail) -> [ExtensionSecret] {
+        d.secrets.filter { !$0.isEntrySecret }
+    }
+
     private func hasConfiguration(_ d: HubExtensionDetail) -> Bool {
-        auth != nil || !d.ui.isEmpty || !connectorInbox.connectors.isEmpty || d.readOnly || !d.form.isEmpty || !d.secrets.isEmpty
-            || VoiceTimbreSection.shows(d.plugin, manager: page.manager)
+        auth != nil || !d.ui.isEmpty || !connectorInbox.connectors.isEmpty || d.readOnly || !d.form.isEmpty || !fixedSecrets(d).isEmpty
+            || (AppModel.shared.voice?.showsExtensionSettings(d.plugin, manager: page.manager) ?? false)
     }
 
     @ViewBuilder private func configuration(_ d: HubExtensionDetail) -> some View {
@@ -326,20 +413,26 @@ struct ExtensionDetailView: View {
             ExtensionAuthSection(auth: auth, enabled: d.plugin.enabled ?? true, model: signIn)
         }
         // The voice extension: the voice this device's calls speak with (#2411), whoever's settings the rest are.
-        if VoiceTimbreSection.shows(d.plugin, manager: page.manager) {
-            VoiceTimbreSection(extensionID: d.plugin.id, group: AppModel.shared.api?.group ?? "")
+        if let voice = AppModel.shared.voice, voice.showsExtensionSettings(d.plugin, manager: page.manager) {
+            voice.extensionSettings(extensionID: d.plugin.id, group: AppModel.shared.api?.group ?? "")
         }
         if d.readOnly {
             Section {
-                Text("This extension is set in its manager's manager.json; change its switch and settings there, then restart the manager.")
+                Text("This extension is set in its assistant's manager.json; change its switch and settings there, then restart the assistant.")
                     .font(Theme.Font.label).foregroundStyle(.secondary)
             }
         }
         pages(d)
+        if d.plugin.enabled ?? true {
+            SubscriptionsEntrySection(counts: subscriptions, state: SubscriptionsUI.state(extension: d.plugin.id), manager: page.manager)
+        }
         connectorSections(d)
         if !d.readOnly && !d.form.isEmpty { form(d) }
-        if !d.readOnly && !d.secrets.isEmpty { secrets(d) }
+        let fixed = fixedSecrets(d)
+        if !d.readOnly && !fixed.isEmpty { secrets(fixed) }
+        SecretProviderSections(users: d.secretUsers, rules: d.handoffRules, editable: !d.readOnly) { await page.removeHandoffRule($0.id) }
         if !d.readOnly && !d.form.isEmpty {
+            let plainEmpty = d.form.allSatisfy { $0.type == "object" || $0.isEntryList }
             Section {
                 FormAction {
                     Button { Task { await page.save() } } label: {
@@ -352,6 +445,8 @@ struct ExtensionDetailView: View {
                     .disabled(!page.canSave)
                     .accessibilityIdentifier("plugin-save")
                 }
+            } footer: {
+                if plainEmpty { formFooter(d) }
             }
         }
     }
@@ -362,7 +457,7 @@ struct ExtensionDetailView: View {
         let ui = auth?.page.map { page in d.ui.filter { $0.id != page } } ?? d.ui
         if !ui.isEmpty {
             Section {
-                ForEach(ui) { place in
+                ForEach(ui, id: \.scopedID) { place in
                     NavigationLink(value: SettingsPage.pluginPage(plugin: d.plugin.id, ui: place.id, title: place.title, manager: page.manager)) {
                         Label { Text(place.title).lineLimit(1) } icon: { ThemedIcon(Theme.Icon.pluginPage) }
                     }
@@ -415,26 +510,54 @@ struct ExtensionDetailView: View {
         }
     }
 
+    @ViewBuilder private func formFooter(_ d: HubExtensionDetail) -> some View {
+        if page.formError != nil || ExtensionText.saveFooter(d.form) != nil {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                // The extension's own word on settings it refused (#5906), where Save is.
+                if let e = page.formError {
+                    Text(e).foregroundStyle(Theme.danger).accessibilityIdentifier("plugin-form-refused")
+                }
+                if let footer = ExtensionText.saveFooter(d.form) { Text(footer) }
+            }
+        }
+    }
+
     private func form(_ d: HubExtensionDetail) -> some View {
-        Group {
-            Section {
-                ForEach(d.form.filter { $0.type != "object" }) { f in ExtensionFieldRow(field: f, path: [f.name], page: page, templates: declarations.templates) }
-            } header: {
-                SettingsHeading(String(localized: "Settings"))
-            } footer: {
-                if page.formError != nil || ExtensionText.saveFooter(d.form) != nil {
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        // The extension's own word on settings it refused (#5906), where Save is.
-                        if let e = page.formError {
-                            Text(e).foregroundStyle(Theme.danger).accessibilityIdentifier("plugin-form-refused")
-                        }
-                        if let footer = ExtensionText.saveFooter(d.form) { Text(footer) }
+        let plain = d.form.filter { $0.type != "object" && !$0.isEntryList }
+        let entryLists = d.form.filter(\.isEntryList)
+        let groups = d.form.filter { $0.type == "object" }
+        return Group {
+            if !plain.isEmpty {
+                Section {
+                    ForEach(plain) { f in
+                        ExtensionFieldRow(field: f, path: [f.name], page: page, templates: declarations.templates, numberFocus: $focusedNumber)
                     }
+                } header: {
+                    SettingsHeading(String(localized: "Settings"))
+                } footer: {
+                    formFooter(d)
                 }
             }
-            ForEach(d.form.filter { $0.type == "object" }) { group in
+            ForEach(entryLists) { listField in
+                ExtensionEntryListSection(
+                    field: listField,
+                    page: page,
+                    templates: declarations.templates,
+                    numberFocus: $focusedNumber,
+                    onSecret: { secret, entryTitle in
+                        editingSecret = EditingSecret(secret: secret, title: ExtensionText.secretSheetTitle(secret, fallbackEntryTitle: entryTitle))
+                    },
+                    onRequestRemove: { pending in
+                        removingEntry = pending
+                        removeEntryPresented = true
+                    }
+                )
+            }
+            ForEach(groups) { group in
                 Section {
-                    ForEach(group.fields ?? []) { f in ExtensionFieldRow(field: f, path: [group.name, f.name], page: page, templates: declarations.templates) }
+                    ForEach(group.fields ?? []) { f in
+                        ExtensionFieldRow(field: f, path: [group.name, f.name], page: page, templates: declarations.templates, numberFocus: $focusedNumber)
+                    }
                 } header: {
                     SettingsHeading(group.label)
                 } footer: {
@@ -444,16 +567,25 @@ struct ExtensionDetailView: View {
         }
     }
 
-    private func secrets(_ d: HubExtensionDetail) -> some View {
+    private func secrets(_ secrets: [ExtensionSecret]) -> some View {
         Section {
-            ForEach(d.secrets) { s in
-                Button { editingSecret = s } label: {
+            ForEach(secrets) { s in
+                Button { editingSecret = EditingSecret(secret: s, title: ExtensionText.secretSheetTitle(s)) } label: {
                     LabeledContent {
                         Text(ExtensionText.secretState(s))
                             .foregroundStyle(s.set || s.required != true ? Color.secondary : Theme.caution)
                             .lineLimit(1)
                     } label: {
-                        Label { Text(s.title).lineLimit(1) } icon: { ThemedIcon(Theme.Icon.credentials) }
+                        Label {
+                            VStack(alignment: .leading, spacing: Theme.Space.lines) {
+                                Text(s.title).lineLimit(1)
+                                // what a provider's reference names, under the secret's title
+                                if let r = s.reference {
+                                    Text(verbatim: r.title?.isEmpty == false ? r.title! : r.reference)
+                                        .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                        } icon: { ThemedIcon(Theme.Icon.credentials) }
                     }
                 }
                 .foregroundStyle(Color.primary)
@@ -517,7 +649,7 @@ struct ExtensionDetailView: View {
         if let members = d.extensionPack, !members.isEmpty {
             Section {
                 ForEach(members, id: \.id) { member in
-                    LabeledContent(member.id, value: member.version ?? "")
+                    ExtensionPackMemberRow(line: ExtensionPackMemberLine(member, name: page.memberNames[member.id]))
                 }
             } header: { SettingsHeading(String(localized: "Pack Members")) }
         }
@@ -547,12 +679,13 @@ struct ExtensionDetailView: View {
 
 /// One field of a plugin's form, by its type: a text field, a number, a switch, a choice, a list of texts or of
 /// choices. Its title above, its description and the hub's word on it below.
-private struct ExtensionFieldRow: View {
+struct ExtensionFieldRow: View {
     @Environment(AppModel.self) private var model
     var field: ExtensionField
     var path: [String]
     @Bindable var page: ExtensionModel
     var templates: [ExtensionTextTemplate]
+    var numberFocus: FocusState<String?>.Binding
     /// A switch with x-confirm waiting on its alert before it is turned on.
     @State private var asking = false
 
@@ -577,7 +710,9 @@ private struct ExtensionFieldRow: View {
         .modifier(ExtensionFieldIdentifier(id: field.items?.format == "machine" ? nil : identifier))
     }
 
-    private var identifier: String { "plugin-field-\(path.joined(separator: "."))" }
+    private var fieldKey: String { ExtensionModel.fieldPath(path) }
+
+    private var identifier: String { "plugin-field-\(fieldKey)" }
 
     private var title: String { field.required == true && field.default == nil ? String(localized: "\(field.label) (required)") : field.label }
 
@@ -614,7 +749,8 @@ private struct ExtensionFieldRow: View {
                 // The page's hub's machines (the app's first group), as the machine switches list them.
                 ExtensionChoicePicker(title: title, placeholder: placeholder, path: path, page: page,
                                       choices: ExtensionPickerChoice.machines(field, current: page.value(path)?.string,
-                                                                              machines: model.machines.filter { $0.group.isEmpty }.map { ($0.id, $0.name, $0.os) }))
+                                                                              machines: AssistantSettingsRequestScope(group: model.hub?.group ?? "", manager: page.manager, roster: model.managerRoster)
+                                                                                .machines(model).map { ($0.id, $0.name, $0.os) }))
             } else if field.picksLauncher, let launchers = page.launchers {
                 ExtensionChoicePicker(title: title, placeholder: placeholder, path: path, page: page,
                                       choices: ExtensionPickerChoice.launchers(current: page.value(path)?.string, launchers: launchers))
@@ -623,9 +759,12 @@ private struct ExtensionFieldRow: View {
                     HStack(spacing: Theme.Space.s) {
                         TextField(placeholder, text: numberBinding)
                             .keyboardType(field.type == "integer" ? .numberPad : .decimalPad)
+                            #if os(iOS)
+                            .focused(numberFocus, equals: fieldKey)
+                            #endif
                         if field.type == "integer" {
-                            // A step at a time within its bounds (#2385); typing still works for a far value.
-                            Stepper(value: stepperBinding, in: stepperRange) { Text(title) }
+                            // The hub's step only affects these buttons; typing keeps its own value.
+                            Stepper(onIncrement: stepperAction(up: true), onDecrement: stepperAction(up: false)) { Text(title) }
                                 .labelsHidden()
                                 .fixedSize()
                         }
@@ -651,12 +790,7 @@ private struct ExtensionFieldRow: View {
     private func labeled(@ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             Text(title).font(Theme.Font.labelStrong).foregroundStyle(.secondary).lineLimit(2)
-            #if os(macOS)
-            // A Mac form draws a field's title as its label beside an empty box: the title is the prompt here (#1221).
-            content().labelsHidden()
-            #else
             content()
-            #endif
         }
     }
 
@@ -668,23 +802,19 @@ private struct ExtensionFieldRow: View {
         return String(localized: "Not set")
     }
 
-    /// The stepper's value: what is set, else the default, else the lowest it may be. A step drops what was typed.
-    private var stepperBinding: Binding<Double> {
-        let key = path.joined(separator: ".")
-        return Binding(get: { page.value(path)?.double ?? field.default?.double ?? field.minimum ?? 0 }, set: { n in
-            page.numberText[key] = nil
-            page.set(.number(n.rounded()), at: path)
-        })
-    }
-
-    private var stepperRange: ClosedRange<Double> {
-        let low = field.minimum ?? -1_000_000_000
-        return low...max(low, field.maximum ?? 1_000_000_000)
+    /// A nil action disables just that direction at its bound. A step drops the typed draft.
+    private func stepperAction(up: Bool) -> (() -> Void)? {
+        guard ExtensionIntegerStepper.canStep(field, current: page.value(path)?.double, up: up) else { return nil }
+        return {
+            let next = ExtensionIntegerStepper.next(field, current: page.value(path)?.double, up: up)
+            page.numberText[fieldKey] = nil
+            page.set(.number(next), at: path)
+        }
     }
 
     /// A number as typed: kept as text until it reads as one (ExtensionModel.numberProblems), then the value.
     private var numberBinding: Binding<String> {
-        let key = path.joined(separator: ".")
+        let key = fieldKey
         return Binding(get: { page.numberText[key] ?? page.value(path)?.string ?? "" }, set: { text in
             page.numberText[key] = text
             let t = text.trimmingCharacters(in: .whitespaces)
@@ -739,9 +869,10 @@ private struct ExtensionMachineSwitches: View {
     /// The page's hub's machines (the app's first group), of the systems asked for.
     private var machines: [Machine] {
         let os = field.items?.os ?? []
-        return model.machines.filter { $0.group.isEmpty && (os.isEmpty || os.contains($0.os ?? "")) }
+        return AssistantSettingsRequestScope(group: model.hub?.group ?? "", manager: page.manager, roster: model.managerRoster)
+            .machines(model).filter { os.isEmpty || os.contains($0.os ?? "") }
     }
-    private var unknown: [String] { items.filter { id in !model.machines.contains { $0.group.isEmpty && $0.id == id } } }
+    private var unknown: [String] { items.filter { id in !machines.contains { $0.id == id } } }
     /// A plugin for operating computers (extension point computer) or their browsers (browser): the rows say how Cua
     /// Driver or ego lite is there too.
     private var computers: Bool { page.detail?.plugin.contributes?["computer"] != nil }
@@ -897,9 +1028,6 @@ private struct ExtensionListField: View {
                 }
                 HStack(spacing: Theme.Space.s) {
                     TextField(String(localized: "Add item"), text: $adding)
-                        #if os(macOS)
-                        .labelsHidden() // the title is the prompt (#1221)
-                        #endif
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onSubmit(add)
@@ -928,25 +1056,63 @@ private struct ExtensionListField: View {
 /// Sets one of a plugin's secrets: typed in hidden, saved to the hub, never shown again; one set can be cleared.
 private struct ExtensionSecretSheet: View {
     var secret: ExtensionSecret
+    var title: String
     var save: (String) async -> ExtensionSecretSave
+    /// Saves a provider's reference in its place, where the hub takes one (`extension_secret_references`).
+    var saveReference: (String) async -> ExtensionSecretSave
     var clear: () async -> Void
     var close: () -> Void
+    @Environment(AppModel.self) private var model
     @State private var value = ""
+    /// A provider's reference (op://vault/item/field) in place of the value: on for a secret that holds one.
+    @State private var byReference: Bool
     @State private var busy = false
+
+    init(secret: ExtensionSecret, title: String? = nil, save: @escaping (String) async -> ExtensionSecretSave,
+         saveReference: @escaping (String) async -> ExtensionSecretSave, clear: @escaping () async -> Void, close: @escaping () -> Void) {
+        self.secret = secret
+        self.title = title ?? secret.title
+        self.save = save
+        self.saveReference = saveReference
+        self.clear = clear
+        self.close = close
+        _byReference = State(initialValue: secret.reference != nil)
+        _value = State(initialValue: secret.reference?.reference ?? "")
+    }
     /// The hub's words when the extension refused what was typed (#5906): shown under the field, which keeps it.
     @State private var refusal: String?
 
     var body: some View {
         NavigationStack {
             List {
+                if model.hubFeatures.hasExtensionFeature("secret_references") {
+                    Section {
+                        Toggle(isOn: $byReference) { Text("Use a Reference").lineLimit(1) }
+                            .onChange(of: byReference) { _, on in value = on ? (secret.reference?.reference ?? "") : "" }
+                            .accessibilityIdentifier("plugin-secret-use-reference")
+                    }
+                }
                 Section {
-                    SecretField(secret.set ? String(localized: "Enter a new value to replace it") : String(localized: "Enter"), filled: String(localized: "Filled in; tap Save [Extension Market Views 94348c]"), text: $value, identifier: "plugin-secret-value")
+                    if byReference {
+                        // The placeholder is a reference's shape, the same in every language.
+                        TextField(String(localized: "Use a Reference"), text: $value, prompt: Text(verbatim: "op://vault/item/field"))
+                            .font(Theme.Font.code)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("plugin-secret-reference")
+                    } else {
+                        SecretField(secret.set ? String(localized: "Enter a new value to replace it") : String(localized: "Enter"), filled: String(localized: "Filled in; tap Save [Extension Market Views 94348c]"), text: $value, identifier: "plugin-secret-value")
+                    }
                     if let refusal {
                         Text(refusal).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled)
                             .accessibilityIdentifier("plugin-secret-refused")
                     }
                 } footer: {
-                    Text(secret.description?.isEmpty == false ? secret.description! : String(localized: "Stored on the hub and given only to this extension."))
+                    if byReference {
+                        Text("Its provider gives the value whenever this extension needs it. Persona keeps only the reference.")
+                    } else {
+                        Text(secret.description?.isEmpty == false ? secret.description! : String(localized: "Stored on the hub and given only to this extension."))
+                    }
                 }
                 if secret.set {
                     Section {
@@ -961,36 +1127,108 @@ private struct ExtensionSecretSheet: View {
                 }
             }
             .themedPage()
-            .navigationTitle(secret.title)
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: value) { if refusal != nil { refusal = nil } }
             .sheetCancel(unsaved: !value.isEmpty) { close() }
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task {
-                            busy = true
-                            switch await save(value) {
-                            case .saved:
-                                value = ""
-                                refusal = nil
-                                close()
-                            case .refused(let words): refusal = words
-                            case .failed: refusal = nil
-                            }
-                            busy = false
+                SheetConfirm(id: "plugin-secret-save", disabled: value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                             busy: busy) {
+                    Task {
+                        busy = true
+                        switch await (byReference ? saveReference(value) : save(value)) {
+                        case .saved:
+                            value = ""
+                            refusal = nil
+                            close()
+                        case .refused(let words): refusal = words
+                        case .failed: refusal = nil
                         }
-                    } label: {
-                        if busy { ProgressView() } else { Text("Save").lineLimit(1) }
+                        busy = false
                     }
-                    .disabled(busy || value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("plugin-secret-save")
                 }
             }
         }
         .presentationDetents([.medium])
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
+}
+
+/// A secret provider's page (docs/extensions/secret-providers.md): the settings that hold its references, each the
+/// user's standing approval, and its Always rules for hand-offs to Agents, each removable after a confirm that comes
+/// from its own row (on iOS 26 a popover pointing at the rule swiped). Nothing shows for an extension that is no provider.
+private struct SecretProviderSections: View {
+    @Environment(AppModel.self) private var model
+    var users: [ExtensionSecretUser]
+    var rules: [HandoffRule]
+    var editable: Bool
+    var remove: (HandoffRule) async -> Void
+    /// The rule whose removal is being confirmed.
+    @State private var confirming: HandoffRule.ID?
+
+    var body: some View {
+        if !users.isEmpty {
+            Section {
+                ForEach(users) { u in
+                    let hasEntryTitle = u.entryTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    VStack(alignment: .leading, spacing: Theme.Space.lines) {
+                        Text(verbatim: ExtensionText.secretUserLabel(u, machineName: machineName))
+                            .lineLimit(2)
+                        Text(verbatim: ExtensionText.secretUserDetail(u))
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(hasEntryTitle ? nil : 1)
+                            .truncationMode(.middle)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            } header: {
+                SettingsHeading(String(localized: "Used By"))
+            } footer: {
+                Text("These settings take their values from this provider. Saving a setting lets it keep taking its value.")
+            }
+        }
+        if !rules.isEmpty {
+            Section {
+                ForEach(rules) { r in
+                    VStack(alignment: .leading, spacing: Theme.Space.lines) {
+                        Text("\(r.launcher) on \(machineName(r.machine)) [Handoff Rule]").lineLimit(1)
+                        Text(verbatim: r.reference).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("handoff-rule")
+                    // Row actions as everywhere (DESIGN_SYSTEM 3.4): a swipe and the same in the context menu, and a
+                    // named action for VoiceOver; the row confirms before anything goes.
+                    .swipeActions(edge: .trailing) {
+                        if editable {
+                            // Tinted, not `.destructive`: that role folds the row away at once, and the dialog it anchors
+                            // went with it, closing Settings' cover instead.
+                            Button { confirming = r.id } label: { Text("Remove [Handoff Rule]") }.tint(Theme.danger)
+                        }
+                    }
+                    .contextMenu {
+                        if editable {
+                            Button(role: .destructive) { confirming = r.id } label: { Text("Remove [Handoff Rule]") }
+                        }
+                    }
+                    .accessibilityAction(named: Text("Remove [Handoff Rule]")) { if editable { confirming = r.id } }
+                    .accessibleConfirmationDialog(String(localized: "Remove this rule?"),
+                                        isPresented: Binding(get: { confirming == r.id }, set: { if !$0 { confirming = nil } }),
+                                        titleVisibility: .visible, hasCancel: true) {
+                        Button(role: .destructive) { Task { await remove(r) } } label: { Text("Remove [Handoff Rule]").lineLimit(1) }
+                            .accessibilityIdentifier("handoff-rule-remove-confirm")
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("The next time an Agent asks for it, you approve it again.")
+                    }
+                }
+            } header: {
+                SettingsHeading(String(localized: "Always for Agents"))
+            } footer: {
+                Text("An Agent with this launcher on this computer gets the value without asking, when you start it yourself. Swipe a rule to remove it.")
+            }
+        }
+    }
+
+    private func machineName(_ id: String) -> String { model.machines.first { $0.id == id }?.name ?? id }
 }

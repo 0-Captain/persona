@@ -2,7 +2,10 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -32,6 +35,111 @@ func (h *herdrHost) Snapshot(ctx context.Context) (*host.Layout, error) {
 	for _, o := range named {
 		mergeLayout(l, o)
 	}
+	return l, nil
+}
+
+// snapshotStrictAll takes a complete fresh snapshot of the own server and every running named session, failing
+// closed if any running named session is busy, times out, or errors instead of falling back to lastLayout.
+func (h *herdrHost) snapshotStrictAll(ctx context.Context) (*host.Layout, error) {
+	if h.named == nil {
+		return layoutOf(ctx, h.c, "")
+	}
+	until := time.Now().Add(namedWait)
+	sessions := h.named.running(ctx, until)
+	namedLayouts := make([]*host.Layout, 0, len(sessions))
+	for _, ns := range sessions {
+		nl, err := snapshotNamedSessionStrict(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		namedLayouts = append(namedLayouts, nl)
+	}
+	l, err := layoutOf(ctx, h.c, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range namedLayouts {
+		mergeLayout(l, o)
+	}
+	return l, nil
+}
+
+// snapshotForPaneStrict takes a host snapshot guaranteeing a fresh (non-cached) read from the server owning
+// paneID (the own server for bare IDs, or the named herdr session for "@<session>:<id>"). If the target named
+// session is missing, busy, times out, or returns an error, it fails closed rather than falling back to lastLayout.
+func (h *herdrHost) snapshotForPaneStrict(ctx context.Context, paneID string) (*host.Layout, error) {
+	session, _ := herdr.SplitID(paneID)
+	if session == "" {
+		return h.Snapshot(ctx)
+	}
+	if h.named == nil {
+		return nil, fmt.Errorf("%w: %q (%s)", errNoSuchSession, session, paneID)
+	}
+	ns := h.named.lookup(ctx, session)
+	if ns == nil {
+		return nil, fmt.Errorf("%w: %q (%s)", errNoSuchSession, session, paneID)
+	}
+	targetLayout, err := snapshotNamedSessionStrict(ctx, ns)
+	if err != nil {
+		return nil, err
+	}
+	var otherSessions []*herdrSession
+	for _, s := range h.named.running(ctx, time.Now().Add(namedWait)) {
+		if s.name != session {
+			otherSessions = append(otherSessions, s)
+		}
+	}
+	var others func() []*host.Layout
+	if len(otherSessions) > 0 {
+		var out []*host.Layout
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			until := time.Now().Add(namedWait)
+			out = fromNamed(ctx, until, otherSessions, func(ctx context.Context, os *herdrSession) (*host.Layout, error) {
+				l, err := layoutOf(ctx, os.c, os.name)
+				if err == nil {
+					os.mu.Lock()
+					os.layout, os.spaces = l, nil
+					os.mu.Unlock()
+				}
+				return l, err
+			}, (*herdrSession).lastLayout)
+		}()
+		others = func() []*host.Layout {
+			<-done
+			return out
+		}
+	}
+	l, err := layoutOf(ctx, h.c, "")
+	var named []*host.Layout
+	if others != nil {
+		named = others()
+	}
+	if err != nil {
+		return nil, err
+	}
+	mergeLayout(l, targetLayout)
+	for _, o := range named {
+		mergeLayout(l, o)
+	}
+	return l, nil
+}
+
+func snapshotNamedSessionStrict(ctx context.Context, ns *herdrSession) (*host.Layout, error) {
+	if !ns.busy.CompareAndSwap(false, true) {
+		return nil, fmt.Errorf("herdr session %q is busy", ns.name)
+	}
+	defer ns.busy.Store(false)
+	sctx, cancel := context.WithTimeout(ctx, namedWait)
+	defer cancel()
+	l, err := layoutOf(sctx, ns.c, ns.name)
+	if err != nil {
+		return nil, fmt.Errorf("herdr session %q snapshot failed: %w", ns.name, err)
+	}
+	ns.mu.Lock()
+	ns.layout, ns.spaces = l, nil
+	ns.mu.Unlock()
 	return l, nil
 }
 
@@ -180,10 +288,97 @@ func fromHerdrAgents(session string, agents []herdr.Agent) []host.Agent {
 // session's (herdr.QualifyID), as are its tab and workspace ids.
 func fromHerdrAgent(session string, a herdr.Agent) host.Agent {
 	q := func(id string) string { return herdr.QualifyID(session, id) }
-	out := host.Agent{Agent: a.Agent, Name: a.Name, AgentStatus: a.AgentStatus, Cwd: a.Cwd, ForegroundCwd: a.ForegroundCwd,
+	out := host.Agent{Agent: normalizeHerdrAgent(a.Agent), Name: a.Name, AgentStatus: a.AgentStatus, Cwd: a.Cwd, ForegroundCwd: a.ForegroundCwd,
 		PaneID: q(a.PaneID), TabID: q(a.TabID), WorkspaceID: q(a.WorkspaceID), Title: a.Title, RawTitle: a.RawTitle, Tokens: a.Tokens}
 	if a.AgentSession != nil {
-		out.AgentSession = &host.AgentSession{Kind: a.AgentSession.Kind, Value: a.AgentSession.Value}
+		out.AgentSession = &host.AgentSession{Source: a.AgentSession.Source, Agent: normalizeHerdrAgent(a.AgentSession.Agent),
+			Kind: a.AgentSession.Kind, Value: a.AgentSession.Value}
 	}
 	return out
+}
+
+func normalizeHerdrAgent(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "traex", "traecli", "trae-cli", "trae_cli":
+		return traexAgent
+	}
+	return name
+}
+
+// directorySpaces only attributes pane directories to a workspace when they agree: herdr creates from that
+// workspace's repository, not from whichever pane happened to match the requested directory.
+// Each server is queried independently so equal workspace ids in named sessions cannot collide.
+func (h *herdrHost) directorySpaces(ctx context.Context) ([]spaceDirectory, error) {
+	read := func(ctx context.Context, c *herdr.Client, session string) ([]spaceDirectory, error) {
+		wss, err := c.Workspaces(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []spaceDirectory
+		for _, w := range wss {
+			add := func(dir string) {
+				if dir != "" {
+					out = append(out, spaceDirectory{workspace: herdr.QualifyID(session, w.ID), cwd: dir})
+				}
+			}
+			if w.Cwd != "" {
+				add(w.Cwd)
+				continue
+			}
+			panes, err := c.Panes(ctx, w.ID)
+			if err != nil {
+				return nil, err
+			}
+			var cwd, foreground string
+			var conflict, foregroundConflict bool
+			for _, p := range panes {
+				if p.WorkspaceID != "" && p.WorkspaceID != w.ID {
+					continue
+				}
+				if p.Cwd != "" {
+					dir := realPath(filepath.Clean(p.Cwd))
+					if cwd != "" && cwd != dir {
+						conflict = true
+					}
+					cwd = dir
+				}
+				if p.ForegroundCwd != "" {
+					dir := realPath(filepath.Clean(p.ForegroundCwd))
+					if foreground != "" && foreground != dir {
+						foregroundConflict = true
+					}
+					foreground = dir
+				}
+			}
+			if conflict {
+				continue
+			}
+			if w.Worktree != nil {
+				add(w.Worktree.CheckoutPath)
+				if !w.Worktree.IsLinkedWorktree {
+					add(w.Worktree.RepoRoot)
+				}
+				if w.Worktree.IsLinkedWorktree || w.Worktree.CheckoutPath != "" || w.Worktree.RepoRoot != "" {
+					continue
+				}
+			}
+			if cwd != "" {
+				add(cwd)
+			} else if foreground != "" && !foregroundConflict {
+				out = append(out, spaceDirectory{workspace: herdr.QualifyID(session, w.ID), cwd: foreground, fallback: true})
+			}
+		}
+		return out, nil
+	}
+	if h.named == nil {
+		return read(ctx, h.c, "")
+	}
+	others := fromNamedSessions(ctx, h.named, func(ctx context.Context, ns *herdrSession) ([]spaceDirectory, error) {
+		return read(ctx, ns.c, ns.name)
+	}, func(*herdrSession) ([]spaceDirectory, bool) { return nil, false })
+	out, err := read(ctx, h.c, "")
+	for _, spaces := range others() {
+		out = append(out, spaces...)
+	}
+	return out, err
 }

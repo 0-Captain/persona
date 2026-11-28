@@ -9,9 +9,21 @@ import android.content.res.Resources
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import persona.core.designsystem.LocalizedFormats
 import persona.core.designsystem.resolve
+import persona.feature.chat.isCommandInputPermission
 import kotlinx.coroutines.flow.*
 import java.time.Instant
 import java.time.ZoneId
+
+/**
+ * The groupings the list offers: By To-do only while the hub has to-dos, as iOS's `DevGrouping.offered` (#4338 A5); By
+ * pinned only with [directions] (a hub with the direction tree, or while it is the one chosen, #4352).
+ */
+internal fun offeredGroupings(todosSupported: Boolean, directions: Boolean = false): List<AgentGrouping> =
+    AgentGrouping.selectable.filter { (it != AgentGrouping.Todo || todosSupported) && (it != AgentGrouping.Direction || directions) }
+
+/** The grouping the list shows: a saved By To-do reads By project on a hub without to-dos, as iOS's `DevGrouping.resolved`. */
+internal fun resolvedGrouping(stored: AgentGrouping, todosSupported: Boolean): AgentGrouping =
+    if (stored == AgentGrouping.Todo && !todosSupported) AgentGrouping.MachineSpace else stored
 
 /** Implement with the shared DraftStore for the active hub scope; never create a second draft store. */
 fun interface AgentsDraftSource {
@@ -45,6 +57,21 @@ internal fun AgentRowMetadata.withDelivery(messages: List<OutboxMessage>, unknow
     verifying = verifying || messages.any { it.state == DeliveryState.Verifying },
 )
 
+/**
+ * The Agents page's Needs You (#4338 A1, iOS `AgentsNeedsYou`, spec/fixtures/needs-you): one row per session that waits for
+ * the user, its cards under it, oldest first; a session waiting only in its terminal is a row of its own. Muted sessions
+ * show (only the tab's badge leaves them out), the computer filter applies, closed sessions don't, and the section shows
+ * under All and Needs You only, never while searching, as on iOS. Its header counts these rows, as the badge does.
+ */
+internal fun agentNeedsYouRows(
+    pending: List<Interaction>, sessions: List<Session>, settings: AgentListSettings, closed: (SessionKey) -> Boolean,
+): List<NeedsYouRow> {
+    if (settings.query.isNotEmpty() || (settings.quick != AgentQuickFilter.All && settings.quick != AgentQuickFilter.NeedsYou)) return emptyList()
+    val shown = { machine: String -> settings.machineFilter.isEmpty() || machine == settings.machineFilter }
+    val cards = needsYouCards(pending.filter { shown(it.machineId) && !closed(it.sessionKey) }, sessions.associateBy { it.key })
+    return needsYouRows(cards, needsYouWaiting(sessions.filter { shown(it.machineId) && !closed(it.key) }))
+}
+
 internal fun visibleAgentRequests(
     pending: List<Interaction>, sessions: List<Session>, mutes: AgentPreferences, settings: AgentListSettings,
 ): List<Interaction> {
@@ -52,20 +79,28 @@ internal fun visibleAgentRequests(
     return pending.filter { request ->
         val session = rows[request.sessionKey]
         val row = session?.let { AgentSession(it) }
-        session?.assistant != true && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
+        session?.assistant != true && !request.isDisplayMirror && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
             (settings.machineFilter.isEmpty() || request.machineId == settings.machineFilter) &&
             (settings.quick == AgentQuickFilter.All || (row?.let { settings.quick.matches(it) || it.id in settings.kept }
                 ?: (settings.quick == AgentQuickFilter.NeedsYou))) &&
-            (settings.query.isEmpty() || (session?.let { listOf(it.title, it.cwd, it.lastText, it.spaceName, it.slotName) }
+            (settings.query.isEmpty() || (session?.let { listOf(it.title, it.cwd, it.lastText, it.spaceName, it.slotName, it.branch) }
                 ?: listOf(request.sessionTitle, request.cwd, request.summary)).any { it?.contains(settings.query, ignoreCase = true) == true })
     }.sortedWith(compareBy<Interaction> { parseTime(it.expiresAt) ?: Instant.MAX }.thenBy { it.id })
 }
 
-/** Another agent's card (Codex, a compatible CLI, a runtime's) says who asks; Claude's reads as before. */
+/**
+ * Another agent's card (Codex, a compatible CLI, a runtime's) says who asks; Claude's reads as before. One that can't
+ * name its agent (a Paseo card naming only the engine, [Interaction.agentDisplayName]) says only what it wants.
+ */
 internal fun Interaction.cardTitle(res: Resources): String {
+    if (isCommandInputPermission) return res.getString(persona.feature.chat.R.string.chat_command_input_waiting)
     val who = agentDisplayName
     return when (kind) {
-        "question" -> if (who != null) res.getString(R.string.agents_card_question_by, who) else res.getString(R.string.agents_card_question)
+        "question" -> when {
+            who != null -> res.getString(R.string.agents_card_question_by, who)
+            fromOtherAgent -> CoreText.of(CoreText.Key.AskQuestion).resolve(res)
+            else -> res.getString(R.string.agents_card_question)
+        }
         // A password card names the computer it runs on (#1137).
         // One title per kind on every client (#3690); the card's summary line names the tool and what it runs.
         "permission" -> if (isSecretRun) headline.resolve(res) else {

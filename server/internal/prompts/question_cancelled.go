@@ -32,6 +32,37 @@ func RenderQuestionDefaulted(q QuestionDefaulted) string {
 	return render("agents/question_defaulted", q)
 }
 
+// QuestionAskedLater is what ask_user returns with wait false (#4928): the card is up (interaction ID) until Until
+// (MM-DD HH:MM in the user's zone), and how it ends comes later as a new message.
+type QuestionAskedLater struct {
+	ID    string
+	Until string
+}
+
+func RenderQuestionAskedLater(q QuestionAskedLater) string {
+	return render("agents/question_asked_later", q)
+}
+
 // RenderSettingUnanswered is what persona_settings returns when its approval card ended without the user's own allow
 // or deny: it expired, was closed, or someone else answered it (#3722).
 func RenderSettingUnanswered() string { return render("agents/setting_unanswered", nil) }
+
+// RenderQuestionReleased is what a waiting ask_user returns when it let go of its turn because a message waits for the
+// conversation (#7392): the card stays up (interaction ID) until Until, and how it ends comes later as a new message,
+// as with wait false.
+func RenderQuestionReleased(q QuestionAskedLater) string {
+	return render("agents/question_released", q)
+}
+
+// OutboundUnanswered is what a tool says when the confirmation card it raised before handing something out of the
+// conversation (an Agent's words, a new Agent, a to-do change, a write) ended without the user's own allow or
+// decline: Outcome (proto.Resolution.Outcome) says how it ended (expired, withdrawn, cleared, answered by someone else,
+// closed), Nothing what did not happen ("nothing was sent to that agent"). Never that the user declined.
+type OutboundUnanswered struct {
+	Outcome string
+	Nothing string
+}
+
+func RenderOutboundUnanswered(o OutboundUnanswered) string {
+	return render("agents/outbound_unanswered", o)
+}

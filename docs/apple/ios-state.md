@@ -20,6 +20,14 @@ The general performance rules (main-thread IO, `@State`, images, launch, memory)
 Background: `docs/archive/apple/live-updates.md` (three instances of "push interrupts an action").
 The root causes, the staged plan and the measurements after each step are in `docs/archive/apple/ios-state-records.md`.
 
+## Switching hubs with reads in flight
+
+The sidebar can show cached conversations for the selected hub as soon as the owner switches. Inbox rows, counters, task sheets and pending actions belong to the visit that requested them. Leaving the hub clears the visible state and releases its in-flight work, so the new hub can start loading immediately.
+
+A saved Inbox list carries its source pairing. On cold launch the list can appear offline when that pairing belongs to the selected group. Older records with an address are usable when the address identifies that group unambiguously. A successful refresh replaces an unattributed record. Pending Agent handoffs also carry the source pairing so delivery to an Agent on another hub can file the original Inbox item.
+
+A group ID alone cannot identify a request after a quick switch from Home to Work and back to Home. Each completion must still belong to the current visit before publishing data, changing a badge, reporting an error, or releasing a pending operation. This also applies to a follow-up write scheduled after a successful request. The hub switch and Inbox store tests delay responses across the switch to exercise these cases.
+
 ## Current data flow
 
 ```
@@ -85,7 +93,8 @@ Step 6 (#270) made the hub send `sessions_delta`: it remembers the sessions sent
 
 The most expensive part of a push is the Agents list body (grouping, sorting, folding, counting), so its `AgentsFeed` publishes structure separately from rows:
 - One `AgentsFeed.Row` (`@Observable`) per Agent; rows (`SlotRow` / `CompactSlotRow`) read it, and a push updates only the changed `Row`s;
-- `sessions`, read by list body, is replaced only when structure changes: compare `AgentsFeed.shape`, i.e. sessions with row-only fields removed (`rev`, last line, ports, queue, suggestions, modes, model, seen time; time rounded to minutes; sub-Agents and background tasks reduced to whether any are running);
+- `sessions`, read by list body, is replaced only when structure changes: compare `AgentsFeed.shape`, i.e. sessions with row-only fields removed (`rev`, last line, ports, queue, suggestion text and its risk flag, modes, model, seen time; time rounded to minutes; sub-Agents and background tasks reduced to whether any are running);
+  a bounded summary merge preserves both suggestion fields with the other chat-only details, while the open-chat comparison still sees a risk-only change and redraws the pill;
 - during search the list filters by last line, so last line becomes structural (`searching`);
 - holding and critical bypass stay: `Row`s and structure land together, and critical updates update only listed rows too (`landCritical`);
 - `probe.agents-list` reads each row (`AgentsListProbe`), measuring what's drawn, not the list structure.
@@ -123,7 +132,11 @@ Truthfulness: time updates on every push (`AgentTime` lands with `show()` and is
 - The list's derived data is an immutable `AgentListProjection` (#1231): filters and counts, pins, the Repository/Project tree,
   repository headers, quiet flags and those sections' row entries, built once per published key (`AgentListProjectionCache.Key`:
   the feed's structural `revision`, every hub group's link identity, address and token, and small settings such as grouping,
-  filter, search, pins, mutes and the held row). An unchanged retained page reads the published value without touching the
+  filter, search, pins, mutes, the held row and the rows held after they were read during the visit, `heldSeen`, #12514).
+  The rows the list shows as Unread or Just finished come out of the projection (`needsSeen`) into
+  `AppModel.shownThisVisit`, which no view watches; only a row that is seen since moves into `seenThisVisit`, the part of
+  the key (`markSeen`, or `holdNotedSeen` where the lists land). A row that finishes derives the list once, as before
+  #12514; a row read changes the key in the same turn as its state, so it too derives the list once. An unchanged retained page reads the published value without touching the
   inventory. The first value, settings changes, critical landings, appended pages and credential changes are derived at once
   on the main actor. Ordinary structural revisions, including what a released hold lands, are derived off the main actor from
   a value snapshot by one serial worker. One derivation runs at a time and only the newest request waits behind it, so a
@@ -157,7 +170,7 @@ Two checks preserve steps 1–3; regressions turn tests red:
 - `RenderBudgetTests` fails above budget: with the page at rest, a push changes one field in one session (average of 5 per type); views recomputed per push must stay within budget.
   Budgets are the numbers in "Cost of one push" above: Agents list `rev` 1 (that row's time), `last` 2 (that row and its time), Agent chat and Persona chat both 0;
   one extra call across 5 pushes is allowed (0.2, a row's time happens to cross its refresh boundary); two extra calls count as regression.
-- `AllSessionsReadersTests` (PersonaTests, source scan): only Agent-listing views under `Persona/Views` and `Mac` may read `allSessions`; each file's read count and reason are registered in the test,
+- `AllSessionsReadersTests` (PersonaTests, source scan): only Agent-listing views under `Persona/Views` may read `allSessions`; each file's read count and reason are registered in the test,
   and adding or removing a read requires updating the registration:
   - single-session displays read `model.session(_:)` cells;
   - actions needing all sessions only when tapped (@ menus, quoting another session, next / previous Agent, terminal space switching) read `model.sessionsNow`: the same data as `allSessions`, unobserved,
@@ -214,7 +227,9 @@ After any push sequence combined with any actions ends, the screen returns to hu
 
 ### Snapshot refresh ownership (#1634)
 
-Todo and session invalidations use `apple/Persona/App/CoalescedRefresh.swift`: one active read and one latest dirty follow-up, without a fixed cooldown or a new freshness delay. Hints received during a read merge; the trailing read reconciles them. A fast read that finishes before the next hint may still produce one GET per hint. Single-flight is not a request-rate quota, and reducing full todo bodies further depends on a compatibility-preserving manager-side delta/conditional protocol.
+Todo and session invalidations use `apple/Persona/App/CoalescedRefresh.swift`: one active read and one latest dirty follow-up, without a fixed cooldown or a new freshness delay. The to-do pushes (`{"type":"todos"}`, and the assistant feed's task / receipt / review / report items) go through `TodoStore.pushed` first (#16760): a pushed read starts at once after a quiet spell, and the pushes during it and the wait after it end become one read after that wait; the wait starts at 2 s and doubles while pushes keep coming (2, 4, 8, at most 10 s), back to 2 s after a whole wait without a push, so a minute of reports reads the list about 9 times instead of 60; while the hello lists `todo_revision` it asks `GET /api/v1/todos/revision` with the revision the held rows are current at (the list's `X-Persona-Todos-Revision`) and reads nothing on 304; while the Persona tab is not in front a push waits for it, at most 30 s, so badges and widgets still catch up. Connecting, switching hubs, pull to refresh and a write's confirmation read at once as before. A busy Agent's progress reports used to read the whole list (megabytes on a big hub) once each. The direction tree's pushes re-read the assistant settings only for a conversation-backed direction id not read for before (`AppModel.directionsReadFor`): a direction whose conversation the settings never list (archived, on another computer, in another space) re-read them on every push. The hub's session lists add one bound (#9487, the web's #9042): their hint reads go at most once per window (`apple/Persona/App/HintWindow.swift`), 2 s while no Agents list is in sight and 1 s while one is (#16758); the first hint after a quiet window reads at once, the hints inside a window share one read at its end (so the last change of a burst is always read), and a list coming into sight reads what waits at once (`RuntimeSessionLists.listInSight`, from `AgentsCoverWatch`). In sight a hint waits at most 1 s, about what a read already in flight cost before, so the timeliness table keeps its meaning for what is on screen. A busy hub sends about one hint a second per busy machine; before #16758 a list in sight read for each one, and out of sight before #9487 that was a list read and a counts read for each. Hints received during a read merge; the trailing read reconciles them. A fast read that finishes before the next hint may still produce one GET per hint. Single-flight is not a request-rate quota, and reducing full todo bodies further depends on a compatibility-preserving manager-side delta/conditional protocol.
+
+Seen reconciliation has the same independent-read boundary (#12770). The first list that proves a mark recorded starts a 15-second settling window; `SeenOutbox` holds only rows with the pre-open `seen_at`, no send path resends it, and new activity ends it immediately. Expiry is evaluated by the existing landings and local actions, with no new timer. `SessionListPage.counts` is requested only for an unfiltered root or a filtered section on a `sessions_page_counts` hub, on first / initial `since` reads. `SessionListModel` publishes those counts with their row IDs and `keepSeen` adjusts only that coupled set; a filtered root keeps its separate all-state count read, and every standalone count remains unadjusted. Cursor continuations retain the first answer's coupled counts rather than replacing them with a separate read.
 
 Manual reads share an eligible active or queued read. Post-write confirmation cannot join a GET started before the write; todo publication is fenced by hub generation and local mutation revision. A cancelled UI waiter does not cancel another owner's shared read. Reset ends old waits and rejects late old-generation data. Session refresh preserves its frozen paging window and delta checkpoint; a manual refresh absorbs the existing short hint-merging task without swallowing its last invalidation.
 
@@ -315,7 +330,7 @@ The behavior before #1046 (several separate truths), its measurements and the pl
 | 1 | Streaming at latest: drag up about 40 pt and release | Stays within 100 pt and keeps following; nothing withheld, no ↓, the stream keeps arriving |
 | 2 | Flick toward latest | From a screen up, the glide reaches latest and follows, ↓ doesn't flash; a short flick from far up stays in history: reading, ↓, withheld |
 | 3 | At latest, expand the running turn's work row, then collapse it | The heading moves under the top bar (#1173) and stays still while the turn grows below it: holding, never withheld. Collapsed: at latest, following, no ↓ |
-| 4 | Keyboard opens / closes at latest | At latest, following, ↓ doesn't flash |
+| 4 | Keyboard opens, then closes with the composer's Hide Keyboard (a tap on the page could open the row under it, #4813), at latest | At latest, following, ↓ doesn't flash, nothing opened |
 | 5 | Send a message while reading history | At latest, following, nothing withheld |
 | 6 | Pushes while reading history, then tap ↓ | While reading, ↓ stays and new content is withheld; after ↓: at latest, following, no ↓ |
 | 7 | Leave the chat and open it again | At latest, following, ↓ doesn't flash on entry |
@@ -324,6 +339,7 @@ The behavior before #1046 (several separate truths), its measurements and the pl
 | 10 | Several pending cards over the chat (#939) | At rest: no ↓, following; scrolled up, ↓ sits clear of the cards and returns to latest |
 | 11 | Flick up from latest and tap ↓ while the list still glides (#3027) | The glide stops at once; at latest within 0.7 s, following, no ↓, never reading again |
 | 12 | The same in Persona's chat while its turn runs | As 11, then keeps following the steps the turn adds |
+| 13 | A long Agent chat at work (tall messages, screenshots): a work line opened and folded, then read a few screens up, let go at rest, a reply streams meanwhile and is still being written when ↓ is tapped, then written (#4788) | At the newest end and staying there while the reply is written, its newest line on screen, ↓ gone; never put back where the user read |
 
 ### How ↓ gets there (#3027)
 
@@ -341,6 +357,30 @@ rather than asking SwiftUI's `ScrollPosition`:
    at once. A finger on the list ends it where it is, and the release decides as always.
 4. Meanwhile `contentArrived` does not jump (it would cut the glide short; offset 0 stays the newest end whatever streams
    in). Once there: the geometry is read from the list (#1211), and following catches up with what came in.
+5. SwiftUI's stored `ScrollPosition` is forgotten on the tap and set to the newest end once there (#4788). The jump moves
+   the scroll view, not that position. Once any row has been opened or folded (`ChatPin.letGo` replaces the position
+   with one that names rows), the user's own scrolling stores the row it leaves on screen; the next change of content
+   (the rows held back while reading, let in by the tap, a streamed line) made SwiftUI put the list back on that row,
+   during the jump or just after it. By then the chat followed, so ↓ was gone and nothing brought the list back. `ChatPin`
+   forgets the position before it moves the list for the same reason. 0.3 s after landing the list is looked at once more:
+   if anything took it from the newest end while the chat follows, it goes there again (logged as `chat-jump`).
+
+### Every other jump (#5076)
+
+The chat's other animated jumps to its newest end run the same way on iPhone and iPad (`ChatJumpRun`), not through
+SwiftUI's animated `ScrollPosition`, which drew every text on screen again on every frame (in a long Chinese answer,
+most of each frame: docs/lessons/ios.md「Animated jumps redraw every text they pass」):
+
+- To the newest end, animated (`scrollToEnd(animated: true)`): a message sent while reading the history, following
+  catching up more than a screen away, a held row let go. As ↓: the position is forgotten first, the jump runs, the
+  geometry is read once there and looked at again 0.3 s later.
+- To a line (the edge navigator's line, a quote's message, a call): SwiftUI's animated `scrollTo(id:anchor: .center)`
+  as before. Run on the list, a far one cost a longer frame than SwiftUI's own worst there, and one partly on screen
+  moved where SwiftUI's did not (docs/lessons/ios.md「Animated jumps redraw every text they pass」).
+- Offsets stay on whole pixels on the way; the last frame is the exact target. Reduce Motion: there at once.
+- `-showSwiftUIJumps YES` (DEBUG) keeps SwiftUI's animated scroll for these too, to measure against in one build
+  (`-showJumpPerf`, `-showAutoScroll`'s sweep, which runs on the list by default; docs/operations/testing.md「Long Agent
+  answer (#4970)」). The Mac keeps SwiftUI's (frozen).
 
 ↓ acts the moment the finger lands, a glide or not: a UIKit view laid over the button takes the touch
 (`JumpArrowTouch`; a tap on the SwiftUI `Button` during a glide did nothing on phones,
@@ -359,12 +399,14 @@ and each write recomputes the whole page). `atBottom`, `followsEnd`, `scratch.la
 | --- | --- | --- |
 | `scrolled(gap:)` | `onScrollGeometryChange` | Updates only `near` (≤ 100 pt from latest); records `draggedAway` if the finger is down and leaves tolerance |
 | `touched()` | Scroll phase enters `tracking` / `interacting` | Records finger on list; no transitions afterward |
-| `released()` | Scroll phase returns to `idle` (previously not `animating`) | Counts only after `touched`: `near` → `following`, otherwise `reading` |
+| `released()` | Scroll phase returns to `idle` from `interacting` / `decelerating` | Counts only after `touched`: `near` → `following`, otherwise `reading` |
+| `tapped()` | Scroll phase returns to `idle` from `tracking` (a tap or a press held still: the list never scrolled, #3005) | Clears `touching` and `draggedAway`; decides nothing, an anchored hold stays |
 | `follow()` | Tap ↓, send, own message enters transcript, switch session / sub-Agent, return to chat, collapsed content fits a screen (#686) | `following` |
 | `read()` | Jump to quoted message, tool call, or debug scroll upward | `reading` |
 | `land()` / `landed()` | Land at saved position or start of latest answer | `landing`, decide by `near` at finish; if user takes over mid-way, release position wins |
 | `hold()` / `endHold()` | Expand / collapse work row (`changeWork`), ends after `ChatPin.holdTime` (1.5 s) | `holding`, then **restore previous state** |
 | `hold(anchored: true)` | Expand work row while following | `holding`, uncapped: heading stays put (at latest, moves below top bar, #1173), running turn keeps growing; user release decides by position, ↓ / send resumes following, collapse resumes following and scrolls to latest |
+| `toggledRow(closing:atNewest:)` | A row opened or closed in place (`toggleInPlace`: a tool call, a thought, a card), while following or about to (#3005, #3757) | `.kept`: `holding`, anchored on the tapped row (`ChatPin.toggled`, a kept hold): new steps, the turn's answer and the next turn come in under it without moving it; ↓ / send / the user's own scroll end it. `.rising`, opened at the newest end while following: anchored too, the row first rising to just under the top bar (`ChatPin.hold(rise:)`) as what opened and what comes in next grow up from the newest end, which stays on screen. `.moment`, closed at the newest end while following: still following, the list back at the newest end; or while reading: nothing |
 
 Derived: following `follows = mode == .following && !touching`; withholding `holdsBack = mode == .reading || touching || draggedAway`; ↓ `arrow = !near && (mode != .following || draggedAway)`,
 plus `settled` after entering the chat. `frozen` snapshots are taken and cleared with `holdsBack`.
@@ -379,6 +421,34 @@ Why it works this way:
   - Expanding a step below a persistently pinned heading initially replaced the heading's pin with that step's short 1.5 s pin; afterward neither was pinned. Now rows newer than the heading don't get separate pins (the pinned heading keeps the interval stable);
     older rows pin normally, then resume the heading pin; collapsing or expanding another row converts the persistent pin to 1.5 s from now (`ChatPin.unkeep`).
     (`RunningChatTests.testARunningTurnNeitherBlanksNorJumps`'s reported "56 pt up/down jump" was a probe reading the wrong position; the screen didn't move pixel by pixel, see `docs/lessons/ios.md`.)
+- **A row toggled in place anchors where the chat would follow** (`ChatFollow.toggledRow`, #3005): a tool row opened in the running turn used only the pin's short hold,
+  which ends once the row is back in place, and left following on. The next step, the turn's answer or the next turn then took the list to the newest end, the rows
+  just opened off the top; it looked as if they had closed. Now the tap holds the list anchored on that row (a kept pin hold), as a work line opened at the newest end is,
+  until ↓, sending or the user's own scroll. Reading further up nothing comes in anyway, so nothing changes there.
+  The tap itself is no scroll (`tapped()`): SwiftUI reports a tap in the list as `tracking` → `idle`, and taken for the end of a scroll it ended
+  every anchor and let "near the newest" decide, so after any tap on a row within 100 pt of the newest end the next push took the list there.
+  And the list's bottom edge: drawn upside down from it, everything on the list moves when what sits under it (the queue strip, a card, the
+  mode bar, the plan pill) comes or goes. Taking the queued message as the next turn started moved the open rows 60 pt down. A held row is put
+  back by how far that edge moved on screen (`ChatPin.resized`), a glide under way with it; not for the keyboard, above which the newest stays
+  as before. Folded at the newest end, the list glides to the newest end with the offset set every display frame (`ChatPin.glide`), not UIKit's
+  animated scroll, which ran from wherever SwiftUI had put the offset in the same pass.
+  A work line folded in the middle where the chat would follow stays anchored on its header too; going back to the newest end 1.5 s later moved
+  the list by itself. Only a fold the list cannot keep the header for (at the newest end, what is left under it shorter than the screen) glides there
+  and follows again (`ChatPin.landed`, #1173). While a hold is kept, any move of the offset but the user's finger or a glide is put back in the
+  same pass (`ChatPin.keepHeld`, KVO on `contentOffset`): as a step came in under an open row, the list was now and then set back after the pin
+  had moved it, the row 56 pt up while SwiftUI still reported it in place.
+- **At the newest end, what opens grows upward** (`.rising`, the user's rule, #3757; docs/design/DESIGN_SYSTEM.md 4.7.1): kept still there, a row opened at the
+  newest end pushed the newest end off below the composer, and the chat seemed to stop following. Now it rises with what opened, as a work line opened there
+  always has (#1173), and with what comes in after, until it is under the top bar; only then does the newest end leave the screen and ↓ show. A run of tool
+  chips does the same, and a work line follows the same rule closed (`changeWork`). Closed at the newest end while following, a row leaves the chat following: the pin glides the list back to the newest end.
+- **At the oldest end the list goes past its old length at once** (`ChatPin.known`, #3757): the scroll view's content size follows the rows a pass
+  late, and the pin bounded where the list may go by the held header's far edge only. At the oldest end that kept the list a frame or two short of
+  where the header needed it, which showed the header 116–150 pt up as a work line opened there and again as its steps came in. The bound is now the
+  header's far edge plus whatever lay beyond it when the hold began: what opens or closes lies between the header and the newest end.
+- **The hold waits for what comes from the hub** (`ChatPin.awaiting`, #3757): a work line the hub folded fetches its steps when opened, and on a phone's network
+  they arrived a second after the tap, after the pin had stopped watching the content (0.72 s) and nearly at the end of its hold. Inserted under the header in one
+  pass, they pushed it past the top of the screen, out of the lazy list; nothing put it back and the list fell onto a later message. `FoldedWorkRow`'s fetch
+  (`openFold`) now runs inside the hold, which lasts until the steps are in and then watches the content again from where the header is held.
 - **Withhold while the finger is down (including inertia after release), then decide by position** (`holdsBack` includes `touching`): in an inverted list, growth at latest pushes content under the finger upward,
   causing 23 pt and 39 pt movement during a light drag while streaming. Release within tolerance resumes following, so a short look upward doesn't stop the stream, bringing held content in together. Leaving tolerance separately records `draggedAway` to control ↓.
 
@@ -387,7 +457,7 @@ Why it works this way:
 Measurement: decode simulator recordings frame by frame, calculate content displacement relative to the previous frame, last-row distance from the composer, and "large change then reversal within a frame" jumps. In the App, `-scrollTrace YES`
 records UIKit / AppKit offset, content height, finger / inertia, and follow state each frame (`ScrollTrace`). Cases: `StreamingScrollTests` (mock `/mock/say?preset=markdown`:
 code blocks, tables, lists, delta every 80 ms like the hub; `&late=600` clears first and sends the committed message 600 ms later). A locked Mac can't record the screen and has no real trackpad:
-`MacScrollLab` sends synthetic two-finger scroll and inertia to the list, rendering the window every 0.1 s (`docs/apple/mac.md`). Tools live in `scripts/diag/stream-scroll/`.
+`MacScrollLab` sent synthetic two-finger scroll and inertia to the list, rendering the window every 0.1 s (`docs/archive/apple/mac.md`). Tools live in `scripts/diag/stream-scroll/`.
 
 | Symptom (before the fix) | Cause | Fix |
 | --- | --- | --- |

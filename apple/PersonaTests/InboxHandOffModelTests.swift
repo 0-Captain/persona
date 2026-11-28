@@ -1,18 +1,20 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Hand to AI (docs/assistant/inbox.md "Item actions", #1194): Persona's main chat is the default and goes through the
-/// item's hand-off, Also Mark as Done follows the target until the user sets it, a retry of the same hand-off keeps its
-/// client id and text only while it may have gone, and an older hub gets the text as a plain message.
+/// item's hand-off, Also Mark as Done stays off for every target until the user sets it, a retry of the same hand-off
+/// keeps its client id and text only while it may have gone, and an older hub gets the text as a plain message.
 @MainActor
 struct InboxHandOffModelTests {
     private final class Calls {
         var handOffs: [(id: String, text: String, clientID: UUID)] = []
         var opened: [(key: SessionKey, text: String, clientID: UUID)] = []
         var asked: [String] = []
+        var askedClientIDs: [UUID] = []
         var started: [String] = []
-        var agents: [(key: SessionKey, text: String)] = []
+        var agents: [(key: SessionKey, text: String, markDone: Bool)] = []
         var agentAccepted = true
         var agentFiled = false
         var agentError: String?
@@ -55,9 +57,11 @@ struct InboxHandOffModelTests {
                 if !calls.failures.isEmpty { throw calls.failures.removeFirst() }
                 return Self.main
             },
+            record: { _, _, _, _, _ in },
             showMain: { calls.opened.append(($0, $1, $2)) },
-            plainToMain: {
-                calls.asked.append($0)
+            plainToMain: { text, clientID in
+                calls.asked.append(text)
+                calls.askedClientIDs.append(clientID)
                 if !calls.askFailures.isEmpty { throw calls.askFailures.removeFirst() }
                 return Self.main
             },
@@ -65,11 +69,12 @@ struct InboxHandOffModelTests {
                 calls.started.append($0)
                 return Self.fresh
             },
-            sendToAgent: { key, text, _ in
-                calls.agents.append((key, text))
+            sendToAgent: { key, text, markDone in
+                calls.agents.append((key, text, markDone))
                 if let delay = calls.agentDelay { try? await Task.sleep(for: delay) }
                 return calls.agentAccepted ? InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: calls.agentFiled) : .failed(calls.agentError)
             },
+            waitForNewAgent: { _, _ in .sent },
             open: { calls.went.append(($0, $1)) },
             markDone: { calls.done += 1 }))
     }
@@ -90,18 +95,27 @@ struct InboxHandOffModelTests {
         #expect(calls.done == 0 && calls.started.isEmpty && calls.asked.isEmpty && calls.agents.isEmpty)
     }
 
-    @Test func markAsDoneFollowsTheTargetUntilTheUserSetsIt() async {
+    @Test func markAsDoneStaysOffForEveryTargetUntilTheUserSetsIt() async {
+        let agent = SessionKey(machineID: "m", sessionID: "a")
+        for target: InboxHandOffModel.Target in [.main, .newChat, .agent(agent)] {
+            #expect(!InboxHandOffModel.marksDone(target))
+        }
+
         let m = model(Calls())
         m.target = .newChat
-        #expect(m.markDone)
-        m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
-        #expect(m.markDone)
+        #expect(!m.markDone)
+        m.target = .agent(agent)
+        #expect(!m.markDone)
         m.target = .main
         #expect(!m.markDone)
         m.setMarkDone(true)
         m.target = .newChat
         m.target = .main
         #expect(m.markDone) // the user's choice stays
+        m.setMarkDone(false)
+        m.target = .agent(agent)
+        m.target = .newChat
+        #expect(!m.markDone) // so does an explicit choice to leave the item open
 
         let calls = Calls(), checked = model(calls)
         checked.setMarkDone(true)
@@ -109,16 +123,30 @@ struct InboxHandOffModelTests {
         #expect(calls.done == 1 && calls.opened.count == 1)
     }
 
-    @Test func aNewChatAndAnAgentGetTheTextAndFileTheItem() async throws {
+    @Test func aNewChatAndAnAgentGetTheTextAndLeaveTheItemOpen() async throws {
         let calls = Calls(), m = model(calls)
         m.target = .newChat
         let started = await m.send(ask: "a")
-        #expect(started && calls.started.count == 1 && calls.done == 1 && calls.handOffs.isEmpty)
+        #expect(started && calls.started.count == 1 && calls.done == 0 && calls.handOffs.isEmpty)
         let agent = SessionKey(machineID: "m", sessionID: "a")
         m.target = .agent(agent)
         let sent = await m.send(ask: "b")
         let a = try #require(calls.agents.first)
-        #expect(sent && a.key == agent && ContextRef.parse(a.text).rest == "b" && calls.done == 2 && calls.handOffs.isEmpty)
+        #expect(sent && a.key == agent && ContextRef.parse(a.text).rest == "b" && !a.markDone && calls.done == 0 && calls.handOffs.isEmpty)
+    }
+
+    @Test func aUsersMarkAsDoneChoiceStillFilesNewChatsAndAgents() async throws {
+        let calls = Calls(), m = model(calls)
+        m.target = .newChat
+        m.setMarkDone(true)
+        let started = await m.send(ask: "a")
+        #expect(started && calls.done == 1)
+
+        let agent = SessionKey(machineID: "m", sessionID: "a")
+        m.target = .agent(agent)
+        let sent = await m.send(ask: "b")
+        let a = try #require(calls.agents.first)
+        #expect(sent && a.markDone && calls.done == 2)
     }
 
     @Test func handOffListsOnlyAgentsThatCanTakeAMessage() throws {
@@ -149,6 +177,7 @@ struct InboxHandOffModelTests {
         let calls = Calls(), m = model(calls)
         calls.agentDelay = .milliseconds(100)
         m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
+        m.setMarkDone(true)
         let sending = Task { await m.send(ask: "a") }
         try await Task.sleep(for: .milliseconds(20))
         #expect(m.sending && calls.done == 0)
@@ -160,6 +189,7 @@ struct InboxHandOffModelTests {
         let calls = Calls(), m = model(calls)
         calls.agentFiled = true
         m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
+        m.setMarkDone(true)
         #expect(await m.send(ask: "a"))
         #expect(calls.done == 0)
     }
@@ -311,7 +341,7 @@ struct InboxHandOffModelTests {
         let went = await m.send(ask: "a")
         #expect(went && errors == [String(localized: "It may have reached the computer already. Check the chat before sending it again."),
                                    String(localized: "Can't reach the hub"), nil,
-                                   String(localized: "The manager is offline or restarting. Try again shortly."), Self.lookAgain])
+                                   String(localized: "The assistant is offline or restarting. Try again shortly."), Self.lookAgain])
         #expect(calls.handOffs.count == 6 && Set(calls.handOffs.map(\.clientID)).count == 1 && calls.opened.count == 1)
     }
 
@@ -343,6 +373,7 @@ struct InboxHandOffModelTests {
         calls.askFailures = [URLError(.timedOut)]
         let first = await m.send(ask: "a")
         #expect(!first && m.error == look && calls.asked.count == 1)
+        #expect(calls.askedClientIDs == [calls.handOffs[0].clientID])
         let second = await m.send(ask: "a")
         #expect(!second && m.error == Self.lookAgain && calls.asked.count == 1)
         #expect(calls.handOffs.count == 2 && calls.handOffs[0].clientID == calls.handOffs[1].clientID)
@@ -410,7 +441,7 @@ struct InboxHandOffModelTests {
             errors.append(m.error)
         }
         #expect(errors == [String(localized: "The request timed out. Try again later."), "Bad Gateway", "no such item",
-                           String(localized: "The manager is offline or restarting. Try again shortly."),
+                           String(localized: "The assistant is offline or restarting. Try again shortly."),
                            String(localized: "Can't reach the hub")] && calls.handOffs.isEmpty)
         let went = await m.send(ask: "a")
         #expect(went && calls.handOffs.count == 1)
@@ -428,7 +459,7 @@ struct InboxHandOffModelTests {
         c.failures = [APIError(status: 405, message: "Method Not Allowed")]
         c.askFailures = [APIError(status: 503, message: "Persona is offline", fields: ["code": "assistant_offline"])]
         let wentAnyway = await checked.send(ask: "a")
-        #expect(!wentAnyway && c.done == 0 && checked.error == String(localized: "The manager is offline or restarting. Try again shortly."))
+        #expect(!wentAnyway && c.done == 0 && checked.error == String(localized: "The assistant is offline or restarting. Try again shortly."))
         c.failures = [APIError(status: 405, message: "Method Not Allowed")]
         _ = await checked.send(ask: "a")
         #expect(c.done == 1 && c.asked.count == 2 && c.handOffs[0].clientID != c.handOffs[1].clientID)
@@ -497,6 +528,29 @@ struct InboxHandOffModelTests {
         #expect(await m.send(ask: "c"))
         m.open()
         #expect(calls.went.last?.target == .agent(agent) && calls.went.last?.key == agent && calls.went.count == 3)
+    }
+
+    /// The Mac sheet (#5921): a send opens nothing while the sheet is up; once it has closed, where it went opens once.
+    @Test func aSendFromTheSheetOpensOnlyOnceTheSheetHasClosed() async {
+        let calls = Calls(), m = model(calls)
+        m.target = .newChat
+        #expect(await m.send(ask: "a"))
+        m.openWhenClosed()
+        #expect(calls.went.isEmpty && m.opensWhenClosed)
+        m.closed()
+        #expect(calls.went.count == 1 && calls.went[0].target == .newChat && calls.went[0].key == Self.fresh)
+        m.closed() // a second disappearance opens nothing more
+        #expect(calls.went.count == 1 && !m.opensWhenClosed)
+    }
+
+    @Test func aSheetClosedWithoutASendOpensNothing() async {
+        let calls = Calls(), m = model(calls)
+        m.closed() // Cancel
+        calls.failures = [APIError(status: 400, message: "no")]
+        #expect(!(await m.send(ask: "a")))
+        m.openWhenClosed() // nothing went, so nothing is waiting
+        m.closed() // Cancel after the error
+        #expect(calls.went.isEmpty && !m.opensWhenClosed)
     }
 
     @Test func aFailedSendHasNowhereToOpen() async {
@@ -655,5 +709,39 @@ struct InboxHandOffDeliveryTests {
         let result = await model(hub).sendForHandOff(key, text: "context")
         #expect(!result.delivered)
         #expect(result.error?.contains("Finish the draft on the computer first") == true)
+    }
+}
+
+extension InboxHandOffDeliveryTests {
+    @Test func aQueuedHandOffFilesOnItsSourcePairingAfterSwitchingToTheAgentsHub() async throws {
+        let source = FakeHub(url: "https://inbox.example"), destination = FakeHub(url: "https://agent.example")
+        let path = "/api/v1/inbox/same-id/done"
+        source.on("POST", path, json: #"{"ok":true}"#)
+        destination.on("POST", path, json: #"{"ok":true}"#)
+        let first = PairedHub(id: "source", config: source.client.config, group: "")
+        let second = PairedHub(id: "destination", config: destination.client.config, group: "g2")
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.registry = HubRegistry(hubs: [first, second])
+        model.hubGroup = "g2"
+        model.linkHooksForTests = (transport: try #require(source.client.transport), socket: { SyncSocket() })
+        model.buildLinks()
+        defer { for link in model.links { link.live.disconnect() } }
+        try #require(model.link("g2")).transportForTests = destination.client.transport
+        var message = PendingMessage(text: "Pass it on", images: [])
+        message.inboxHandOff = .init(itemID: "same-id", manager: "owner", sourceGroup: "", sourcePairing: "source")
+        let restored = try JSON.decoder.decode(PendingMessage.self, from: JSON.encoder.encode(message))
+        let target = SessionKey(group: "g2", machineID: "m", sessionID: "agent")
+        #expect(model.completeInboxHandOff(target, restored))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while source.sent("POST", path).isEmpty && destination.sent("POST", path).isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(source.sent("POST", path).map { $0.headers[APIClient.managerHeader] } == ["owner"])
+        #expect(destination.sent("POST", path).isEmpty)
+
+        let legacy = try JSON.decoder.decode(PendingMessage.InboxHandOff.self, from: Data(#"{"itemID":"same-id","filed":false}"#.utf8))
+        #expect(legacy.filingGroup(in: model.registry, destination: "g2") == nil)
+        #expect(legacy.filingGroup(in: HubRegistry(hubs: [second]), destination: "g2") == "g2")
+        #expect(restored.inboxHandOff?.filingGroup(in: HubRegistry(hubs: [second]), destination: "g2") == nil)
     }
 }

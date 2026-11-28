@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,6 +75,23 @@ func deadlineText(l i18n.Lang, loc *time.Location, deadline time.Time, reversibl
 	return i18n.T(l, "assistant-reports.deadline_overdue", args)
 }
 
+// Older task decisions may recommend an action only the owner can perform. Outside decisions deliver
+// the option to its source, so the source's label does not make it a hub terminal action.
+func (a *acceptAsk) manualTerminalRecommendation(agents []TodoAgent) bool {
+	return a.OutsideID == "" && decideAsk(a) && terminalResumeLabel(a.Recommend, agents)
+}
+
+func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time, agents []TodoAgent) string {
+	if !a.Deadline.IsZero() && a.manualTerminalRecommendation(agents) {
+		args := i18n.Args{"when": a.Deadline.In(loc).Format("01-02 15:04")}
+		if now.Before(a.Deadline) {
+			return i18n.T(l, "assistant-reports.deadline_manual_resume", args)
+		}
+		return i18n.T(l, "assistant-reports.deadline_manual_resume_overdue", args)
+	}
+	return deadlineText(l, loc, a.Deadline, a.Reversible, now)
+}
+
 // defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
 func defaultReason(l i18n.Lang, loc *time.Location, deadline time.Time) string {
 	return i18n.T(l, "assistant-reports.deadline_taken_reason", i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")})
@@ -80,9 +100,13 @@ func defaultReason(l i18n.Lang, loc *time.Location, deadline time.Time) string {
 // sweepDecisionDeadlines handles every decision whose deadline passed unanswered: the supervised tasks' and the
 // questions' that became to-dos.
 func (s *Service) sweepDecisionDeadlines(now time.Time) {
+	s.sweepAgentDecisionReplies()
+	// A reversible default may fire at its deadline. Irreversible reminders older than the recheck age are held here,
+	// then the age sweep returns those facts to the supervisor before any held-decision push can reach the owner.
 	s.sweepTaskDeadlines(now)
+	s.sweepDecisionAges(now)
+	s.sweepWaitingDecisions(now)
 	s.sweepAskDeadlines(now)
-	s.sweepDecisionAges(now) // after the deadlines: a decision taken by default is not rechecked (decision.go)
 }
 
 // goSweepDecisionDeadlines runs sweepDecisionDeadlines off acceptLoop (a send to an agent being resumed can take
@@ -99,66 +123,93 @@ func (s *Service) goSweepDecisionDeadlines(now time.Time) {
 
 // taskDeadlineDue: decision a waits past its deadline and was not handled yet.
 func taskDeadlineDue(a *acceptAsk, now time.Time) bool {
-	return a != nil && decideAsk(a) && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && !a.Deadline.IsZero() && a.DueAt.IsZero() &&
-		!now.Before(a.Deadline)
+	return a != nil && decideAsk(a) && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && a.AgentReply == nil && !a.Deadline.IsZero() && a.DueAt.IsZero() &&
+		a.RecheckAt.IsZero() && !now.Before(a.Deadline)
 }
 
 // sweepTaskDeadlines: a reversible decision past its deadline takes its recommendation (acceptTryAs, by default); one that
-// cannot be undone is marked handled and reminded once (remindOverdue).
+// cannot be taken by the hub is marked handled and reminded once (remindOverdue).
 func (s *Service) sweepTaskDeadlines(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("decision deadlines: load tasks: %v", err)
+		return
+	}
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
 		b.mu.Unlock()
 		return
 	}
-	var due []string
+	due := map[string]time.Time{}
 	for id, a := range b.asks {
 		if taskDeadlineDue(a, now) {
-			due = append(due, id)
+			due[id] = a.AskedAt
 		}
 	}
 	b.mu.Unlock()
-	slices.Sort(due)
-	for _, id := range due {
-		a, ok := s.askCopy(id)
-		if !ok || !taskDeadlineDue(&a, now) {
-			continue
+	for _, id := range slices.Sorted(maps.Keys(due)) {
+		if s.supervisorSettlePending(id, now) {
+			continue // the owner's exact choice is on its way (decision_supervisor_reply.go): no default meanwhile
 		}
-		if a.Reversible && a.Recommend != "" {
-			took, err := s.acceptTryAs(ctx, id, "", true)
-			switch {
-			case err != nil:
-				// Not retried (acceptTryAs keeps the deadline handled): the owner decides instead.
-				s.logf("task %s: deadline passed, the recommendation did not reach the agent: %v; the owner is reminded", id, err)
-				if cur, ok := s.askCopy(id); ok {
-					s.remindOverdue(ctx, id, cur)
-				}
-			case took:
-				s.logf("task %s: deadline passed unanswered: recommendation taken by default", id)
-			}
-			continue
+		if f := s.deadlineDefaultHook; f != nil {
+			f(id)
 		}
-		b.mu.Lock()
-		cur := b.asks[id]
-		if cur == nil || !cur.AskedAt.Equal(a.AskedAt) || !taskDeadlineDue(cur, now) {
-			b.mu.Unlock()
-			continue
-		}
-		cur.DueAt = now.UTC()
-		if err := s.saveAcceptErrLocked(ctx); err != nil {
-			cur.DueAt = time.Time{}
-			b.mu.Unlock()
-			s.logf("task %s: deadline: save: %v", id, err)
-			continue
-		}
-		cp := *cur
-		b.mu.Unlock()
-		s.logf("task %s: deadline passed on a decision that cannot be undone: reminded, not taken", id)
-		s.remindOverdue(ctx, id, cp)
+		s.handleTaskDeadline(ctx, id, due[id], now)
 	}
+}
+
+// handleTaskDeadline rechecks the to-do and the selected round under the same action lock as a card answer. Keep the
+// lock through delivery so an answer or replacement review cannot slip between recording a deadline and its reminder.
+func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now time.Time) {
+	s.reviewDismissals.actions.acquire(id)
+	defer s.reviewDismissals.actions.release(id)
+	if s.supervisorSettlePending(id, now) {
+		return
+	}
+	t, ok := s.todoNow(id)
+	if !ok {
+		return
+	}
+	b := &s.accept
+	b.mu.Lock()
+	a := b.asks[id]
+	if !taskDeadlineDue(a, now) || !a.AskedAt.Equal(asked) || acceptAskEnded(a, t) || acceptAskStale(a, t) || ownerDecisionReturned(t.Supervision) {
+		b.mu.Unlock()
+		return
+	}
+	if a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
+		b.mu.Unlock()
+		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
+		switch {
+		case err != nil:
+			// A failed delivery keeps the deadline handled: the owner decides instead.
+			s.logf("task %s: deadline passed, the recommendation did not reach the agent: %v", id, err)
+			s.remindOverdue(ctx, id, asked)
+		case result.taken:
+			s.logf("task %s: deadline passed unanswered: recommendation taken by default", id)
+		}
+		return
+	}
+	if decisionRecheckDue(a, now) { // non-executable defaults wait for fresh facts before reminding the owner
+		b.mu.Unlock()
+		return
+	}
+	if dismissed, err := s.decisionDismissed(ctx, t); err != nil || dismissed {
+		b.mu.Unlock()
+		return // Don't handle silences this reminder, too.
+	}
+	a.DueAt = now.UTC()
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		a.DueAt = time.Time{}
+		b.mu.Unlock()
+		s.logf("task %s: deadline: save: %v", id, err)
+		return
+	}
+	b.mu.Unlock()
+	s.logf("task %s: deadline passed without an executable default: reminded, not taken", id)
+	s.remindOverdue(ctx, id, asked)
 }
 
 // deadlineAnswered marks the deadline of task id's decision asked at handled, because the owner answered it with a
@@ -175,16 +226,20 @@ func (s *Service) deadlineAnswered(ctx context.Context, id string, asked time.Ti
 
 // remindOverdue reminds the owner of task id's decision that cannot be undone and is past its deadline: the decision
 // push again (it says it is overdue), and its card again when it had one.
-func (s *Service) remindOverdue(ctx context.Context, id string, a acceptAsk) {
-	s.pushDecision(ctx, id)
+func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time) {
+	_, _ = s.pushDecisionAbout(ctx, id, asked)
+	a, err := s.askRound(id, asked.Format(timeKeyLayout))
+	if err != nil || a == nil || a.MessageID == "" || a.DueAt.IsZero() || a.AgentReply != nil {
+		return
+	}
+	if f, ready := s.chat().Features(ctx); !ready || !f.Reports {
+		return
+	}
 	t, ok := s.todoNow(id)
-	if !ok || a.MessageID == "" {
+	if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) || ownerDecisionReturned(t.Supervision) {
 		return
 	}
-	if f, ready := s.feishuFeatures(ctx); !ready || !f.Reports {
-		return
-	}
-	mid, err := s.botPost(ctx, "", s.acceptCard(ctx, t, a, true), askSummary(s.botLang(ctx), &a))
+	mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, *a, true), askSummary(s.botLang(ctx), a), "")
 	if err != nil {
 		s.logf("task %s: deadline reminder: %v", id, err)
 		return
@@ -238,6 +293,33 @@ func readAskDeadline(a askDeadlineArgs, now time.Time) (askDeadline, error) {
 		d.Recommends = append(d.Recommends, rec)
 	}
 	return d, nil
+}
+
+// askRecommend is question i's recommended option as ask_user's arguments name it, when it is one of its options'
+// labels (a deadline requires that; without one a recommend naming no option is left out); "" for none.
+func askRecommend(a askDeadlineArgs, i int, options []proto.QuestionOption) string {
+	if i >= len(a.Questions) {
+		return ""
+	}
+	rec := strings.TrimSpace(a.Questions[i].Recommend)
+	if rec == "" || !slices.ContainsFunc(options, func(o proto.QuestionOption) bool { return strings.TrimSpace(o.Label) == rec }) {
+		return ""
+	}
+	return rec
+}
+
+// keepAskDecision keeps on ask_user card ix what its arguments said of the decision, for the history
+// (docs/protocol/protocol.md "Decision fields"): its deadline when it has one, and reversible as the asker said it (left
+// out when it said nothing; never guessed).
+func keepAskDecision(ix *proto.Interaction, a askDeadlineArgs, d askDeadline) {
+	if !d.At.IsZero() {
+		at := d.At.UTC()
+		ix.Deadline = &at
+	}
+	if a.Reversible != nil {
+		r := *a.Reversible
+		ix.Reversible = &r
+	}
 }
 
 // askDeadlineOf reads back the deadline toolAskUser wrote into ask_user ix's arguments (always an RFC 3339 time there,
@@ -330,9 +412,11 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
 		s.logf("ask_user to-do %s: deadline passed on a question that cannot be undone: reminded, not taken", id)
-		s.push(ctx, Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
+		// The owner's own decision, past its deadline: P0 even in the hub's low-distraction mode.
+		s.push(withCard(ctx, cardDecisionDeadline), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 			Title: i18n.T(l, "assistant-ask_todo.overdue_title"),
-			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now)})
+			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now),
+			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 		return nil
 	}
 	reason := defaultReason(l, loc, a.Deadline)
@@ -357,6 +441,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 				}
 			}
 		}
+		s.recordLateAnswer(a, choices, proto.AnsweredByDefault, reason)
 		s.settleAskClaim(ctx, id, true)
 		s.closeAskTodo(ctx, id)
 		s.logf("ask_user to-do %s: deadline passed unanswered: recommended options taken by default", id)
@@ -372,8 +457,9 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 			// Not taken after all, and not tried again: the owner decides instead.
 			s.logf("ask_user to-do %s: the default goes nowhere: %v; the owner is reminded", id, err)
 			s.askDefaultFailed(ctx, id)
-			s.push(ctx, Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
-				Title: i18n.T(l, "assistant-ask_todo.overdue_title"), Body: clip(oneLine(t.Title), 120)})
+			s.push(withCard(ctx, cardDecisionDeadline), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
+				Title: i18n.T(l, "assistant-ask_todo.overdue_title"), Body: clip(oneLine(t.Title), 120),
+				Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 			return
 		}
 		record(ctx)

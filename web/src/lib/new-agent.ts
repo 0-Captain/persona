@@ -1,14 +1,15 @@
 import { t } from "../i18n";
+import { agentId } from "./agent-kind";
 import { isEcho, type Seen } from "./echo";
-import { ApiError, errorText, isAbort, isTransient, sessionPath } from "./api";
+import { errorText } from "./api";
 import { parseUserText } from "./turns";
-import { imagePayload, quotePath, releaseAttachments, sendFile, type LocalAttachment } from "./attachments";
+import type { LocalAttachment } from "./attachments";
 import { uuid } from "./format";
-import { apiOp } from "./ops";
 import { currentPlatform, modName, type Platform } from "./shortcuts";
-import { href, navigate } from "./router";
-import { getState, putLaunch, upsertSession } from "./store";
-import { ultracodeErrorText, ultracodeRefused } from "./ultracode";
+import { navigate } from "./router";
+import { getState, putLaunch } from "./store";
+import type { DraftImage } from "./drafts";
+import type { ContextRef } from "./links";
 import type { Session } from "./types";
 import type { WorkspaceTarget } from "./workspace-target";
 
@@ -19,17 +20,33 @@ export interface AgentLaunch {
   machineId: string;
   cwd: string;
   launcher: string;
+  agentType?: string;
+  /** Display-only effective target resolved at launch time (never sent to POST /sessions): keeps the sidebar Starting
+   *  placeholder icon, StartingAgent header, and newly opened session composer aligned with Follow model settings. */
+  displayLauncher?: string;
+  displayEngine?: string;
+  displayModel?: string;
+  workSession?: boolean;
+  /** Start with the first message when this harness takes it as part of creation. */
+  inlinePrompt?: boolean;
   /** Picked in "New agent" for this start only (launcher-models.ts startPicks); none: the launcher's own. */
   model?: string;
   effort?: string;
+  serviceTier?: string;
+  /** Keep the launcher's native effort even when Model settings configures this launcher. */
+  launcherDefaultEffort?: boolean;
   /** Claude Code's permission mode for this start ("New agent"'s "Permission mode"); none: the launcher's own. */
   permissionMode?: string;
   /** The exact runtime workspace, scoped to machine and host; absent for an ordinary folder start. */
   workspaceId?: string;
+  /** The exact native desktop project, independent of terminal-host workspaces. */
+  desktopProjectId?: string;
   /** An explicit host stays explicit even when it equals the machine's default; none: follow the default. */
   host?: string;
   /** Turn ultracode on once Claude is up (#3428); only ever true: off is what a new Claude is (docs/protocol/protocol.md). */
   ultracode?: boolean;
+  /** Optional title source when the first message contains private project content. */
+  nameHint?: string;
   text: string;
   attachments: LocalAttachment[];
   todoId?: string;
@@ -38,6 +55,9 @@ export interface AgentLaunch {
   outgoing?: { text: string; images: { mime: string; data: string }[] };
   uploaded: Record<string, string>;
   error?: string;
+  /** The body of a shell_waiting refusal it failed with: the question the start's tab stopped on, answered from the
+   *  launch's page (lib/start-continue.ts). */
+  shellWaiting?: Record<string, unknown>;
   /** The start's op id (the hub does it once per id); `startPromptOpId` is for the Codex start with a first message. */
   startOpId: string;
   startPromptOpId: string;
@@ -45,16 +65,21 @@ export interface AgentLaunch {
   messageId: string;
   /** The hub answered that it doesn't know how this went: only the person can say whether to go on. */
   uncertain?: boolean;
-  /** The start failed in a gap and the hub may have it: Retry repeats it unchanged, under the same op id. */
+  /** The target is locked on retry: work-session choices or a start that the hub may already have. */
   repeatOnly?: boolean;
+  /** A native session exists but desktop setup has not acknowledged completion. */
+  desktopSetupIncomplete?: boolean;
   clearable?: string;
   draft?: string;
+  /** Epoch ms when a launch with an initial prompt entered handoff, keeping the session working until the hub reports working (#12380). */
+  handoffAt?: number;
 }
 
-export function launchAgent(input: Pick<AgentLaunch, "machineId" | "cwd" | "workspaceId" | "launcher" | "model" | "effort" | "permissionMode" | "host" | "ultracode" | "text" | "attachments" | "todoId">) {
+/** `open: false` starts it without opening its conversation (Compare runs starts several and opens their page, #8916). */
+export function launchAgent(input: Pick<AgentLaunch, "machineId" | "cwd" | "workspaceId" | "desktopProjectId" | "launcher" | "agentType" | "displayLauncher" | "displayEngine" | "displayModel" | "workSession" | "inlinePrompt" | "model" | "effort" | "serviceTier" | "launcherDefaultEffort" | "permissionMode" | "host" | "ultracode" | "text" | "nameHint" | "attachments" | "todoId">, options: { open?: boolean } = {}) {
   const launch: AgentLaunch = { ...input, id: `local-${uuid()}`, phase: "creating", uploaded: {}, ...launchOpIds() };
   putLaunch(launch);
-  navigate({ name: "session", mid: launch.machineId, sid: launch.id });
+  if (options.open !== false) navigate({ name: "session", mid: launch.machineId, sid: launch.id });
   // Let the local conversation paint before serialization, uploads and remote startup.
   setTimeout(() => void deliverLaunch(launch.id), 0);
   return launch.id;
@@ -65,14 +90,33 @@ function launchOpIds() {
   return { startOpId: uuid(), startPromptOpId: uuid(), messageId: uuid() };
 }
 
-/** One step of a start under its op id. A repeat can come back 202: the first try still running (ask again; the hub
- *  waits about 10 s each time), or lost to a hub restart (nobody knows how it went). */
-async function launchOp<T>(path: string, opId: string, signal: AbortSignal, json: unknown): Promise<T> {
-  for (;;) {
-    const r = await apiOp<T & { state?: string }>(path, { method: "POST", signal, json, opId });
-    if (r.state === "unknown") throw new ApiError(202, t("lib-new-agent.outcome_unknown"), { delivered: "unknown" });
-    if (r.state !== "pending") return r;
+/** The engine mark ID for a starting placeholder in the sidebar; undefined falls back to the generic agent icon. */
+export function launchDisplayEngine(launch: Pick<AgentLaunch, "launcher" | "agentType" | "displayEngine" | "displayLauncher">): string | undefined {
+  if (launch.displayEngine) return agentId(launch.displayEngine);
+  if (launch.agentType) return agentId(launch.agentType);
+  const name = (launch.displayLauncher || launch.launcher).trim().toLowerCase();
+  if (!name) return undefined;
+  if (name === "claude" || name === "codex" || name === "agy" || name === "omp" || name === "traex") return name;
+  return undefined;
+}
+
+/**
+ * The advertised start model for a newly launched session before its first transcript turn reports `session.model`.
+ * Returns undefined as soon as the session reports its own model or if the launched launcher changed.
+ */
+export function launchModelForSession(
+  launches: Record<string, AgentLaunch> | undefined,
+  session: Pick<Session, "machine_id" | "session_id" | "launcher" | "model">,
+): string | undefined {
+  if (!launches || session.model) return undefined;
+  for (const launch of Object.values(launches)) {
+    if (launch.machineId !== session.machine_id || launch.session?.session_id !== session.session_id) continue;
+    const expectedLauncher = launch.launcher || launch.displayLauncher;
+    if (expectedLauncher && session.launcher && expectedLauncher !== session.launcher) continue;
+    const model = launch.model || launch.displayModel;
+    if (model) return model;
   }
+  return undefined;
 }
 
 /** `user` (a user message, or an item the hub tied to a message) is the copy of a started conversation's first message. */
@@ -86,89 +130,19 @@ export function acknowledgeLaunch(mid: string, sid: string, user: Seen) {
 
 const delivering = new Set<string>();
 
+/** Load transport work on intent; repeated clicks during loading or delivery share the same launch. */
 export async function deliverLaunch(id: string, clearDraft?: string) {
-  let launch: AgentLaunch = getState().launches[id];
+  const launch = getState().launches[id];
   if (!launch || delivering.has(id) || (launch.phase !== "failed" && launch.phase !== "creating")) return;
   delivering.add(id);
-  const controller = new AbortController();
-  const deadline = setTimeout(() => controller.abort(), 240_000);
-  const update = (patch: Partial<AgentLaunch>) => {
-    launch = { ...launch, ...patch };
-    if (getState().launches[id]) putLaunch(launch);
-  };
-  update({ phase: launch.session ? "uploading" : "creating", error: undefined, uncertain: false, clearable: undefined, draft: undefined });
   try {
-    const imageBytes = launch.attachments.filter((a) => a.mime.startsWith("image/")).reduce((total, a) => total + Math.ceil(a.file.size / 3) * 4, 0);
-    if (imageBytes + new TextEncoder().encode(launch.text).byteLength > 31 * 1024 * 1024) throw new Error(t("lib-new-agent.attachments_too_large_start"));
-    if (!launch.session) {
-      let session: Session;
-      try {
-        const r = await launchOp<{ session: Session }>("/sessions", launch.startOpId, controller.signal, { machine_id: launch.machineId, cwd: launch.cwd, workspace_id: launch.workspaceId || undefined, launcher: launch.launcher || undefined, model: launch.model || undefined, effort: launch.effort || undefined, permission_mode: launch.permissionMode || undefined, host: launch.host || undefined, ultracode: launch.ultracode === true ? true : undefined, async: true, name_hint: launch.text || undefined, todo_id: launch.todoId || undefined });
-        session = r.session;
-      } catch (e) {
-        if (!(e instanceof ApiError) || e.code !== "codex_needs_prompt") throw e;
-        if (launch.attachments.length) throw new Error(t("lib-new-agent.launcher_no_attachments"));
-        if (!launch.text) throw new Error(t("lib-new-agent.launcher_needs_text"));
-        // A Codex start takes the picked model but no effort.
-        const r = await launchOp<{ session: Session }>("/sessions", launch.startPromptOpId, controller.signal, { machine_id: launch.machineId, cwd: launch.cwd, workspace_id: launch.workspaceId || undefined, launcher: launch.launcher || undefined, model: launch.model || undefined, host: launch.host || undefined, prompt: launch.text, todo_id: launch.todoId || undefined });
-        session = r.session;
-        update({ outgoing: { text: "", images: [] } });
-      }
-      if (!getState().launches[id]) return;
-      update({ session });
-      upsertSession(session);
-    }
-    if (!launch.outgoing) {
-      update({ phase: "uploading" });
-      const paths: string[] = [];
-      const images: { mime: string; data: string }[] = [];
-      for (const att of launch.attachments) {
-        if (att.mime.startsWith("image/")) {
-          images.push(await imagePayload(att.file));
-        } else {
-          let path = launch.uploaded[att.id];
-          if (!path) {
-            path = await sendFile(launch.machineId, att.file, { name: att.name, signal: controller.signal });
-            update({ uploaded: { ...launch.uploaded, [att.id]: path } });
-          }
-          paths.push(quotePath(path));
-        }
-      }
-      update({ outgoing: { text: [launch.text, ...paths].filter(Boolean).join("\n"), images } });
-    }
-    if (!getState().launches[id]) return;
-    controller.signal.throwIfAborted();
-    const out = launch.outgoing!;
-    if (out.text || out.images.length) {
-      update({ phase: "sending" });
-      const payload = { ...out, client_msg_id: launch.messageId, clear_draft: clearDraft, todo_id: launch.todoId || undefined };
-      if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > 32 * 1024 * 1024) throw new Error(t("lib-new-agent.attachments_too_large_retry"));
-      await launchOp(`${sessionPath(launch.machineId, launch.session!.session_id)}/messages`, launch.messageId, controller.signal, payload);
-    }
-    update({ phase: "ready" });
-    releaseAttachments(launch.attachments);
-    update({ attachments: [] });
-    const local = { name: "session" as const, mid: launch.machineId, sid: launch.id };
-    if (location.pathname === href(local)) navigate({ ...local, sid: launch.session!.session_id }, true);
+    const delivery = await import("./new-agent-delivery");
+    await delivery.deliverLaunch(id, clearDraft);
   } catch (e) {
-    const phase: AgentLaunch["phase"] = getState().launches[id]?.phase ?? "failed";
-    const sending = phase === "sending";
-    const creating = phase === "creating";
-    // no answer: the same op id on Retry finds out whether the hub had it, so nothing starts or sends twice
-    const gap = isTransient(e) || isAbort(e);
-    // the hub answered that it doesn't know, and its receipt would say so again: going on takes new ids and the person's word
-    const uncertain = (creating || sending) && !gap && e instanceof ApiError && (e.body.delivered === "unknown" || (e.status >= 500 && e.body.delivered !== "none"));
-    // the hub won't start it with ultracode here (an old node, a CLI or engine that can't take it): asking again would
-    // get the same answer, so "Retry" starts it without, and the card says so (#3428)
-    const noUltracode = creating && launch.ultracode === true && ultracodeRefused(e);
-    update({ phase: "failed", uncertain, repeatOnly: creating && gap, ...(gap ? {} : launchOpIds()),
-      ...(noUltracode ? { ultracode: undefined } : {}),
-      error: noUltracode ? t("ultracode.start_refused", { error: ultracodeErrorText(e) }) : t(creating ? "lib-new-agent.start_failed" : sending ? "lib-new-agent.first_message_failed" : "lib-new-agent.attachments_failed", { error: errorText(e) }),
-      clearable: e instanceof ApiError && e.code === "input_draft" && typeof e.body.clearable === "string" ? e.body.clearable : undefined,
-      draft: e instanceof ApiError && e.code === "input_draft" ? String(e.body.draft ?? "") : undefined,
-    });
+    // A missing chunk has made no request. Keep the draft and operation IDs so Retry remains safe.
+    const current = getState().launches[id];
+    if (current) putLaunch({ ...current, phase: "failed", error: t("lib-new-agent.start_failed", { error: errorText(e) }) });
   } finally {
-    clearTimeout(deadline);
     delivering.delete(id);
   }
 }
@@ -177,11 +151,24 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
 
 /** What "New agent" opens with when another page opens it ("Knowledge"'s "Start agent"): the first message, and where if known. */
 export interface NewAgentPreset {
+  /** Open the work-session picker from the main conversation. */
+  workSession?: boolean;
   prompt?: string;
   machineId?: string;
   cwd?: string;
+  /** The exact desktop launcher and native project selected by the source page. */
+  launcher?: string;
+  desktopProjectId?: string;
+  /** Messages forwarded to a new Agent (#3899; several at once, #3838): their card over the first message, which carries
+   *  them in front; and the pictures they had, attached. */
+  forwards?: ContextRef[];
+  images?: DraftImage[];
   /** An exact workspace destination takes precedence over the legacy machine/folder preset. */
   workspace?: WorkspaceTarget;
+  /** Hears the Agent started from this opening once its launch is ready, its first message sent (Inbox's "Hand to AI" ›
+   *  "New agent…", #5933: it files the item and remembers the Agent; lib/new-agent-started.ts). Never for a cancelled
+   *  sheet or a launch dropped before that. */
+  onStarted?: (session: Session) => void;
 }
 
 const openers = new Set<(preset: NewAgentPreset) => void>();
@@ -220,4 +207,3 @@ export function presetPrompt(preset: string | undefined, draft: string): string 
   if (draft.startsWith(p)) return draft;
   return `${p}\n\n${draft.trim()}`;
 }
-

@@ -1,18 +1,15 @@
 import PersonaKit
 import SwiftUI
+import PersonaWire
 
 // Settings › Connectors (2026-11-01): where Persona' data comes from and acts — this device's data (phone_* tools), the mail
 // accounts, Lark (the hub's Lark gateway), and the Lark Bot the user talks to Persona through (FeishuBotView). Mail used to be managed from the inbox's ⋯ menu, this device's data was Phone Data.
 
 /// What a connector is called and says in the settings list.
 enum ConnectorText {
-    /// This device as a connector: This iPhone / iPad / Mac.
+    /// This device as a connector: This iPhone / iPad.
     static var device: String {
-        #if os(macOS)
-        String(localized: "This Mac")
-        #else
         UIDevice.current.userInterfaceIdiom == .pad ? String(localized: "This iPad") : String(localized: "This iPhone")
-        #endif
     }
 
     static func deviceSummary() -> String {
@@ -202,7 +199,25 @@ nonisolated struct ConnectorDataDeleted: Codable, Sendable {
     var inbox: Int?
 }
 
+nonisolated extension LarkStatus {
+    /// An assistant without the chat connector (its manager has no route for it: an uncoded 404): not set up, as the web
+    /// app shows it, rather than a status that could not be read. A coded 404 such as `no_manager` remains an error.
+    static let absent = LarkStatus(configured: false, connected: false)
+}
+
 extension APIClient {
+    /// The chat connector's status as Settings shows it: `LarkStatus.absent` (and `absent` true) when this client's
+    /// assistant has none (404 without an error code), nil when it can't be read now or the assistant is unknown.
+    func chatConnectorStatus() async -> (status: LarkStatus?, absent: Bool) {
+        do {
+            return (try await larkStatus(), false)
+        } catch let e as APIError where e.status == 404 && e.code == nil {
+            return (.absent, true)
+        } catch {
+            return (nil, false)
+        }
+    }
+
     func larkStatus() async throws -> LarkStatus {
         if let source = messagingSource {
             return try await messagingGet(source, "status") { raw in
@@ -264,10 +279,11 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     /// A hub that lists Feishu says whether it has mail; one that does not (from before M6, or no list yet) gets both
     /// rows, as before. Feishu's row (its page reads `/api/v1/lark/…`) is there only while the hub has Feishu chats
     /// (`LarkFeatures`, the Lark extension).
-    static func rows(_ list: [HubConnector], lark: Bool = true) -> [ConnectorRow] {
+    /// Mail's row (its page reads `/api/v1/mail/…`) is there only while the hub's mail module is on (`MailAccess`, #15995).
+    static func rows(_ list: [HubConnector], lark: Bool = true, mail: Bool = true) -> [ConnectorRow] {
         let listed = list.contains { $0.id == "lark" }
         let legacy: [ConnectorRow] = listed ? (list.contains { $0.id == "mail" } ? [.mail, .lark] : [.lark]) : [.mail, .lark]
-        return legacy.filter { lark || $0 != .lark } + list.filter { $0.id != "mail" && $0.id != "lark" }.map(ConnectorRow.hub)
+        return legacy.filter { (lark || $0 != .lark) && (mail || $0 != .mail) } + list.filter { $0.id != "mail" && $0.id != "lark" }.map(ConnectorRow.hub)
     }
 }
 
@@ -329,8 +345,7 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     }
 }
 
-/// Settings › Connectors' list of the hub's connectors (GET /api/v1/connectors?all=1) and, when the hub has several managers,
-/// each manager's under its name (docs/assistant/managers.md "Grouping"): one id can be there once per manager.
+/// Settings › Connectors: a flat list of the current assistant's connectors.
 @Observable final class ConnectorsListModel {
     struct Deps {
         var api: () -> APIClient?
@@ -338,36 +353,35 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     }
 
     private(set) var connectors: [HubConnector] = []
-    /// The hub's managers, read with the list; nil from a hub without a roster.
     private(set) var roster: ManagerRoster?
+    private(set) var manager: String?
     @ObservationIgnored private let deps: Deps
+    @ObservationIgnored private var context: APIClient?
+    @ObservationIgnored private var read = 0
 
     init(deps: Deps = .live) { self.deps = deps }
 
-    /// The hub's connectors under each manager's name (mail and Lark keep their own rows); nil with one manager.
-    var groups: [ManagerGroup<HubConnector>]? {
-        roster?.groups(connectors.filter { $0.id != "mail" && $0.id != "lark" }) { $0.manager }
-    }
+    var groups: [ManagerGroup<HubConnector>]? { nil }
+    func rows(lark: Bool, mail: Bool = true) -> [ConnectorRow] { ConnectorRow.rows(connectors, lark: lark, mail: mail) }
+    func manager(of c: HubConnector) -> String? { manager }
 
-    /// The Connectors section's own rows: mail and Lark, and the hub's connectors too unless they are grouped.
-    func rows(lark: Bool) -> [ConnectorRow] {
-        let all = ConnectorRow.rows(connectors, lark: lark)
-        guard groups != nil else { return all }
-        return all.filter { if case .hub = $0 { false } else { true } }
-    }
-
-    /// The manager a connector's page and requests name: nil for the default's.
-    func manager(of c: HubConnector) -> String? { roster?.named(c.manager) }
-
-    /// An older hub has no connectors (feature "connectors", `listed` false): its list stays as it was. Unreadable, it
-    /// stays too.
     func load(listed: Bool) async {
-        guard listed, let api = deps.api() else { return }
-        let last = roster
-        async let managers = ManagerRoster.read(api, keeping: last)
+        guard let api = deps.api()?.currentAssistantSettings() else { return }
+        if !api.sameSettingsScope(as: context) {
+            connectors = []
+            roster = nil
+        }
+        context = api
+        manager = api.managerID
+        read += 1
+        let revision = read
+        guard listed else { return }
+        async let managers = ManagerRoster.read(api.manager(nil), keeping: roster)
         guard let list = try? await api.connectors(all: true) else { return }
-        roster = await managers
-        connectors = list
+        let roster = await managers
+        guard revision == read, !Task.isCancelled, api.sameSettingsScope(as: deps.api()) else { return }
+        self.roster = roster
+        connectors = ManagerRoster.settingsItems(list, roster: roster, manager: manager, stamped: { $0.manager })
     }
 }
 
@@ -406,17 +420,15 @@ struct ConnectorsSection: View {
     @State private var bot: FeishuBotStatus?
 
     var body: some View {
-        let groups = hub.groups
         Section {
             Group {
-                #if os(iOS) || os(visionOS)
-                // A Mac is a desktop, not the phone: the hub never calls its tools (AppModel.registration).
+                #if os(visionOS)
                 NavigationLink(value: SettingsPage.phoneData) {
                     ConnectorRowLabel(title: ConnectorText.device, symbol: Theme.Icon.thisDevice, value: ConnectorText.deviceSummary())
                 }
                 .settingsListRow(SettingsPage.phoneData)
                 #endif
-                ForEach(hub.rows(lark: model.larkFeatures.chats)) { row in
+                ForEach(hub.rows(lark: model.larkFeatures.chats, mail: MailModule.access.offersMail)) { row in
                     switch row {
                     case .mail:
                         NavigationLink(value: SettingsPage.mail) {
@@ -424,40 +436,29 @@ struct ConnectorsSection: View {
                         }
                         .settingsListRow(SettingsPage.mail)
                     case .lark:
-                        NavigationLink(value: SettingsPage.feishu) {
+                        NavigationLink(value: SettingsPage.feishu()) {
                             ConnectorRowLabel(title: String(localized: "Lark [Inbox Event Views 7e4419]"), symbol: Theme.Icon.mailAccounts, brand: Theme.Brand.lark, value: ConnectorText.larkSummary(lark))
                         }
-                        .settingsListRow(SettingsPage.feishu)
+                        .settingsListRow(SettingsPage.feishu())
                     case .hub(let c):
                         hubRow(c)
                     }
                 }
-                NavigationLink(value: SettingsPage.feishuBot) {
-                    ConnectorRowLabel(title: String(localized: "Lark Bot"), symbol: Theme.Icon.chatBot, value: FeishuBotModel.summary(bot))
+                // The bot is the hub's Lark module's: no row while that module is off (#15995).
+                if LarkModule.botEntry.isOffered {
+                    NavigationLink(value: SettingsPage.feishuBot) {
+                        ConnectorRowLabel(title: String(localized: "Lark Bot"), symbol: Theme.Icon.chatBot, value: FeishuBotModel.summary(bot))
+                    }
+                    .settingsListRow(SettingsPage.feishuBot)
                 }
-                .settingsListRow(SettingsPage.feishuBot)
             }
             .bareListRow()
         } header: {
             SettingsHeading(String(localized: "Connectors"))
         } footer: {
-            if groups?.isEmpty ?? true { footer }
+            footer
         }
-        .task(id: model.settingsPath.count) { await load() } // again when a page closes: it may have changed them
-        if let groups {
-            ForEach(groups) { group in
-                Section {
-                    Group {
-                        ForEach(group.items, id: \.listKey) { c in hubRow(c) }
-                    }
-                    .bareListRow()
-                } header: {
-                    ManagerHeading(manager: group.manager, count: group.items.count)
-                } footer: {
-                    if group.id == groups.last?.id { footer }
-                }
-            }
-        }
+        .task(id: "\(model.assistantManagerID ?? "")|\(model.settingsPath.count)|\(model.config?.url.absoluteString ?? "")|\(LarkModule.botEntry.isOffered)|\(MailModule.access.offersMail)") { await load() }
     }
 
     /// A hub connector's row, opening its manager's copy.
@@ -474,14 +475,22 @@ struct ConnectorsSection: View {
     }
 
     private func load() async {
-        guard let api = model.api else { return }
+        guard let api = model.api?.currentAssistantSettings() else { return }
+        accounts = nil
+        lark = nil
+        bot = nil
         // An older hub has no connectors (feature "connectors"): its list stays as it was.
         let listed = model.hubFeatures.contains("connectors")
-        async let a = try? api.mailAccounts()
-        async let l = model.larkFeatures.chats ? try? api.larkStatus() : nil
-        async let b = try? api.feishuBot()
+        let chats = model.larkFeatures.chats
+        let offersMail = MailModule.access.offersMail // off: no row, and its accounts are not read (#15995)
+        async let a = offersMail ? try? api.mailAccounts() : nil
+        // An assistant without the chat connector says not set up (`LarkStatus.absent`), not a blank row.
+        async let l = chats ? api.chatConnectorStatus().status : nil
+        let offersBot = LarkModule.botEntry.isOffered
+        async let b = offersBot ? try? api.feishuBot() : nil
         await hub.load(listed: listed)
         let (accs, st, bs) = await (a, l, b)
+        guard !Task.isCancelled, api.sameSettingsScope(as: model.api) else { return }
         if let accs { accounts = accs }
         if let st { lark = st }
         if let bs { bot = bs }
@@ -519,12 +528,18 @@ private struct ConnectorRowLabel: View {
 /// Settings › Connectors › Lark: whether the hub reaches the Lark gateway, who is signed in, and what Persona does with it. The account
 /// itself is signed in on the hub's machine (docs/extensions/feishu.md), not here.
 struct FeishuConnectorView: View {
+    /// Whose page it is, as its route names it (Messages' Settings: the default's, whose account its chats follow); nil:
+    /// the current assistant's.
+    var manager: String? = nil
     @Environment(AppModel.self) private var model
     @Bindable private var larkHome = LarkHomePreference.shared
     @State private var status: LarkStatus?
     @State private var accounts: APIClient.LarkAccounts?
     @State private var loading = true
     @State private var failure: String?
+    @State private var capturedAPI: APIClient?
+    /// The assistant has no chat connector (an uncoded 404): its page says not set up, with nothing to tweak.
+    @State private var absent = false
 
     var body: some View {
         SettingsForm {
@@ -554,7 +569,7 @@ struct FeishuConnectorView: View {
                 }
             } footer: {
                 Text(status?.configured == false
-                     ? String(localized: "The hub isn't connected to Lark yet: run the Lark gateway on the hub machine and add it under lark in the manager's manager.json (docs/extensions/feishu.md).")
+                     ? String(localized: "The hub isn't connected to Lark yet: run the Lark gateway on the hub machine and add it under lark in the assistant's manager.json (docs/extensions/feishu.md).")
                      : String(localized: "The Lark account is signed in through the Lark gateway on the hub machine. Chats share this account with the Inbox, so there's no need to sign in again."))
             }
 
@@ -573,36 +588,36 @@ struct FeishuConnectorView: View {
             Section {
                 Toggle("Show Messages on Home", isOn: $larkHome.enabled)
                 .accessibilityIdentifier("feishu-home-enabled")
+                if larkHome.enabled {
+                    Toggle(String(localized: "lark.messages.agentsToggle", defaultValue: "AI Assistants in Messages",
+                                  comment: "Settings switch: list personal AI assistants with the Lark chats on the Messages page"),
+                           isOn: $larkHome.agentsInMessages)
+                    .accessibilityIdentifier("feishu-home-agents")
+                }
             } footer: {
-                #if os(macOS)
-                Text("Adds Messages to the sidebar to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
-                #else
                 Text("Adds a Messages entry on Home to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
-                #endif
             }
 
-            Section {
-                if let source = model.hub?.messagingSources.first, let page = source.settingsUi {
-                    NavigationLink("Message Tweaks") { ExtensionPageView(plugin: source.`extension`, ui: page, title: String(localized: "Message Tweaks")) }
-                } else if model.api?.messagingSource == nil {
-                    NavigationLink("Message Tweaks") { LarkMessageDisplaySettingsView() }
-                } else {
-                    // A source is in use but its list could not be read yet: not the old page (its switches are the
-                    // source's now), until the list comes.
-                    Text("Message Tweaks").foregroundStyle(.secondary)
+            if !absent {
+                Section {
+                    if let source = model.hub?.messagingSources.first, let page = source.settingsUi {
+                        NavigationLink("Message Tweaks") { ExtensionPageView(plugin: source.`extension`, ui: page, title: String(localized: "Message Tweaks"), manager: capturedAPI?.managerID) }
+                    } else if model.api?.messagingSource == nil {
+                        NavigationLink("Message Tweaks") { LarkMessageDisplaySettingsView() }
+                    } else {
+                        // A source is in use but its list could not be read yet: not the old page (its switches are the
+                        // source's now), until the list comes.
+                        Text("Message Tweaks").foregroundStyle(.secondary)
+                    }
                 }
             }
 
             Section("What Persona Does with Lark") {
                 use(Theme.Icon.inbox, String(localized: "Inbox"), String(localized: "Direct messages, @mentions, group messages and mentions in docs; AI sorts them and drafts replies"))
                 use(Theme.Icon.knowledge, String(localized: "Knowledge"), String(localized: "Chats, people, groups and projects are archived as context for the assistant and AI twin"))
-                #if os(macOS)
-                use(Theme.Icon.ai, String(localized: "Assistant"), String(localized: "Persona can search messages and read docs; sending messages and other changes ask you in the app first"))
-                #else
                 use(Theme.Icon.ai, String(localized: "Assistant"), String(localized: "Persona can search messages and read docs; sending messages and other changes ask you on your phone first"))
-                #endif
                 use(Theme.Icon.agents, "/agent", String(localized: "Start a message with /agent anywhere in Lark to have an agent handle it and reply for you"))
-                ModelConfigurationLink(title: String(localized: "/agent Model"), purposeID: "lark.agent")
+                ModelConfigurationLink(title: String(localized: "/agent Model"), purposeID: "lark.agent", owner: modelOwner)
             }
         }
         .themedPage()
@@ -619,13 +634,31 @@ struct FeishuConnectorView: View {
 
     private var stateText: String {
         guard let st = status else { return loading ? String(localized: "Checking…") : String(localized: "Couldn't get status") }
-        if !st.configured { return String(localized: "Not set up") }
-        return st.connected ? String(localized: "Connected [V N C Page 5be032]") : String(localized: "Can't reach the Lark gateway")
+        let state = !st.configured ? String(localized: "Not set up")
+            : st.connected ? String(localized: "Connected [V N C Page 5be032]") : String(localized: "Can't reach the Lark gateway")
+        // Another assistant's than the current one (the default's, opened from Messages) says whose it is.
+        return [state, ownerName].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Whose model settings the page's /agent model is (`modelOwner(_:app:)`).
+    private var modelOwner: ModelSettingsOwner { Self.modelOwner(manager, app: model) }
+
+    /// The default assistant's on its page opened from Messages while another one is current, else the current
+    /// assistant's, as the rest of the page.
+    static func modelOwner(_ manager: String?, app: AppModel) -> ModelSettingsOwner {
+        guard let manager, app.assistantManagerID != nil, manager == app.managerRoster?.defaultID else { return .current }
+        return .defaultAssistant
+    }
+
+    /// The name of the assistant whose page this is, when another than the current one.
+    private var ownerName: String? {
+        guard let manager, manager != model.assistantManagerID, let roster = model.managerRoster, roster.isMulti else { return nil }
+        return roster.installed.first { $0.id == manager }?.name
     }
 
     private func accountRow(_ account: LarkAccount, isDefault: Bool) -> some View {
         HStack(spacing: Theme.Space.m) {
-            LarkAvatarImage(name: account.title, url: account.avatar, size: Theme.Size.wellM)
+            LarkAvatarImage(name: account.title, url: account.picture, account: account.id, size: Theme.Size.wellM, origin: capturedAPI)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Text(account.title).font(Theme.Font.body).lineLimit(1)
                 Text(accountDetail(account)).font(Theme.Font.label).lineLimit(1)
@@ -659,12 +692,20 @@ struct FeishuConnectorView: View {
     }
 
     private func load() async {
+        if capturedAPI == nil { capturedAPI = manager.flatMap { model.api?.manager($0) } ?? model.api?.currentAssistantSettings() }
+        guard let api = capturedAPI else { return }
         loading = true
         defer { loading = false }
-        async let list = try? await model.api?.larkAccounts() // a hub from before several accounts: none
+        async let list = try? await api.larkAccounts() // a hub from before several accounts: none
         do {
-            status = try await model.api?.larkStatus()
+            status = try await api.larkStatus()
             failure = nil
+            absent = false
+        } catch let e as APIError where e.status == 404 && e.code == nil {
+            // The connector's route is absent: not set up, as the web app says it. Coded 404s such as no_manager stay errors.
+            status = .absent
+            failure = nil
+            absent = true
         } catch {
             failure = error.shown.map { String(localized: "Couldn't get Lark's status: \($0)") }
         }
@@ -687,12 +728,19 @@ struct HubConnectorView: View {
     @State private var failure: String?
     /// The manager's name on another manager's copy, for the page to say whose it is.
     @State private var managerName: String?
+    /// Its source subscriptions (#2041): the entry row's counts, nil while it is hidden.
+    @State private var subscriptions: SubscriptionCounts?
+
+    init(id: String, manager: String? = nil) {
+        self.id = id
+        self.manager = manager ?? AppModel.shared.assistantManagerID
+    }
 
     var body: some View {
         SettingsForm {
             // A connector that is only a channel's binding (WeChat's): the channel is where it is set up.
             if ChannelDirectory.shared.list.contains(where: { $0.id == id && $0.source == "plugin" }) {
-                ChannelLinkSection(channelID: id)
+                ChannelLinkSection(channelID: id, manager: manager)
             }
             Section {
                 HStack(spacing: Theme.Space.m) {
@@ -726,8 +774,11 @@ struct HubConnectorView: View {
                 }
             } footer: {
                 if let connector, !connector.signsInHere, !connector.undescribed {
-                    Text("Sign-in is set up in the manager's configuration (manager.json, see docs/operations/config.md); this page only shows the status.")
+                    Text("Sign-in is set up in the assistant's configuration (manager.json, see docs/operations/config.md); this page only shows the status.")
                 }
+            }
+            if connector != nil {
+                SubscriptionsEntrySection(counts: subscriptions, state: SubscriptionsUI.state(connector: id), manager: manager)
             }
             // Telegram switched off lists nothing until it runs: its switch is here all the same.
             if id == "github", let connector, connector.signsInHere {
@@ -760,6 +811,8 @@ struct HubConnectorView: View {
         .navigationBarTitleDisplayMode(.inline)
         // Again once paired (opened at launch, before the hub's address is known) or paired to another hub.
         .task(id: model.config) { await load() }
+        // Its own manager's subscriptions (the current assistant's in Settings), as everything else on the page.
+        .subscriptionCounts($subscriptions, manager: manager) { [id] in $0.connector == id }
         // Switched on, its program takes a moment to start and say it signs in: asked again until it has (15 s at most).
         .task(id: starting) {
             for _ in 0..<15 where starting {

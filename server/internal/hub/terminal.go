@@ -55,6 +55,13 @@ type termRelay struct {
 	takeover     bool
 	synced       *termCtl // what the node runs: controlled at that size, or (nil) observing if observing
 	observing    bool
+
+	// Done when the machine's connection ends with the relay on it (terminalsEnded): a watch still on its way to that
+	// connection stops waiting, so it does not hold the session's call lock, and the next subscribe's watch goes to the
+	// node's new connection at once instead of after the old call's deadline (#6327). Nil in tests that make a relay
+	// by hand.
+	life context.Context
+	end  context.CancelFunc
 }
 
 // termCtl is a controlled terminal's grid.
@@ -122,6 +129,14 @@ func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessi
 	key := [2]string{machineID, sessionID}
 	t := &h.terms
 	t.mu.Lock()
+	// Page presence outlives the stream: an unsupported stream keeps being viewed through screen polling.
+	// Only terminalLeave (unsubscribe or client disconnect) removes this record.
+	c.mu.Lock()
+	if c.termSubs == nil {
+		c.termSubs = map[[3]string]bool{}
+	}
+	c.termSubs[[3]string{machineID, sessionID, asked}] = true
+	c.mu.Unlock()
 	if t.relays == nil {
 		t.relays = map[[2]string]*termRelay{}
 	}
@@ -129,6 +144,7 @@ func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessi
 	first := r == nil
 	if first {
 		r = &termRelay{subs: map[*client]map[string]bool{}}
+		r.life, r.end = context.WithCancel(context.Background())
 		t.relays[key] = r
 	}
 	if r.subs[c] == nil {
@@ -164,6 +180,7 @@ func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessi
 		}
 	}
 	t.mu.Unlock()
+	h.fleetClientsChanged()
 	if sync {
 		go h.terminalSync(context.WithoutCancel(ctx), m, key, r)
 	}
@@ -219,7 +236,12 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 		Control *bool `json:"control"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	stop := func() bool { return false }
+	if r.life != nil { // the machine's connection went meanwhile: this watch went with it
+		stop = context.AfterFunc(r.life, cancel)
+	}
 	err := m.call(cctx, "terminal.watch", params, &res)
+	stop()
 	cancel()
 
 	t.mu.Lock()
@@ -415,6 +437,10 @@ func (h *Hub) terminalUnsubscribe(c *client, machineID, sessionID string) {
 // terminalLeave takes asked off the app's subscription to the relay under key (the computer's own id); m is that
 // computer (nil: it is gone, the relay only goes).
 func (h *Hub) terminalLeave(c *client, m *Machine, key [2]string, asked string) {
+	c.mu.Lock()
+	delete(c.termSubs, [3]string{key[0], key[1], asked})
+	c.mu.Unlock()
+	h.fleetClientsChanged()
 	t := &h.terms
 	t.mu.Lock()
 	r := t.relays[key]
@@ -466,19 +492,16 @@ func (h *Hub) terminalUnwatch(m *Machine, key [2]string) {
 
 // terminalDrop unsubscribes a client that went away from every terminal it watched.
 func (h *Hub) terminalDrop(c *client) {
-	t := &h.terms
-	t.mu.Lock()
 	type sub struct {
 		key   [2]string
 		asked string
 	}
 	var subs []sub
-	for k, r := range t.relays {
-		for asked := range r.subs[c] {
-			subs = append(subs, sub{k, asked})
-		}
+	c.mu.Lock()
+	for key := range c.termSubs {
+		subs = append(subs, sub{[2]string{key[0], key[1]}, key[2]})
 	}
-	t.mu.Unlock()
+	c.mu.Unlock()
 	// By the relay's own key: an id the app asked by may no longer reach the computer.
 	for _, s := range subs {
 		h.terminalLeave(c, h.localMachine(s.key[0]), s.key, s.asked)
@@ -608,18 +631,25 @@ func (c *client) sendTerm(v any) {
 	c.queue(b)
 }
 
-// terminalsEnded ends every terminal stream of the machine, saying why.
+// terminalsEnded ends every terminal stream of the machine, saying why: its connection is gone (connectionEnded). A
+// watch still on its way went with that connection; it stops waiting for it, so the next subscribe's watch goes to the
+// node's new connection now, not after the old call's deadline (#6327).
 func (h *Hub) terminalsEnded(machineID, why string) {
 	t := &h.terms
 	t.mu.Lock()
 	var ids []string
-	for k := range t.relays {
+	var relays []*termRelay
+	for k, r := range t.relays {
 		if k[0] == machineID {
 			ids = append(ids, k[1])
+			relays = append(relays, r)
 		}
 	}
 	t.mu.Unlock()
-	for _, id := range ids {
-		h.terminalEnded(machineID, id, why, nil)
+	for i, id := range ids {
+		h.terminalEnded(machineID, id, why, relays[i]) // one subscribed since, on the new connection, stays
+		if relays[i].end != nil {
+			relays[i].end()
+		}
 	}
 }

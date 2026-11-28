@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // maxFileBytes caps what the phone can pull in one request: a bigger text file comes in pages (`offset`, `next`).
@@ -53,12 +55,10 @@ type FileContent struct {
 // resolvePath turns a path as the conversation wrote it into one on this machine: ~ is the home, a relative path is
 // in cwd. "" when there is nothing to resolve it against.
 func (n *Node) resolvePath(path, cwd string) string {
-	path = strings.TrimSpace(path)
+	path = proto.ExpandHome(strings.TrimSpace(path), n.home)
 	switch {
 	case path == "":
 		return ""
-	case path == "~" || strings.HasPrefix(path, "~/"):
-		path = filepath.Join(n.home, strings.TrimPrefix(path, "~"))
 	case !filepath.IsAbs(path):
 		if cwd == "" {
 			return ""
@@ -301,8 +301,25 @@ const maxStatPaths = 200
 // the folder from personad; opening it explains what to do) or missing (also: not resolvable, iCloud Drive).
 type PathStat struct {
 	Path string `json:"path"` // as asked
-	Kind string `json:"kind"`
+	Kind string `json:"kind"` // with detail also "link": a symlink whose target is not there (LinkBroken)
 	Size int64  `json:"size,omitempty"`
+
+	// With detail (the Info sheet, files_info.go): permission bits as chmod takes them, owner and group names (numbers
+	// when unknown), the times the system keeps, a folder's item count, and for a symlink what it says, the real path
+	// it leads to and whether that is missing. Absent where the platform has no such thing.
+	Mode       *int       `json:"mode,omitempty"`
+	Owner      string     `json:"owner,omitempty"`
+	Group      string     `json:"group,omitempty"`
+	ModTime    *time.Time `json:"mtime,omitempty"`
+	ChangeTime *time.Time `json:"ctime,omitempty"`
+	BirthTime  *time.Time `json:"birthtime,omitempty"`
+	Items      *int       `json:"items,omitempty"`
+	ItemsMore  bool       `json:"items_more,omitempty"`
+	Symlink    bool       `json:"symlink,omitempty"`
+	LinkTarget string     `json:"link_target,omitempty"`
+	LinkReal   string     `json:"link_real,omitempty"`
+	LinkBroken bool       `json:"link_broken,omitempty"`
+	Mime       string     `json:"mime,omitempty"` // a regular file's type, as file.read would give it
 }
 
 // statTimeout bounds one fs.stat: a path on a mount that does not answer (a network share, a sleeping disk) is
@@ -315,8 +332,8 @@ const statWorkers = 8
 var statOne = (*Node).statPath
 
 // statPaths answers fs.stat: the phone links only the paths that are there (a path in a message may be another
-// machine's, or gone). Secrets and iCloud Drive count as missing (pathguard.go).
-func (n *Node) statPaths(paths []string, cwd string) []PathStat {
+// machine's, or gone). Secrets and iCloud Drive count as missing (pathguard.go). detail: the Info sheet's fields too.
+func (n *Node) statPaths(paths []string, cwd string, detail ...bool) []PathStat {
 	if len(paths) > maxStatPaths {
 		paths = paths[:maxStatPaths]
 	}
@@ -333,6 +350,9 @@ func (n *Node) statPaths(paths []string, cwd string) []PathStat {
 	slots := make(chan struct{}, statWorkers)
 	// Read once: a stat past the deadline keeps running after this returns, and must not read the variables again.
 	stat, timeout := statOne, statTimeout
+	if len(detail) > 0 && detail[0] {
+		stat = (*Node).statDetail
+	}
 	for i, asked := range paths {
 		go func() {
 			slots <- struct{}{}
@@ -432,6 +452,11 @@ type DirEntry struct {
 	ModTime time.Time `json:"mtime"`
 	// Ignored: Git ignores it (the tree dims it); never set outside a repository or without git (fsignore.go).
 	Ignored bool `json:"ignored,omitempty"`
+	// LinkTarget: what a symlink says (its text, as readlink gives it); LinkBroken: what it points to is not there, or
+	// a loop of links. A link is never followed for the listing beyond telling a folder from a file; Size and ModTime
+	// are its target's when that can be read, otherwise the link's own (#5827).
+	LinkTarget string `json:"link_target,omitempty"`
+	LinkBroken bool   `json:"link_broken,omitempty"`
 }
 
 const maxDirEntries = 2000
@@ -475,9 +500,47 @@ func (n *Node) listDir(path, cwd string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.dirEntries(path, real, "")
+}
+
+// listTaskDir uses the existing path guard and lists only entries that resolve inside the selected directory.
+func (n *Node) listTaskDir(path, cwd string) (map[string]any, error) {
+	if !filepath.IsAbs(cwd) {
+		return nil, os.ErrPermission
+	}
+	_, root, err := n.resolveDir("", cwd)
+	if err != nil {
+		return nil, err
+	}
+	shown, real, err := n.resolveDir(path, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if !withinTaskDirectory(root, real) {
+		return nil, os.ErrPermission
+	}
+	return n.dirEntries(shown, real, root)
+}
+
+func withinTaskDirectory(root, real string) bool {
+	rel, err := filepath.Rel(root, real)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func (n *Node) dirEntries(path, real, taskRoot string) (map[string]any, error) {
 	ents, err := os.ReadDir(real)
 	if err != nil {
 		return nil, explainDenied(path, n.home, err)
+	}
+	if taskRoot != "" {
+		ents = slices.DeleteFunc(ents, func(e os.DirEntry) bool {
+			entry := filepath.Join(real, e.Name())
+			if e.Type()&os.ModeSymlink != 0 {
+				resolved, err := n.realPath(entry)
+				return err != nil || !withinTaskDirectory(taskRoot, resolved)
+			}
+			return n.offLimitsResolved(entry) != nil || (!e.IsDir() && !e.Type().IsRegular())
+		})
 	}
 	all := n.treeOrder(real, ents)
 	list := make([]DirEntry, min(len(all), maxDirEntries))
@@ -485,6 +548,14 @@ func (n *Node) listDir(path, cwd string) (map[string]any, error) {
 		list[i] = all[i].DirEntry
 		if info, err := all[i].e.Info(); err == nil {
 			list[i].Size, list[i].ModTime = info.Size(), info.ModTime()
+		}
+		if list[i].Symlink {
+			if target, err := os.Readlink(filepath.Join(real, list[i].Name)); err == nil {
+				list[i].LinkTarget = target
+			}
+			if t := all[i].target; t != nil {
+				list[i].Size, list[i].ModTime = t.Size(), t.ModTime()
+			}
 		}
 	}
 	markIgnored(real, list)
@@ -494,8 +565,9 @@ func (n *Node) listDir(path, cwd string) (map[string]any, error) {
 // treeEntry is a folder entry as the file tree shows it, before its size and time are read.
 type treeEntry struct {
 	DirEntry
-	key string // lowercased name, computed once rather than in every comparison
-	e   os.DirEntry
+	key    string // lowercased name, computed once rather than in every comparison
+	e      os.DirEntry
+	target os.FileInfo // a link's target, when it could be read
 }
 
 // treeOrder sorts the entries of the folder real the way the file tree shows them: directories first, then files, each
@@ -506,12 +578,17 @@ func (n *Node) treeOrder(real string, ents []os.DirEntry) []treeEntry {
 	all := make([]treeEntry, len(ents))
 	for i, e := range ents {
 		d := DirEntry{Name: e.Name(), Dir: e.IsDir(), Symlink: e.Type()&os.ModeSymlink != 0}
+		var target os.FileInfo
 		if d.Symlink {
-			if _, st, err := n.statSafe(filepath.Join(real, d.Name)); err == nil {
-				d.Dir = st.IsDir()
+			_, st, err := n.statSafe(filepath.Join(real, d.Name))
+			switch {
+			case err == nil:
+				d.Dir, target = st.IsDir(), st
+			case errors.Is(err, fs.ErrNotExist) || errors.Is(err, errTooManyLinks):
+				d.LinkBroken = true
 			}
 		}
-		all[i] = treeEntry{DirEntry: d, key: strings.ToLower(d.Name), e: e}
+		all[i] = treeEntry{DirEntry: d, key: strings.ToLower(d.Name), e: e, target: target}
 	}
 	slices.SortFunc(all, func(a, b treeEntry) int {
 		if a.Dir != b.Dir {

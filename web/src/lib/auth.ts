@@ -1,5 +1,5 @@
 import { storedCredentials } from "./compatibility";
-import { api, ApiError, setToken } from "./api";
+import { api, ApiError, setPairedToken } from "./api";
 import { formatDate, t } from "../i18n";
 
 function browserName() {
@@ -13,14 +13,28 @@ function browserName() {
  *  sign-in here names it in `replaces`, so the hub takes it off then. */
 export const UNREVOKED_KEY = "persona.unrevokedTokenId";
 
-export const unrevokedTokenId = (): string => localStorage.getItem(UNREVOKED_KEY) ?? "";
+export const unrevokedTokenId = (): string => {
+  try {
+    return localStorage.getItem(UNREVOKED_KEY) ?? "";
+  } catch {
+    return "";
+  }
+};
 
 export function keepUnrevoked(id: string) {
-  localStorage.setItem(UNREVOKED_KEY, id);
+  try {
+    localStorage.setItem(UNREVOKED_KEY, id);
+  } catch {
+    // blocked or full storage must not interrupt sign-out
+  }
 }
 
 export function forgetUnrevoked() {
-  if (localStorage.getItem(UNREVOKED_KEY) !== null) localStorage.removeItem(UNREVOKED_KEY);
+  try {
+    if (localStorage.getItem(UNREVOKED_KEY) !== null) localStorage.removeItem(UNREVOKED_KEY);
+  } catch {
+    // blocked storage must not interrupt sign-in
+  }
 }
 
 /** The name this browser's device token goes by on the hub, with the day it signed in: two browsers of the same kind
@@ -72,8 +86,8 @@ export async function pair(input: string): Promise<void> {
       if (!(err instanceof ApiError) || err.status !== 404) throw err;
     }
   }
-  if (tokenId === undefined) setToken(use);
-  else setToken(use, tokenId);
+  if (tokenId === undefined) setPairedToken(use);
+  else setPairedToken(use, tokenId);
 }
 
 // takeToken finds a token in a link (`?token=…`, or `#token=…`, which never reaches the server) and returns it with

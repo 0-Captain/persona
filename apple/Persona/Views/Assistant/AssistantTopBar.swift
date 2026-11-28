@@ -1,4 +1,11 @@
 import SwiftUI
+import PersonaWire
+
+/// The listed row for a saved pick: exact IDs before the hub's folded aliases, without adding an "Other Model" row.
+nonisolated func assistantModelOption(_ id: String?, in models: [AgentModelOption]) -> AgentModelOption? {
+    guard let id else { return nil }
+    return models.first { $0.id == id } ?? models.first { ($0.aliases ?? []).contains(id) }
+}
 
 /// The Persona tab's top bar (docs/apple/ios.md「Persona top bar and sidebar」), floating over the conversation with a fog under it
 /// instead of a solid bar: Chat History (the sidebar) on the left, Persona's face and name in the middle, New Chat on the right.
@@ -7,6 +14,9 @@ import SwiftUI
 /// the name pill shows the spinner and Waiting for Network / Connecting… / Updating….
 struct AssistantTopBar: View {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.replySpeechContext) private var replySpeechContext
+    #endif
     /// In the shell (docs/apple/ios.md「New shell」) the middle is the Assistant | Agents switch; its Assistant opens this bar's menu.
     @Environment(\.shell) private var shell
     /// The system's bars down the side (iPhone Duo): the shell's bar is the side rail there.
@@ -18,13 +28,23 @@ struct AssistantTopBar: View {
     /// The column is out. On a phone's tabs (iPhone Duo open) its own button folds it, at its top, so this one is only
     /// there to bring it back (#2623).
     var sidebarShown = false
-    /// A phone's tabs (iPhone Duo open): the Assistant | Agents switch in the face's place (#2623).
-    @Environment(\.pageTabSwitch) private var pageTabSwitch
+    /// The Sidebar layout (#6332): with its column folded away, the button carries how many Agents need the user (the
+    /// sidebar is where they are); off elsewhere.
+    var sidebarCounts = false
+    /// The Sidebar layout on a phone (#6332): the face opens the drawer, the conversation's name is the middle
+    /// (`drawerRow`); off elsewhere.
+    var drawerTitle = false
+    /// The sidebar beside the page has New Chat at its foot (the Sidebar layout's column on the iPad and the open iPhone
+    /// Duo, the iPad's Persona column): its one entry (#4206, the owner), so the page has none, the column out or away.
+    /// A phone keeps this one.
+    var newChatInSidebar = false
     var openSidebar: () -> Void
     var newConversation: () -> Void
     var openKnowledge: () -> Void
     var openProfile: () -> Void
     @State private var showInfo = false
+    @State private var showDefaultPermissions = false
+    @State private var showBackgroundActivity = false
     @State private var showLink = false
     @State private var launchers: [Launcher] = []
     /// Each launcher's /model list, fetched when the bar appears (the menu's model submenus).
@@ -33,17 +53,9 @@ struct AssistantTopBar: View {
     @State private var hint: String?
     /// The launcher whose "Other Model…" is open (#1644): a model ID typed by hand for the next message.
     @State private var typingFor: String?
-    #if os(macOS)
-    @Environment(\.macTitleRowLeading) private var titleRowLeading
-    #endif
 
     /// The bar's height below the status bar: what the conversation leaves free at its top so nothing hides under it.
-    /// On the Mac, the title bar's row (`macBar`).
-    #if os(macOS)
-    static let height: CGFloat = Theme.Size.macToolbarHeight
-    #else
     static let height: CGFloat = 70
-    #endif
     /// How far below the bar the fog fades out.
     static let fade: CGFloat = 44
     /// How far below the safe area's top the fog stays solid: just past the round buttons and the switch, so a line of
@@ -70,31 +82,36 @@ struct AssistantTopBar: View {
         let _ = PerfTrace.body("AssistantTopBar")
         #endif
         bar
+            #if os(iOS)
+            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil,
+                      initial: true) { _, open in replySpeechContext?.titleSheetOpen = open }
+            #endif
             // Session Info is a sheet, like the Agents chat's (SessionInfoSheet).
             .sheet(isPresented: Binding(get: { showInfo && key != nil }, set: { showInfo = $0 })) {
                 if let key {
-                    #if os(macOS)
-                    // A window sheet: SessionInfoSheet has no stack or Done of its own on the Mac (it is the chat's inspector there).
-                    NavigationStack {
-                        SessionInfoSheet(key: key, session: session, assistant: true)
-                            .navigationTitle("Session Info")
-                            .macSheetDone { showInfo = false }
-                    }
-                    .macSheet()
-                    #else
                     SessionInfoSheet(key: key, session: session, assistant: true)
                         .presentationDetents([.medium, .large])
                         .presentationDragIndicator(.visible)
-                    #endif
                 }
             }
-            .onChange(of: key) { showInfo = false }
+            .onChange(of: key) { showInfo = false; showDefaultPermissions = false; showBackgroundActivity = false }
+            // A direction's permission sheet lives on the bar, not on a menu row that disappears as the menu closes.
+            .sheet(isPresented: $showDefaultPermissions) {
+                NavigationStack {
+                    DefaultPermissionsView()
+                        .pageToolbar { SheetClose { showDefaultPermissions = false } }
+                }
+            }
+            .sheet(isPresented: Binding(get: { showBackgroundActivity && key == model.assistantMain },
+                                        set: { showBackgroundActivity = $0 })) {
+                if let key { BackgroundActivitySheet(key: key) }
+            }
             // "Other Model…" (#1644): an ID typed by hand for the next message; the IDs typed before can be forgotten
             // there, so the submenus are read again when it closes.
             .sheet(isPresented: Binding(get: { typingFor != nil && key != nil }, set: { if !$0 { typingFor = nil } }),
                    onDismiss: { Task { await loadModelOptions() } }) {
                 if let l = typingFor {
-                    TypedModelSheet(machine: model.hubRef(machineID), launcher: l, initial: typedPick(l),
+                    TypedModelSheet(machine: model.hubRef(machineID), launcher: l, purpose: "assistant", initial: typedPick(l),
                                     note: String(localized: "This chat uses it from the next message.")) { id in pick(l, model: id) }
                 }
             }
@@ -103,73 +120,59 @@ struct AssistantTopBar: View {
                 if UserDefaults.standard.bool(forKey: "showInfo") { try? await Task.sleep(for: .seconds(2)); showInfo = true }
             }
             #endif
-        .task(id: model.hubRef(machineID)) {
-            launchers = ((try? await model.launchers(model.hubRef(machineID))) ?? []).filter(\.runsAssistant)
+        .task(id: "\(model.hubRef(machineID).path)|\(model.assistantLauncherRequestRevision)") {
+            if let answer = try? await model.assistantLaunchers(model.hubRef(machineID)), !Task.isCancelled {
+                launchers = answer.launchers.filter(\.runsAssistant)
+            }
             await loadModelOptions()
         }
     }
 
     @ViewBuilder private var bar: some View {
-        #if os(macOS)
-        if shell != nil { shellBar } else if AppStyle.current.usesBeautifulUI { classicBar } else { macBar }
+        #if os(iOS)
+        if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
         #else
         if shell != nil { shellBar } else { classicBar }
         #endif
     }
 
-    #if os(macOS)
-    /// The Mac's (#2113): the title bar's row of the conversation's column, as the Agents chat's (`macTitleRow`):
-    /// Chat History, the name (its menu: Knowledge, Details, the copies, the launcher, Interrupt), and New Chat (⇧⌘N) at the end,
-    /// instead of the phone's face over a pill in the middle.
-    private var macBar: some View {
+    #if os(iOS)
+    /// The Sidebar layout's bar on a phone (#6332), the shell's without the switch: the persona's face opens the drawer
+    /// (the inbox's mark on it, how many Agents need the user at its corner), the conversation's name in the middle with
+    /// the face's menu (Knowledge, details, copy…), New Chat.
+    private var drawerRow: some View {
         let link = model.connection.shown
-        return HStack(spacing: Theme.Space.s) {
-            MacTitleRowButton(String(localized: "Chat History [Shell Components 60636b]"), symbol: sidebarIsColumn ? Theme.Icon.sidebar : Theme.Icon.sidebarMenu, action: openSidebar)
-                .accessibilityIdentifier("assistant-sidebar-button")
+        return HStack(alignment: .top) {
+            ShellPersonaButton(id: "assistant-sidebar-button", action: openSidebar)
+                .overlay(alignment: .topTrailing) { SidebarWaitingBadge() }
+            Spacer(minLength: Theme.Space.s)
             Menu { menuItems(link) } label: {
-                HStack(spacing: Theme.Space.xs) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if let menuName {
-                            Text(menuName).font(Theme.Font.heading).foregroundStyle(Theme.macLabel).lineLimit(1)
-                        } else {
-                            ThemedIcon(Theme.Icon.more).font(Theme.Font.heading).foregroundStyle(Theme.macLabel)
-                        }
-                        Group {
-                            if let hint {
-                                Label(hint, systemImage: Theme.Icon.successFilled).foregroundStyle(Theme.positive)
-                            } else if link != .online {
-                                ConnectionLabel(phase: link, compact: true)
-                            }
-                        }
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                Self.pill {
+                    if link != .online {
+                        ConnectionLabel(phase: link, compact: true)
+                    } else {
+                        Text(name).font(Theme.Font.bodyStrong).lineLimit(1)
+                        ThemedIcon(Theme.Icon.expand).font(Theme.Font.label).foregroundStyle(.secondary)
                     }
-                    ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
                 }
-                .contentShape(.rect)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
-            .fixedSize()
-            .help("Knowledge, details, copy directory and chat info")
-            .accessibilityLabel(menuAccessibilityLabel)
-            .accessibilityIdentifier(model.showsAssistantIdentity ? "persona-avatar" : "assistant-menu")
+            .accessibilityLabel(link != .online ? String(localized: "\(name), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : name)
+            .accessibilityHint("Knowledge, details, copy directory and chat info")
+            .accessibilityIdentifier("persona-avatar")
             .connectionDetails($showLink)
-            .layoutPriority(-1)
             Spacer(minLength: Theme.Space.s)
-            MacTitleRowButton(String(localized: "New Chat (⇧⌘N)"), symbol: Theme.Icon.compose, action: newConversation)
+            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
                 .disabled(key == nil)
-                .accessibilityIdentifier("assistant-new")
+                .opacity(key == nil ? 0.4 : 1)
         }
+        .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
-        // In the title bar's row, past the traffic lights when the bar is at the window's edge (#830).
-        .padding(.leading, max(0, titleRowLeading - Theme.Space.l))
-        .frame(height: Self.height)
-        .frame(maxWidth: .infinity)
-        .background(alignment: .top) { BarFog(solid: Self.height - Theme.Space.sm, fade: Self.fade) }
-        .animation(Theme.Motion.standard, value: hint)
-        .task(id: hint) { await clearHint() }
+        .padding(.top, Theme.Space.xxs)
+        .frame(height: Self.height, alignment: .top)
+        .barScreenshotBanner(name: ownName)
+        .background(alignment: .top) { BarFog(solid: Self.fogSolid, fade: Self.fade) }
     }
     #endif
 
@@ -218,82 +221,59 @@ struct AssistantTopBar: View {
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, Theme.Space.xxs)
         .frame(height: Self.height, alignment: .top)
+        .barScreenshotBanner(name: ownName)
         .background(alignment: .top) { BarFog(solid: Self.fogSolid, fade: Self.fade) }
         .connectionDetails($showLink)
         .modifier(ShellBarAtRest(page: 0)) // ShellMovingBar stands in while the strip slides
     }
 
     private var classicBar: some View {
-        // On a phone's tabs the column's own button folds it, at its top: this one only brings it back, and is not there
-        // while the column is out. Left out, not faded: a glass button made see-through (or slid away) while the split
-        // moved its columns left the page taking no touches at all on iPhone Duo open (2026-11-10).
-        let sidebarButtonShown = !(pageTabSwitch && sidebarIsColumn && sidebarShown)
+        // Beside the one sidebar's column (#4206) the column's own button folds it, at its top: this one only brings it
+        // back, and is not there while the column is out. Left out, not faded: a glass button made see-through (or slid
+        // away) while the split moved its columns left the page taking no touches at all on iPhone Duo open
+        // (2026-11-10).
+        let sidebarButtonShown = !(sidebarCounts && sidebarIsColumn && sidebarShown)
         return HStack(alignment: .top) {
+            if !sidebarButtonShown && newChatInSidebar {
+                // Its room kept, empty, as New Chat's on the other side: the face stays in the middle.
+                Color.clear.scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).accessibilityHidden(true)
+            }
             if sidebarButtonShown {
-                GlassEffectContainer {
+                GlassGroup {
                     Self.circle(sidebarIsColumn ? Theme.Icon.sidebar : Theme.Icon.sidebarMenu, label: String(localized: "Chat History [Shell Components 60636b]"), id: "assistant-sidebar-button") {
                         Haptics.tap()
                         openSidebar()
                     }
                 }
+                .overlay(alignment: .topTrailing) { if sidebarCounts && !sidebarShown { SidebarWaitingBadge() } }
                 .transition(.identity)
             }
             Spacer(minLength: 8)
-            if !pageTabSwitch { face }
+            if faceInColumn { namePill } else { face }
             Spacer(minLength: 8)
-            GlassEffectContainer {
-                Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
-                    Haptics.tap()
-                    newConversation()
+            if newChatInSidebar {
+                // Its room kept, empty, so the face stays in the middle.
+                Color.clear.scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).accessibilityHidden(true)
+            } else {
+                GlassGroup {
+                    Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
+                        Haptics.tap()
+                        newConversation()
+                    }
+                    .disabled(key == nil)
                 }
-                .disabled(key == nil)
             }
         }
         .padding(.horizontal, Theme.Space.l)
-        #if os(macOS)
-        // In the title bar's row, past the traffic lights when the bar is at the window's edge (#830); the fog under
-        // it stays the whole width.
-        .padding(.leading, max(0, titleRowLeading - Theme.Space.l))
-        #endif
         .padding(.top, Self.topInset)
-        #if os(iOS)
-        // Clear of the round buttons on both sides, whichever are there: over New Chat it took its taps in a narrow column.
-        .overlay(alignment: .top) {
-            if pageTabSwitch { pageSwitch.padding(.top, Self.topInset).padding(.horizontal, Self.sideRoom) }
-        }
-        #endif
         .frame(height: Self.height, alignment: .top)
+        .barScreenshotBanner(name: ownName)
         .background(alignment: .top) {
             // Solid down to the bar's bottom edge, fading out below it (fading under the pill let the messages show
             // through the name).
             BarFog(solid: Self.fogSolid, fade: Self.fade)
         }
     }
-
-    #if os(iOS)
-    /// What the switch leaves free on each side of the bar: a round button and the bar's margin.
-    private static let sideRoom: CGFloat = Theme.Size.tapTarget + Theme.Space.l + Theme.Space.s
-
-    /// ChatGPT's Chat | Work at the top of the page, in the face's place, centered whatever the buttons beside it
-    /// (#2623): tapping Assistant while it is selected opens the face's menu, as in the shell. Beside it, what the face's
-    /// pill said while the hub is out of reach (under it, several managers' switcher covered it); a copy's confirmation
-    /// is a toast here (`copy`).
-    private var pageSwitch: some View {
-        @Bindable var model = model
-        let link = model.connection.shown
-        return HStack(spacing: Theme.Space.s) {
-            ViewThatFits(in: .horizontal) {
-                ShellSwitch(tab: $model.selectedTab) { menuItems(link) }
-                    .dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)
-                ShellSwitch(tab: $model.selectedTab) { menuItems(link) }
-                    .dynamicTypeSize(...Theme.Shell.compactSwitchLargestTypeSize)
-            }
-            if link != .online { ShellLinkPill(phase: link).transition(.opacity) }
-        }
-        .animation(Theme.Motion.standard, value: link)
-        .connectionDetails($showLink)
-    }
-    #endif
 
     /// The bar's round icon button; also the sidebar header's search button when the sidebar is the split's column.
     static func circle(_ symbol: String, label: String, id: String, action: @escaping () -> Void) -> some View {
@@ -308,6 +288,59 @@ struct AssistantTopBar: View {
         .surface(interactive: true, in: .circle)
         .accessibilityLabel(label)
         .accessibilityIdentifier(id)
+    }
+
+    /// The sidebar column is out beside the page and its head draws the persona's face (the assistant switcher): the
+    /// bar's middle is then the name pill alone, so the screen shows the face once (#9973). With the column folded the
+    /// face comes back. Only where the column stands beside the page (the iPad, the open iPhone Duo).
+    private var faceInColumn: Bool {
+        #if os(iOS)
+        sidebarIsColumn && sidebarShown && model.showsAssistantSwitcher
+        #else
+        false
+        #endif
+    }
+
+    /// The name pill without the face (`faceInColumn`), as the phone's Sidebar layout bar draws it (`drawerRow`), with
+    /// the face's menu: the hub picker with several hubs, Knowledge, Details, the copies, the launcher, Interrupt. A
+    /// copy's confirmation shows in it for a moment, as on the Mac's bar.
+    private var namePill: some View {
+        let link = model.connection.shown
+        return HStack(spacing: Theme.Space.flush) {
+            Menu { menuItems(link) } label: {
+                Self.pill {
+                    if let hint {
+                        ThemedIcon(Theme.Icon.successFilled).foregroundStyle(Theme.positive)
+                        Text(hint).font(Theme.Font.bodyStrong).lineLimit(1)
+                    } else if link != .online {
+                        ConnectionLabel(phase: link, compact: true)
+                    } else {
+                        Text(name).font(Theme.Font.bodyStrong).lineLimit(1)
+                        ThemedIcon(Theme.Icon.expand).font(Theme.Font.label).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel(link != .online ? String(localized: "\(name), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : name)
+            .accessibilityHint("Knowledge, details, copy directory and chat info")
+            .accessibilityIdentifier("persona-avatar")
+            .connectionDetails($showLink)
+        }
+        .animation(Theme.Motion.standard, value: hint)
+        .task(id: hint) { await clearHint() }
+    }
+
+    /// The capsule of a name pill: one line, at most 240 pt, a finger's height.
+    static func pill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: Theme.Space.xs) { content() }
+            .padding(.horizontal, Theme.Space.l)
+            .scaledFrame(height: Theme.Size.tapTarget)
+            .scaledFrame(maxWidth: Theme.Size.box240)
+            .fixedSize()
+            // Not the glass `surface`: inside a Menu's label it spreads over the whole label (the face's menu).
+            .background(.regularMaterial, in: .capsule)
+            .contentShape(.capsule)
     }
 
     /// The face over the name pill; both are the menu's button. A copy's confirmation covers the pill for a moment
@@ -348,68 +381,48 @@ struct AssistantTopBar: View {
         let link = model.connection.shown
         return Menu { menuItems(link) } label: {
             VStack(spacing: -7) {
-                if model.showsAssistantIdentity {
-                    TopBarDot(key: key, machineID: machineID)
-                        .shadow(color: Theme.persona.opacity(0.3), radius: 8, y: 3)
-                } else {
-                    ThemedIcon(Theme.Icon.more)
-                        .font(Theme.Font.heading)
-                        .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                        .surface(interactive: true, in: .circle)
-                }
-                if menuName != nil || link != .online {
-                    ZStack {
-                        if link != .online {
-                            ConnectionLabel(phase: link, compact: true).transition(.opacity)
-                        } else {
-                            Text(menuName ?? "").font(Theme.Font.labelStrong).lineLimit(1).transition(.opacity)
-                        }
+                TopBarDot(key: key, machineID: machineID)
+                    .shadow(color: Theme.persona.opacity(0.3), radius: 8, y: 3)
+                ZStack {
+                    if link != .online {
+                        ConnectionLabel(phase: link, compact: true).transition(.opacity)
+                    } else {
+                        Text(name).font(Theme.Font.labelStrong).lineLimit(1).transition(.opacity)
                     }
-                    .padding(.horizontal, Theme.Space.m)
-                    .scaledFrame(height: Theme.Size.icon)
-                    .scaledFrame(maxWidth: Theme.Size.box200)
-                    .fixedSize()
-                    .background(.regularMaterial, in: .capsule)
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                    .animation(Theme.Motion.standard, value: link)
-                    .opacity(hint == nil ? 1 : 0)
                 }
+                .padding(.horizontal, Theme.Space.m)
+                .scaledFrame(height: Theme.Size.icon)
+                .scaledFrame(maxWidth: Theme.Size.box200)
+                .fixedSize() // as wide as the name, at most 200
+                // Not the glass `surface`: inside a Menu's label the glass spreads over the whole label (face included).
+                .background(.regularMaterial, in: .capsule)
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .animation(Theme.Motion.standard, value: link)
+                .opacity(hint == nil ? 1 : 0)
             }
             .contentShape(.rect)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .accessibilityLabel(menuAccessibilityLabel)
+        .accessibilityLabel(link != .online ? String(localized: "\(name), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : name)
         .accessibilityHint("Knowledge, details, copy directory and chat info")
-        .accessibilityIdentifier(model.showsAssistantIdentity ? "persona-avatar" : "assistant-menu")
+        .accessibilityIdentifier("persona-avatar")
         .connectionDetails($showLink)
     }
 
-    /// The pill's name: the persona's (Persona's) on the main conversation and the new-conversation page, a side
-    /// conversation's title.
+    /// The pill's name: the assistant's on the main conversation and the new-conversation page, a side conversation's
+    /// title.
     private var name: String {
-        let persona = model.persona.name
-        guard let key, key != model.assistantMain else { return persona }
+        let own = ownName
+        guard let key, key != model.assistantMain else { return own }
         let t = session?.title ?? ""
-        return t.isEmpty || t == "Claude Code" ? persona : t
+        return t.isEmpty || t == "Claude Code" ? own : t
     }
 
-    nonisolated static func visibleTitle(showsIdentity: Bool, persona: String, conversation: String?, isMain: Bool) -> String? {
-        let title = conversation.flatMap { $0.isEmpty || $0 == "Claude Code" ? nil : $0 }
-        if isMain || title == nil { return showsIdentity ? persona : nil }
-        return title
-    }
-
-    private var menuName: String? {
-        Self.visibleTitle(showsIdentity: model.showsAssistantIdentity, persona: model.persona.name,
-                          conversation: session?.title, isMain: key == nil || key == model.assistantMain)
-    }
-
-    private var menuAccessibilityLabel: String {
-        guard let menuName else { return String(localized: "Knowledge, details, copy directory and chat info") }
-        let link = model.connection.shown
-        return link != .online ? String(localized: "\(menuName), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : menuName
-    }
+    /// Whose page it is: the current assistant's name, as the sidebar's head says it (with one assistant too, #9973;
+    /// the face stays the persona's, picked in Appearance); another assistant's conversation opened from elsewhere
+    /// names its own.
+    private var ownName: String { model.assistantTitleName(in: key) }
 
     /// The conversation's launcher (the next message uses it) or, on the new-conversation page, the default one.
     /// The model picked for the next message here, nil: the launcher's default.
@@ -419,7 +432,8 @@ struct AssistantTopBar: View {
 
     /// One model of a launcher's submenu, checked when it is the next message's.
     private func modelButton(_ launcherName: String, _ m: AgentModelOption) -> some View {
-        let chosen = launcherName == launcher && pickedModel == modelID(m)
+        let listed = assistantModelOption(pickedModel, in: modelOptions[launcherName] ?? [])
+        let chosen = launcherName == launcher && (pickedModel == nil ? modelID(m) == nil : listed?.id == m.id)
         return Button { pick(launcherName, model: m.isDefault == true ? nil : m.id) } label: {
             if chosen { Label(m.title, systemImage: Theme.Icon.done) } else { Text(m.title) }
         }
@@ -429,12 +443,12 @@ struct AssistantTopBar: View {
     /// every launcher's models.
     private var launcherMenuID: [String] {
         [launcher, pickedModel ?? "", model.hubFeatures.contains(ModelID.feature) ? ModelID.feature : ""]
-            + launchers.flatMap { l in [l.name] + (modelOptions[l.name] ?? []).map(\.id) }
+            + launchers.flatMap { l in [l.name] + (modelOptions[l.name] ?? []).flatMap { [$0.id] + ($0.aliases ?? []) } }
     }
 
     /// The next message's model when it is one typed for `launcherName` that its list doesn't have: the field starts with it.
     private func typedPick(_ launcherName: String) -> String {
-        guard launcherName == launcher, let p = pickedModel, !(modelOptions[launcherName] ?? []).contains(where: { $0.id == p }) else { return "" }
+        guard launcherName == launcher, let p = pickedModel, assistantModelOption(p, in: modelOptions[launcherName] ?? []) == nil else { return "" }
         return p
     }
 
@@ -476,14 +490,14 @@ struct AssistantTopBar: View {
     /// Each launcher's /model list; a failure just leaves the submenu without entries.
     private func loadModelOptions() async {
         let machine = model.hubRef(machineID)
-        guard let api = model.api(machine.group), !launchers.isEmpty else { return }
+        guard let api = model.api(machine.group), !launchers.isEmpty, !Task.isCancelled else { return }
         await withTaskGroup(of: (String, [AgentModelOption]?).self) { group in
             for l in launchers {
-                group.addTask { (l.name, try? await api.launcherModels(machine: machine.id, launcher: l.name)) }
+                group.addTask { (l.name, try? await api.launcherModels(machine: machine.id, launcher: l.name, purpose: "assistant")) }
             }
             // An empty answer counts too (the last typed ID forgotten); a failed one keeps what was there.
             for await (name, options) in group {
-                if let options { modelOptions[name] = options }
+                if let options, !Task.isCancelled { modelOptions[name] = options }
             }
         }
     }
@@ -493,17 +507,10 @@ struct AssistantTopBar: View {
     private var cwd: String { AssistantCopyText.cwd(key, in: model) }
 
     @ViewBuilder private func menuItems(_ link: ConnectionStatus.Phase) -> some View {
-        if model.isMultiHub, let current = model.hub?.group {
-            // Several groups of hubs: each has its own Persona (docs/protocol/multi-hub.md「Terminology」); pick whose.
-            Section("hub") {
-                Picker("hub", selection: Binding(get: { current }, set: { model.selectHub($0) })) {
-                    ForEach(model.groupIDs, id: \.self) { g in
-                        Label(model.groupName(g), systemImage: Theme.Icon.hubGroup).tag(g)
-                    }
-                }
-            }
-        }
+        // Only this conversation's things: the hub is picked in the sidebar's assistant switcher, with its assistants (#12594).
         Section(menuTitle) {
+            // A leader conversation's first item: the page of everything under its direction (#11516).
+            DirectionPageMenuItem(key: key, showsPermissions: $showDefaultPermissions)
             // The Agent SDK could not run here (#2455): it says so, and why.
             if session?.runtimeFallback?.isEmpty == false,
                let r = AssistantRuntime.status(runtime: session?.runtime, fallback: session?.runtimeFallback) {
@@ -515,7 +522,16 @@ struct AssistantTopBar: View {
             }
             Button(action: openKnowledge) { Label("Knowledge", systemImage: Theme.Icon.knowledge) }
             Button(action: openProfile) { Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person) }
-            ScreenMenu() // a Mac's live screen, whether or not the model is operating it (#1343)
+            if key != nil, key == model.assistantMain {
+                #if os(iOS)
+                if UIDevice.current.userInterfaceIdiom == .phone { ReplySpeechMenuToggle() }
+                #endif
+                Button { showBackgroundActivity = true } label: {
+                    Label("Background activity", systemImage: Theme.Icon.recent)
+                }
+                .accessibilityIdentifier("background-activity-menu")
+            }
+            ModuleViews(place: .chatMenu) // a Mac's live screen, whether or not the model is operating it (#1343)
             if let main = model.assistantMain, key != main {
                 Button {
                     withAnimation(Theme.Motion.standard) { model.assistantCurrent = main }
@@ -532,8 +548,8 @@ struct AssistantTopBar: View {
                 Button { copy(ChatTrace.shared.text(key), String(localized: "Diagnostics copied")) } label: { Label(String(localized: "Copy Diagnostics"), systemImage: Theme.Icon.diagnostics) }
             }
         }
-        if model.canCompact(key) || model.canStartNewMain(key) {
-            Section { MainConversationMenu(key: key) } // Compact context, New Main Chat… (#1762)
+        if model.canCompact(key) || model.canClearMain(key) || model.canStartNewMain(key) {
+            Section { MainConversationMenu(key: key) } // Compact context, Clear context, New Main Chat… (#1762, #5100)
         }
         if let key {
             Section {
@@ -558,7 +574,7 @@ struct AssistantTopBar: View {
                                 }
                                 if Self.offersTypedModel(l, features: model.hubFeatures) {
                                     let picked = l.name == launcher ? pickedModel : nil
-                                    let other = picked.flatMap { p in (modelOptions[l.name] ?? []).contains { $0.id == p } ? nil : p }
+                                    let other = picked.flatMap { p in assistantModelOption(p, in: modelOptions[l.name] ?? []) == nil ? p : nil }
                                     Section {
                                         Button { typingFor = l.name } label: {
                                             // A typed pick that isn't listed (yet) is checked here, by its ID.
@@ -570,9 +586,8 @@ struct AssistantTopBar: View {
                                 }
                             } label: {
                                 let title = [l.name, Fmt.model(l.model)].compactMap { $0 }.joined(separator: " · ")
-                                if l.name == launcher, model.assistantLaunchers[key] != nil {
-                                    Label { Text(title); Text("Just Once") } icon: { ThemedIcon(Theme.Icon.done) }
-                                } else if l.name == launcher { Label(title, systemImage: Theme.Icon.done) } else { Text(title) }
+                                // No "Just Once": the pick stays with this chat, from the next message on (#7513).
+                                if l.name == launcher { Label(title, systemImage: Theme.Icon.done) } else { Text(title) }
                             }
                             // A nested menu keeps the items it was first built with: the list read after the bar
                             // came up, an ID typed or forgotten since, or another pick builds it again.
@@ -603,7 +618,7 @@ struct AssistantTopBar: View {
     private var baseMenuTitle: String {
         guard let key else { return String(localized: "New chat · \(launcher)") }
 
-        let title = name == model.persona.name && key == model.assistantMain ? String(localized: "Main Chat") : name
+        let title = name == ownName && key == model.assistantMain ? String(localized: "Main Chat") : name
         return [title, launcher, Fmt.model(pickedModel ?? session?.model)].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -612,9 +627,7 @@ struct AssistantTopBar: View {
     private func copy(_ text: String, _ done: String) {
         UIPasteboard.general.string = text
         Haptics.success()
-        // The face's pill is not there on a phone's tabs (the switch has its place): a toast says it, as the main
-        // conversation's row does.
-        if pageTabSwitch { model.toast = Toast(done, style: .success) } else { hint = done }
+        hint = done
         AccessibilityNotification.Announcement(done).post()
     }
 }
@@ -707,6 +720,26 @@ extension AppModel {
 /// `TopFog` behind a floating bar, as its background: from the top of the screen (under the status bar) down to `solid`
 /// below the safe area's top, then fading out over `fade`, and across the whole width. On iPhone Duo's outer screen
 /// the status bar stands at the side: a fog only as wide as the page stopped beside it, a hard edge (#283).
+private extension View {
+    /// What a screenshot shows of the bar (#9508): the assistant's avatar and `name` (the bar's own for whose page it
+    /// is, #12243), and Persona's repository at the right (#10172), in its row of buttons, down to where the fog starts to fade (the fog under both carries on
+    /// below). Under the bar the page's color with the fog's own over it, so at rest the bar looks as it did; under the
+    /// banner the page's color alone.
+    func barScreenshotBanner(name: String) -> some View {
+        screenshotBanner(solid: AssistantTopBar.fogSolid, fade: Theme.Space.m) {
+            ZStack {
+                Theme.pageBackground
+                Rectangle().fill(.regularMaterial)
+                Theme.pageBackground.opacity(0.82)
+            }
+        } bannerBackdrop: {
+            Theme.pageBackground
+        } banner: {
+            ScreenshotBannerContent(row: (AssistantTopBar.topInset, Theme.Size.tapTarget), name: name)
+        }
+    }
+}
+
 struct BarFog: View {
     var solid: CGFloat
     var fade: CGFloat
@@ -744,15 +777,9 @@ struct TopFog: View {
         .accessibilityHidden(true)
     }
 
-    /// Opaque down to `start`, then out to clear over `length` (unit points) along a smoothstep curve: no kink where the
-    /// fade begins or ends for the eye to read as an edge.
+    /// Opaque down to `start`, then out to clear over `length` (unit points) along the eased curve the chat's footer fog
+    /// shares (`EasedFade`).
     private static func easedMask(from start: CGFloat, over length: CGFloat) -> LinearGradient {
-        let steps = 8
-        let stops = (0...steps).map { i -> Gradient.Stop in
-            let t = CGFloat(i) / CGFloat(steps)
-            let eased = t * t * (3 - 2 * t)
-            return .init(color: .black.opacity(1 - eased), location: min(1, start + length * t))
-        }
-        return LinearGradient(stops: [.init(color: .black, location: 0)] + stops, startPoint: .top, endPoint: .bottom)
+        LinearGradient(stops: EasedFade.stops(.black, from: start, over: length), startPoint: .top, endPoint: .bottom)
     }
 }

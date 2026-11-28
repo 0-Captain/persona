@@ -8,14 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 const (
@@ -110,6 +114,7 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/auth/pair-codes", func(w http.ResponseWriter, r *http.Request) {
 		who := principalOf(r.Context())
 		fromDevice := who.ID != ""
+		source := h.sourceOf(r)
 		if fromDevice {
 			// A device with full access can already add devices (POST /api/v1/auth/tokens); this code is safer to
 			// hand over: it expires in ten minutes and is traded once. Not from a pairing code itself (no chain of
@@ -118,7 +123,7 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 				writeErr(w, http.StatusForbidden, errors.New("this device may not pair other devices"))
 				return
 			}
-		} else if h.sourceOf(r) != sourceLoopback {
+		} else if source != sourceLoopback {
 			writeErr(w, http.StatusForbidden, errors.New("pairing codes require the master token over loopback"))
 			return
 		}
@@ -166,7 +171,8 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 		}
 		var p *pairCode
 		var err error
-		if h.isMember() {
+		member := h.isMember()
+		if member {
 			// An app pairs with the center: devices are the center's (plan-hub-center.md 3).
 			p = &pairCode{}
 			err = h.meshCall(r.Context(), h.centerID(), "pair.code", map[string]any{}, p)
@@ -176,6 +182,12 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
+		}
+		if !member && source == sourceLoopback {
+			if appURL := h.appPairURL(); appURL != p.URL {
+				p.URL = appURL
+				p.PairURL = p.pairURL()
+			}
 		}
 		reply := pairCodeReply{pairCode: p}
 		if reply.QR, err = newQRImage(p.PairURL); err != nil {
@@ -197,6 +209,60 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 	})
 }
 
+// appPairURL replaces the default bare hostname for local app pairing on an IPv6 LAN.
+// Use only addresses the Hub already advertises on its HTTP listener.
+func (h *Hub) appPairURL() string {
+	c := h.cfg
+	publicURL := c.PublicURL
+	if c.Public.TLSListen != "" || c.Security.PlaintextLoopbackOnly || c.Security.ProxyProtocol != nil ||
+		len(c.Public.Advertise) > 0 || identity.Getenv("PERSONA_PUBLIC_URL") != "" {
+		return publicURL
+	}
+	hostname := os.Hostname
+	if h.hostname != nil {
+		hostname = h.hostname
+	}
+	host, hostErr := hostname()
+	bind, port, err := net.SplitHostPort(c.Listen)
+	if err != nil || hostErr != nil || host == "" || strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") ||
+		publicURL != "http://"+net.JoinHostPort(host, port) || h.adminContainer() {
+		return publicURL
+	}
+	if bind != "" {
+		addr, err := netip.ParseAddr(bind)
+		if err != nil || !addr.Unmap().Is6() {
+			return publicURL
+		}
+	}
+
+	var candidate string
+	var subnet netip.Prefix
+	for _, endpoint := range h.endpointList() {
+		if endpoint.Kind != "lan" || endpoint.Scheme != "http" {
+			continue
+		}
+		u, err := url.Parse(endpoint.URL)
+		if err != nil || u.Port() != port {
+			continue
+		}
+		addr, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !addr.Is6() {
+			return publicURL
+		}
+		// Several addresses on one /64 are normal, for example after IPv6 autoconfiguration.
+		prefix := netip.PrefixFrom(addr, 64).Masked()
+		if candidate == "" {
+			candidate, subnet = endpoint.URL, prefix
+		} else if prefix != subnet {
+			return publicURL
+		}
+	}
+	if candidate != "" {
+		return candidate
+	}
+	return publicURL
+}
+
 // newPairCode makes a one-time pairing code: for an app (machine ""), or for that link machine's persona-link.
 func (h *Hub) newPairCode(ctx context.Context, machine string) (*pairCode, error) {
 	if h.store == nil {
@@ -209,11 +275,17 @@ func (h *Hub) newPairCode(ctx context.Context, machine string) (*pairCode, error
 	p := pairCode{Token: "jp_" + hex.EncodeToString(secret[:]), ExpiresAt: time.Now().UTC().Add(pairLifetime),
 		URL: h.cfg.PublicURL, HubID: h.hubID(), Alt: []string{}, Machine: machine}
 	p.TLSPort, p.FP = h.tlsPin()
-	for _, alt := range h.pairCandidates() {
-		if len(p.Alt) == 2 {
-			break
+	if machine != "" && p.FP != "" && len(h.cfg.Public.LinkAdvertise) > 0 {
+		endpoints := h.linkEndpointList()
+		if len(endpoints) == 0 {
+			return nil, errors.New("public.link_advertise has no valid HTTPS endpoints")
 		}
-		p.Alt = append(p.Alt, alt)
+		p.URL, p.TLSPort = endpoints[0].URL, endpoints[0].Port
+		for _, e := range endpoints[1:min(len(endpoints), 3)] {
+			p.Alt = append(p.Alt, e.URL)
+		}
+	} else {
+		p.Alt = append(p.Alt, h.pairCandidates()...)
 	}
 	if err := h.store.CreatePairToken(ctx, hashToken(p.Token), p.ExpiresAt, p.Machine); err != nil {
 		return nil, err
@@ -230,10 +302,19 @@ func pairExpires(p *db.PairToken) time.Time {
 	return until
 }
 
+// expiringContext returns a context canceled when until is reached (or immediately when already elapsed).
+// A zero until returns a plain cancelable context with no deadline timer.
+func expiringContext(parent context.Context, until time.Time) (context.Context, context.CancelFunc) {
+	if until.IsZero() {
+		return context.WithCancel(parent)
+	}
+	return context.WithDeadline(parent, until)
+}
+
 // An open WS must not keep a pairing credential alive indefinitely. Recheck redemption while it is open,
 // then cancel exactly at the earlier of its original expiry and the redemption grace deadline.
 func (h *Hub) pairContext(parent context.Context, p principal) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := expiringContext(parent, p.PairExpires)
 	go func() {
 		defer cancel()
 		until := p.PairExpires

@@ -1,7 +1,11 @@
 package node
 
 import (
+	"cmp"
+	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,18 +23,109 @@ import (
 // liveAssistants is every headless assistant this process runs, whichever Node it reports to (AssistantsBusy).
 var liveAssistants sync.Map // *assistantProc -> struct{}
 
-// AssistantsBusy: a conversation is answering or waiting on its background tasks or monitors; a resident node asked
-// to restart (SIGHUP, a deploy) waits until none is (cmd/personad runResident). Idle ones resume on the next message.
-func AssistantsBusy() bool {
-	busy := false
+// busyAssistant describes one live headless assistant blocking a resident reload or update.
+type busyAssistant struct {
+	id         string
+	busy       bool
+	compacting bool
+	tasks      int
+}
+
+func busyAssistants() []busyAssistant {
+	var out []busyAssistant
 	liveAssistants.Range(func(k, _ any) bool {
 		p := k.(*assistantProc)
 		p.mu.Lock()
-		busy = p.alive() && (p.busy || p.compacting || len(p.tasks) > 0)
+		if p.alive() && (p.busy || p.compacting || len(p.tasks) > 0) {
+			out = append(out, busyAssistant{
+				id:         p.id,
+				busy:       p.busy,
+				compacting: p.compacting,
+				tasks:      len(p.tasks),
+			})
+		}
 		p.mu.Unlock()
-		return !busy
+		return true
 	})
-	return busy
+	return out
+}
+
+func hasBusyBackgroundTasks(busy []busyAssistant) bool {
+	for _, b := range busy {
+		if b.tasks > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func busyIDSet(busy []busyAssistant) map[string]struct{} {
+	ids := make(map[string]struct{}, len(busy))
+	for _, b := range busy {
+		ids[b.id] = struct{}{}
+	}
+	return ids
+}
+
+func anyIDBusy(busy []busyAssistant, ids map[string]struct{}) bool {
+	for _, b := range busy {
+		if _, ok := ids[b.id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// formatBusyAssistants returns a deterministic, privacy-safe summary of blocking conversations
+// (truncated conversation id and reason/task count only, never task descriptions or prompt text).
+func formatBusyAssistants(busy []busyAssistant) string {
+	sorted := append([]busyAssistant(nil), busy...)
+	slices.SortFunc(sorted, func(a, b busyAssistant) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.tasks, b.tasks); c != 0 {
+			return c
+		}
+		if a.busy != b.busy {
+			if a.busy {
+				return -1
+			}
+			return 1
+		}
+		if a.compacting != b.compacting {
+			if a.compacting {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	parts := make([]string, 0, len(sorted))
+	for _, b := range sorted {
+		var reasons []string
+		if b.busy {
+			reasons = append(reasons, "busy")
+		}
+		if b.compacting {
+			reasons = append(reasons, "compacting")
+		}
+		if b.tasks > 0 {
+			reasons = append(reasons, fmt.Sprintf("tasks=%d", b.tasks))
+		}
+		label := short(b.id)
+		if label == "" {
+			label = "unknown"
+		}
+		parts = append(parts, fmt.Sprintf("conv=%s (%s)", label, strings.Join(reasons, ", ")))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// AssistantsBusy: a conversation is answering or waiting on its background tasks or monitors; a resident node asked
+// to restart (SIGHUP, a deploy) waits until none is (cmd/personad runResident). Idle ones resume on the next message.
+func AssistantsBusy() bool {
+	return len(busyAssistants()) > 0
 }
 
 // keeperStopGrace is how long stopAndWait gives conversations to end on SIGTERM before it kills their process
@@ -45,7 +140,11 @@ func (k *assistantKeeper) stopAll() {
 	k.mu.Lock()
 	kept := k.procs
 	k.procs = map[string]*assistantProc{}
+	warm := k.cacheWarm
 	k.mu.Unlock()
+	if warm != nil {
+		warm.close()
+	}
 	procs := make([]*assistantProc, 0, len(kept))
 	for _, p := range kept {
 		procs = append(procs, p)
@@ -101,10 +200,12 @@ func waitExited(procs []*assistantProc, within time.Duration) (left []*assistant
 
 // assistantKeeper holds the conversations between two connections of a resident node.
 type assistantKeeper struct {
+	cacheWarm      *assistantCachePool
 	mu             sync.Mutex
 	procs          map[string]*assistantProc
 	recoveryOwners map[string]*Node              // each session's previous Node, holding its recovery under that Node's mu
 	fallbacks      map[string]*assistantFallback // the conversations' holds on a fallback (assistant_fallback_hold.go)
+	unavailable    map[string]time.Time          // models a recovery found the gateway does not serve, by launcher
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
 }
@@ -119,7 +220,7 @@ func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc, rec
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for id, p := range procs {
-		if (p.agent == "claude" || p.agent == "codex") && p.alive() {
+		if (p.agent == "claude" || p.agent == "codex" || p.agent == traexAgent) && p.alive() {
 			k.procs[id] = p
 			if recoveries[id] != nil {
 				k.recoveryOwners[id] = owner
@@ -134,19 +235,25 @@ func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc, rec
 	return stop
 }
 
-// keepFallbacks takes an ended connection's holds on a fallback for the next one: a hub restart does not move the
-// conversations back onto the model that refused them. The caller holds the owner's mu (the order keep takes them in).
-func (k *assistantKeeper) keepFallbacks(fallbacks map[string]*assistantFallback) {
-	if len(fallbacks) == 0 {
+// keepFallbacks takes an ended connection's holds on a fallback, and the models found unavailable, for the next one:
+// a hub restart does not move the conversations back onto a model that refused them or does not exist. The caller holds the owner's mu (the order keep takes them in).
+func (k *assistantKeeper) keepFallbacks(fallbacks map[string]*assistantFallback, unavailable map[string]time.Time) {
+	if len(fallbacks) == 0 && len(unavailable) == 0 {
 		return
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.fallbacks == nil {
+	if len(fallbacks) > 0 && k.fallbacks == nil {
 		k.fallbacks = map[string]*assistantFallback{}
 	}
 	for id, f := range fallbacks {
 		k.fallbacks[id] = f
+	}
+	if len(unavailable) > 0 && k.unavailable == nil {
+		k.unavailable = map[string]time.Time{}
+	}
+	for key, until := range unavailable {
+		k.unavailable[key] = until
 	}
 }
 
@@ -169,9 +276,19 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	k.procs = map[string]*assistantProc{}
 	recoveryOwners := k.recoveryOwners
 	k.recoveryOwners = map[string]*Node{}
-	fallbacks := k.fallbacks
-	k.fallbacks = nil
+	fallbacks, unavailable := k.fallbacks, k.unavailable
+	k.fallbacks, k.unavailable = nil, nil
 	k.mu.Unlock()
+	if len(unavailable) > 0 {
+		n.mu.Lock()
+		if n.unavailable == nil {
+			n.unavailable = map[string]time.Time{}
+		}
+		for key, until := range unavailable {
+			n.unavailable[key] = until
+		}
+		n.mu.Unlock()
+	}
 	if len(fallbacks) > 0 {
 		n.mu.Lock()
 		if n.fallbacks == nil {
@@ -335,8 +452,8 @@ func (n *Node) handOverAssistants() {
 	}
 	n.mu.Lock()
 	stop := n.keeper.keep(n, n.procs, n.recoveries)
-	n.keeper.keepFallbacks(n.fallbacks)
-	n.fallbacks = nil
+	n.keeper.keepFallbacks(n.fallbacks, n.unavailable)
+	n.fallbacks, n.unavailable = nil, nil
 	n.procs = map[string]*assistantProc{}
 	n.akeys = map[string]*assistantProc{}
 	n.mu.Unlock()

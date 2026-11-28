@@ -30,6 +30,7 @@ import kotlinx.coroutines.delay
 import persona.core.designsystem.*
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PhIcons
+import persona.core.inbox.*
 
 /** Merge-forward card shown in message flow. */
 @Composable
@@ -133,15 +134,17 @@ fun LarkForwardedSheet(
                                 )
                             }
                         }
-                        if (msg.parts.isNotEmpty()) {
-                            msg.parts.forEach { p ->
-                                when (p) {
-                                    is LarkPart.Text -> Text(p.text, style = PersonaTheme.type.body, color = palette.ink)
-                                    else -> Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
+                        ReadingContent {
+                            if (msg.parts.isNotEmpty()) {
+                                msg.parts.forEach { p ->
+                                    when (p) {
+                                        is LarkPart.Text -> Text(p.text, style = PersonaTheme.type.body, color = palette.ink)
+                                        else -> Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
+                                    }
                                 }
+                            } else {
+                                Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
                             }
-                        } else {
-                            Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
                         }
                     }
                 }
@@ -197,7 +200,7 @@ fun LarkVoiceView(
         // Play / Pause button
         Box(
             Modifier
-                .size(Tokens.Space.xxl)
+                .size(Tokens.Space.Standard.xxl)
                 .clip(CircleShape)
                 .background(palette.accent),
             contentAlignment = Alignment.Center
@@ -205,7 +208,7 @@ fun LarkVoiceView(
             JIcon(
                 if (isPlaying) PhIcons.Pause else PhIcons.Play,
                 contentDescription = voiceLabel,
-                modifier = Modifier.size(Tokens.Space.l),
+                modifier = Modifier.size(Tokens.Space.Standard.l),
                 tint = palette.onAccent
             )
         }
@@ -279,7 +282,7 @@ fun LarkVideoView(
             JIcon(
                 PhIcons.Play,
                 contentDescription = videoLabel,
-                modifier = Modifier.size(Tokens.Space.xl),
+                modifier = Modifier.size(Tokens.Space.Standard.xl),
                 tint = palette.onMediaBackdrop
             )
         }
@@ -307,10 +310,12 @@ fun LarkVideoPlayerDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
+    val densities = currentTextDensities()
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        RetainedTextDensity(densities) {
         Box(Modifier.fillMaxSize().background(palette.mediaBackdrop)) {
             AndroidView(
                 factory = { ctx ->
@@ -333,6 +338,7 @@ fun LarkVideoPlayerDialog(
             ) {
                 JButton(stringResource(R.string.inbox_close), onClick = onDismiss, kind = JButtonKind.Secondary, size = JButtonSize.Small)
             }
+        }
         }
     }
 }

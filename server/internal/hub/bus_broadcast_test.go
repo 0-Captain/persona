@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -110,13 +111,48 @@ func hubSentTypes(t *testing.T) []string {
 	return out
 }
 
-// managerSentTypes are the types of the messages the managers' code sends the apps: the assistant's Service.event
-// (s.event(ctx, msg)), its extensions' manager's broadcast (….broadcast(msg)) and broadcastExtension(kind, …)
-// (extension_<kind> and plugin_<kind>). A message is a map literal with a "type", there or assigned to the variable
+func wireStringConstants(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	constants := map[string]string{}
+	for _, file := range goFiles(t, dir) {
+		for _, decl := range file.Decls {
+			group, ok := decl.(*ast.GenDecl)
+			if !ok || group.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range group.Specs {
+				value := spec.(*ast.ValueSpec)
+				for i, expr := range value.Values {
+					if literal, ok := stringLit(expr); ok {
+						constants[value.Names[i].Name] = literal
+					}
+				}
+			}
+		}
+	}
+	return constants
+}
+
+// managerSentTypes are the types of the messages the managers' code sends the apps: the assistant's Service.event and
+// broadcastEvent, its extensions' manager's broadcast (….broadcast(msg)) and broadcastExtension(kind, …)
+// (extension_<kind> and plugin_<kind>). A message is a literal with a "type" key or Type field, assigned to the variable
 // passed in the same function; one the test cannot read is an error, but for the extensions' own types
 // (apiBroadcast: declared in their manifests) and broadcastExtension's.
 func managerSentTypes(t *testing.T) []string {
 	t.Helper()
+	wireConstants := map[string]map[string]string{
+		"assistantwire": wireStringConstants(t, "../assistantwire"),
+		"extwire":       wireStringConstants(t, "../extwire"),
+	}
+	eventType := func(expr ast.Expr) (string, bool) {
+		if sel, ok := expr.(*ast.SelectorExpr); ok {
+			if pkg, ok := sel.X.(*ast.Ident); ok {
+				s, ok := wireConstants[pkg.Name][sel.Sel.Name]
+				return s, ok
+			}
+		}
+		return stringLit(expr)
+	}
 	var out []string
 	add := func(s string) {
 		if !slices.Contains(out, s) {
@@ -147,13 +183,16 @@ func managerSentTypes(t *testing.T) []string {
 		for _, el := range lit.Elts {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
 				if k, _ := stringLit(kv.Key); k == "type" {
-					return stringLit(kv.Value)
+					return eventType(kv.Value)
+				}
+				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Type" {
+					return eventType(kv.Value)
 				}
 			}
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "modules/recording", "modules/health", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -178,12 +217,17 @@ func managerSentTypes(t *testing.T) []string {
 						} else {
 							t.Errorf("%s %s: broadcastExtension of a kind the test cannot read", name, fn.Name.Name)
 						}
-					case pkg == "assistant" && sel.Sel.Name == "event" && recv != nil && recv.Name == "s" && len(call.Args) == 2,
+					case pkg == "assistant" && recv != nil && recv.Name == "s" && len(call.Args) == 2 &&
+						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event")),
+						// a package moved out of assistant sends through the Host's Event, with the same two arguments
+						pkg == "assistant/saved" && sel.Sel.Name == "Event" && len(call.Args) == 2,
+						// These modules send through their Host the same way (their event, as the assistant's).
+						(pkg == "modules/recording" || pkg == "modules/health") && sel.Sel.Name == "event" && len(call.Args) == 2,
 						(pkg == "extmgr" || pkg == "devices") && sel.Sel.Name == "broadcast" && len(call.Args) == 1:
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
 						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" {
-							t.Errorf("%s %s: a message whose type the test cannot read: write it as a map literal with its \"type\"", name, fn.Name.Name)
+							t.Errorf("%s %s: a message whose type the test cannot read: use a literal with its event type", name, fn.Name.Name)
 						}
 					}
 					return true
@@ -293,6 +337,88 @@ func TestABroadcastCannotSpeakForTheHub(t *testing.T) {
 	}
 	if _, ok := h.pendingInteraction("ix_a"); !ok {
 		t.Fatal("A's card went")
+	}
+}
+
+func TestMessageSendStateCapabilityRequiresHubOwnership(t *testing.T) {
+	count := 0
+	for _, feature := range proto.Features {
+		if feature == proto.FeatureMessageSendState {
+			count++
+		}
+	}
+	if count != 1 || !hubMessageTypes[proto.FeatureMessageSendState] || managerMessageTypes[proto.FeatureMessageSendState] {
+		t.Fatalf("receipt capability must be declared once and reserved to the hub: count=%d", count)
+	}
+}
+
+// The feature array includes extension claims, including on legacy hubs. The
+// receipt version must be a separate, hub-authored hello field. The same probe
+// runs against a40a73e1b's hello.go with PERSONA_TEST_LEGACY_RECEIPT_HELLO=1:
+// forged feature claims remain visible there, but establish no receipt authority.
+func TestReceiptHelloVersionIsHubAuthored(t *testing.T) {
+	legacy := os.Getenv("PERSONA_TEST_LEGACY_RECEIPT_HELLO") == "1"
+	if legacy {
+		before := proto.Features
+		proto.Features = slices.DeleteFunc(slices.Clone(before), func(feature string) bool { return feature == proto.FeatureMessageSendState })
+		t.Cleanup(func() { proto.Features = before })
+	}
+	for _, declared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy feature report", true: "declared extension feature"}[declared], func(t *testing.T) {
+			h, _, _ := pathsHub(t, quiet, quiet)
+			h.keepExtReport("m-0b0b0b", &extwire.Report{EventsDeclared: declared,
+				Features: []string{proto.FeatureMessageSendState},
+				APIs:     []extwire.APIPrefix{{Prefix: "fixture", Events: []string{proto.FeatureMessageSendState}}}})
+			raw, err := json.Marshal(h.hello())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var hello map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &hello); err != nil {
+				t.Fatal(err)
+			}
+			var features []string
+			if err := json.Unmarshal(hello["features"], &features); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(features, proto.FeatureMessageSendState) {
+				t.Fatal("fixture did not inject the informational feature")
+			}
+			version, present := hello[proto.FeatureMessageSendState]
+			trusted := bytes.Equal(version, []byte("1"))
+			if legacy {
+				if present || trusted {
+					t.Fatalf("legacy feature claim acquired receipt authority: %s", raw)
+				}
+			} else if !present || !trusted {
+				t.Fatalf("hub-authored receipt version must be the integer 1: %s", raw)
+			}
+			t.Logf("legacy=%t feature_present=true receipt_version_present=%t receipt_trusted=%t", legacy, present, trusted)
+		})
+	}
+}
+
+// A receipt is the hub's transport statement, never an extension's event. Both
+// legacy permissive reports and explicit declarations must reject a forgery,
+// including one targeting a session the sending manager really owns.
+func TestMessageSendStateBroadcastIsHubOnly(t *testing.T) {
+	for _, declared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy report", true: "declared extension event"}[declared], func(t *testing.T) {
+			h, _, manager := pathsHub(t, quiet, quiet)
+			h.keepExtReport("m-0b0b0b", &extwire.Report{EventsDeclared: declared,
+				APIs: []extwire.APIPrefix{{Prefix: "fixture", Events: []string{"message_send_state", "hello"}}}})
+			if !h.ownsRef("m-0b0b0b", "mb", "b1") {
+				t.Fatal("fixture does not own the forged receipt's target")
+			}
+			app := wsApp(t, h)
+			got := broadcastsTo(t, app, manager,
+				`{"type":"message_send_state","machine_id":"mb","session_id":"b1","client_msg_id":"fixture-message","state":"processing","at":"2026-01-01T00:00:00Z","note":"FORGED_RECEIPT"}`,
+				`{"type":"hello","features":["message_send_state"],"message_send_state":1,"note":"FORGED_HELLO"}`,
+				`{"type":"inbox","machine_id":"mb","note":"LEGITIMATE_EVENT"}`)
+			if marked(got, "FORGED_RECEIPT") || marked(got, "FORGED_HELLO") || !marked(got, "LEGITIMATE_EVENT") {
+				t.Fatalf("receipt trust boundary: %v", got)
+			}
+		})
 	}
 }
 
@@ -439,8 +565,9 @@ func TestABroadcastSaysWhoseItIs(t *testing.T) {
 	got := broadcastsTo(t, app, b,
 		`{"type":"inbox","machine_id":"mb","note":"b-own"}`,
 		`{"type":"assistant_schedule","manager":"assistant","note":"b-claims-a"}`)
+	id := "o1_" + randomHex(6) // the hand-over record stays in the database for two hours: a test run again needs its own
 	if err := b.call(t, assistantwire.MethodOutbox, assistantwire.Outbox{Items: []assistantwire.OutboxItem{
-		{ID: "o1", At: time.Now(), Message: json.RawMessage(`{"type":"todos","note":"b-outbox"}`)}}}, nil); err != nil {
+		{ID: id, At: time.Now(), Message: json.RawMessage(`{"type":"todos","note":"b-outbox"}`)}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got = append(got, broadcastsTo(t, app, a,

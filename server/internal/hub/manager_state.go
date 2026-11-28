@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -78,16 +79,16 @@ func (h *Hub) forgetManagerState(id string) {
 	f := &h.reported
 	f.mu.Lock()
 	delete(f.lives, id)
-	var gone []string
+	var gone []proto.Interaction
 	for ixID, ix := range f.interactions {
 		if ix.Manager == id {
-			gone = append(gone, ixID)
+			gone = append(gone, ix)
 			delete(f.interactions, ixID)
 		}
 	}
 	f.mu.Unlock()
-	for _, ixID := range gone {
-		h.broadcast(map[string]any{"type": "interaction_resolved", "id": ixID})
+	for _, ix := range gone {
+		h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
 	}
 	h.forgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
 }
@@ -123,7 +124,7 @@ func (h *Hub) mayClaim(id, mid string) bool {
 // mainOf: session on machine is some manager's main conversation, as it reported (the assistant's as the hub kept
 // it), on a machine of that manager's own.
 func (h *Hub) mainOf(machine, session string) bool {
-	if p := h.assistantProfile(); p.Main != "" && p.Main == session && p.MachineID == machine && h.mayClaim(assistantwire.AssistantID, machine) {
+	if p := h.assistantProfile(); p.Main != "" && p.Main == session && p.MainRouteMachine() == machine && h.mayClaim(assistantwire.AssistantID, machine) {
 		return true
 	}
 	for _, id := range h.managerStateIDs()[1:] {
@@ -131,11 +132,31 @@ func (h *Hub) mainOf(machine, session string) bool {
 		a.mu.RLock()
 		p := a.profile
 		a.mu.RUnlock()
-		if p != nil && p.Main != "" && p.Main == session && p.MachineID == machine && h.mayClaim(id, machine) {
+		if p != nil && p.Main != "" && p.Main == session && p.MainRouteMachine() == machine && h.mayClaim(id, machine) {
 			return true
 		}
 	}
 	return false
+}
+
+// isMainForManager reports whether session on machine is manager's own main conversation
+// on a machine owned by manager.
+func (h *Hub) isMainForManager(manager, machine, session string) bool {
+	if session == "" || machine == "" {
+		return false
+	}
+	mgr := normalizeGradingManager(manager)
+	var p *assistantwire.Profile
+	if mgr == assistantwire.AssistantID {
+		prof := h.assistantProfile()
+		p = &prof
+	} else {
+		a := h.assistantOf(mgr)
+		a.mu.RLock()
+		p = a.profile
+		a.mu.RUnlock()
+	}
+	return p != nil && p.Main != "" && p.Main == session && p.MainRouteMachine() == machine && h.mayClaim(mgr, machine)
 }
 
 // managerTools are manager id's tools (not the assistant's: assistantToolsNow), asked for the first time they are
@@ -148,10 +169,8 @@ func (h *Hub) managerTools(ctx context.Context, id string) []proto.Tool {
 	if fresh || h.busConnOf(id) == nil {
 		return tools
 	}
-	var res struct {
-		Tools []proto.Tool `json:"tools"`
-	}
-	if err := h.callBus(ctx, id, assistantwire.MethodTools, nil, &res); err != nil {
+	res, err := buswire.Call(ctx, h.managerCaller(id), assistantwire.ToolsMethod, assistantwire.SessionRef{})
+	if err != nil {
 		h.logf("assistant: [%s] tools: %v", id, err)
 		return tools
 	}

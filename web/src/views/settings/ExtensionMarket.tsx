@@ -3,18 +3,21 @@
 // the markets themselves (add with an optional write-only token, remove, read again, change the token). Logic in
 // lib/extension-market.ts.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { t } from "../../i18n";
+import { formatNumber, t } from "../../i18n";
 import { enc, errorText } from "../../lib/api";
 import { defaultManager, pinManagerAt } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
-import { ago } from "../../lib/format";
+import { ago, safeWebURL } from "../../lib/format";
 import {
-  addMarket, agreeLabel, canUninstall, getCatalog, installPreview, isGitMarket, itemLine, itemState, listMarkets, MARKET_SPEC_HINT, MARKET_SPEC_PLACEHOLDER, marketKind, marketLine, previewFromMarket,
+  addMarket, agreeLabel, canUninstall, getCatalog, installPreview, isGitMarket, itemLine, itemState, listMarkets, MARKET_SPEC_HINT, MARKET_SPEC_PLACEHOLDER, marketKind, marketLine, newerIncompatibleHint, previewFromMarket,
   previewVersion, renameConsent, refreshMarket, removeMarket, setMarketToken, specLabel, uninstallExtension, upgradePreview, upgradingFrom, wantsGitHubToken,
   GITHUB_TOKEN_URL, isGitHubMarket, type Catalog, type CatalogItem, type Market, type MarketPreview,
 } from "../../lib/extension-market";
 import { extensionDetail, extensionUpgrades, listExtensions, pointText, setExtensionUpgrades, type ExtensionPermission } from "../../lib/extensions";
+import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast, useNow } from "../../ui/atoms";
+import { ExtensionLogo } from "../../ui/ExtensionLogo";
+import { ExtensionDownloads, packageDownloads } from "../../ui/ExtensionDownloads";
 import { Icon } from "../../ui/icons";
 import { dependentError, dependencyText, partialUninstall, previewBlocked, type Dependent, type PackMember, type PartialUninstall } from "../../lib/extension-model";
 import { Group, Pill, Row, settingsInputClass as inputClass, Switch } from "./SettingsParts";
@@ -23,12 +26,18 @@ import { askSignIn } from "../../lib/extension-auth";
 import { useStore } from "../../lib/store";
 import { OperationSteps, useOperation } from "./ExtensionOperation";
 
-function Back({ label, onBack, right }: { label: string; onBack: () => void; right?: React.ReactNode }) {
+// A paragraph of body text in the market's pages and dialogs, as each writes it.
+const BODY = "text-[12.5px] leading-relaxed text-ink-2";
+
+/** `onBack`: none where the page's top bar has the way back (a phone, Settings.tsx). */
+function Back({ label, onBack, right }: { label: string; onBack?: () => void; right?: React.ReactNode }) {
   return (
     <div className="mb-3 flex items-center gap-2">
-      <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="-ml-2">
-        {label}
-      </Button>
+      {onBack && (
+        <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="-ml-2">
+          {label}
+        </Button>
+      )}
       <span className="flex-1" />
       {right}
     </div>
@@ -62,19 +71,45 @@ function TokenHint({ onFix }: { onFix: () => void }) {
 
 // ── the catalog ─────────────────────────────────────────
 
-export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => void; onOpen: (it: CatalogItem) => void; onMarkets: () => void }) {
+const askKey = (q: string, market: string) => `${market}\n${q}`;
+const MARKET_SETTINGS = ["/extensions/-/markets", "/plugins/-/markets", "/extensions/-/upgrades", "/plugins/-/upgrades"];
+
+export function MarketCatalog({
+  manager,
+  onBack,
+  backLabel,
+  onOpen,
+  onMarkets,
+  onManageMarkets,
+}: {
+  manager?: string;
+  onBack?: () => void;
+  /** Back button label when opened outside legacy Extensions (for example Settings › Integrations). */
+  backLabel?: string;
+  onOpen: (it: CatalogItem) => void;
+  /** Callback to open the Markets management page (legacy Extensions.tsx prop). */
+  onMarkets?: () => void;
+  /** Optional callback to open the Markets management page from the catalog header's top-right action. */
+  onManageMarkets?: () => void;
+}) {
+  useLayoutEffect(() => pinManagerAt(MARKET_SETTINGS, manager), [manager]);
+  const manageMarkets = onManageMarkets ?? onMarkets;
   const [q, setQ] = useState("");
   const [market, setMarket] = useState("");
   const [data, setData] = useState<Catalog | null>(null);
+  // the search + market the list in `data` answers: a response for an earlier one (or a query still waiting out its typing pause) is
+  // not the page's current results, so the page says it is updating instead of presenting them as the answer (#6468)
+  const [answered, setAnswered] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [tokenFor, setTokenFor] = useState<Market | null>(null);
   const seq = useRef(0);
   const load = (refresh = false) => {
     const n = ++seq.current;
+    const asked = askKey(q, market);
     setLoading(true);
-    getCatalog(q, market, refresh)
-      .then((c) => n === seq.current && (setData(c), setError("")))
+    getCatalog(q, market, refresh, manager)
+      .then((c) => n === seq.current && (setData(c), setAnswered(asked), setError("")))
       .catch((e) => n === seq.current && setError(errorText(e)))
       .finally(() => n === seq.current && setLoading(false));
   };
@@ -83,9 +118,10 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
     const timer = setTimeout(() => load(), q ? 250 : 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, market]);
+  }, [q, market, manager]);
 
   const markets = data?.markets ?? [];
+  const updating = !error && (loading || (data !== null && answered !== askKey(q, market)));
   const broken = markets.filter((m) => m.error);
   // nothing listed because the market(s) shown could not be read: not "This marketplace has no extensions yet" under "can't read right now" (#4480)
   // with several markets and none picked there is no single "this marketplace": say what was read is empty (some may be unreadable)
@@ -93,14 +129,16 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
   return (
     <>
       <Back
-        label={t("settings-extensionmarket.extensions")}
+        label={backLabel ?? t("settings-extensionmarket.extensions")}
         onBack={onBack}
         right={
           <>
             <IconButton icon="retry" label={t("settings-extensionmarket.reload_all")} onClick={() => load(true)} disabled={loading} />
-            <Button tone="secondary" icon="gear" onClick={onMarkets}>
-              {t("settings-extensionmarket.manage_markets")}
-            </Button>
+            {manageMarkets && (
+              <Button tone="secondary" icon="gear" testId="market-manage-markets" onClick={manageMarkets}>
+                {t("settings-extensionmarket.manage_markets")}
+              </Button>
+            )}
           </>
         }
       />
@@ -117,7 +155,7 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
           spellCheck={false}
           className="h-9 min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
         />
-        {loading && data && <Spinner />}
+        {updating && <Spinner />}
         {q && <IconButton icon="x" label={t("settings-extensionmarket.clear_search")} onClick={() => setQ("")} size={24} iconSize={12} />}
       </div>
       {markets.length > 1 && (
@@ -152,8 +190,8 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
               <Icon name="info" size={13} className="mt-0.5 shrink-0" />
               {t("settings-extensionmarket.official_unreachable")}
             </p>
-            {wantsGitHubToken(m) && (
-              <button type="button" onClick={onMarkets} className="mt-1 block max-w-full truncate pr-1 pl-[25px] text-[11.5px] text-ink-3 underline underline-offset-2 hover:text-ink-2">
+            {wantsGitHubToken(m) && manageMarkets && (
+              <button type="button" onClick={manageMarkets} className="mt-1 block max-w-full truncate pr-1 pl-[25px] text-[11.5px] text-ink-3 underline underline-offset-2 hover:text-ink-2">
                 {t("settings-extensionmarket.official_token_link")}
               </button>
             )}
@@ -169,41 +207,49 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
         ),
       )}
 
-      <Group title={data ? t("settings-extensionmarket.extension_count", { count: data.extensions.length }) : t("settings-extensionmarket.extensions")}>
+      <Group title={data && !error && !updating ? t("settings-extensionmarket.extension_count", { count: data.extensions.length }) : t("settings-extensionmarket.extensions")}>
+        {updating && data && (
+          <p role="status" className="flex items-center gap-2 px-4 py-2 text-label text-ink-3">
+            <Spinner />
+            {t("settings-extensionmarket.updating")}
+          </p>
+        )}
         {!data && !error && (
           <div className="px-4 py-3">
             <Loading />
           </div>
         )}
         {error && <Problem text={t("settings-extensionmarket.catalog_failed", { error })} onRetry={() => load()} busy={loading} />}
-        {data && markets.length === 0 && (
+        {data && !error && markets.length === 0 && (
           <div className="flex flex-col items-center gap-2 px-6 py-8 text-center">
             <span className="flex size-10 items-center justify-center rounded-[10px] bg-inset text-ink-3 shadow-hairline">
               <Icon name="extension" size={18} />
             </span>
             <p className="text-[13px] font-medium text-ink">{t("settings-extensionmarket.no_markets")}</p>
             <p className="max-w-[420px] text-[12px] leading-relaxed text-ink-3">{t("settings-extensionmarket.no_markets_body")}</p>
-            <Button tone="primary" icon="plus" onClick={onMarkets}>
-              {t("settings-extensionmarket.add_market")}
-            </Button>
+            {manageMarkets && (
+              <Button tone="primary" icon="plus" onClick={manageMarkets}>
+                {t("settings-extensionmarket.add_market")}
+              </Button>
+            )}
           </div>
         )}
-        {data && markets.length > 0 && data.extensions.length === 0 && (
+        {data && !error && !updating && markets.length > 0 && data.extensions.length === 0 && (
           <p className="px-4 py-6 text-center text-[12.5px] text-ink-3">{q ? t("settings-extensionmarket.not_found", { query: q.trim() }) : unread ? t("settings-extensionmarket.market_unread") : !market && markets.length > 1 ? t("settings-extensionmarket.markets_read_empty") : t("settings-extensionmarket.market_empty")}</p>
         )}
-        {data?.extensions.map((it, i) => {
+        {!error && data?.extensions.map((it, i) => {
           const st = itemState(it);
+          const incompatible = newerIncompatibleHint(it);
           return (
             <button
               key={`${it.market}/${it.id}`}
               type="button"
               onClick={() => onOpen(it)}
-              className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-hover"
+              aria-busy={updating || undefined} // a filter, not opacity: the row's fade-up animation holds opacity at 1
+              className={cx("flex w-full items-center gap-3 px-4 py-3 text-left transition-[colors,filter] hover:bg-hover", updating && "[filter:opacity(0.5)]")}
               style={{ animation: `fade-up 320ms ${EASE} ${Math.min(i, 8) * 30}ms both` }}
             >
-              <span className={cx("flex size-9 shrink-0 items-center justify-center rounded-[9px]", it.installed ? "bg-accent-tint text-accent-ink" : "bg-inset text-ink-3 shadow-hairline")}>
-                <Icon name="extension" size={16} />
-              </span>
+              <ExtensionLogo url={it.icon_url} manager="" iconSize={16} className={cx("flex size-9 shrink-0 items-center justify-center rounded-[9px]", it.installed ? "bg-accent-tint text-accent-ink" : "bg-inset text-ink-3 shadow-hairline")} />
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate text-[13px] font-medium text-ink">{it.name}</span>
@@ -212,14 +258,30 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
                 {it.description && <div className="mt-0.5 truncate text-[11.5px] text-ink-3">{it.description}</div>}
                 <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1">
                   <span className="mr-1 truncate text-[11px] text-ink-3">{it.market_name}</span>
+                  <ExtensionDownloads downloads={it.downloads} />
                   {(it.tags ?? []).map((tag) => (
                     <Pill key={tag}>{tag}</Pill>
                   ))}
                 </div>
+                {incompatible && (
+                  <div
+                    data-incompatible-hint
+                    title={incompatible.reason || undefined}
+                    className="mt-1.5 flex min-w-0 items-center gap-1.5 text-submeta text-orange"
+                  >
+                    <Icon name="info" size={12} className="shrink-0" />
+                    <span className="truncate">
+                      {incompatible.reason
+                        ? t("settings-extensionmarket.newer_incompatible_inline", { version: incompatible.version, reason: incompatible.reason })
+                        : t("settings-extensionmarket.newer_incompatible_title", { version: incompatible.version })}
+                    </span>
+                  </div>
+                )}
               </div>
               <span className="flex shrink-0 flex-col items-end gap-1">
                 <Pill tone={STATE_TONE[st.tone]}>{st.label}</Pill>
-                {it.problem && <span className="max-w-[180px] truncate text-[11px] text-orange">{it.problem}</span>}
+                {/* on a phone the chip alone: the reason would squeeze the name; the item page says it in full */}
+                {it.problem && <span className="hidden max-w-[180px] truncate text-[11px] text-orange sm:block">{it.problem}</span>}
               </span>
               <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
             </button>
@@ -245,7 +307,7 @@ export function MarketCatalog({ onBack, onOpen, onMarkets }: { onBack: () => voi
 /** `manager`: whose copy it is for (an upgrade from another manager's extension page, docs/assistant/managers.md "Clients"): its
  *  catalog, preview, consent and operation are that manager's, named on each request, and the page says so; none: the
  *  default's. */
-export function MarketItem({ market, id, manager, onBack, onInstalled }: { market: string; id: string; manager?: string; onBack: () => void; onInstalled: (id: string) => void }) {
+export function MarketItem({ market, id, manager, onBack, onInstalled }: { market: string; id: string; manager?: string; onBack?: () => void; onInstalled: (id: string) => void }) {
   // what goes to the extension itself (its details, its upgrade, uninstalling it) names the manager while this is open
   const managerName = useRoster()?.managers.find((m) => m.id === manager)?.name ?? manager;
   const [it, setIt] = useState<CatalogItem | null>(null);
@@ -319,22 +381,16 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
   // What a request about the operation got back: one the manager no longer has is let go (lib), and the page says so.
   const opFailed = (e: unknown) => (opGone(e) ? toast(t("settings-extensionmarket.op_gone"), "info") : toast(errorText(e), "error"));
   const st = it ? itemState(it) : null;
+  const incompatible = it ? newerIncompatibleHint(it) : null;
   const contributes = Object.entries(it?.contributes ?? {});
-  let home = "";
-  try {
-    home = it?.homepage && new URL(it.homepage).protocol === "https:" ? it.homepage : "";
-  } catch {
-    home = "";
-  }
+  const home = safeWebURL(it?.homepage, true) ?? "";
 
   return (
     <>
       <Back label={t("settings-extensionmarket.market_title")} onBack={onBack} right={<IconButton icon="retry" label={t("settings-extensionmarket.reload")} onClick={load} disabled={loading} />} />
       <section className="mb-6 overflow-hidden rounded-card bg-surface shadow-card">
         <div className="flex items-center gap-3 px-4 py-3.5">
-          <span className={cx("flex size-11 shrink-0 items-center justify-center rounded-[11px]", it?.installed ? "bg-accent-tint text-accent-ink" : "bg-inset text-ink-3 shadow-hairline")}>
-            <Icon name="extension" size={20} />
-          </span>
+          <ExtensionLogo url={it?.icon_url} manager={manager ?? ""} iconSize={20} className={cx("flex size-11 shrink-0 items-center justify-center rounded-[11px]", it?.installed ? "bg-accent-tint text-accent-ink" : "bg-inset text-ink-3 shadow-hairline")} />
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-[15px] font-semibold text-ink">{it?.name ?? id}</h2>
             <div className="mt-0.5 truncate text-[12px] text-ink-3">{it ? itemLine(it) : loading ? t("settings-extensionmarket.reading") : ""}</div>
@@ -342,9 +398,9 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
           {loading && !it && <Spinner />}
           {st && <Pill tone={STATE_TONE[st.tone]}>{st.label}</Pill>}
         </div>
-        {(it?.description || it?.tags?.length || it?.problem || error || managerName) && (
+        {(it?.description || it?.tags?.length || it?.problem || incompatible || error || managerName) && (
           <div className="flex flex-col gap-2 border-t border-line px-4 py-3">
-            {it?.description && <p className="text-[12.5px] leading-relaxed text-ink-2">{it.description}</p>}
+            {it?.description && <p className={BODY}>{it.description}</p>}
             {!!it?.tags?.length && (
               <div className="flex flex-wrap gap-1">
                 {it.tags.map((tag) => (
@@ -352,11 +408,29 @@ export function MarketItem({ market, id, manager, onBack, onInstalled }: { marke
                 ))}
               </div>
             )}
-            {it?.problem && <p className="text-[12px] text-orange">{t("settings-extensionmarket.cant_install", { problem: it.problem })}</p>}
+            {it?.problem && <p className="text-[12px] text-orange">{it.problem}</p>}
+            {incompatible && (
+              <div
+                role="note"
+                data-incompatible-notice
+                className="flex items-start gap-2 rounded-control bg-orange-tint px-3 py-2 text-label leading-relaxed"
+              >
+                <Icon name="info" size={14} className="mt-0.5 shrink-0 text-orange" />
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-orange">
+                    {t("settings-extensionmarket.newer_incompatible_title", { version: incompatible.version })}
+                  </p>
+                  {incompatible.reason && (
+                    <p className="mt-0.5 break-words text-ink-2">{incompatible.reason}</p>
+                  )}
+                </div>
+              </div>
+            )}
             {managerName && <p className="text-[12px] text-ink-2" data-for-manager>{t("settings-extensionmarket.for_manager", { name: managerName })}</p>}
             {error && <p className="text-[12px] break-words text-red">{error}</p>}
           </div>
         )}
+        {it && packageDownloads(it.downloads) !== null && <Row label={t("settings-extensions.package_downloads_label")} hint={t("settings-extensions.package_downloads_definition")} wrapHint><span data-extension-downloads>{formatNumber(it.downloads!)}</span></Row>}
         {it && st && (st.kind === "install" || st.kind === "upgrade" || canUninstall(it)) && (
           <div className="flex flex-wrap items-center gap-2 border-t border-line bg-inset px-4 py-2.5">
             {canUninstall(it) && (
@@ -624,10 +698,12 @@ export function PackMemberRow({ member, name, mono }: { member: PackMember; name
 }
 
 /** Uninstalling an extension a market installed; its data can stay for a later install. */
-export function UninstallDialog({ id, name, version, pack, onClose, onDone }: { id: string; name: string; version?: string; pack?: PackMember[]; onClose: () => void; onDone: () => void }) {
+export function UninstallDialog({ id, name, version, pack, client, onClose, onDone }: {
+  id: string; name: string; version?: string; pack?: PackMember[]; client?: ScopedAssistantClient; onClose: () => void; onDone: () => void;
+}) {
   const [members, setMembers] = useState(false);
   const [packMembers, setPackMembers] = useState(pack);
-  useEffect(() => { if (!pack) void extensionDetail(id).then((d) => setPackMembers(d.extension_pack), () => {}); }, [id, pack]);
+  useEffect(() => { if (!pack) void extensionDetail(id, undefined, client).then((d) => setPackMembers(d.extension_pack), () => {}); }, [id, pack, client]);
   // A pack's members by the names they're installed under (#4072); one not installed keeps its id.
   const names = useInstalledNames(!!packMembers?.length);
   const named = (ids: string[]) => ids.map((m) => names[m] || m).join(t("settings-extensionmarket.list_separator"));
@@ -645,7 +721,7 @@ export function UninstallDialog({ id, name, version, pack, onClose, onDone }: { 
     setError("");
     setPartial(null);
     try {
-      const result = await uninstallExtension(id, keep, cascade, members);
+      const result = await uninstallExtension(id, keep, cascade, members, client);
       if (result.warnings?.length) setWarnings(result.warnings);
       else {
         toast(t("settings-extensionmarket.uninstalled", { name }), "ok");
@@ -679,13 +755,13 @@ export function UninstallDialog({ id, name, version, pack, onClose, onDone }: { 
       }
     >
       {warnings ? <div role="status">
-        <p className="text-[12.5px] leading-relaxed text-ink-2">{t("settings-extensionmarket.uninstalled_warnings")}</p>
+        <p className={BODY}>{t("settings-extensionmarket.uninstalled_warnings")}</p>
         <ul className="mt-3 space-y-2">
           {warnings.map((warning, index) => <li key={index} className="rounded-control bg-orange-tint px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-all text-orange">{warning}</li>)}
         </ul>
       </div> : <>
       {version && <Row label={t("settings-extensions.version")} mono wrapValue>{version}</Row>}
-      <p className="text-[12.5px] leading-relaxed text-ink-2">{t("settings-extensionmarket.uninstall_body")}</p>
+      <p className={BODY}>{t("settings-extensionmarket.uninstall_body")}</p>
       {/* The choices, one row each in one box (#4072): keep the data, and for a pack its members too. */}
       <div className="mt-3 divide-y divide-line overflow-hidden rounded-control bg-inset shadow-hairline">
         <UninstallChoice checked={keep} onChange={setKeep} title={t("settings-extensionmarket.keep_data")} hint={t("settings-extensionmarket.keep_data_hint")} />
@@ -738,7 +814,8 @@ function RemovalNote({ count }: { count: number | null }) {
   );
 }
 
-export function Markets({ onBack }: { onBack: () => void }) {
+export function Markets({ onBack, manager }: { onBack?: () => void; manager?: string }) {
+  useLayoutEffect(() => pinManagerAt(MARKET_SETTINGS, manager), [manager]);
   const [list, setList] = useState<Market[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -755,8 +832,7 @@ export function Markets({ onBack }: { onBack: () => void }) {
     setConfirm(m.id);
     setAffected(null);
     const settle = (count: number | null) => asking.current === m.id && setAffected({ market: m.id, count });
-    // the markets here are the default manager's (no manager header), so are the extensions counted
-    listExtensions().then((l) => settle(upgradingFrom(m.id, l, defaultManager())), () => settle(null));
+    listExtensions().then((l) => settle(upgradingFrom(m.id, l, manager ?? defaultManager())), () => settle(null));
   };
   const stopAsking = () => ((asking.current = ""), setConfirm(""));
   const affectedBy = (id: string) => (affected?.market === id ? affected.count : null);
@@ -1117,4 +1193,3 @@ function permissionIcon(key: string) {
       return "info";
   }
 }
-

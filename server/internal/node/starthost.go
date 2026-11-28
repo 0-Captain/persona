@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,20 +31,52 @@ func (n *Node) startKind(ctx context.Context) string {
 	return n.defaultKind()
 }
 
+// withResumeHost keeps a retired session in its previous terminal host while that host remains enabled.
+// An explicit host wins; sessions without a remembered pane follow the machine default.
+func (n *Node) withResumeHost(ctx context.Context, id string) context.Context {
+	if k, _ := ctx.Value(startHostKey{}).(string); k != "" {
+		return ctx
+	}
+	if h, _, known := n.runtimes.belongs(id); h != nil || known {
+		return ctx // Runtime ownership wins over a terminal pane remembered before a takeover.
+	}
+	st, _ := n.state.get(id)
+	pane := st.Pane
+	if pane == "" {
+		n.mu.Lock()
+		pane = n.lastPanes[id]
+		n.mu.Unlock()
+	}
+	if pane != "" {
+		kind := host.ParsePane(pane).Kind
+		if n.hostEnabled(kind) {
+			return withStartHost(ctx, kind)
+		}
+	}
+	return ctx
+}
+
 // checkStartHost refuses a start naming a host the machine does not enable, or one that cannot start sessions; nothing
-// is started. "" is the default host, always fine here (the empty set is refused later).
+// is started. "" is the default host, always fine here (the empty set is refused later). agy, the Antigravity
+// companion's terminal-less sessions (runtimeOfIn), is no engine host: a start naming it while no companion is
+// connected is refused with agy_companion_offline, which a start the hub sent there by default takes as its cue to
+// start again in the default host (#13447).
 func (n *Node) checkStartHost(kind string) error {
 	if kind == "" {
 		return nil
+	}
+	if kind == proto.HostAgy && !n.agyRuntimeConnected() {
+		return refusal(proto.CodeAgyCompanionOffline, i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyCompanionOffline), nil)
 	}
 	if !proto.IsEngineHost(kind) {
 		return fmt.Errorf("unknown host %q", kind)
 	}
 	name := proto.EngineNames[kind]
-	if !n.hostEnabled(kind) {
-		return refusal(engineMissing, fmt.Sprintf("这台电脑没有启用 %s，不能在 %s 里新开会话，这次没有发送。", name, name), nil)
+	if !n.hostEnabled(kind) { // the hub words it by its engine and reason (apierr's engineMissingKeys, #17057)
+		return refusal(engineMissing, i18n.T(i18n.Default, "rpc-errors.engine_not_enabled", i18n.Args{"engine": name}),
+			map[string]any{"engine": kind, "reason": engineNotEnabled})
 	}
-	if kind == proto.EnginePaseo || kind == proto.EngineCindy {
+	if proto.RuntimeEngine(kind) {
 		return nil // its runtime starts sessions (runtimecontrol.go)
 	}
 	if _, ok := n.hosts.Get(kind).(host.Launcher); !ok {

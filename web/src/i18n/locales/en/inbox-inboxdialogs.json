@@ -1,4 +1,7 @@
 {
+  "lark_sender_bot": "Reply in “{chat}” as the bot. Everyone in the chat can see it.",
+  "lark_sender_user": "Reply in “{chat}” as you. Everyone in the chat can see it.",
+  "lark_sender_default": "Reply in “{chat}” using the configured sender. Everyone in the chat can see it.",
   "title_moment": "Comment on Moments post",
   "title_comment": "Comment on {title}",
   "title_reply_to": "Reply to {title}",
@@ -22,6 +25,8 @@
   "target_main_sub": "Send to your main chat with Persona",
   "target_persona": "Persona (new chat)",
   "target_persona_sub": "Start a new chat with Persona",
+  "target_new_agent": "New agent…",
+  "target_new_agent_sub": "Pick a computer, folder and model",
   "last_time": "Last time",
   "last_gone": "The agent this went to last time has ended, so it goes to the main conversation."
 }

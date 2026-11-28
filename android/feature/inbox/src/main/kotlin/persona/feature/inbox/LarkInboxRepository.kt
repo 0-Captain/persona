@@ -3,12 +3,14 @@ package persona.feature.inbox
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.LarkConversationTransport
 import persona.core.contracts.api.LarkInvalidation
+import persona.core.contracts.api.LarkMember
 import persona.core.contracts.api.ManagerPins
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import persona.core.inbox.*
 
 /** Optional decorator for the composition root; the existing repository still owns drafts and outbox. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -34,6 +36,8 @@ class LarkInboxRepository(
         var newer: String? = null
         var readPosition = -1L
         val readIds = mutableSetOf<String>()
+        /** A topic group (#576): read as its topics (`topic=1`), from the inbox row or the hub's own page. */
+        @Volatile var topic = false
     }
     private val windows = mutableMapOf<String, Window>()
     private val readers = mutableMapOf<Window, Int>()
@@ -88,8 +92,9 @@ class LarkInboxRepository(
                 val pending = if (!state.hasNewer) messages.filter { it.position == null && it.clientId != null }
                     .filterNot { local -> state.messages.any { it.id == local.id || it.clientId == local.clientId } } else emptyList()
                 val row = inbox.records.firstOrNull { it.feedId == feedId }
+                if (row?.isTopic == true) w.topic = true
                 state.copy(title = row?.item?.title ?: state.title, messages = state.messages + pending,
-                    isGroup = row?.isGroup ?: state.isGroup, isTopic = row?.isTopic ?: state.isTopic)
+                    isGroup = row?.isGroup ?: state.isGroup, isTopic = if (w.topic) true else row?.isTopic ?: state.isTopic)
             }.collect { send(it) }
             } finally { synchronized(windows) {
                 val users = (readers[w] ?: 1) - 1
@@ -119,6 +124,11 @@ class LarkInboxRepository(
     }
     override suspend fun userProfile(userId: String, feedId: String?): JsonObject? {
         return transports.value?.userProfile(userId, feedId)
+    }
+    override suspend fun larkMembers(feedId: String, query: String, limit: Int): List<LarkMember> {
+        val transport = transport()
+        val source = LarkContentSource(transport, pinnedManager(feedId))
+        return parseLarkMembers(source.read { transport.larkMembers(feedId, query, limit) })
     }
     override suspend fun quickReactions(): List<String> {
         return transports.value?.quickReactions() ?: emptyList()
@@ -244,7 +254,14 @@ class LarkInboxRepository(
 
     private class WindowGap : Exception()
     private suspend fun fetch(w: Window, around: Long? = null, before: String? = null, after: String? = null): JsonObject {
+        // A topic group lists its topics, pages backward only (`topic=1`); one the hub says is a topic group is read again so.
+        if (w.topic && after == null) return w.source.read { w.transport.topics(w.feed, before) }
         val page = w.source.read { w.transport.messages(w.feed, around, before, after) }
+        if (page.flag("topic") && after == null) {
+            w.topic = true
+            w.state.update { it.copy(isTopic = true) }
+            return w.source.read { w.transport.topics(w.feed, before) }
+        }
         val sync = page.cursor("sync_state") ?: page.cursor("syncState")
         if (sync == "gap") throw WindowGap()
         check(sync == null || sync == "complete") { "Window is not authoritative" }
@@ -292,11 +309,11 @@ class LarkInboxRepository(
         synchronized(windows) { (listOfNotNull(windows[feedId]) + readers.keys).distinct().filter { it.feed == feedId && it.transport === transport } }
             .forEach { window ->
                 window.readPosition = maxOf(window.readPosition, position)
-                val acknowledged = window.state.value.messages.filter { !it.mine && it.position != null && it.position <= position }
+                val acknowledged = window.state.value.messages.filter { !it.mine && (it.position ?: Long.MAX_VALUE) <= position }
                 confirmedReads.update { old -> old.filterTo(mutableSetOf()) { it.scope == transport.scope } +
                     acknowledged.map { InboxMessageRead(transport.scope, feedId, it.id, it.position!!) } }
                 window.state.update { state -> state.copy(messages = state.messages.map { message ->
-                    if (!message.mine && message.position != null && message.position <= position) message.copy(isRead = true) else message
+                    if (!message.mine && (message.position ?: Long.MAX_VALUE) <= position) message.copy(isRead = true) else message
                 }) }
             }
         return true
@@ -319,19 +336,20 @@ class LarkInboxRepository(
             if (visible.size != messages.size) return@withLock false
             val highest = visible.maxByOrNull { it.position!! } ?: return@withLock false
             if (visible.all { it.mine || it.isRead || InboxMessageRead(w.transport.scope, feedId, it.id, it.position!!) in confirmedReads.value }) return@withLock true
-            if (highest.position!! < w.readPosition) return@withLock visible.all { it.isRead || it.id in w.readIds }
+            val highestPosition = highest.position!!
+            if (highestPosition < w.readPosition) return@withLock visible.all { it.isRead || it.id in w.readIds }
             val ids = visible.filter { !it.mine && !it.isRead && it.id !in w.readIds &&
                 InboxMessageRead(w.transport.scope, feedId, it.id, it.position!!) !in confirmedReads.value }.map { it.id }
-            if (highest.position == w.readPosition && ids.isEmpty()) return@withLock true
-            w.source.read { w.transport.markRead(feedId, highest.position, highest.badgeCount, ids) }
+            if (highestPosition == w.readPosition && ids.isEmpty()) return@withLock true
+            w.source.read { w.transport.markRead(feedId, highestPosition, highest.badgeCount, ids) }
             if (!owns(w)) return@withLock false
-            w.readPosition = highest.position; w.readIds += ids
+            w.readPosition = highestPosition; w.readIds += ids
             val opened = synchronized(windows) { (listOf(w) + readers.keys).distinct().filter { it.feed == feedId && owns(it) } }
-            val acknowledged = opened.flatMap { it.state.value.messages }.filter { !it.mine && it.position != null && it.position <= highest.position }
+            val acknowledged = opened.flatMap { it.state.value.messages }.filter { !it.mine && (it.position ?: Long.MAX_VALUE) <= highestPosition }
             confirmedReads.update { old -> old.filterTo(mutableSetOf()) { it.scope == w.transport.scope } +
                 acknowledged.map { InboxMessageRead(w.transport.scope, feedId, it.id, it.position!!) } }
             opened.forEach { window -> window.state.update { state -> state.copy(messages = state.messages.map { message ->
-                if (!message.mine && message.position != null && message.position <= highest.position) message.copy(isRead = true) else message
+                if (!message.mine && (message.position ?: Long.MAX_VALUE) <= highestPosition) message.copy(isRead = true) else message
             }) } }
             true
         }

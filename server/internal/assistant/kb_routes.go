@@ -3,7 +3,9 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +42,9 @@ func (s *Service) kbRoutes() {
 	}
 	s.recordingRoutes(engine)
 	s.kbSelectionRoutes()
+	s.taskLessonRoutes(engine)
+	s.kbRecordingRoutes(engine)
+	s.kbRecordingMediaRoutes(engine)
 	s.handle("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		kind := r.PathValue("kind")
@@ -59,6 +64,10 @@ func (s *Service) kbRoutes() {
 		}
 		if list == nil {
 			list = []kb.Entry{}
+		}
+		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
+			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
 	})
@@ -89,6 +98,9 @@ func (s *Service) kbRoutes() {
 			return
 		}
 		out := map[string]any{"detail": d}
+		if d.Kind == kb.KindRecording {
+			out["supports_expected_pinned"] = true
+		}
 		// Opened from a search: every place the query is in it, so the page can start there.
 		if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 			m := e.Matches(d.Kind, d.ID, q, 40)
@@ -96,6 +108,12 @@ func (s *Service) kbRoutes() {
 				m = []kb.Match{}
 			}
 			out["matches"] = m
+		}
+		// A project's place in the project tree: parent, the way down to it, children, milestones (#12927).
+		if d.Kind == kb.KindProject {
+			if t, ok := e.ProjectTreeOf(d.ID); ok {
+				out["tree"] = t
+			}
 		}
 		// A project's Agents: the live sessions working in its code directories.
 		if d.Kind == kb.KindProject {
@@ -116,6 +134,14 @@ func (s *Service) kbRoutes() {
 					}
 				}
 				out["agents"] = agents
+			}
+		}
+		// A chat's Inbox items (kb_inbox.go), for the user's own apps: none, nothing said.
+		if d.Kind == kb.KindChat && fullRole(r) {
+			if c, ok := e.Store.Chat(d.ID); ok {
+				if items := s.kbChatInbox(r.Context(), c, d.Recent, e.Store.ChatZone(c.ID)); len(items) > 0 {
+					out["inbox"] = items
+				}
 			}
 		}
 		apierr.WriteJSON(w, out)
@@ -158,19 +184,50 @@ func (s *Service) kbRoutes() {
 			return
 		}
 		var u kb.UserUpdate
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&u); err != nil {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&u); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if (u.ProjectMode != nil || u.SourceURLs != nil) && !fullRole(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
+			return
+		}
+		ignored := kb.UserUnsupported(r.PathValue("kind"), u) // not applied: said, not dropped silently
+		var undo *kb.UserUpdate
+		if r.PathValue("kind") == kb.KindProject {
+			undo = e.TreeUndo(r.PathValue("id"), u)
+		}
 		id, err := e.ApplyUser(r.PathValue("kind"), r.PathValue("id"), u)
+		var treeErr *kb.TreeError
+		if errors.As(err, &treeErr) {
+			apierr.WriteCode(w, http.StatusBadRequest, treeErr.Code, i18n.Err("assistant-kb_routes."+treeErr.Code))
+			return
+		}
 		if errors.Is(err, kb.ErrNotFound) {
 			apierr.Write(w, http.StatusNotFound, err)
+			return
+		} else if u.ExpectedPinned != nil && errors.Is(err, kb.ErrConflict) {
+			apierr.Write(w, http.StatusConflict, err)
 			return
 		} else if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"id": id})
+		out := map[string]any{"id": id}
+		if len(ignored) > 0 {
+			out["ignored"] = ignored
+		}
+		if undo != nil { // what puts the parent or milestones back (the app's Undo)
+			out["undo"] = undo
+		}
+		if r.PathValue("kind") == kb.KindProject && (u.Parent != nil || u.Milestones != nil || u.Milestone != nil) {
+			if t, ok := e.ProjectTreeOf(id); ok {
+				out["tree"] = t
+			}
+		}
+		apierr.WriteJSON(w, out)
 	})
 	// A project's soft delete and its Undo (#4412, docs/assistant/knowledge.md "Deleting a project").
 	s.handle("DELETE /api/v1/kb/projects/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -217,19 +274,54 @@ func (s *Service) kbRoutes() {
 		if e == nil {
 			return
 		}
+		// kind: one kind only, as kb_search takes it (#3862 phase 6: recordings for meetings); an older hub ignores it.
+		q, kind := r.URL.Query().Get("q"), r.URL.Query().Get("kind")
+		if kind != "" && !kinds[kind] {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-kb_routes.unknown_kind"))
+			return
+		}
 		// results=1: entries ranked, a few lines each (the app since 2026-10-31); otherwise the lines as found.
 		if r.URL.Query().Get("results") == "1" {
-			res := e.Find(r.URL.Query().Get("q"), 80)
+			var res []kb.Result
+			if kind == "" {
+				res = e.Find(q, 80)
+			} else { // ranked over every kind (Find's order does not depend on its limit), then only this one's
+				res = slices.DeleteFunc(e.Find(q, math.MaxInt), func(x kb.Result) bool { return x.Entry.Kind != kind })
+				res = res[:min(len(res), 80)]
+			}
 			if res == nil {
 				res = []kb.Result{}
 			}
 			apierr.WriteJSON(w, map[string]any{"results": res})
 			return
 		}
-		hits := e.Search(r.URL.Query().Get("q"), r.URL.Query().Get("messages") != "0", 60)
+		messages := r.URL.Query().Get("messages") != "0"
+		var hits []kb.Hit
+		if kind == "" {
+			hits = e.Search(q, messages, 60)
+		} else {
+			hits = e.SearchKind(q, kind, messages, 60)
+		}
 		if hits == nil {
 			hits = []kb.Hit{}
 		}
 		apierr.WriteJSON(w, map[string]any{"hits": hits})
 	})
+}
+
+// kbProjectItem is a project row of GET /api/v1/kb/projects: the entry, the parent it shows under (a merged parent
+// followed to the project kept; none at the top level) and its milestones.
+type kbProjectItem struct {
+	kb.Entry
+	Parent     string         `json:"parent,omitempty"`
+	Milestones []kb.Milestone `json:"milestones,omitempty"`
+}
+
+func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {
+	parents, milestones := e.ProjectTreeIndex()
+	out := make([]kbProjectItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbProjectItem{Entry: x, Parent: parents[x.ID], Milestones: milestones[x.ID]})
+	}
+	return out
 }

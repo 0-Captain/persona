@@ -4,8 +4,9 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { closePanel, getPanel, openPanel, type Panel } from "./panel";
-import { KEPT, arriving, belongsTo, leaving, notePlace, useSessionPanels, type PanelMemory, type SessionPanel } from "./panel-memory";
+import { setAgentOpenMode } from "./agent-open";
+import { canGoBack, closePanel, getPanel, getPanelHistory, openPanel, type Panel } from "./panel";
+import { KEPT, arriving, belongsTo, chatKey, leaving, notePlace, useSessionPanels, type PanelMemory, type SessionPanel } from "./panel-memory";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -13,6 +14,7 @@ const A = { mid: "m1", sid: "a" };
 const B = { mid: "m1", sid: "b" };
 const gitA: SessionPanel = { kind: "git", mid: "m1", sid: "a", cwd: "/work/web" };
 const filesA: SessionPanel = { kind: "files", mid: "m1", sid: "a", cwd: "/work/web" };
+const changesA = { kind: "changes", mid: "m1", sid: "a", at: { path: "/work/web/a.ts", call: "c1" } } as SessionPanel;
 
 describe("the memory", () => {
   it("keeps the panel a session was left with, and gives it back once", () => {
@@ -42,6 +44,21 @@ describe("the memory", () => {
     expect(r.memory).toEqual({ "m1/a": gitA });
   });
 
+  it("keeps the Background tasks panel at its list, without a run or overview origin", () => {
+    const bg: SessionPanel = { kind: "background", mid: "m1", sid: "a", run: "w1" };
+    const listed: SessionPanel = { kind: "background", mid: "m1", sid: "a" };
+    expect(leaving({}, "m1/a", bg)["m1/a"]).toEqual(listed);
+    expect(leaving({}, "m1/a", { ...bg, from: "overview" })["m1/a"]).toEqual(listed);
+  });
+
+  it("keeps the Changes panel at the selected file", () => {
+    const m = leaving({}, "m1/a", changesA);
+    expect(m["m1/a"]).toEqual(changesA);
+    expect(belongsTo(changesA, A)).toBe(true);
+    expect(belongsTo(changesA, B)).toBe(false);
+    expect(arriving(m, "m1/a", null).back).toEqual(changesA);
+  });
+
   it("keeps the last few sessions only", () => {
     let m: PanelMemory = {};
     for (let i = 0; i < KEPT + 5; i++) m = leaving(m, `m1/s${i}`, { ...gitA, sid: `s${i}` });
@@ -55,7 +72,8 @@ describe("the memory", () => {
     expect(belongsTo(gitA, B)).toBe(false);
     expect(belongsTo({ kind: "file", mid: "m1", path: "/work/web/a.ts" }, A)).toBe(true);
     expect(belongsTo({ kind: "link", url: "https://example.com" }, A)).toBe(false);
-    expect(belongsTo({ kind: "task", todo: "t1" }, A)).toBe(false);
+    expect(belongsTo({ kind: "background", mid: "m1", sid: "a" }, A)).toBe(true);
+    expect(belongsTo({ kind: "background", mid: "m1", sid: "a" }, B)).toBe(false);
     expect(belongsTo(gitA, null)).toBe(false);
   });
 });
@@ -91,6 +109,15 @@ describe("moving between sessions", () => {
     expect(getPanel()).toEqual(gitA);
   });
 
+  it("brings Changes back at the same file", () => {
+    show(A);
+    act(() => openPanel(changesA));
+    show(B);
+    expect(getPanel()).toBeNull();
+    show(A);
+    expect(getPanel()).toEqual(changesA);
+  });
+
   it("brings the Files panel back in its folder, with its file", () => {
     show(A);
     act(() => openPanel(filesA));
@@ -120,6 +147,15 @@ describe("moving between sessions", () => {
     expect(getPanel()).toEqual(link);
   });
 
+  it("closes A's Background tasks panel on going to B and brings it back at its list on A", () => {
+    show(A);
+    act(() => openPanel({ kind: "background", mid: "m1", sid: "a", run: "w1" }));
+    show(B);
+    expect(getPanel()).toBeNull();
+    show(A);
+    expect(getPanel()).toEqual({ kind: "background", mid: "m1", sid: "a" });
+  });
+
   it("brings it back through a page that is not a session", () => {
     show(A);
     act(() => openPanel(gitA));
@@ -127,6 +163,44 @@ describe("moving between sessions", () => {
     expect(getPanel()).toBeNull();
     show(A);
     expect(getPanel()).toEqual(gitA);
+  });
+
+  it("clears session A's back stack when leaving for session B, even if a persistent link stays open", () => {
+    const link: Panel = { kind: "link", url: "https://example.com" };
+    show(A);
+    act(() => openPanel(filesA));
+    act(() => openPanel(link, { push: true }));
+    expect(getPanelHistory()).toEqual([filesA]);
+
+    show(B);
+    expect(getPanel()).toEqual(link);
+    expect(canGoBack()).toBe(false);
+    expect(getPanelHistory()).toEqual([]);
+  });
+
+  it("clears back history on arrival when restoring session B's remembered panel with focus inside the side panel", () => {
+    const gitB: SessionPanel = { kind: "git", mid: "m1", sid: "b", cwd: "/work/b" };
+    const aside = document.createElement("aside");
+    aside.dataset.sidePanel = "";
+    const btn = document.createElement("button");
+    aside.append(btn);
+    document.body.append(aside);
+    try {
+      show(B);
+      act(() => openPanel(gitB));
+      show(A);
+      act(() => openPanel(filesA));
+      act(() => openPanel({ kind: "file", mid: "m1", path: "/work/web/a.ts", sid: "a" }, { push: true }));
+      expect(canGoBack()).toBe(true);
+
+      btn.focus();
+      show(B);
+      expect(getPanel()).toEqual(gitB);
+      expect(canGoBack()).toBe(false);
+      expect(getPanelHistory()).toEqual([]);
+    } finally {
+      aside.remove();
+    }
   });
 });
 
@@ -152,6 +226,7 @@ describe("moving between Persona chats", () => {
     act(() => closePanel());
     act(() => root.unmount());
     host.remove();
+    setAgentOpenMode("panel");
   });
 
   it("closes chat A's agent on switching to B, and brings it back on A", () => {
@@ -185,6 +260,33 @@ describe("moving between Persona chats", () => {
     expect(getPanel()).toEqual(link);
   });
 
+  it("brings back no panel of a kind the page no longer has (the plan's, #5156)", () => {
+    const file: Panel = { kind: "file", mid: "m1", path: "/notes/today.md" };
+    sessionStorage.setItem("persona.panel.back", JSON.stringify({ [chatKey("B")]: file, [chatKey("C")]: { kind: "plan", mid: "m1", sid: "s1" } }));
+    show("B");
+    expect(getPanel()).toEqual(file);
+    show("C");
+    expect(getPanel()).toBeNull();
+  });
+
+  it("brings back a task's or an Agent's panel only while Agents open in the side panel (#5424)", () => {
+    const kept = JSON.stringify({ [chatKey("A")]: task, [chatKey("B")]: agent });
+    sessionStorage.setItem("persona.panel.back", kept);
+    show("A");
+    expect(getPanel()).toEqual(task);
+    act(() => closePanel());
+    show("B");
+    expect(getPanel()).toEqual(agent);
+    act(() => closePanel());
+    // set to "Full page": what the chat kept in the panel is not reopened beside it
+    setAgentOpenMode("page");
+    sessionStorage.setItem("persona.panel.back", kept);
+    show("A");
+    expect(getPanel()).toBeNull();
+    show("B");
+    expect(getPanel()).toBeNull();
+  });
+
   it("brings it back through a page that is not a chat", () => {
     show("A");
     act(() => openPanel(task));
@@ -192,5 +294,50 @@ describe("moving between Persona chats", () => {
     expect(getPanel()).toBeNull();
     show("A");
     expect(getPanel()).toEqual(task);
+  });
+
+  it("clears chat A's back stack when switching to chat B even when a link stays open", () => {
+    const link: Panel = { kind: "link", url: "https://example.com" };
+    show("A");
+    act(() => openPanel(task));
+    act(() => openPanel(link, { push: true }));
+    expect(getPanelHistory()).toEqual([task]);
+
+    show("B");
+    expect(getPanel()).toEqual(link);
+    expect(canGoBack()).toBe(false);
+    expect(getPanelHistory()).toEqual([]);
+  });
+
+  it("clears the back stack on same-key route changes and between non-session routes", () => {
+    const link: Panel = { kind: "link", url: "https://example.com" };
+    const RoutePage = ({ at, pane }: { at: string; pane: { mid: string; sid: string } | null }) => {
+      useSessionPanels(at, pane);
+      return null;
+    };
+    const renderRoute = (at: string, pane: { mid: string; sid: string } | null) =>
+      act(() => root.render(createElement(RoutePage, { at, pane })));
+
+    // Same session key (`m1/a`), different route (`at`: chat -> terminal): keep A's panel but clear stale back stack.
+    renderRoute("m1/a:chat", A);
+    act(() => openPanel(filesA));
+    act(() => openPanel(gitA, { push: true }));
+    expect(getPanelHistory()).toEqual([filesA]);
+
+    renderRoute("m1/a:terminal", A);
+    expect(getPanel()).toEqual(gitA);
+    expect(canGoBack()).toBe(false);
+    expect(getPanelHistory()).toEqual([]);
+
+    // Non-session route to another non-session route (both key === null): drop previous route's back stack.
+    renderRoute("inbox", null);
+    act(() => openPanel(task));
+    act(() => openPanel(link, { push: true }));
+    expect(getPanelHistory()).toEqual([task]);
+
+    renderRoute("todos", null);
+    expect(getPanel()).toEqual(link);
+    expect(canGoBack()).toBe(false);
+    expect(getPanelHistory()).toEqual([]);
   });
 });

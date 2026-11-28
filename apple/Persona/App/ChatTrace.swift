@@ -1,4 +1,6 @@
 import Foundation
+import PersonaKit
+import PersonaWire
 
 /// What a chat last went through, in its structure only (#3783): the batches that came in (how many, which lines, what
 /// the store did with them), when the streamed text started and was cleared, and how the end of the chat was drawn
@@ -98,11 +100,17 @@ final class ChatTrace {
         case .agents(_, let calls, _, _): "agents\(calls.count)"
         case .toolRun(_, let calls, _, _): "run\(calls.count)"
         case .workEnd: "end"
+        case .answerPart(let item, _, let index, _): "a\(item.seq).\(index)"
         case .apiError(let item, _, let count): "err\(item.seq)x\(count)"
         case .feed(let f): "feed:\(f.kind.rawValue)"
         case .quick: "quick"
+        case .placeMap: "map"
         case .day: "day"
         case .viewed(_, let images): "viewed\(images.count)"
+        case .turnChanges(_, let changes): "changes\(changes.files.count)"
+        case .toolViews(_, let views): "toolViews\(views.count)"
+        case .modeChange(_, let c): "mode:\(c.kind)"
+        case .modelChange: "model"
         }
     }
 

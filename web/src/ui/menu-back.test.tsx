@@ -12,9 +12,10 @@ let host: HTMLDivElement | null = null;
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
   window.matchMedia = ((query: string) => ({
     // NARROW is a max-width query: a phone matches it, a desktop does not
-    matches: narrow && query.includes("max-width"),
+    get matches() { return narrow && query.includes("max-width"); },
     media: query,
     onchange: null,
     addEventListener() {},
@@ -31,6 +32,7 @@ afterEach(() => {
   host?.remove();
   root = null;
   host = null;
+  vi.unstubAllGlobals();
 });
 
 function open(onClose: () => void) {
@@ -42,8 +44,12 @@ function open(onClose: () => void) {
 
 async function back() {
   await act(async () => {
+    const popped = new Promise<void>((done, fail) => {
+      const timer = setTimeout(() => fail(new Error("no Back happened")), 1000);
+      addEventListener("popstate", () => (clearTimeout(timer), done()), { once: true });
+    });
     history.back();
-    await new Promise((r) => setTimeout(r, 30));
+    await popped;
   });
 }
 
@@ -56,6 +62,7 @@ describe("menu and Back", () => {
     expect(history.length).toBe(before + 1);
     expect(location.pathname).toBe("/t/m/w/tab/s1");
     await back();
+    await act(async () => vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1)));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(location.pathname).toBe("/t/m/w/tab/s1");
   });
@@ -65,5 +72,22 @@ describe("menu and Back", () => {
     const before = history.length;
     open(vi.fn());
     expect(history.length).toBe(before);
+  });
+
+  it("closes for a window-target pointer event, but not for its own anchor or menu", () => {
+    narrow = false;
+    const onClose = vi.fn();
+    const anchor = document.createElement("button");
+    document.body.append(anchor);
+    root = createRoot(anchor);
+    act(() => root!.render(<Menu anchor={anchor} onClose={onClose} items={[{ key: "a", label: "文件", onSelect: () => {} }]} />));
+    act(() => anchor.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => document.querySelector('[role="menuitem"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    expect(onClose).not.toHaveBeenCalled();
+    // window is an EventTarget but not a DOM Node: never pass it to Node.contains (the Inbox history test does this).
+    act(() => window.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    anchor.remove();
   });
 });

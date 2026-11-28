@@ -261,6 +261,21 @@ func TestNodeAnswersPing(t *testing.T) {
 	}
 }
 
+// A connected node reports the configured machine identity over its local socket.
+func TestNodePingIncludesTheBoundMachineIdentity(t *testing.T) {
+	e := newDoctorEnv(t)
+	e.n.machineID = "machine-example"
+	e.listenNode(t, e.opts.NodeSock)
+	line, err := nodeclient.DialAt(context.Background(), e.opts.NodeSock, sockRequest{Kind: "ping"})
+	var pong struct {
+		OK      bool   `json:"ok"`
+		Machine string `json:"machine_id"`
+	}
+	if err != nil || json.Unmarshal(line, &pong) != nil || !pong.OK || pong.Machine != "machine-example" {
+		t.Fatalf("bound ping: %q %v", line, err)
+	}
+}
+
 // Standby (no manager connected) answers ping as the resident node it stands in for.
 func TestStandbyAnswersPingAsTheResident(t *testing.T) {
 	SetResident("persona-node", "v9")
@@ -351,6 +366,24 @@ func TestDoctorClaudeVersion(t *testing.T) {
 	}
 }
 
+// A version not read this time while the shell found claude is a warning in a state of its own, which the hub's
+// readiness reads as unknown rather than Claude Code missing; one the shell could not find has no such state.
+func TestDoctorClaudeVersionUnanswered(t *testing.T) {
+	e := newDoctorEnv(t)
+	e.opts.ClaudeProbe = func(context.Context) (string, bool) { return "", false }
+	if c := doctorCheckNamed(t, RunDoctor(context.Background(), e.opts), "claude-version"); c.Status != DoctorWarn || c.State != ClaudeVersionUnanswered {
+		t.Errorf("unanswered: %+v", c)
+	}
+	e.opts.ClaudeProbe = func(context.Context) (string, bool) { return "", true }
+	if c := doctorCheckNamed(t, RunDoctor(context.Background(), e.opts), "claude-version"); c.Status != DoctorWarn || c.State != "" {
+		t.Errorf("missing: %+v", c)
+	}
+	e.opts.ClaudeProbe = func(context.Context) (string, bool) { return "2.1.322", false }
+	if c := doctorCheckNamed(t, RunDoctor(context.Background(), e.opts), "claude-version"); c.Status != DoctorOK || c.State != "" {
+		t.Errorf("found: %+v", c)
+	}
+}
+
 func TestDoctorHerdr(t *testing.T) {
 	e := newDoctorEnv(t)
 	wantStatus(t, RunDoctor(context.Background(), e.opts), "herdr", DoctorWarn, "") // not running: only a warning
@@ -378,6 +411,9 @@ func TestDoctorGlobalPermissionHooks(t *testing.T) {
 	}
 	if !strings.Contains(c.Detail, "2 个") {
 		t.Errorf("detail %q", c.Detail)
+	}
+	if !strings.Contains(c.Hint, global) {
+		t.Errorf("hint %q does not name %q", c.Hint, global)
 	}
 	if string(mustRead(t, global)) != body {
 		t.Error("the doctor changed the user's settings")

@@ -1,9 +1,11 @@
 package kb
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -15,12 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// ItemSource lists documents, meetings and calendar events (Feishu through the Lark extension).
-type ItemSource interface {
-	Items(ctx context.Context) ([]kbwire.Item, error)
-	// DocTitle looks up a document's title by its link ("" when it cannot).
-	DocTitle(ctx context.Context, url string) string
-}
+// ItemSource is defined in the contract package kbwire; the old name stays.
+type ItemSource = kbwire.ItemSource
 
 // CollectItems stores new meetings and events and fills in titles of documents seen in chats. With a selection
 // (Engine.Selection), a document is stored only when it selects it (Selection.DocSelected): one it does not select is
@@ -39,6 +37,7 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	}
 	now := time.Now().UTC()
 	sel, ret := e.selection(), e.Retention()
+	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
 	for _, w := range items {
 		it := ItemFromWire(w)
 		it.Source = source
@@ -46,6 +45,32 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 			continue
 		}
 		old, ok := e.Store.Item(it.Kind, it.ID)
+		if it.CanonicalKey != "" {
+			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
+			// under the ID and owner it was first stored with (items_canonical.go).
+			if !ok {
+				old, ok = aligned.find(e.Store, &it)
+			}
+			if ok {
+				merged, err := e.mergeCanonical(old, &it, source)
+				if err != nil {
+					return err
+				}
+				aligned.add(merged) // the names it gained find it for the items after it
+				continue
+			}
+			it.Seen = now
+			if it.Kind == KindDoc && sel != nil {
+				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
+					continue
+				}
+			}
+			if err := e.Store.PutItem(&it); err != nil {
+				return err
+			}
+			aligned.add(&it)
+			continue
+		}
 		if ok {
 			// An ID alone cannot identify an owner: legacy or colliding items stay
 			// with their original source unless a stored chat proves ownership.
@@ -63,7 +88,13 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 				}
 				continue
 			}
+			if it.Revision < old.Revision {
+				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
+				// every item, so this never holds for it).
+				continue
+			}
 			carryOver(&it, old)
+			keepCanonical(&it, old)
 		} else {
 			it.Seen = now
 			if it.Kind == KindDoc && sel != nil {
@@ -158,7 +189,8 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		batch := todo[:min(tagItemsBatch, len(todo))]
 		todo = todo[len(batch):]
 		byID := map[string]*Item{}
-		in := prompts.KBItemsInput{Projects: e.knownProjects(), Tags: e.TopTags(40)}
+		owner := e.knowledgeOwner()
+		in := prompts.KBItemsInput{Language: owner.Language, Projects: e.knownProjects(), Tags: e.TopTags(40)}
 		for _, it := range batch {
 			key := it.Kind + "/" + it.ID
 			byID[key] = it
@@ -174,7 +206,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		}
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		err := e.modelFor("kb.items").JSONMax(cctx, prompts.RenderKBItems(prompts.KBOwner{Owner: e.ownerName()}), prompts.RenderKBItemsInput(in), 6000, &out)
+		err := e.modelFor("kb.items").JSONMax(cctx, prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
 		cancel()
 		if err != nil {
 			if deferred(ctx, err) {
@@ -240,19 +272,18 @@ type (
 
 // Search finds lines containing every word of the query (case-insensitive) in summaries, metadata, timelines, the
 // Markdown of the ExtraDirs and (when messages is set) the message archive; newest message days first. At most limit
-// hits.
-func (e *Engine) Search(query string, messages bool, limit int) []Hit {
+// hits. A line skip says yes to is passed over (not a hit, and not counted against limit).
+func (e *Engine) Search(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil
 	}
+	s.skip = skip
 	// The data dir's files come from Find's walk (searchFiles), kept while no directory changed: profile files, the
 	// ExtraDirs, the message days newest first, then the Moments archive (moments.go), thousands of posts read after
 	// everything else so they never crowd it out.
 	o := e.searchFiles()
-	for _, d := range o.files {
-		s.scan(d.path)
-	}
+	s.scanAll(o.files)
 	for _, dir := range e.ExtraDirs {
 		if s.full() {
 			break
@@ -271,19 +302,9 @@ func (e *Engine) Search(query string, messages bool, limit int) []Hit {
 		})
 	}
 	if messages {
-		for _, d := range o.days {
-			if s.full() {
-				break
-			}
-			s.scan(d.path)
-		}
+		s.scanAll(o.days)
 	}
-	for _, d := range o.moments {
-		if s.full() {
-			break
-		}
-		s.scan(d.path)
-	}
+	s.scanAll(o.moments)
 	return s.hits
 }
 
@@ -291,8 +312,8 @@ func (e *Engine) Search(query string, messages bool, limit int) []Hit {
 // files under that kind's directory, by entry, those whose name has every word of the query first, then as List ranks
 // them (the walk alone goes by id, and a recording's id is random, so "last week's" one could come after older ones);
 // with messages, the chats' message days after them, newest first. Never the ExtraDirs or the Moments posts. Nil for
-// any other kind.
-func (e *Engine) SearchKind(query, kind string, messages bool, limit int) []Hit {
+// any other kind. skip as for Search.
+func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip ...func(line string) bool) []Hit {
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:
@@ -302,6 +323,7 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int) []Hit 
 	if s == nil {
 		return nil
 	}
+	s.skip = skip
 	list := e.List(kind, "")
 	if kind == KindRecording { // kb_list's order for recordings, newest first (List ranks them by the model's importance)
 		start := map[string]time.Time{}
@@ -337,21 +359,14 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int) []Hit 
 		files = append(files, ranked{d, r})
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].rank < files[j].rank })
-	for _, f := range files {
-		if s.full() {
-			break
-		}
-		s.scan(f.d.path)
+	inOrder := make([]*dirEnt, len(files))
+	for i, f := range files {
+		inOrder[i] = f.d
 	}
+	s.scanAll(inOrder)
 	if messages && kind == KindChat {
-		for _, d := range o.days {
-			if s.full() {
-				break
-			}
-			if strings.HasPrefix(d.rel, kind+"/") {
-				s.scan(d.path)
-			}
-		}
+		// Every day is a chat's: o.days are the files under a messages/ directory, which only chats have.
+		s.scanAll(o.days, func(d *dirEnt) bool { return strings.HasPrefix(d.rel, kind+"/") })
 	}
 	return s.hits
 }
@@ -365,6 +380,9 @@ type searcher struct {
 	recording map[string]map[string][]byte
 	limit     int
 	hits      []Hit
+	skip      []func(line string) bool // lines never to give (Search's skip)
+	// filter is the search index asked this query (search_index.go); nil without one, and every file is read.
+	filter *searchFilter
 }
 
 // newSearcher starts a search; nil when there is nothing to find. Files come through Find's cache (findCache.text): a
@@ -381,8 +399,56 @@ func (e *Engine) newSearcher(query string, limit int, recordings bool) *searcher
 	if recordings {
 		s.recording = e.Store.recordingSearchView()
 	}
+	s.filter = e.searchFilter(s.ws)
 	s.gen = e.find.begin()
 	return s
+}
+
+// scanAll scans the files of the data dir in l, in order, until the limit; only those keep says yes to, when it is
+// given. With a search index the files it rules out are passed over without being read: a stretch of files at a
+// time is looked at (a stat each, in parallel), a short one first and longer ones as the search goes on without
+// filling the limit, then the files left of it are scanned in order. A query no file has costs the stats alone.
+func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
+	want := func(d *dirEnt) bool { return len(keep) == 0 || keep[0](d) }
+	if s.filter == nil {
+		for _, d := range l {
+			if s.full() {
+				return
+			}
+			if want(d) {
+				s.scan(d.path)
+			}
+		}
+		return
+	}
+	workers := max(1, min(8, runtime.NumCPU()))
+	var out []bool
+	for n := 64; len(l) > 0 && !s.full(); n = min(2*n, 8192) {
+		part := l[:min(n, len(l))]
+		l = l[len(part):]
+		out = append(out[:0], make([]bool, len(part))...)
+		each(len(part), workers, func(i int) {
+			d := part[i]
+			if !want(d) {
+				out[i] = true
+				return
+			}
+			if recordingViewFile(d.rel) {
+				return // not read from disk (searchText): the index does not have it
+			}
+			// A file that is gone is left to scan, which finds it so.
+			st := statFile(d.path)
+			out[i] = st.ok && s.filter.skip(d.rel, st)
+		})
+		for i, d := range part {
+			if s.full() {
+				return
+			}
+			if !out[i] {
+				s.scan(d.path)
+			}
+		}
+	}
 }
 
 func (s *searcher) full() bool { return len(s.hits) >= s.limit }
@@ -404,10 +470,19 @@ func (s *searcher) scan(p string) {
 		if s.full() {
 			return
 		}
-		if s.match(l) {
+		if s.match(l) && !s.skipped(l) {
 			s.hits = append(s.hits, Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)})
 		}
 	}
+}
+
+func (s *searcher) skipped(l string) bool {
+	for _, f := range s.skip {
+		if f(l) {
+			return true
+		}
+	}
+	return false
 }
 
 // clip cuts s to its first n runes plus an ellipsis (textfmt.Clip).
@@ -449,10 +524,10 @@ func (e *Engine) List(kind, tag string) []Entry {
 	}
 	switch kind {
 	case KindProject:
+		catalog := e.projectSourceLookup()
 		for _, p := range e.Store.Projects() {
 			if has(p.Tags) && p.Live() {
-				out = append(out, Entry{Kind: kind, ID: p.Slug, Name: p.Name, OneLine: p.OneLine, Importance: p.Importance,
-					Relevance: p.Relevance, Tags: p.Tags, Updated: p.Updated, Extra: p.Kind + " · " + p.Status})
+				out = append(out, e.projectEntry(p, catalog))
 			}
 		}
 	case KindChat:
@@ -472,14 +547,13 @@ func (e *Engine) List(kind, tag string) []Entry {
 	case KindDoc, KindMeeting, KindEvent:
 		for _, it := range e.Store.Items(kind) {
 			if has(it.Tags) && it.Title != "" {
-				out = append(out, Entry{Kind: kind, ID: it.ID, Name: it.Title, OneLine: it.Note, Importance: it.Importance,
-					Relevance: it.Relevance, Tags: it.Tags, Updated: it.At, Extra: it.URL})
+				out = append(out, itemEntry(kind, it))
 			}
 		}
 	case KindRecording:
 		for _, r := range e.Store.Recordings() {
 			if has(r.Tags) {
-				out = append(out, recordingEntry(r))
+				out = append(out, e.recordingEntryOf(r))
 			}
 		}
 	case KindTopic:
@@ -489,23 +563,54 @@ func (e *Engine) List(kind, tag string) []Entry {
 	return out
 }
 
-// recordingEntry is a recording as lists show it: Extra is the device it was made on.
+// itemEntry is a document, meeting or event of kind as lists and links show it: Extra is its link, Source the connector
+// that supplied it (#8872).
+func itemEntry(kind string, it *Item) Entry {
+	return Entry{Kind: kind, ID: it.ID, Name: it.Title, OneLine: it.Note, Importance: it.Importance,
+		Relevance: it.Relevance, Tags: it.Tags, Updated: it.At, Extra: it.URL, Source: it.Source}
+}
+
+// recordingEntry is a recording as lists show it: Extra is the device it was made on, RecordingKind its kind (a
+// recording stored before kinds is a note, as an upload without one is), MeetingID its imported meeting's id (#8872).
 func recordingEntry(r *Recording) Entry {
-	return Entry{Kind: KindRecording, ID: r.ID, Name: r.Name, OneLine: r.OneLine, Importance: r.Importance,
-		Relevance: r.Relevance, Tags: r.Tags, Updated: r.StartedAt, Extra: r.Device}
+	e := Entry{Kind: KindRecording, ID: r.ID, Name: r.Name, OneLine: r.OneLine, Importance: r.Importance,
+		Relevance: r.Relevance, Tags: r.Tags, Updated: r.StartedAt, Extra: r.Device, RecordingKind: cmp.Or(r.Kind, RecordingNote)}
+	if r.ImportedMeeting != nil {
+		e.MeetingID = r.ImportedMeeting.ID
+	}
+	return e
 }
 
 // Prompt is a short Markdown digest of the most important projects and chats, for the assistant's live snapshot.
 func (e *Engine) Prompt(projects, chats int) string {
-	var d prompts.KBDigest
+	d := prompts.KBDigest{Language: e.knowledgeOwner().Language}
+	// What has ended stays out (#9427): a done project, one whose chats have all ended at their source though it is not
+	// finished yet, and a chat that ended there (a pull request merged or closed).
 	for _, p := range e.List(KindProject, "") {
-		if len(d.Projects) >= projects || strings.HasSuffix(p.Extra, "done") || strings.HasSuffix(p.Extra, "ignored") {
+		if len(d.Projects) >= projects {
+			break
+		}
+		if strings.HasSuffix(p.Extra, "done") || strings.HasSuffix(p.Extra, "ignored") {
 			continue
+		}
+		if pr, ok := e.Store.Project(p.ID); ok {
+			if ended, _ := e.projectEnded(pr); ended {
+				continue
+			}
+		}
+		if p.ProjectMode == referenceOnly || p.Freshness != nil && p.Freshness.Fields["one_line"].NeedsReview {
+			p.OneLine = ""
 		}
 		d.Projects = append(d.Projects, digestEntry(p))
 	}
 	for _, c := range e.List(KindChat, "") {
-		if len(d.Chats) >= chats || c.Importance == "P3" {
+		if len(d.Chats) >= chats {
+			break
+		}
+		if c.Importance == "P3" {
+			continue
+		}
+		if ch, ok := e.Store.Chat(c.ID); ok && ch.Ended() {
 			continue
 		}
 		d.Chats = append(d.Chats, digestEntry(c))
