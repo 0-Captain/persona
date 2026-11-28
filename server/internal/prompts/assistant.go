@@ -667,7 +667,6 @@ func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended",
 type PRFollowupNotice struct {
 	ID, Title, PRURL string
 	Event            string
-	Realtime         bool
 	Language         string
 }
 
@@ -743,6 +742,7 @@ func RenderAskTodoAnswer(a AskTodoAnswer) string { return render("assistant/ask_
 // (Spoke: no to-do, no default), or, with none of them, that the card ended unanswered. The questions and answers
 // are escaped by the caller.
 type AskLater struct {
+	Internal  bool   // supervisor decision, never attributed to the owner
 	When      string // when it was asked, MM-DD HH:MM in the user's zone
 	Questions []string
 	Answers   []AskTodoChoice
@@ -1007,11 +1007,6 @@ type SuperviseReviewRework struct {
 
 func RenderSuperviseReviewRework(r SuperviseReviewRework) string {
 	return render("assistant/supervise_review_rework", r)
-}
-
-// RenderTaskInvestigation is the finding-report contract of an opted-in investigation.
-func RenderTaskInvestigation() string {
-	return render("assistant/task_investigation", nil)
 }
 
 // RenderTaskDoneWhen is what follows a supervised task's prompt: what done means, and that the agent shows it.
