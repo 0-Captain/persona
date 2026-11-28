@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// visionOS has no Live Activities or Dynamic Island. The hub's fleet state is kept here instead, for the Needs You
-/// ornament (docs/apple/vision.md「和 iOS 的对应」); nothing is started or ended.
+/// ornament (docs/apple/vision.md「Mapping from iOS」); nothing is started or ended.
 @Observable final class LiveActivityController {
     static let shared = LiveActivityController()
 
@@ -22,7 +22,7 @@ import Observation
         fleet = hubState
         resolved = []
     }
-    func resolvedLocally(_ interactionID: String) { resolved.insert(interactionID) }
+    func resolvedLocally(_ interactionID: String, occurrence: String? = nil) { resolved.insert(interactionID) }
     func isResolvedLocally(_ interactionID: String) -> Bool { resolved.contains(interactionID) }
     func endAll() { fleet = nil }
     func look(_ look: FleetLook, force: Bool = false, faces: () -> FleetFaces?) {}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,59 +34,50 @@ func (s *Service) kbRequest(ctx context.Context, method string, params json.RawM
 	}
 	switch method {
 	case assistantwire.MethodKBOwner:
-		if err := kbDecodeParams(method, params, &struct{}{}); err != nil {
-			return nil, true, err
-		}
-		out, err := s.kbOwner(ctx)
-		return out, true, kbError(err)
+		return handleAssistantRequest(ctx, assistantwire.KBOwnerMethod, func(out any) error {
+			return kbDecodeParams(method, params, out)
+		}, func(ctx context.Context, _ buswire.None) (assistantwire.KBOwner, error) {
+			out, err := s.kbOwner(ctx)
+			return out, kbError(err)
+		})
 	case assistantwire.MethodKBContext:
-		var p struct {
-			ChatID string `json:"chat_id"`
-		}
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		return assistantwire.KBContextResult{Context: s.kbChatContext(ctx, p.ChatID)}, true, nil
+		return handleAssistantRequest(ctx, assistantwire.KBContextMethod, decode, func(ctx context.Context, p assistantwire.KBContextParams) (assistantwire.KBContextResult, error) {
+			return assistantwire.KBContextResult{Context: s.kbChatContext(ctx, string(p.ChatID))}, nil
+		})
 	case assistantwire.MethodKBProjects:
-		var p struct {
-			MachineID string `json:"machine_id"`
-			Cwd       string `json:"cwd"`
-		}
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		out := []assistantwire.KBProject{}
-		if e, _ := s.kbGet(ctx); e != nil {
-			for _, pr := range e.ProjectsForDir(p.MachineID, p.Cwd) {
-				out = append(out, assistantwire.KBProject{Slug: pr.Slug, Name: pr.Name})
+		return handleAssistantRequest(ctx, assistantwire.KBProjectsMethod, decode, func(ctx context.Context, p assistantwire.KBProjectsParams) (assistantwire.KBProjectsResult, error) {
+			out := assistantwire.KBProjectsResult{Projects: []assistantwire.KBProject{}}
+			if e, _ := s.kbGet(ctx); e != nil {
+				for _, pr := range e.ProjectsForDir(string(p.MachineID), p.Cwd) {
+					out.Projects = append(out.Projects, assistantwire.KBProject{Slug: pr.Slug, Name: pr.Name})
+				}
 			}
-		}
-		return map[string]any{"projects": out}, true, nil
+			return out, nil
+		})
 	case assistantwire.MethodKBForget:
-		var p assistantwire.KBForget
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		f, err := s.kbForget(ctx, p.Source, p.ArchiveSources...)
-		return f, true, kbError(err)
-	case assistantwire.MethodKBPostsPut, assistantwire.MethodKBPostsComments, assistantwire.MethodKBPostsPending, assistantwire.MethodKBArchivedChats:
-		var p assistantwire.KBPosts
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		switch method {
-		case assistantwire.MethodKBPostsPut:
-			st, err := s.kbPutPosts(ctx, p)
-			return map[string]any{"statuses": st}, true, err
-		case assistantwire.MethodKBPostsComments:
-			return map[string]any{}, true, s.kbPutComments(ctx, p)
-		case assistantwire.MethodKBPostsPending:
-			ps, err := s.kbPendingPosts(ctx, p)
-			return map[string]any{"posts": ps}, true, err
-		default:
-			cs, err := s.kbArchivedChats(ctx, p)
-			return map[string]any{"chats": cs}, true, err
-		}
+		return handleAssistantRequest(ctx, assistantwire.KBForgetMethod, decode, func(ctx context.Context, p assistantwire.KBForget) (assistantwire.KBForgotten, error) {
+			out, err := s.kbForget(ctx, p.Source, p.ArchiveSources...)
+			return out, kbError(err)
+		})
+	case assistantwire.MethodKBPostsPut:
+		return handleAssistantRequest(ctx, assistantwire.KBPostsPutMethod, decode, func(ctx context.Context, p assistantwire.KBPosts) (assistantwire.KBPostsPutResult, error) {
+			statuses, err := s.kbPutPosts(ctx, p)
+			return assistantwire.KBPostsPutResult{Statuses: statuses}, err
+		})
+	case assistantwire.MethodKBPostsComments:
+		return handleAssistantRequest(ctx, assistantwire.KBPostsCommentsMethod, decode, func(ctx context.Context, p assistantwire.KBPosts) (assistantwire.KBPostsCommentsAck, error) {
+			return assistantwire.KBPostsCommentsAck{}, s.kbPutComments(ctx, p)
+		})
+	case assistantwire.MethodKBPostsPending:
+		return handleAssistantRequest(ctx, assistantwire.KBPostsPendingMethod, decode, func(ctx context.Context, p assistantwire.KBPosts) (assistantwire.KBPostsPendingResult, error) {
+			posts, err := s.kbPendingPosts(ctx, p)
+			return assistantwire.KBPostsPendingResult{Posts: posts}, err
+		})
+	case assistantwire.MethodKBArchivedChats:
+		return handleAssistantRequest(ctx, assistantwire.KBArchivedChatsMethod, decode, func(ctx context.Context, p assistantwire.KBPosts) (assistantwire.KBArchivedChatsResult, error) {
+			chats, err := s.kbArchivedChats(ctx, p)
+			return assistantwire.KBArchivedChatsResult{Chats: chats}, err
+		})
 	}
 	return nil, false, nil
 }
@@ -94,6 +86,11 @@ func (s *Service) kbRequest(ctx context.Context, method string, params json.RawM
 func (s *Service) kbEvent(ctx context.Context, name string, params json.RawMessage) (bool, error) {
 	switch name {
 	case assistantwire.EventKBKick:
+		var k assistantwire.KBKick
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &k) // a manager before #1562 sends {}: only the round
+		}
+		s.kbNoteKick(k)
 		s.kbKick()
 	case assistantwire.EventKBAgentTurn:
 		var t assistantwire.KBAgentTurn
@@ -125,14 +122,14 @@ func (s *Service) kbChatContext(ctx context.Context, id string) *prompts.KBConte
 func kbContext(e *kb.Engine, c *kb.Chat) *prompts.KBContext {
 	out := &prompts.KBContext{ChatID: c.ID, ChatName: c.Name}
 	if sum := e.Store.Summary(kb.KindChat, c.ID); sum != "" {
-		out.Summary = clipRunes(sum, 4000)
+		out.Summary = clip(sum, 4000)
 	}
 	for i, slug := range c.Projects {
 		if i >= 3 {
 			break
 		}
 		if p, ok := e.Store.Project(slug); ok {
-			out.Projects = append(out.Projects, prompts.KBProject{Name: p.Name, Summary: clipRunes(e.Store.Summary(kb.KindProject, slug), 3000)})
+			out.Projects = append(out.Projects, prompts.KBProject{Name: p.Name, Summary: clip(e.Store.Summary(kb.KindProject, slug), 3000)})
 		}
 	}
 	return out
@@ -252,7 +249,7 @@ func (s *Service) kbFileTurn(e *kb.Engine, t assistantwire.KBAgentTurn) {
 	if title == "" || title == "Claude Code" {
 		title = filepath.Base(t.Cwd)
 	}
-	line := clipRunes(strings.Join(strings.Fields(t.Line), " "), 160)
+	line := clip(strings.Join(strings.Fields(t.Line), " "), 160)
 	for _, p := range projects {
 		if _, err := e.Apply(kb.KindProject, p.Slug, kb.Update{Log: line, Source: "Agent · " + title + " · " + t.MachineID}); err != nil {
 			s.logf("kb: agent log %s: %v", p.Slug, err)

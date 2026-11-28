@@ -16,8 +16,8 @@ import (
 // manager's computers"): a manager whose hub has not answered within ownListWait of its start connects them, the way
 // the hub's last hand-over had them (its tailcat DERP map). Not when the hub was in a mesh group: which computers are
 // this hub's to connect, and when, are the group's, so it waits for the hub. Every hand-over is written there
-// (keepOwnList); the hub's, when it comes, is the list (Configure), and what the connections made meanwhile could not
-// do without the hub is done then (afterOwnList).
+// (keepOwnListLocked); the hub's, when it comes, is the list (Configure), and what the connections made meanwhile
+// could not do without the hub is done then (afterOwnList).
 
 // ownListWait is how long a starting manager waits for the hub's hand-over before it connects its own list: a hub that
 // is up answers well within it (the built-in manager is started by its hub), so then nothing connects before it.
@@ -45,7 +45,7 @@ func (d *Devices) startOwnList(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
-	d.cfg = devicewire.Config{Machines: list, TailcatDERPMapURL: from.TailcatDERPMapURL}
+	d.cfg = devicewire.Config{Machines: list, TailcatDERPMapURL: from.TailcatDERPMapURL, PrivateNetwork: from.PrivateNetwork}
 	d.early = true
 	d.mu.Unlock()
 	d.logf("own list of machines: the hub has not answered: %d from %s", len(list), d.opts.ConfigFile)
@@ -95,7 +95,7 @@ func (d *Devices) keepOwnListLocked() {
 			"'s is kept, not written over, for when it hands it over to this manager again")
 		return
 	}
-	from := managerconf.MachinesFromHub{TailcatDERPMapURL: cfg.TailcatDERPMapURL, HubID: cfg.HubID, Mesh: cfg.Mesh != nil,
+	from := managerconf.MachinesFromHub{TailcatDERPMapURL: cfg.TailcatDERPMapURL, PrivateNetwork: cfg.PrivateNetwork, HubID: cfg.HubID, Mesh: cfg.Mesh != nil,
 		Own: cfg.MachinesOwn}
 	if cfg.MachinesOwn { // taking the hand-over over as its own: another hub's own list is kept aside first
 		if path, err := managerconf.SetAsideOtherHubs(d.opts.ConfigFile, cfg.HubID); err != nil {

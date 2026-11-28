@@ -14,7 +14,7 @@ struct HubUpdateDeps {
     }
 }
 
-/// Settings › hub (docs/operations/hub-update.md「App 里」): the hub's version and channel, checking for and installing a release,
+/// Settings › hub (docs/operations/hub-update.md「In the App」): the hub's version and channel, checking for and installing a release,
 /// what an update waits for, turning auto-update on and off, and the history.
 @Observable final class HubUpdateModel {
     private(set) var status: HubUpdateStatus?
@@ -98,6 +98,11 @@ struct HubUpdateDeps {
         do { apply(try await api.setHubUpdate(auto: on)) } catch { deps.report(error) }
     }
 
+    func setBeta(_ on: Bool) async {
+        guard let api = deps.api() else { return }
+        do { apply(try await api.setHubUpdate(beta: on)) } catch { deps.report(error) }
+    }
+
     /// 「自动更新已开启」 seen: not shown again.
     func noticeSeen() async {
         guard let api = deps.api() else { return }
@@ -140,7 +145,7 @@ struct HubSettingsPage: View {
         .onChange(of: app.hubUpdate) { _, s in
             if let s, s != model.status { model.apply(s) }
         }
-        .confirmationDialog("Update Now?", isPresented: $confirmNow, titleVisibility: .visible) {
+        .accessibleConfirmationDialog("Update Now?", isPresented: $confirmNow, titleVisibility: .visible) {
             Button("Update Now", role: .destructive) { Task { await model.update(now: true) } }
         } message: {
             Text("This won't wait for them to finish: anything waiting on the hub is interrupted (the assistant's current turn, uploads in progress, terminal connections). Agents in herdr aren't affected and reconnect once the hub is back.")
@@ -192,15 +197,6 @@ struct HubSettingsPage: View {
                 if s.working {
                     progressRows(s)
                 } else {
-                    #if os(macOS)
-                    // A standard button at the group's trailing end, not a bar the width of the form (#1221).
-                    HStack {
-                        Spacer(minLength: 0)
-                        Button { Task { await model.update(now: false) } } label: { Text("Update Hub").lineLimit(1) }
-                            .formButton(prominent: true)
-                            .accessibilityIdentifier("hub.update")
-                    }
-                    #else
                     Button {
                         Task { await model.update(now: false) }
                     } label: {
@@ -209,7 +205,6 @@ struct HubSettingsPage: View {
                     .themedButton(prominent: true)
                     .listRowBackground(Color.clear)
                     .accessibilityIdentifier("hub.update")
-                    #endif
                 }
             } else if s.working {
                 progressRows(s)
@@ -286,8 +281,18 @@ struct HubSettingsPage: View {
                 Text("Update Hub Automatically").lineLimit(1)
             }
             .accessibilityIdentifier("hub.auto")
+            if s.source != nil, s.channel == "release" {
+                Toggle(isOn: Binding(get: { s.betaUpdates }, set: { on in Task { await model.setBeta(on) } })) {
+                    Text("Beta Updates").lineLimit(1)
+                }
+                .accessibilityIdentifier("hub.beta")
+            }
         } footer: {
-            Text("When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.")
+            if s.betaUpdates {
+                Text("Beta updates install prereleases from the beta channel. Turn this off to return to stable releases. An update already in progress must finish before changing channels.")
+            } else {
+                Text("When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.")
+            }
         }
     }
 
@@ -307,7 +312,7 @@ struct HubSettingsPage: View {
         } header: {
             SettingsHeading(String(localized: "personad on Your Computers"))
         } footer: {
-            Text("After the hub updates, it moves personad on your computers to the same version. For any that didn't update, tap it and choose Redeploy.")
+            Text("After the hub updates, your computers keep their personad version unless auto_update_nodes is on in hub.json. To update one, tap it and choose Redeploy.")
         }
     }
 
@@ -343,7 +348,7 @@ struct HubSettingsPage: View {
     }
 }
 
-/// The one quiet line about the hub over the Agents list, like 「Mac 上的 Persona 已登录」 (docs/operations/hub-update.md「App 里」):
+/// The one quiet line about the hub over the Agents list, like 「Mac 上的 Persona 已登录」 (docs/operations/hub-update.md「In the App」):
 /// Auto-update is on (once), a newer version when auto-update is off, an update under way, one that went back, or that the
 /// hub or the app is too old. No dialog; a tap opens the hub page.
 struct HubNoticeRow: View {
@@ -372,9 +377,7 @@ struct HubNoticeRow: View {
     }
 
     private var closeButton: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) {
-            Button { page = false } label: { ThemedIcon(Theme.Icon.close) }.accessibilityLabel("Close")
-        }
+        SheetClose { page = false }
     }
 
     private func text(_ n: HubNotice) -> String {
@@ -427,13 +430,17 @@ struct HubNoticeRow: View {
     }
 }
 
-/// Settings › Assistant › Skills: the assistant's skills on its machine (GET /api/v1/skills), read only for now.
+/// Settings › Assistant › Skills: the current assistant's skills on its machine (GET /api/v1/skills), read only for now.
+/// The route isn't one of the assistant's own (`APIClient.assistantRoute`), so the page names the assistant it opened for
+/// (`currentAssistantSettings`): none for the default's.
 @Observable final class SkillsModel {
     private(set) var skills: [AgentSkill] = []
     private(set) var machine: String?
     private(set) var loaded = false
     private(set) var error: String?
     @ObservationIgnored private let api: () -> APIClient?
+    /// The client of the assistant the page opened for, kept from its first read.
+    @ObservationIgnored private var scoped: APIClient?
 
     init(api: @escaping () -> APIClient? = { AppModel.shared.api }) { self.api = api }
 
@@ -452,7 +459,8 @@ struct HubNoticeRow: View {
     }
 
     func load() async {
-        guard let api = api() else {
+        if scoped == nil { scoped = api()?.currentAssistantSettings() }
+        guard let api = scoped else {
             error = Self.noHub
             loaded = true
             return

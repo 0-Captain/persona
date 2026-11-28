@@ -2,11 +2,12 @@ package assistantwire
 
 import (
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The model configuration is the assistant's (docs/assistant/model-config.md "Who owns the models"): the four categories' records, the
+// The model configuration is the assistant's (docs/assistant/model-config.md "Who owns models"): the four categories' records, the
 // providers added in Persona with their sealed keys, the hidden ~/.zshrc launchers, the routes of Settings › Model providers /
 // Models and "New agent"'s pickers. Every model call is made there. The hub keeps what its plugins have (their
 // providers, their voice models, their quota readers) and hands those over as data; the hub.json sections about
@@ -16,7 +17,7 @@ import (
 // and inbox.agent.machine when the hub has that machine, laid over the hello (an older hub sends its hub.json's; the
 // API categories' baselines when nothing is chosen for them; key files are paths, read where the manager runs), and
 // the hub's: each machine's configured launchers (machines[].launchers: wrappers the node does not list, a type the
-// user gave).
+// user gave) and their Assistant-launcher recovery policy.
 type HubModels struct {
 	AI                aiwire.Config                   `json:"ai"`
 	TriageAI          *aiwire.Config                  `json:"triage_ai,omitempty"`
@@ -24,6 +25,14 @@ type HubModels struct {
 	KBAI              *aiwire.Config                  `json:"kb_ai,omitempty"`
 	InboxAgentMachine string                          `json:"inbox_agent_machine,omitempty"`
 	Launchers         map[string][]ConfiguredLauncher `json:"launchers,omitempty"`
+	LauncherRecovery  map[string]LauncherRecovery     `json:"launcher_recovery,omitempty"`
+}
+
+// LauncherRecovery is one machine's advanced Assistant-launcher recovery policy. Fallbacks maps a resolved launcher
+// to the only launchers that may replace it, in order. An omitted or non-positive WaitSeconds uses the manager default.
+type LauncherRecovery struct {
+	WaitSeconds int                 `json:"wait_seconds,omitempty"`
+	Fallbacks   map[string][]string `json:"fallbacks,omitempty"`
 }
 
 // ConfiguredLauncher is one of hub.json's machines[].launchers: a launcher as GET /api/v1/machines/{mid}/launchers
@@ -35,13 +44,14 @@ type ConfiguredLauncher struct {
 
 // The node's launcher methods the assistant calls (docs/protocol/protocol.md "hub ↔ node").
 const (
-	DeviceLaunchersZshrc      = "launchers.zshrc"       // {} → {aliases: [{alias, env, args, command}]}: the claude aliases with their env (keys too)
+	DeviceLaunchersZshrc      = "launchers.zshrc"       // {} → {aliases: [{alias, env, args, command, file}]}: the claude aliases of ~/.zshrc, ~/.bashrc and ~/.bash_aliases with their env (keys too)
 	DeviceLaunchersManaged    = "launchers.managed"     // {launchers: [proto.ManagedLauncher]} → {ok}: with their keys
-	DeviceLaunchersModels     = "launchers.models"      // {name, refresh, configured?, agent_type?} → proto.LauncherModels
+	DeviceLaunchersModels     = "launchers.models"      // {name, refresh, configured?, agent_type?, host?} → proto.LauncherModels
 	DeviceLaunchersModelCheck = "launchers.model.check" // {name, model, configured?} → {agent}
 	DeviceLaunchersShow       = "launchers.show"        // {name} → {definition}
 	DeviceLaunchersCheck      = "launchers.check"       // {name} → proto.LauncherCheck
-	DeviceClaudeAuthStatus    = "claude.auth_status"    // {name} → proto.ClaudeAuthStatus (free: no model request)
+	DeviceClaudeAuthStatus    = "claude.auth_status"    // {name, purpose?, config_dir?, conversation?} → proto.ClaudeAuthStatus (free: no model request)
+	DeviceClaudeSettings      = "claude.settings"       // {locale?} → {settings: [{key, value, …}]}: Settings › Claude Code
 	DeviceLaunchersHTTP       = "launchers.http"        // {name, http?, configured?} → {base_url} or quota.Response
 	DeviceLaunchersRepair     = "launchers.repair"      // {name, action: "upgrade_cli"} → proto.LauncherRepair
 )
@@ -114,8 +124,9 @@ type ModelChoice struct {
 
 // What the hub's plugins ask of the model configuration (Handler).
 const (
-	// MethodModelsUsable: {purpose} → {usable}: an API purpose resolves to an address, a model and a key (a plugin
-	// whose inbox needs message screening is switched on only then).
+	// MethodModelsUsable: {purpose} → {usable, provider?, model?}: an API purpose resolves to an address, a model and
+	// a key (a plugin whose inbox needs message screening is switched on only then). When usable, provider is the
+	// display name of the connection it runs on and model its model, for a consent that names where content goes.
 	MethodModelsUsable = "models.usable"
 	// MethodModelsLauncherHTTP: {name, machine?, http?} → {base_url, machine} without http, else the quota.Response: a
 	// request to a launcher's gateway, sent by whoever holds its key (the assistant for a provider added in Persona,
@@ -127,6 +138,25 @@ const (
 	// (the official API) are left out. Names and addresses only — never a key.
 	MethodModelsLaunchers = "models.launchers"
 )
+
+var (
+	ModelsUsableMethod    = buswire.Method[ModelsUsableParams, ModelsUsableResult]{Name: MethodModelsUsable}
+	ModelsLaunchersMethod = buswire.Method[buswire.None, ModelsLaunchersResult]{Name: MethodModelsLaunchers}
+)
+
+type ModelsUsableParams struct {
+	Purpose string `json:"purpose"`
+}
+
+type ModelsUsableResult struct {
+	Usable   bool   `json:"usable"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+type ModelsLaunchersResult struct {
+	Launchers []GatewayLauncher `json:"launchers"`
+}
 
 // GatewayLauncher is one of models.launchers' launchers: its name and its gateway's address as configured (the hub
 // trims it to the root and keeps the ones the plugin may reach).
@@ -149,29 +179,45 @@ var modelRoutes = []string{
 	"GET /api/v1/model-config/providers/{id}/models",
 	"PATCH /api/v1/model-config/purposes/{id}",
 	"PUT /api/v1/model-config/purposes/{id}",
+	"GET /api/v1/execution/channels", // the four dimensions' channels and matrix (execution_routes.go)
+	"PUT /api/v1/execution/channels/{name}",
+	"DELETE /api/v1/execution/channels/{name}",
+	"POST /api/v1/execution/channels/rollback",
+	"GET /api/v1/execution/catalog",
+	"POST /api/v1/execution/validate",
+	"GET /api/v1/assistant/conversations/{id}/model/last-good", // a conversation's last known good execution (execution_lastgood.go)
+	"POST /api/v1/assistant/conversations/{id}/model/restore",
 	"GET /api/v1/launchers",
 	"GET /api/v1/launchers/presets",
 	"POST /api/v1/launchers/test",
 	"POST /api/v1/launchers/discover",
+	"POST /api/v1/launchers/catalog",
 	"GET /api/v1/launchers/import",
 	"POST /api/v1/launchers/import",
+	"POST /api/v1/launchers/import/parse", // a pasted configuration read into provider drafts (#5193)
 	"GET /api/v1/launchers/{name}",
 	"POST /api/v1/launchers",
 	"PUT /api/v1/launchers/{name}",
 	"DELETE /api/v1/launchers/{name}",
 	"POST /api/v1/launchers/{name}/check",
+	"POST /api/v1/launchers/{name}/refresh-key", // ask a key's provider extension again (launcher_secrets.go)
 	"GET /api/v1/launchers/health",
 	"POST /api/v1/launchers/health/check",
 	"POST /api/v1/launchers/{name}/restore",
+	"GET /api/v1/launchers/{name}/uses", // what still names it, for the hide confirmation (#4661)
 	"GET /api/v1/launchers/{name}/quota",
 	"GET /api/v1/machines/{mid}/launchers",
 	"GET /api/v1/machines/{mid}/launchers/{name}/models",
+	"GET /api/v1/machines/{mid}/launchers/{name}/start-options",
 	"DELETE /api/v1/machines/{mid}/launchers/{name}/models/custom", // ?model=: forget a typed id (#1644)
 	// Model profiles (model_profiles.go there, docs/assistant/model-profiles.md).
 	"GET /api/v1/model-profiles",
+	"GET /api/v1/model-profiles/{id}/candidates",
 	"PUT /api/v1/model-profiles/{id}",
+	"DELETE /api/v1/model-profiles",
 	"DELETE /api/v1/model-profiles/{id}",
 	"POST /api/v1/model-profiles/{id}/apply",
+	"POST /api/v1/model-profiles/deactivate",
 	"POST /api/v1/model-profiles/rollback",
 }
 

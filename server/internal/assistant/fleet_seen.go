@@ -3,8 +3,19 @@ package assistant
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// deviceSessionSeen tells a node the user saw one of its sessions (node runtimes_calls.go): a runtime keeping an unread
+// mark of its own clears it there too (Paseo, #6299).
+const deviceSessionSeen = "session.seen"
+
+// seenCallTimeout bounds telling the node (the runtime's own answer is bounded at 10 s).
+var seenCallTimeout = 15 * time.Second
 
 // ---- seen ----
 
@@ -62,8 +73,8 @@ func (s *Service) seenAt(machine, session string) time.Time {
 	return s.fleet.seen[[2]string{machine, session}]
 }
 
-// markSeen records that the user looked at a session (opened it, or it finished while open) and refreshes states.
-func (s *Service) markSeen(ctx context.Context, machine, session string) {
+// recordSessionSeen updates the read receipt without inferring owner activity.
+func (s *Service) recordSessionSeen(ctx context.Context, machine, session string) time.Time {
 	now := time.Now().UTC()
 	s.fleet.mu.Lock()
 	if s.fleet.seen == nil {
@@ -71,11 +82,43 @@ func (s *Service) markSeen(ctx context.Context, machine, session string) {
 	}
 	s.fleet.seen[[2]string{machine, session}] = now
 	s.fleet.mu.Unlock()
-	s.SessionSeen(ctx, SessionSeen{MachineID: machine, SessionID: session, At: now}) // how long a triaged turn waited
 	if st := s.fleetStore(); st != nil {
 		if err := st.MarkSeen(context.WithoutCancel(ctx), machine, session, now); err != nil {
 			s.logf("mark seen: %v", err)
 		}
 	}
+	return now
+}
+
+// markSeen handles read receipts explicitly reported by the owner or their client.
+func (s *Service) markSeen(ctx context.Context, machine, session string) {
+	s.rememberTaskActivity(ctx, machine, session, taskReadActivityPrefix+runtimeListID(machine, session))
+	s.markSessionRead(ctx, machine, session)
+}
+
+func (s *Service) markSessionRead(ctx context.Context, machine, session string) {
+	now := s.recordSessionSeen(ctx, machine, session)
+	s.SessionSeen(ctx, SessionSeen{MachineID: machine, SessionID: session, At: now}) // how long a triaged turn waited
 	s.publishSessions(machine)
+	s.seenToRuntime(machine, session)
+	s.markSessionOwnerCardsSeen(ctx, machine, session)
+}
+
+// seenToRuntime tells the node of a runtime's session the user saw, while its node lists it as unread (done), #6299: a
+// runtime that keeps an unread mark of its own (Paseo's requiresAttention) clears it, so the session is not unread in
+// the runtime's own app as well. In the background, best effort; a node too old for it says nothing is known of it.
+func (s *Service) seenToRuntime(machine, session string) {
+	row, ok := s.nodeSession(machine, session)
+	if !ok || row.SourceKind != proto.SourceRuntime || row.Status != proto.StatusDone {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), seenCallTimeout)
+		defer cancel()
+		err := s.nodeCall(ctx, machine, deviceSessionSeen, map[string]any{"session_id": session}, nil)
+		var re *rpc.Error
+		if err != nil && !(errors.As(err, &re) && strings.HasPrefix(re.Message, "unknown method")) {
+			s.logf("seen %s on %s: %v", session, machine, err)
+		}
+	}()
 }

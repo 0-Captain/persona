@@ -9,16 +9,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connector/github"
-	"github.com/nwverse/persona/server/internal/connector/imessage"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/mail"
+	"github.com/nwverse/persona/server/internal/extmgr/githubport"
+	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -200,10 +203,10 @@ func TestConnectorsEndpoint(t *testing.T) {
 // What GET /api/v1/connectors?all=1 says each built-in connector can do (the app goes by these names).
 func TestConnectorsListTheSameCapabilities(t *testing.T) {
 	h := newTestManager(t)
-	h.mail = (*mail.Service)(nil)
+	h.mail = testMail(t)
 	h.connectors = connector.NewRegistry(nil)
 	h.registerConnectors()
-	if err := h.addConnector(imessage.NewRemote(imessage.Config{Machine: "mac"}, "Mac", nil)); err != nil {
+	if err := h.addConnector(newTestIMessage(t, imessagewire.Config{Machine: "mac"}, "Mac", nil)); err != nil {
 		t.Fatal(err)
 	}
 	connectFakeManager(t, h) // GitHub's options come with the inbox's muted repositories, the manager's
@@ -214,7 +217,14 @@ func TestConnectorsListTheSameCapabilities(t *testing.T) {
 	want := []string{
 		"mail tools,actions,archive hosts=[] options=false",
 		"github status,tools,actions,events,hosts,inbox,archive,login,options,threads hosts=[github.com] options=true",
-		"imessage status,tools,events,inbox,archive hosts=[] options=false",
+		"larksync status,archive,items hosts=[] options=false",                      // the Lark user sync's outbox (internal/modules/lark/larksync)
+		"imessage status,tools,catalog,events,inbox,archive hosts=[] options=false", // catalog: inbox_things (#6317)
+	}
+	if githubport.Factory(moduleswitch.Set{}) == nil { // a build without the GitHub module has no built-in GitHub connector
+		want = slices.DeleteFunc(want, func(s string) bool { return strings.HasPrefix(s, "github ") })
+	}
+	if !botport.Available(moduleswitch.Set{}) { // nor one without the lark module the Lark user sync's
+		want = slices.DeleteFunc(want, func(s string) bool { return strings.HasPrefix(s, "larksync ") })
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -289,10 +299,32 @@ func TestGhTokenFromAMachine(t *testing.T) {
 	h := newTestManager(t)
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "Mac", Kind: "local"})
 	h.byID["mac"] = m
-	if _, err := h.ghToken("mac")(context.Background(), "github.com"); !errors.Is(err, github.ErrOffline) {
+	if _, err := h.ghToken("mac")(context.Background(), "github.com"); !errors.Is(err, githubwire.ErrOffline) {
 		t.Fatalf("offline: %v", err)
 	}
-	if _, err := h.ghToken("nope")(context.Background(), "github.com"); !errors.Is(err, github.ErrNoMachine) {
+	if _, err := h.ghToken("nope")(context.Background(), "github.com"); !errors.Is(err, githubwire.ErrNoMachine) {
 		t.Fatalf("unknown machine: %v", err)
+	}
+}
+
+// A connector's realtime event reaches the knowledge base with who changed and what (kb.kick {connector, scope}), so
+// that connector is read at the next round rather than at its poll; the inbox scope goes to the inbox (#1562).
+func TestConnectorChangedKicksThatConnector(t *testing.T) {
+	h := newTestManager(t)
+	var mu sync.Mutex
+	var told []string
+	h.opts.AssistantEvent = func(event string, params json.RawMessage) {
+		mu.Lock()
+		defer mu.Unlock()
+		told = append(told, event+" "+string(params))
+	}
+	h.connectorChanged("example", connector.ScopeChats)
+	h.connectorChanged("example", connector.ScopeItems)
+	h.connectorChanged("example", connector.ScopeInbox)
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{`kb.kick {"connector":"example","scope":"chats"}`, `kb.kick {"connector":"example","scope":"items"}`}
+	if !slices.Equal(told, want) {
+		t.Fatalf("told the assistant %q, want %q", told, want)
 	}
 }

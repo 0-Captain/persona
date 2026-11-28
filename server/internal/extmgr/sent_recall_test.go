@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connector/github"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -148,6 +145,7 @@ func codeOf(err error) string {
 // the checks and before the connector, and only then is the row marked, at the time of the recall. Asked again, it
 // is already taken back, and neither the user nor the connector is bothered.
 func TestRecallSentTakesTheMessageBack(t *testing.T) {
+	needsLarkModule(t)
 	e := newRecallEnv(t)
 	id := e.send(time.Hour)
 	row, err := e.recall(id)
@@ -179,6 +177,7 @@ func TestRecallSentTakesTheMessageBack(t *testing.T) {
 // Whatever cannot be taken back is refused with its own code, before the user is asked and before the connector is
 // told, and the row is left as it was.
 func TestRecallSentRefuses(t *testing.T) {
+	needsLarkModule(t)
 	for _, tc := range []struct {
 		name  string
 		setup func(e *recallEnv) int64
@@ -249,6 +248,7 @@ func TestRecallSentRefuses(t *testing.T) {
 // A message can be taken back until sent_recall_hours after it was sent (24 hours when it is 0, never too late below
 // 0, and not a number of hours that wraps the clock around), and until the connector's own limit when that is shorter: the stricter of the two, to the second.
 func TestRecallSentWindow(t *testing.T) {
+	needsLarkModule(t)
 	const h = time.Hour
 	for _, tc := range []struct {
 		name  string
@@ -293,6 +293,7 @@ func TestRecallSentWindow(t *testing.T) {
 // A recall needs the caller to say how the user agreed: without that, nothing happens. What the caller's confirm says
 // is the answer: its error stops the recall and comes back as it is, with nothing told to the connector or marked.
 func TestRecallSentNeedsTheUsersWord(t *testing.T) {
+	needsLarkModule(t)
 	e := newRecallEnv(t)
 	id := e.send(0)
 
@@ -338,6 +339,7 @@ func (m markFailing) MarkSentAsUserRecalled(ctx context.Context, id int64, at ti
 // (and each can be asked again), the message being gone marks it, whether or not the request is still there to hear
 // it, and a mark that fails after that says so without pretending the message is still there.
 func TestRecallSentOutcomes(t *testing.T) {
+	needsLarkModule(t)
 	retry := func(e *recallEnv, id int64) {
 		t.Helper()
 		e.c.recall = nil
@@ -436,6 +438,7 @@ func TestRecallSentOutcomes(t *testing.T) {
 // ends as an outcome nobody can tell (the connector's words are its own, a plain error that says nothing about a
 // deadline), nothing is marked, and asking again goes through.
 func TestRecallSentEndsWhenTheConnectorNeverAnswers(t *testing.T) {
+	needsLarkModule(t)
 	was := sentRecallTimeout
 	sentRecallTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { sentRecallTimeout = was })
@@ -466,6 +469,7 @@ func TestRecallSentEndsWhenTheConnectorNeverAnswers(t *testing.T) {
 // Two recalls of one row at once both reach the connector, which allows repeats, but the row is marked once: one of
 // them is the recall, the other finds it taken back already.
 func TestRecallSentTwiceAtOnce(t *testing.T) {
+	needsLarkModule(t)
 	e := newRecallEnv(t)
 	var inside atomic.Int32
 	release := make(chan struct{})
@@ -510,10 +514,12 @@ func TestRecallSentTwiceAtOnce(t *testing.T) {
 // under the id of a connector that can recall other things (GitHub's, registered here: it is the kind of message that
 // is refused, not a connector that is missing): no connector but one that says it can offers a recall.
 func TestRecallSentNeverMailsNorRecordedSends(t *testing.T) {
+	needsGitHubModule(t)
+	needsLarkModule(t)
 	h := newTestManager(t)
 	st := newSentLedgerStore()
 	h.store = st
-	h.mail = &sendingMail{id: "1A2B.3C4D@hub.example.com"}
+	h.mail = &sendingMail{replyMail: *newReplyMail(t), id: "1A2B.3C4D@hub.example.com"}
 	h.connectors = h.newConnectors([]connector.Rule{{Connector: "mail", Action: "mail_send", Decision: connector.Allow}})
 	h.registerConnectors()
 	if _, ok := connector.RecallerOf(h.connectors.Get("github")); !ok {
@@ -550,73 +556,6 @@ func TestRecallSentNeverMailsNorRecordedSends(t *testing.T) {
 		})
 		if codeOf(err) != RecallNotRecallable || !strings.Contains(err.Error(), tc.why) {
 			t.Errorf("%s %s: %v", row.Connector, row.Action, err)
-		}
-	}
-}
-
-// A comment the real GitHub connector wrote through the gate is taken back by RecallSent against a fake GitHub: what
-// the gate put in the row (the comment's id, the target) is what the connector deletes by, and the row is marked.
-func TestRecallSentTakesBackAGitHubComment(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/" { // a node's port probe (node/ports.go), not this test's client
-			http.NotFound(w, r)
-			return
-		}
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.Path)
-		mu.Unlock()
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/example-org/example-repo/issues/12/comments":
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":3000000001,"html_url":"https://github.com/example-org/example-repo/issues/12#issuecomment-3000000001"}`))
-		case r.Method == http.MethodDelete && r.URL.Path == "/repos/example-org/example-repo/issues/comments/3000000001":
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	h := newTestManager(t)
-	st := newSentLedgerStore()
-	h.store = st
-	h.connectors = h.newConnectors([]connector.Rule{{Connector: "github", Action: "github_comment", Decision: connector.Allow}})
-	gh := github.New(github.Config{Auth: github.AuthConfig{FromMachine: "mac"}, APIRoot: srv.URL}, "Mac", func(context.Context, string) (string, error) {
-		return "gho_example000000000000000000000000000001", nil
-	})
-	if err := h.addConnector(signedInGitHub{gh}); err != nil {
-		t.Fatal(err)
-	}
-	args := json.RawMessage(`{"repo":"example-org/example-repo","number":12,"body":"Looks good."}`)
-	if r := h.callConnector(context.Background(), asker{}, "github_comment", args); r.IsError {
-		t.Fatalf("write: %+v", r)
-	}
-	rows := st.all()
-	if len(rows) != 1 || rows[0].MessageRef != "3000000001" || string(rows[0].Target) != `{"ref":"example-org/example-repo#12"}` {
-		t.Fatalf("the row: %+v", rows)
-	}
-	row, err := h.RecallSent(context.Background(), rows[0].ID, func(context.Context, db.SentAsUser) error { return nil })
-	if err != nil || row.RecalledAt == nil || st.all()[0].RecalledAt == nil {
-		t.Fatalf("%v, returned %v, stored %v", err, row.RecalledAt, st.all()[0].RecalledAt)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if want := "POST /repos/example-org/example-repo/issues/12/comments\nDELETE /repos/example-org/example-repo/issues/comments/3000000001"; strings.Join(seen, "\n") != want {
-		t.Fatalf("GitHub saw %v", seen)
-	}
-}
-
-// What GitHub's recall reads out of a row's target ({"ref": "owner/name#12"}, connector/github/recall.go) is what the
-// gate writes for a comment, whether the model or the thread page gave the repository and number.
-func TestGitHubTargetIsWhatRecallReads(t *testing.T) {
-	for _, args := range []string{
-		`{"repo":"example-org/example-repo","number":12,"body":"ok"}`,
-		`{"chat":"example-org/example-repo#12","text":"ok"}`,
-	} {
-		target, _ := sentTarget("github_comment", json.RawMessage(args))
-		if got := string(mustJSON(target)); got != `{"ref":"example-org/example-repo#12"}` {
-			t.Errorf("%s: target %s", args, got)
 		}
 	}
 }

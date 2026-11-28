@@ -1,4 +1,8 @@
 {
   "hide": "隐藏",
-  "show": "显示"
+  "show": "显示",
+  "use_reference": "使用引用",
+  "reference_placeholder": "op://vault/item/field",
+  "reference_hint": "需要时由对应的密钥提供方返回 Key，Persona 仅保存此引用。",
+  "reference_saved": "保存时会验证该引用是否可正常解析，随后再执行连接测试。"
 }

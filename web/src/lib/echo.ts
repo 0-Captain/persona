@@ -5,6 +5,7 @@
 // as iOS (PendingMessage.arrived / same) and Android (MessageEcho).
 
 import type { Item } from "./types";
+import { timeOrNaN } from "./times";
 
 /** The computer's clock may be behind this one by this much. */
 export const CLOCK_SLACK_MS = 120_000;
@@ -31,6 +32,14 @@ export function sameWords(a: string, b: string): boolean {
   return x === y || (Math.min([...x].length, [...y].length) >= 8 && (x.includes(y) || y.includes(x)));
 }
 
+/** Compare the raw texts published by the hub, preserving word boundaries. Short replies must match in full. */
+export function sameMessage(a: string, b: string): boolean {
+  const x = a.replace(/\s+/g, " ").trim();
+  const y = b.replace(/\s+/g, " ").trim();
+  if (!x || !y) return false;
+  return x === y || (Math.min([...x].length, [...y].length) >= 8 && (x.includes(y) || y.includes(x)));
+}
+
 export interface Sent {
   /** The client_msg_id it was sent with; none when it went in another way (the prompt that started a conversation),
    *  then only words can find it. */
@@ -40,12 +49,18 @@ export interface Sent {
   images: unknown[];
   /** When it was written here (ms). */
   at: number;
+  /** Its send ended in doubt: it is settled by words alone, so only a copy written after it counts (5 s for the
+   *  clocks, not CLOCK_SLACK_MS), and an earlier message with the same words does not stand in for it. */
+  inDoubt?: boolean;
 }
 
 export interface Seen {
   id?: string;
   /** The message it came from, as the hub tied it (Item.client_msg_id). */
   client_msg_id?: string;
+  source?: Item["source"];
+  injected?: Item["injected"];
+  from?: string;
   text: string;
   images: unknown[];
   /** Photos it carries as `<attached_images>` paths (the node saved what was sent and wrote where): they count as its
@@ -59,8 +74,9 @@ export interface Seen {
  *  one, its start. An older message with the same words (a second "Continue") is not it. */
 export function isEcho(sent: Sent, user: Seen): boolean {
   if (user.client_msg_id && sent.id) return user.client_msg_id === sent.id;
-  const at = user.ts ? Date.parse(user.ts) : NaN;
-  if (!Number.isNaN(at) && at < sent.at - CLOCK_SLACK_MS) return false;
+  if (user.source || user.injected || user.from) return false;
+  const at = timeOrNaN(user.ts);
+  if (!Number.isNaN(at) && at < sent.at - (sent.inDoubt ? 5_000 : CLOCK_SLACK_MS)) return false;
   if (user.images.length + (user.photos?.length ?? 0) < sent.images.length) return false;
   const cut = user.text.lastIndexOf(CUT_MARK);
   if (cut >= 0) {

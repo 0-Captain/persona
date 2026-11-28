@@ -1,7 +1,8 @@
 import { extensionEnv, hubEnv } from './compat.js';
 import { ExactJSON } from './exact-json.ts';
 export { ExactJSON, JSONIntegerError } from './exact-json.ts';
-// Persona extension SDK for TypeScript (docs/extensions/extensions.md "Writing an extension: SDK, templates and CLI"): an extension program's side of
+export { ExtensionStorage, storageBytes, storageValue } from './storage.ts';
+// Persona extension SDK for TypeScript (docs/extensions/extensions.md "Writing extensions: SDK, templates and command line"): an extension program's side of
 // the process protocol, for Bun. Build the program with `bun build --compile` into one executable per platform:
 // the package holds only that, and the hub needs no runtime.
 //
@@ -67,6 +68,9 @@ export interface Page {
   render(req: UIRequest): wire.View | Promise<wire.View>;
   /** Nothing (or an empty result) draws the page again, with req.state as the action left it. */
   action?(req: UIRequest): wire.ActionResult | void | Promise<wire.ActionResult | void>;
+  /** Serves a picture the page drew by ref (UI version 6: an image's src, a row's thumbnail or avatar, a tile's
+   * image), fetched by the hub for the apps: image() makes the answer. Absent answers unknown_method. */
+  image?(req: ImageRequest): wire.UIImage | Promise<wire.UIImage>;
 }
 
 /** A ui.render or ui.action, and the hub to call while drawing. */
@@ -76,6 +80,11 @@ export interface UIRequest extends wire.UIParams {
   transport?: "snapshot" | "stream";
   /** Mounted root factory lifetime; disposal or suspension aborts pending preparation. */
   signal?: AbortSignal;
+}
+
+/** A ui.image: the ref, the contribution that drew it, the pixel width the app wants (0: any), and the hub to call. */
+export interface ImageRequest extends wire.UIImageParams {
+  hub: Hub;
 }
 
 /** A shortcut.run: its params' values (strings), for whom; and the hub to call while running. */
@@ -102,10 +111,21 @@ export interface Program {
   namespaces?: Record<string, Handler>;
   /** Pages by ui contribution id (widgets too: placement widget, drawn per family; see isWidget). */
   ui?: Record<string, Page | ComponentPage>;
-  /** Shortcuts by contribution id: shortcut.run goes to them (docs/extensions/extensions.md "System-level places"). */
+  /** Shortcuts by contribution id: shortcut.run goes to them (docs/extensions/extensions.md "System-level placements"). */
   shortcuts?: Record<string, (req: ShortcutRequest) => wire.ShortcutResult | void | Promise<wire.ShortcutResult | void>>;
+  /** Collect plain text for the owner's local date, keyed by manifest contribution ID. */
+  routineFacts?: Record<string, (req: wire.RoutineFactsParams) => wire.RoutineFactsResult | Promise<wire.RoutineFactsResult>>;
   /** If set, served on the hub's socket (runtime.http in the manifest) by main(). */
   fetch?(req: Request): Response | Promise<Response>;
+}
+
+/**
+ * Returns a fetch for one settings.check. Only requests made through it carry the check's proxy; ordinary fetch and
+ * overlapping checks keep their own authority. An older hub's missing proxy leaves ordinary fetch behavior unchanged.
+ */
+export function settingsCheckFetch(params: wire.SettingsCheckParams): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
+  const proxy = params.proxy;
+  return (input, init) => globalThis.fetch(input, proxy ? ({ ...init, proxy } as RequestInit & { proxy: string }) : init);
 }
 
 /** Initialization RPC metadata; direct initializer calls have no raw frame and receive undefined. */
@@ -156,6 +176,73 @@ export function decodeState<T>(req: { state?: string }, fallback: T): T {
 
 /** Writes a page's state (at most 16 KB). */
 export const encodeState = (v: unknown) => JSON.stringify(v);
+
+/** What ui.image answers for a picture's bytes: the type (read from the bytes when mime is ""), and how long the hub
+ * may keep it in seconds (a camera 5 to 10, a map 30, a still 86400; 0 not at all). */
+export const image = (mime: string, bytes: Uint8Array, maxAge = 60): wire.UIImage => ({
+  mime: mime || imageType(bytes),
+  data: imageBase64(bytes),
+  max_age: Math.min(Math.max(maxAge, 0), 86400),
+});
+
+function imageBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 8192) binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
+  return btoa(binary);
+}
+
+// imageType reads a picture's type from its bytes, as the hub does (http.DetectContentType on the Go side).
+function imageType(bytes: Uint8Array): string {
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return "application/octet-stream";
+}
+
+/** Readers for what an action carries (req.values) as UI version 6 writes it: a switch "true"/"false", a slider's or a
+ * stepper's number, a date YYYY-MM-DD, a time HH:MM, a datetime YYYY-MM-DDTHH:MM (the user's wall clock; req.tz is
+ * their zone), a multichoice a JSON array. The hub turns what an older app sends into the same. */
+export const values = {
+  /** A switch's or a toggle's value: true for "true" only. */
+  bool(req: UIRequest, name: string): boolean { return req.values?.[name] === "true"; },
+  /** A slider's, a stepper's or a number field's value; throws when it is missing or not a number. */
+  number(req: UIRequest, name: string): number {
+    const s = req.values?.[name]?.trim();
+    if (!s) throw new Error(`${name}: no value`);
+    const n = Number(s);
+    if (!Number.isFinite(n)) throw new Error(`${name}: not a number: ${JSON.stringify(s)}`);
+    return n;
+  },
+  /** A date field's calendar day (YYYY-MM-DD). */
+  date(req: UIRequest, name: string): { year: number; month: number; day: number } {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(req.values?.[name] ?? "");
+    if (!m) throw new Error(`${name}: a date YYYY-MM-DD, not ${JSON.stringify(req.values?.[name])}`);
+    return { year: +m[1], month: +m[2], day: +m[3] };
+  },
+  /** A time field's hour and minute (HH:MM, 24 hours). */
+  time(req: UIRequest, name: string): { hour: number; minute: number } {
+    const m = /^(\d{2}):(\d{2})$/.exec(req.values?.[name] ?? "");
+    if (!m) throw new Error(`${name}: a time HH:MM, not ${JSON.stringify(req.values?.[name])}`);
+    return { hour: +m[1], minute: +m[2] };
+  },
+  /** A datetime field's wall clock (YYYY-MM-DDTHH:MM) in the user's zone (req.tz). */
+  datetime(req: UIRequest, name: string): { year: number; month: number; day: number; hour: number; minute: number } {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(req.values?.[name] ?? "");
+    if (!m) throw new Error(`${name}: a datetime YYYY-MM-DDTHH:MM, not ${JSON.stringify(req.values?.[name])}`);
+    return { year: +m[1], month: +m[2], day: +m[3], hour: +m[4], minute: +m[5] };
+  },
+  /** A multichoice's chosen values; [] when it is empty or not a JSON array of strings. */
+  multi(req: UIRequest, name: string): string[] {
+    try {
+      const v = JSON.parse(req.values?.[name] ?? "[]");
+      return Array.isArray(v) && v.every((x) => typeof x === "string") ? v : [];
+    } catch {
+      return [];
+    }
+  },
+};
 
 const PUSH_PREFIX = "ext.push.";
 
@@ -331,6 +418,12 @@ export function connect(prog: Program, write: Write) {
       if (!run) throw noContribution(params?.contribution);
       return (await run({ ...params, values: params.values ?? {}, hub })) ?? {};
     }
+    if (ns === "routine_facts" && prog.routineFacts) {
+      if (rest !== "collect") throw unknownMethod(method);
+      const id = params?.contribution;
+      if (typeof id !== "string" || !Object.hasOwn(prog.routineFacts, id)) throw noContribution(id);
+      return prog.routineFacts[id](params);
+    }
     throw unknownMethod(method);
   }
 
@@ -367,7 +460,15 @@ export function connect(prog: Program, write: Write) {
     return v;
   }
 
+  async function serveImage(params: wire.UIImageParams): Promise<unknown> {
+    const page = prog.ui?.[params.contribution];
+    if (!page || isComponentPage(page)) throw noContribution(params.contribution);
+    if (!page.image) throw unknownMethod("ui.image");
+    return page.image({ ...params, hub });
+  }
+
   async function ui(method: string, params: wire.UIParams): Promise<unknown> {
+    if (method === "image") return serveImage(params as unknown as wire.UIImageParams); // ui.image carries UIImageParams
     if (method !== "render" && method !== "action") throw unknownMethod(`ui.${method}`);
     const page = prog.ui![params.contribution];
     if (!page) throw noContribution(params.contribution);
@@ -478,11 +579,10 @@ export function env() {
   };
 }
 
-/** The manifest as the program answers it to a hub: without `tags`, the market's (nwverse/persona#2424), which hubs
- * from before them refuse as an unknown field. */
+/** Omit source-only tags and icon metadata so strict older hubs accept runtime manifests. */
 function answeredManifest(m: unknown): unknown {
-  if (m === null || typeof m !== "object" || Array.isArray(m) || !("tags" in m)) return m;
-  const { tags: _tags, ...rest } = m as Record<string, unknown>;
+  if (m === null || typeof m !== "object" || Array.isArray(m) || !("tags" in m || "icon" in m)) return m;
+  const { tags: _tags, icon: _icon, ...rest } = m as Record<string, unknown>;
   return rest;
 }
 
@@ -527,6 +627,9 @@ export async function main(prog: Program) {
   // A last frame without a trailing newline is still a request (Go's bufio.Scanner returns it too).
   const last = (buf + decoder.decode()).trim();
   if (last) conn.line(last);
+  // Start accepted requests before closing the hub; a queued handler may need to issue its own hub call at EOF.
+  await Promise.resolve();
+  await Promise.resolve();
   await conn.shutdown();
   // rpc: none (only HTTP): the hub sends nothing on stdin; serve until it stops the program.
   if (server && !spoke) return;

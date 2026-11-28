@@ -18,11 +18,11 @@ import (
 type reflectSession Session
 
 func (s reflectSession) MarshalJSON() ([]byte, error) {
-	return json.Marshal(&sessionWire{(*sessionJSON)(&s), s.StartedByPersona})
+	return json.Marshal(wireOf((*sessionJSON)(&s)))
 }
 
 func (s *reflectSession) MarshalJSONTo(enc *jsontext.Encoder) error {
-	return jsonv2.MarshalEncode(enc, &sessionWire{(*sessionJSON)(s), s.StartedByPersona}, json.DefaultOptionsV1())
+	return jsonv2.MarshalEncode(enc, wireOf((*sessionJSON)(s)), json.DefaultOptionsV1())
 }
 
 // wireStrings are the strings every string field is tried with: escapes, HTML, unicode, line separators, bad UTF-8.
@@ -43,6 +43,14 @@ func wireSamples(t *testing.T, ty reflect.Type) []reflect.Value {
 	var out []reflect.Value
 	add := func(v any) { out = append(out, reflect.ValueOf(v).Convert(ty)) }
 	switch {
+	case ty == reflect.TypeFor[TitleSource]():
+		for _, source := range []TitleSource{TitleSourceUnknown, TitleSourceManual, TitleSourceAuto, TitleSourcePrompt, TitleSourceRuntime, 255} {
+			add(source)
+		}
+	case ty == reflect.TypeFor[PermissionModeSet]():
+		for _, set := range []PermissionModeSet{PermissionModeSetOf("default", "bypassPermissions"), PermissionModeSetOf("default"), 255} {
+			add(set)
+		}
 	case ty == timeType:
 		for _, tm := range wireTimes {
 			add(tm)
@@ -56,6 +64,18 @@ func wireSamples(t *testing.T, ty reflect.Type) []reflect.Value {
 		add(true)
 	case ty.Kind() == reflect.Int || ty.Kind() == reflect.Int64:
 		for _, n := range []int64{-7, 1 << 40, math.MaxInt64, math.MinInt64} {
+			add(n)
+		}
+	case ty.Kind() == reflect.Int32:
+		for _, n := range []int32{-7, 1 << 20, math.MaxInt32, math.MinInt32} {
+			add(n)
+		}
+	case ty == reflect.TypeFor[UnixTime32]():
+		for _, n := range []UnixTime32{1, 1700000000, math.MaxUint32} {
+			add(n)
+		}
+	case ty.Kind() == reflect.Uint16:
+		for _, n := range []uint16{1, 7, math.MaxUint16} {
 			add(n)
 		}
 	case ty.Kind() == reflect.Pointer:
@@ -178,6 +198,10 @@ func TestSessionWireMatchesReflect(t *testing.T) {
 	if got := sessionLayout(); got != sessionWireLayout {
 		t.Fatalf("Session's fields changed: give each new one its line in appendSession, then set sessionWireLayout to %#x", got)
 	}
+	if got := hierarchyLayout(); got != hierarchyWireLayout {
+		t.Fatalf("SessionHierarchy's or SessionChildren's fields changed: give each new one its line in appendSession, "+
+			"then set hierarchyWireLayout to %#x", got)
+	}
 	checkWire(t, "an empty session", Session{})
 	ty := reflect.TypeFor[Session]()
 	for i := range ty.NumField() {
@@ -233,6 +257,29 @@ func TestSessionWireMatchesReflect(t *testing.T) {
 	}
 }
 
+// A subagent's model and tokens (#5030) go out after its latest tool, each only when set, as the reflect encoder writes
+// them (TestSessionWireMatchesReflect tries every value).
+func TestSubagentWireModelAndTokens(t *testing.T) {
+	s := Session{SessionID: "s1", Subagents: []Subagent{
+		{ID: "a1", SessionID: "s1@a1", Steps: 12, LastTool: &WorkflowTool{Name: "Read", Summary: "Reading a.go"},
+			Model: "claude-haiku-4-5", Tokens: 23456},
+		{ID: "a2", SessionID: "s1@a2"},
+	}}
+	checkWire(t, "a subagent with its model and tokens", s)
+	b, ok := appendSession(nil, &s)
+	if !ok {
+		t.Fatal("not written by hand")
+	}
+	for _, want := range []string{
+		`"last_tool":{"name":"Read","summary":"Reading a.go"},"model":"claude-haiku-4-5","tokens":23456}`,
+		`{"id":"a2","session_id":"s1@a2","running":false,"started_at":"0001-01-01T00:00:00Z","updated_at":"0001-01-01T00:00:00Z"}]`,
+	} {
+		if !bytes.Contains(b, []byte(want)) {
+			t.Fatalf("%s\nhas no %s", b, want)
+		}
+	}
+}
+
 // appendWireString quotes every rune, and every byte that is not UTF-8, as encoding/json does.
 func TestWireStringMatchesEncodingJSON(t *testing.T) {
 	check := func(s string) {
@@ -252,5 +299,34 @@ func TestWireStringMatchesEncodingJSON(t *testing.T) {
 	}
 	for _, s := range wireStrings {
 		check(s)
+	}
+}
+
+// LogicalPlaceholder is manager-internal provenance and has json:"-": neither the hand-written nor reflect encoder emits it.
+func TestLogicalPlaceholderStaysOffTheWire(t *testing.T) {
+	b, ok := AppendSession(nil, &Session{SessionID: "s1", LogicalPlaceholder: true})
+	if !ok || bytes.Contains(b, []byte("LogicalPlaceholder")) || bytes.Contains(b, []byte("logical_placeholder")) {
+		t.Fatalf("internal placeholder escaped to the wire: %s", b)
+	}
+}
+
+// background_stalled_since (#13744) goes out as RFC 3339, only when set, and reads back to the same second.
+func TestBackgroundStalledSinceWire(t *testing.T) {
+	at := time.Date(2026, 11, 23, 1, 2, 3, 0, time.UTC)
+	s := Session{SessionID: "s1", BackgroundStalledSince: UnixTime32Of(at)}
+	b, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"background_stalled_since":"2026-11-23T01:02:03Z"`)) {
+		t.Fatalf("not on the wire: %s", b)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !back.BackgroundStalledSince.Time().Equal(at) {
+		t.Fatalf("round trip: %v, %v", back.BackgroundStalledSince.Time(), err)
+	}
+	b, _ = json.Marshal(&Session{SessionID: "s1"})
+	if bytes.Contains(b, []byte("background_stalled_since")) {
+		t.Fatalf("an unset one is omitted: %s", b)
 	}
 }

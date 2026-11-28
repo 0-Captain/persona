@@ -56,6 +56,9 @@ func TestKBReadOnlyAbsentArchiveAndWriteRefusals(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "absent")
 	s := readonlyService(t, dir)
 	for _, path := range []string{"/api/v1/kb/projects", "/api/v1/kb-search?q=example", "/api/v1/recordings"} {
+		if strings.HasPrefix(path, "/api/v1/recordings") && !s.recordingOn() {
+			continue // the recording module's route, absent without it
+		}
 		r := httptest.NewRecorder()
 		s.ServeHTTP(r, httptest.NewRequest("GET", path, nil))
 		if r.Code != 200 {
@@ -69,7 +72,12 @@ func TestKBReadOnlyAbsentArchiveAndWriteRefusals(t *testing.T) {
 		{"PUT", "/api/v1/kb/projects/example"},
 		{"PUT", "/api/v1/recordings/example"},
 		{"DELETE", "/api/v1/recordings/example"},
+		{"DELETE", "/api/v1/kb/projects/example"},
+		{"POST", "/api/v1/kb-trash/example-1/restore"},
 	} {
+		if strings.HasPrefix(req.path, "/api/v1/recordings") && !s.recordingOn() {
+			continue
+		}
 		r := httptest.NewRecorder()
 		s.ServeHTTP(r, httptest.NewRequest(req.method, req.path, strings.NewReader(`{}`)))
 		if r.Code != 403 || !strings.Contains(r.Body.String(), "kb_read_only") {
@@ -100,9 +108,9 @@ func TestKBReadOnlyAbsentArchiveAndWriteRefusals(t *testing.T) {
 		t.Fatal("read-only engine has processing callbacks")
 	}
 	s.kbAgentTurn(ctx, assistantwire.KBAgentTurn{Line: "example"})
-	s.kbRound(ctx, e, &kbRounds{})
+	kbRoundNow(ctx, s, e)
 	s.kbConnectors(ctx, e)
-	s.kbCollectItems(ctx, e)
+	s.kbCollectItems(ctx, e, false)
 	if _, _, _, err := (busArchive{s: s}).Changes(ctx, "", 1); !errors.Is(err, kb.ErrReadOnly) {
 		t.Fatal(err)
 	}
@@ -181,7 +189,7 @@ func TestKBReadOnlyExistingArchiveRemainsUnchanged(t *testing.T) {
 	s.kb.waiting = []assistantwire.KBAgentTurn{{Line: "must not be written"}}
 	s.kb.mu.Unlock()
 	s.kbTakeWaiting(e)
-	s.kbRound(context.Background(), e, &kbRounds{})
+	kbRoundNow(context.Background(), s, e)
 	if _, err := e.Apply(kb.KindProject, "example", kb.Update{Summary: "overwrite"}); !errors.Is(err, kb.ErrReadOnly) {
 		t.Fatal(err)
 	}

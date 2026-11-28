@@ -28,9 +28,14 @@ DEFAULT_LANG = "zh-Hans"  # i18n.Default: the hub's words were Chinese before i1
 SCENARIOS = {
     "zero": {"machine": "none", "start": "no_machine"},
     "offline": {"machine": "offline", "start": "node_unreachable"},
-    "pending": {"machine": "pending", "start": "no_machine"},
+    "pending": {"machine": "pending", "start": "machine_pending"},
     "no_claude": {"machine": "ok", "claude": "missing", "start": "claude_missing"},
     "not_logged_in": {"machine": "ok", "model": "not_logged_in"},
+    # The same signed-out launcher, with other launchers on the machine to switch the main chat to (#4355).
+    "not_logged_in_switch": {"machine": "ok", "model": "not_logged_in", "switch": True},
+    # The same signed-out CLI on a Mac whose Claude desktop app keeps sessions: its launcher runs no main chat, but an
+    # Agent started with it runs in the app on the app's own sign-in (#9366).
+    "not_logged_in_desktop": {"machine": "ok", "model": "not_logged_in", "desktop": True},
     "bad_key": {"machine": "ok", "model": "auth_failed"},
     "full": {"machine": "ok", "model": "ok", "answered": True},
     # full on the mock's usual data (the assistant on server, every page filled), for screenshots of a hub in use.
@@ -105,7 +110,10 @@ def step(lang, sid, state, code, machine_name, launcher, action):
     st = {"id": sid, "state": state, "code": code}
     if launcher and sid not in ("computer", "first_message"):
         st["launcher"] = launcher
-    st["title"] = t(lang, "assistant-readiness.%s_title" % code, machine=name, launcher=launcher)
+    title_code = code
+    if sid == "model" and launcher and code in ("not_logged_in", "auth_failed", "model_route"):
+        title_code += "_launcher"
+    st["title"] = t(lang, "assistant-readiness.%s_title" % title_code, machine=name, launcher=launcher)
     st["detail"] = t(lang, "assistant-readiness.%s_detail" % code, machine=name, launcher=launcher)
     if action:
         st["action"] = {"id": action}
@@ -130,10 +138,12 @@ def blocks(st):
 
 def readiness(sc, machine, lang, launcher="claude", dismissed=False, probe=None):
     """GET /api/v1/assistant/readiness for scenario sc on machine (the main conversation's: a dict with id, name,
-    online, claude_version, node_outdated; None when there is none). probe: the one-word check's result, already run."""
+    online, pending, claude_version, node_outdated; None when there is none). probe: the one-word check's result, already run."""
     out = {"version": 1, "mode": "full", "ready": True, "next": None, "machine": None, "launcher": launcher}
     if machine is None:
         computer = step(lang, "computer", "todo", "no_machine", "", launcher, "add_computer")
+    elif machine.get("pending"):
+        computer = step(lang, "computer", "todo", "machine_pending", machine["name"], launcher, "confirm_computer")
     elif not machine.get("online"):
         computer = step(lang, "computer", "problem", "node_unreachable", machine["name"], launcher, "wake_computer")
     elif machine.get("node_outdated"):
@@ -158,8 +168,20 @@ def readiness(sc, machine, lang, launcher="claude", dismissed=False, probe=None)
                            "model_route": ("connect_model", "test_assistant")}.get(
                 model_code, ("connect_model", ""))
             model = with_machine(step(lang, "model", "problem", model_code, name, launcher, action), mid)
+            if model_code == "rate_limited":
+                # The evidence occurrence stays stable across reads; checked_at still advances (iOS dismissal, #5658).
+                model["occurrence"] = sc.get("occurrence", "2026-11-06T09:00:00Z")
             if alt:
                 model["alt_actions"] = [{"id": alt}]
+            if model_code == "not_logged_in":
+                if sc.get("switch"):
+                    # The machine has other launchers: offer switching the main chat to one (#4355).
+                    model["alt_actions"] = model.get("alt_actions", []) + [{"id": "main_chat_model"}]
+                # The words name what the machine has (assistant/readiness.go notLoggedInDetail).
+                key = {(True, True): "model_not_logged_in_switch_desktop_detail", (True, False): "model_not_logged_in_switch_detail",
+                       (False, True): "not_logged_in_desktop_detail", (False, False): "not_logged_in_detail"}[
+                    (bool(sc.get("switch")), bool(sc.get("desktop")))]
+                model["detail"] = t(lang, "assistant-readiness." + key, machine=name)
         else:
             model = with_machine(step(lang, "model", "unknown", "model_unverified", name, launcher, "test_assistant"), mid)
         model_ok = model["state"] == "ok"

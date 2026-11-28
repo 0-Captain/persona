@@ -151,7 +151,7 @@ internal fun StoragePage(onBack: () -> Unit, clearCacheFiles: ((List<File>) -> U
         }
         item("clear-all") {
             JButton(stringResource(R.string.settings_storage_clear_all), { confirm = StorageKind.entries.filter { it.clearable }.toSet() },
-                Modifier.fillMaxWidth().padding(top = Tokens.Space.xl), kind = JButtonKind.Destructive,
+                Modifier.fillMaxWidth().padding(top = Tokens.Space.section), kind = JButtonKind.Destructive,
                 enabled = sizes != null && !clearing && cacheTotal > 0, loading = clearing)
         }
         item("footer") { footer() }
@@ -169,7 +169,7 @@ internal fun StoragePage(onBack: () -> Unit, clearCacheFiles: ((List<File>) -> U
                     clearing = true
                     try {
                         // The WebView's own cache goes through its API (StorageUsage leaves its files alone).
-                        if (StorageKind.Web in kinds) runCatching { android.webkit.WebView(context).apply { clearCache(true); destroy() } }
+                        if (StorageKind.Web in kinds) { val _ = runCatching { android.webkit.WebView(context).apply { clearCache(true); destroy() } } }
                         withContext(Dispatchers.IO) { usage.clear(kinds) }
                         measure()
                     } finally { clearing = false }

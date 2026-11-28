@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// Calls between hubs of a group (docs/server/mesh.md "Calls"): a call for a hub the caller has no link to goes hop by hop along
+// Calls between hubs of a group (docs/server/mesh.md "Mesh links"): a call for a hub the caller has no link to goes hop by hop along
 // the route (relay). What one hub may ask another: the center takes over a member's device credentials (creds.import,
 // plan-hub-center.md 3 "Device credentials"); a revocation reaches every copy of a credential (creds.revoked, docs/server/mesh.md).
 
@@ -105,6 +105,13 @@ func (h *Hub) meshLocalCall(ctx context.Context, from, method string, params jso
 		}
 		if n > 0 {
 			h.logf("mesh: took over %d device credentials from %q", n, h.hubNameOf(from))
+			// A request that came before the handover cached "no such token" for tokenCacheFor: forget it, or the
+			// device just handed over is refused (a 401 apps read as a revoked credential) for that long.
+			hashes := make([]string, len(keep))
+			for i, t := range keep {
+				hashes[i] = t.Hash
+			}
+			h.forgetUnknownTokens(hashes)
 		}
 		return map[string]any{"added": n}, nil
 	}

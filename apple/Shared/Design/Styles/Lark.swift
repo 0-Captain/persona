@@ -10,8 +10,7 @@ nonisolated extension ComponentSpec {
             canvas: .neutral(page: Color(light: 0xF5F6F7, dark: 0x141414), card: Color(light: 0xFFFFFF, dark: 0x1F1F1F)),
             cardStroke: stroke,
             // The Lark gateway's --message-incoming and its card chrome.
-            larkOtherBubble: StyleSpec.larkGrayBubble, larkCard: Color(light: 0xFFFFFF, dark: 0x1E1F23),
-            colors: .lark)
+            larkOtherBubble: StyleSpec.larkGrayBubble, larkCard: Color(light: 0xFFFFFF, dark: 0x1E1F23), colors: .lark)
     }()
 }
 

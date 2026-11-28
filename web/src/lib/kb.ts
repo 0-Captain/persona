@@ -2,21 +2,28 @@
 // list grouping and ranking, search results merged by entry with the words marked, which tags a row has room for,
 // the timeline, the profile without what the header shows, and the message "Ask Persona" sends. The iOS app is the
 // reference (apple/Persona/Views/Knowledge/KnowledgeView.swift, apple/Shared/Knowledge.swift).
+import type { TopicPoint } from "./kb-points";
 import { formatDate, t } from "../i18n";
 import { contextBody } from "./context-body";
 import type { Session } from "./types";
 
-export const KB_KINDS = ["projects", "chats", "people", "docs", "meetings", "events", "recordings"] as const;
+export const KB_KINDS = ["projects", "topics", "chats", "people", "docs", "meetings", "events", "recordings"] as const;
 export type KBKind = (typeof KB_KINDS)[number];
 
-export const KIND_TITLE: Record<KBKind, string> = { projects: t("lib-kb.kind_projects"), chats: t("lib-kb.kind_chats"), people: t("lib-kb.kind_people"), docs: t("lib-kb.kind_docs"), meetings: t("lib-kb.kind_meetings"), events: t("lib-kb.kind_events"), recordings: t("lib-kb.kind_recordings") };
+export const KIND_TITLE: Record<KBKind, string> = { projects: t("lib-kb.kind_projects"), topics: t("lib-kb.kind_topics"), chats: t("lib-kb.kind_chats"), people: t("lib-kb.kind_people"), docs: t("lib-kb.kind_docs"), meetings: t("lib-kb.kind_meetings"), events: t("lib-kb.kind_events"), recordings: t("lib-kb.kind_recordings") };
+
+/** The kinds the list offers as chips: recordings are listed under meetings (#8871), with the meetings imported from
+ *  connected apps, so the knowledge base has one place for meetings and notes. */
+export const LIST_KINDS: readonly KBKind[] = KB_KINDS.filter((k) => k !== "recordings");
 
 export function isKind(k: unknown): k is KBKind {
   return typeof k === "string" && (KB_KINDS as readonly string[]).includes(k);
 }
 
-/** The kind a route names; anything else is the default list, projects. */
+/** The list a route names; anything else is the default list, projects. Recordings are listed under meetings (#8871),
+ *  so an older link to the recordings list, or a recording's own page, shows that list. */
 export function kindOf(k?: string): KBKind {
+  if (k === "recordings") return "meetings";
   return isKind(k) ? k : "projects";
 }
 
@@ -35,8 +42,37 @@ export interface KBEntry {
   relevance: number;
   tags?: string[] | null;
   updated?: string;
-  /** projects: "short · active" (kind · status); chats: dm / group… */
+  /** projects: "short · active" (kind · status); chats: dm / group…; topics: how many knowledge points, in decimal */
   extra?: string;
+  /** recordings: meeting, note or day (#8870); absent from an older hub */
+  recording_kind?: string;
+  /** recordings: why in-flight work (minutes, recap or upload) is paused on the hub ("module_off"); absent otherwise (#15214) */
+  paused?: string;
+  /** chats: the source they came from; docs, meetings and events: the connector that supplied them (#8872) */
+  source?: string;
+  /** recordings: the id of the imported meeting it overlaps, as the meetings list has it (#8872) */
+  meeting_id?: string;
+  /** recordings in the meetings list (this client's, `mergeMeetingLists` in views/knowledge/meetings.ts): the imported meeting it stands for (#8872) */
+  imported?: KBEntry;
+}
+
+/** Why a stored recording's in-flight work is paused on the hub (#15214): closed so an unknown reason from a newer hub
+ *  neither crashes nor triggers module-off wording. */
+export type RecordingPause = "module_off" | "unknown";
+
+/** Decodes `paused` from a recording entry or detail into the closed set; empty, absent or non-string values are null. */
+export function recordingPaused(value: unknown): RecordingPause | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  return value === "module_off" ? "module_off" : "unknown";
+}
+
+/** The tag a recording's row carries in the meetings list (#8871): notes and all-day recordings are the exceptions among
+ *  meetings, so only they are marked; a meeting, an imported one, or a recording from a hub that does not say, none. */
+export function recordingKindTag(e: KBEntry): string | null {
+  if (e.kind !== "recordings") return null;
+  if (e.recording_kind === "note") return t("lib-kb.recording_note");
+  if (e.recording_kind === "day") return t("lib-kb.recording_day");
+  return null;
 }
 
 export interface KBList {
@@ -69,15 +105,243 @@ export interface KBDetail {
   log?: string[] | null;
   recent?: string;
   links?: KBEntry[] | null;
+  /** The links the user removed by hand (meta.excluded), named as links are: Persona leaves them out until allowed again. */
+  removed?: KBEntry[] | null;
   moments?: KBMomentRef[] | null;
   /** recordings: the transcript, seconds from the start (docs/protocol/protocol.md "Recording sync"). */
   segments?: KBSegment[] | null;
+  /** recordings: hub-separated speakers and owner-chosen names (#17674, docs/assistant/meeting-minutes.md "Speakers
+   *  (#17674)"). Read defensively on its own (lib/recording-speakers.ts `decodeSpeakers`), so a broken block never
+   *  costs the rest of the detail. */
+  speakers?: unknown;
+  /** Recordings may retain older minutes while a newer revision is pending or failed. */
+  minutes?: RecordingMinutes | null;
+  /** An all-day recording's recap (#4741), kept while a newer one is pending or failed. */
+  recap?: DayRecap | null;
+  /** recordings: why in-flight work (minutes, recap or upload) is paused on the hub ("module_off"); absent otherwise (#15214) */
+  paused?: string;
+  /** topics: the knowledge points (docs/assistant/knowledge.md "Knowledge points"). */
+  points?: TopicPoint[] | null;
+}
+
+/** A topic's point count from its list entry (extra) or its metadata (points). */
+export function topicPointCount(e: Pick<KBEntry, "kind" | "extra">, meta?: Record<string, unknown> | null): number | null {
+  if (e.kind !== "topics") return null;
+  if (typeof meta?.points === "number") return meta.points;
+  const n = Number.parseInt(e.extra ?? "", 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+export interface MinutesPoint {
+  text: string;
+  at: number;
+  who?: string;
+  /** The meeting photo it cites instead of a transcript line (#3862 phase 3): its `n`; `at` is then the photo's. */
+  photo?: number;
+}
+
+export interface MinutesAction {
+  id: string;
+  who?: string;
+  what: string;
+  by?: string;
+  due_date?: string;
+  at: number;
+  todo_id?: string;
+  /** The meeting photo it cites instead of a transcript line (#3862 phase 3): its `n`; `at` is then the photo's. */
+  photo?: number;
+}
+
+export interface RecordingMinutes {
+  version: number;
+  revision: number;
+  generated_at: string;
+  title: string;
+  /** The hub's fixed-format span ("2026-11-10 14:00–15:10"), shown only without `start` / `end` (an older hub). */
+  when: string;
+  /** The recording's span (RFC 3339, #4713), formatted here like the app's other dates (`formatSpan`). */
+  start?: string;
+  end?: string;
+  where?: string;
+  attendees?: string[];
+  points?: MinutesPoint[];
+  decisions?: MinutesPoint[];
+  actions?: MinutesAction[];
+  open?: MinutesPoint[];
+  /** The summary card (#6563): the headline, the core conclusions and the points and decisions grouped by topic. Read
+   *  defensively on its own (modules/recording/minutes-overview.ts `minutesOverview`), so a broken one never costs the fields above. */
+  overview?: unknown;
+  /** Real disagreements and each side's stance (#16728). Read defensively on its own
+   *  (modules/recording/minutes-debates.ts `minutesDebates`), so a broken block never costs the fields above. */
+  debates?: unknown;
+  partial?: boolean;
+  /** The same minutes as Markdown, what Copy sends; it follows the summary card when there is one. */
+  markdown: string;
+}
+
+/** A recap point: what was said, at the start of the transcript line it cites (seconds since `started_at`). */
+export type DayRecapPoint = MinutesPoint;
+
+/** The meeting a recap entry lies in, when the hub knows it: one of the user's meeting recordings (`recordings`) or a
+ *  `meetings` / `events` item of the knowledge base. */
+export interface DayRecapMeeting {
+  kind: string;
+  id: string;
+  name: string;
+}
+
+/** One stretch of the day: inside a meeting or outside one, with what was said (docs/assistant/day-recap.md). */
+export interface DayRecapEntry {
+  from: number;
+  to: number;
+  /** "meeting" or "outside"; anything else is shown as outside. */
+  kind: string;
+  title: string;
+  meeting?: DayRecapMeeting | null;
+  points?: DayRecapPoint[] | null;
+}
+
+/** Time of the day with no text and why: `paused`, `interrupted`, `stopped`, `pending`, `lost`, `erased`, or a reason
+ *  this client doesn't know. */
+export interface DayRecapGap {
+  from: number;
+  to: number;
+  reason: string;
+}
+
+/** `detail.recap` of an all-day recording (docs/assistant/day-recap.md "What the hub stores and returns"): every time is
+ *  seconds since the recording's `started_at`, the clock of its segments. */
+export interface DayRecap {
+  version: number;
+  revision: number;
+  generated_at: string;
+  day: string;
+  /** What the recap read: up to the end of the last chunk. */
+  covers: { from: number; to: number };
+  /** Made after the day closed: `complete` (everything arrived) or `cutoff` (what arrived by 6 hours after the day). */
+  final: boolean;
+  final_reason?: string;
+  summary: string;
+  timeline?: DayRecapEntry[] | null;
+  actions?: MinutesAction[] | null;
+  gaps?: DayRecapGap[] | null;
+  /** The day was too long and some of it was not read. */
+  partial?: boolean;
+  markdown: string;
 }
 
 export interface KBSegment {
   start: number;
   end: number;
   text: string;
+  /** Persona's own answer heard by the meeting's microphone (#5905, docs/assistant/meeting-minutes.md "Persona's echo"):
+   *  kept on the hub, not shown as the meeting's. */
+  echo?: boolean;
+  /** Hub-assigned speaker id ("s1", "s2", ...) for a hub-transcribed meeting with a timeline (#17674). */
+  speaker?: string;
+  /** True when the line's speaker assignment is unsure or the meeting's separation quality is low (#17674). */
+  speaker_unsure?: boolean;
+}
+
+/** One question asked in an attended meeting (docs/assistant/meeting-minutes.md "Attending a meeting", `Ask`). `state`,
+ *  `question_source` and `error` are open sets: an unknown value is shown generically. */
+export interface RecordingAsk {
+  id: string;
+  question: string;
+  question_source: string;
+  at?: number;
+  state: string;
+  answer: string;
+  lang?: string;
+  speak?: boolean;
+  /** An earlier meeting's `when` / `start` / `end` are its minutes' (#4713). */
+  sources?: { kind: string; id: string; name: string; when?: string; start?: string; end?: string }[] | null;
+  error?: string;
+  asked_at: string;
+  answered_at?: string;
+  /** A room meeting's (#3862, "Asking the room"): how it is answered once its first attempt went out (`room` or
+   *  `material`), and the lines a heard question was made of. */
+  via?: string;
+  heard?: KBSegment[] | null;
+}
+
+/** A room meeting's room conversation as `GET …/live` and `detail.meta` give it (docs/assistant/meeting-minutes.md
+ *  "Fields on `GET …/live` and `detail.meta`", #3862). `state` and `problem` are open sets: an unknown state reads as
+ *  `starting`; the ids come once it has started. */
+export interface MeetingRoom {
+  state: string;
+  machine_id?: string;
+  session_id?: string;
+  problem?: string;
+}
+
+/** One of a meeting's conversations (its follow-up), by ids. */
+export interface MeetingConversation {
+  machine_id: string;
+  session_id: string;
+}
+
+/** `GET /api/v1/recordings/{id}/live`: how far the attending session has been fed, and the meeting's questions. */
+export interface RecordingLive {
+  next: number;
+  fed: number;
+  attendance: string;
+  attending_session?: { machine_id: string; session_id: string; main?: boolean };
+  /** Open set: attendee_unavailable, attendee_not_allowed, live_full today. */
+  problem?: string;
+  asks?: RecordingAsk[] | null;
+  /** The meeting conversation (#3862): the private mark (absent until chosen), a room meeting's room, the follow-up once
+   *  made, and each part's revision (`room`, `asks`, `private`, `followup`; numbers that only go up). `photos` has a
+   *  revision here and no field: its list is `GET …/photos` (phase 3). */
+  private?: boolean;
+  room?: MeetingRoom;
+  followup?: MeetingConversation;
+  revs?: Record<string, number>;
+  /** Phase 2 (`meeting_live_view`, "Phase 2: live view"): the live log from `?from=` (no `lines` without it), at most
+   *  500, `more` when there are more; the room's topics (always present) and when they last changed. Read through
+   *  `liveLines` / `meetingTopics` (modules/recording/meeting-thread.ts, off the first screen). */
+  lines?: unknown;
+  more?: boolean;
+  topics?: unknown;
+  topics_at?: string;
+}
+
+/** One line of a meeting's live log (`GET …/live?from=`): `n` its position (from 0, append-only), `start` / `end` seconds
+ *  from the start; `source` (phase 5) is an open set. */
+export interface LiveLine {
+  n: number;
+  start: number;
+  end: number;
+  text: string;
+  source?: string;
+}
+
+/** One of a meeting's topics as the room set them: `state` `done`, `current` (at most one) or `open`; `at` the seconds
+ *  the topic began. */
+export interface MeetingTopic {
+  title: string;
+  state: "done" | "current" | "open";
+  at?: number;
+  note?: string;
+}
+
+/** One of a meeting's photos as `GET /api/v1/recordings/{id}/photos` lists them (docs/assistant/meeting-minutes.md
+ *  "Phase 3: photos", #3862): `n` counts from 1 per recording and is never reused, `at` is seconds from the start,
+ *  `text` what the phone recognized in it, `caption` the owner's words, `note` the room's description, `cited` whether
+ *  the current minutes cite it, `forwarded` whether it went into the room. Its image is `GET …/photos/{n}`. */
+export interface RecordingPhoto {
+  n: number;
+  id: string;
+  at: number;
+  mime: string;
+  width: number;
+  height: number;
+  text?: string;
+  caption?: string;
+  note?: string;
+  cited: boolean;
+  forwarded: boolean;
+  added_at: string;
 }
 
 /** A line a search found: `path` relative to the data dir, `n` its line number in that file. */
@@ -101,6 +365,23 @@ export interface KBDetailResponse {
   detail: KBDetail;
   agents?: Session[] | null;
   matches?: KBMatch[] | null;
+  /** chats: the chat's Inbox items (#15356, docs/assistant/knowledge.md "A chat's Inbox items"); absent: none. */
+  inbox?: KBInboxItem[] | null;
+}
+
+/** An Inbox item a chat's page lists: what its row draws, and `messages`, the rows of the page's `recent` it holds,
+ *  each by its day and its lines as written there (the hub matched them on time, sender and text). */
+export interface KBInboxItem {
+  id: string;
+  title: string;
+  tier?: string;
+  /** an open item's section (action, working, fyi, noise) as the Inbox has it */
+  status?: string;
+  summary?: string;
+  preview?: string;
+  updated_at: string;
+  done_at?: string | null;
+  messages?: { day: string; line: string }[] | null;
 }
 
 /** One entry a search found (`/kb-search?results=1`): how many lines matched and the first few. */
@@ -123,6 +404,12 @@ export interface KBUpdate {
   remove_people?: string[];
   remove_chats?: string[];
   remove_projects?: string[];
+  /** With a removal: also lock the whole lists on both entries; false keeps out only the removed link. */
+  lock_lists?: boolean;
+  /** Links the user removed that Persona may make again on its own; nothing is linked. */
+  allow_people?: string[];
+  allow_chats?: string[];
+  allow_projects?: string[];
   /** Omitted preserves confirmed facts; an explicit empty string clears them. */
   pinned?: string;
   importance?: string;
@@ -206,6 +493,12 @@ export interface EntrySection {
  * the ranked ones, then the rest (only a name in a group, no tagging yet) folded under "Not sorted yet"; with a tag, one
  * section of everything carrying it.
  */
+/** Entries newest first (no time last), the order otherwise kept. */
+function newestFirst(list: KBEntry[]): KBEntry[] {
+  const at = (e: KBEntry) => (e.updated ? Date.parse(e.updated) : NaN);
+  return [...list].sort((a, b) => (Number.isNaN(at(b)) ? -Infinity : at(b)) - (Number.isNaN(at(a)) ? -Infinity : at(a)) || 0);
+}
+
 export function groupEntries(kind: KBKind, items: KBEntry[], tag?: string): EntrySection[] {
   const list = rankEntries(items);
   let out: EntrySection[];
@@ -226,8 +519,29 @@ export function groupEntries(kind: KBKind, items: KBEntry[], tag?: string): Entr
         footer: t("lib-kb.ignored_footer"),
       },
     ];
+  } else if (kind === "topics") {
+    // Topics are curated as a whole: one list, the ones with the most knowledge first after any importance set by hand.
+    const n = (e: KBEntry) => topicPointCount(e) ?? 0;
+    const sorted = [...items].sort((a, b) => importanceRank(a.importance) - importanceRank(b.importance) || n(b) - n(a) || a.name.localeCompare(b.name));
+    out = [{ key: "all", title: tag ? `#${tag}` : t("lib-kb.section_all"), items: sorted }];
   } else if (tag) {
-    out = [{ key: "tag", title: `#${tag}`, items: list }];
+    out = [{ key: "tag", title: `#${tag}`, items: kind === "meetings" ? newestFirst(list) : list }];
+  } else if (kind === "meetings") {
+    // A meeting is looked for by when it was (#8871): the sorted ones newest first with the owner's own recordings, never
+    // folded (one just ended has no importance until its summary is written), the rest folded as elsewhere.
+    const open = (e: KBEntry) => !!e.importance || e.kind === "recordings";
+    const ranked = newestFirst(list.filter(open));
+    const rest = newestFirst(list.filter((e) => !open(e)));
+    out = [
+      { key: "ranked", title: t("lib-kb.section_all"), items: ranked },
+      {
+        key: "rest",
+        title: ranked.length ? t("lib-kb.section_unsorted") : t("lib-kb.section_all"),
+        items: rest,
+        fold: ranked.length > 0,
+        footer: ranked.length ? t("lib-kb.unsorted_footer_meetings") : undefined,
+      },
+    ];
   } else {
     const ranked = list.filter((e) => e.importance);
     const rest = list.filter((e) => !e.importance);
@@ -243,11 +557,6 @@ export function groupEntries(kind: KBKind, items: KBEntry[], tag?: string): Entr
     ];
   }
   return out.filter((s) => s.items.length);
-}
-
-/** 1985 → "1985" (no grouping comma, the chip is narrow), past 9999 → "10K+" (in Chinese units). */
-export function countLabel(n: number): string {
-  return n > 9999 ? t("lib-kb.count_over") : String(n);
 }
 
 /**
@@ -387,7 +696,7 @@ export function hitView(f: Pick<KBFound, "path" | "line">, now = new Date()): { 
     return { source: t("lib-kb.hit_chat", { day: `${dayTitle(day, now)}${m.time ? ` ${m.time}` : ""}` }), text: m.sender ? t("lib-kb.hit_sender", { sender: m.sender, text: m.text }) : m.text, day };
   }
   const file = f.path.split("/").pop() ?? f.path;
-  const source = file === "summary.md" ? t("lib-kb.hit_profile") : file === "log.md" ? t("lib-kb.hit_timeline") : file === "transcript.md" ? t("lib-kb.hit_transcript") : file.endsWith(".json") ? t("lib-kb.hit_data") : file;
+  const source = file === "summary.md" ? t("lib-kb.hit_profile") : file === "log.md" ? t("lib-kb.hit_timeline") : file === "transcript.md" ? t("lib-kb.hit_transcript") : file === "minutes.md" ? t("lib-kb.hit_minutes") : file === "recap.md" ? t("lib-kb.hit_recap") : file.endsWith(".json") ? t("lib-kb.hit_data") : file;
   return { source, text: hitText(f.line), day: null };
 }
 
@@ -464,6 +773,7 @@ export function entryFromDetail(base: KBEntry | undefined, d: KBDetail): KBEntry
   const line = str(m.one_line) || str(m.note);
   if (line) e.one_line = line;
   if (e.kind === "projects" && str(m.kind)) e.extra = `${str(m.kind)} · ${str(m.status) || "active"}`;
+  if (e.kind === "topics" && typeof m.points === "number") e.extra = String(m.points);
   return e;
 }
 
@@ -511,82 +821,80 @@ export function factsOf(kind: string, meta?: Record<string, unknown> | null): Fa
   return f.at || f.url ? f : null;
 }
 
-export interface RecordingView {
-  startedAt?: string;
-  /** "1 h 2 min", "3 min 20 s" (in Chinese) */
-  duration?: string;
-  device: string;
-  language?: string;
-  /** Transcription still going (more will come). */
-  partial: boolean;
-  /** A line per segment and bookmark, at its clock time, in order. */
-  lines: { clock: string; text: string; bookmark?: boolean }[];
-}
+// A formatter per zone, null for a zone this browser can't read (then the clock is local).
+const zoneFormats = new Map<string, Intl.DateTimeFormat | null>();
 
-/** A recording's facts and transcript (meta.json and the detail's segments); null for the other kinds. */
-export function recordingView(kind: string, meta?: Record<string, unknown> | null, segments?: KBSegment[] | null): RecordingView | null {
-  if (kind !== "recordings") return null;
-  const started = str(meta?.started_at);
-  const t0 = started ? Date.parse(started) : NaN;
-  const clock = (sec: number) => {
-    if (!Number.isFinite(t0)) return formatSeconds(sec);
-    const d = new Date(t0 + sec * 1000);
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  };
-  const at: { sec: number; line: RecordingView["lines"][number] }[] = [];
-  for (const s of segments ?? []) {
-    const sec = Number(s?.start) || 0;
-    if (typeof s?.text === "string" && s.text.trim()) at.push({ sec, line: { clock: clock(sec), text: s.text.trim() } });
+function zoneFormat(tz: string): Intl.DateTimeFormat | null {
+  let f = zoneFormats.get(tz);
+  if (f === undefined) {
+    try {
+      f = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" });
+    } catch {
+      f = null;
+    }
+    zoneFormats.set(tz, f);
   }
-  const marks = Array.isArray(meta?.bookmarks) ? (meta.bookmarks as { at?: unknown; label?: unknown }[]) : [];
-  for (const b of marks) {
-    const sec = Number(b?.at) || 0;
-    at.push({ sec, line: { clock: clock(sec), text: typeof b?.label === "string" ? b.label.trim() : "", bookmark: true } });
+  return f;
+}
+
+/** Whether this browser can show times in `tz`, an IANA zone name. */
+export function knownZone(tz: unknown): tz is string {
+  return typeof tz === "string" && tz.trim() !== "" && zoneFormat(tz) !== null;
+}
+
+// A zone's offset changes only at quarter-hour instants, so one formatter call per zone and quarter hour serves every
+// line in it: a day's transcript has up to 20000.
+const QUARTER_HOUR = 900_000;
+const zoneOffsets = new Map<string, number>();
+
+/** An instant's hour, minute and second on the clock of `tz`, or of this browser's zone. */
+export function wallClock(d: Date, tz?: string): { h: number; m: number; s: number } {
+  const f = tz ? zoneFormat(tz) : null;
+  if (!f) return { h: d.getHours(), m: d.getMinutes(), s: d.getSeconds() };
+  const quarter = Math.floor(d.getTime() / QUARTER_HOUR);
+  const key = `${tz}\u0000${quarter}`;
+  let offset = zoneOffsets.get(key);
+  if (offset === undefined) {
+    const at = quarter * QUARTER_HOUR;
+    const parts = f.formatToParts(at);
+    const part = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    offset = Date.UTC(part("year"), part("month") - 1, part("day"), part("hour") % 24, part("minute"), part("second")) - at;
+    if (zoneOffsets.size >= 4096) zoneOffsets.clear();
+    zoneOffsets.set(key, offset);
   }
-  at.sort((x, y) => x.sec - y.sec); // stable: a bookmark after the segment that starts with it
-  const lines = at.map((x) => x.line);
-  const secs = Number(meta?.duration);
-  const device = str(meta?.device) === "watch" ? t("lib-kb.device_watch") : t("lib-kb.device_phone");
-  return {
-    startedAt: Number.isFinite(t0) ? started : undefined,
-    duration: Number.isFinite(secs) && secs > 0 ? durationLabel(secs) : undefined,
-    device,
-    language: str(meta?.language) || undefined,
-    partial: meta?.complete !== true,
-    lines,
-  };
-}
-
-/** 3733 → "1 h 2 min"; 200 → "3 min 20 s"; 42 → "42 s" (in Chinese). */
-export function durationLabel(secs: number): string {
-  const s = Math.round(secs);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (h > 0) return t("lib-kb.duration_hours", { h, m });
-  if (m > 0) return t("lib-kb.duration_minutes", { m, s: s % 60 });
-  return t("lib-kb.duration_seconds", { s });
-}
-
-/** Seconds from the start as "1:02:03" / "2:03", when the start time is unknown. */
-function formatSeconds(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const h = Math.floor(s / 3600);
-  return h > 0 ? `${h}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+  const wall = new Date(d.getTime() + offset);
+  return { h: wall.getUTCHours(), m: wall.getUTCMinutes(), s: wall.getUTCSeconds() };
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const monthDay = (d: Date) => formatDate(d, { month: "short", day: "numeric" });
-const yearMonthDay = (d: Date) => formatDate(d, { year: "numeric", month: "short", day: "numeric" });
-const weekday = (d: Date) => formatDate(d, { weekday: "short" });
+// `zone`: the date in that zone (an all-day recording's), else in this browser's.
+const inZone = (zone?: string) => (zone ? { timeZone: zone } : {});
+const monthDay = (d: Date, zone?: string) => formatDate(d, { month: "short", day: "numeric", ...inZone(zone) });
+const yearMonthDay = (d: Date, zone?: string) => formatDate(d, { year: "numeric", month: "short", day: "numeric", ...inZone(zone) });
+const weekday = (d: Date, zone?: string) => formatDate(d, { weekday: "short", ...inZone(zone) });
 
-/** "Fri, Oct 30 14:00" (24-hour), with the year instead of the weekday when it is not this one. */
-export function formatAt(iso: string, now = new Date()): string {
+/** "Fri, Oct 30 14:00" (24-hour), with the year instead of the weekday when it is not this one; in `tz` when given and
+ *  known (an all-day recording's zone), else local. */
+export function formatAt(iso: string, now = new Date(), tz?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const zone = tz && knownZone(tz) ? tz : undefined;
+  const c = wallClock(d, zone);
+  const hm = `${pad(c.h)}:${pad(c.m)}`;
   return d.getFullYear() === now.getFullYear()
-    ? t("lib-kb.at_this_year", { date: monthDay(d), weekday: weekday(d), time: hm })
-    : t("lib-kb.at_other_year", { date: yearMonthDay(d), time: hm });
+    ? t("lib-kb.at_this_year", { date: monthDay(d, zone), weekday: weekday(d, zone), time: hm })
+    : t("lib-kb.at_other_year", { date: yearMonthDay(d, zone), time: hm });
+}
+
+/** A span the hub sends as `start` / `end` (RFC 3339) in this app's dates, as `formatAt` says a time (#4713): "Fri, Oct 30
+ *  14:00–15:10", with the end's date too when it is another day. `fallback` (the hub's fixed-format `when`) when either
+ *  is missing or unreadable: a hub from before them. */
+export function formatSpan(start: string | undefined, end: string | undefined, fallback = "", now = new Date()): string {
+  const s = new Date(start ?? "");
+  const e = new Date(end ?? "");
+  if (!start || !end || Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return fallback;
+  const sameDay = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth() && s.getDate() === e.getDate();
+  return sameDay ? `${formatAt(start, now)}–${pad(e.getHours())}:${pad(e.getMinutes())}` : `${formatAt(start, now)} – ${formatAt(end, now)}`;
 }
 
 /** "2026-10-30" → "Fri, Oct 30", with the year when it is not this one. */
@@ -632,6 +940,24 @@ export function parseRecent(text?: string): RecentDay[] {
   }
   flush();
   return out.filter((d) => d.messages.length);
+}
+
+/** What a row of a chat's recent messages goes by: its day and the row as parseMessageLine reads it. */
+export function messageRowKey(day: string | null, m: MessageLine): string {
+  return [day ?? "", m.time, m.sender, m.text].join("\u0000");
+}
+
+/** The Inbox item each row of a chat's recent messages belongs to, by messageRowKey: a row an item's `messages` names,
+ *  read as parseRecent reads it (the first item naming it, the newest, when two do). */
+export function inboxOfRows(items: readonly KBInboxItem[] | null | undefined): Map<string, KBInboxItem> {
+  const out = new Map<string, KBInboxItem>();
+  for (const it of items ?? []) {
+    for (const m of it.messages ?? []) {
+      const key = messageRowKey(m.day, parseMessageLine(m.line));
+      if (!out.has(key)) out.set(key, it);
+    }
+  }
+  return out;
 }
 
 // ── Ask Persona ────────────────────────────────────────

@@ -1,32 +1,26 @@
-// Persona's look in the page (avatar, docs/apple/persona.md, docs/extensions/extensions.md "Avatar"; the app's PersonaStore / PersonaViews /
-// PersonaPicker): the looks the hub offers (GET /looks: the built-in ones, its packages and the extensions'), the one
-// chosen — the user's, kept on the hub so every device shows it — and its face (a still avatar) and dot (the state's
-// APNG, which the browser animates by itself). The default dumpling (MochiFace) is drawn locally and also shows while
-// a chosen package is not there. An older hub without /looks gets the
-// packages from /personas and the choice stays this browser's.
+// Persona's look in the page (avatar, docs/apple/persona.md, docs/extensions/extensions.md "Avatar"; the app's PersonaStore / PersonaViews):
+// the looks the hub offers (GET /looks: the built-in ones, its packages and the extensions'), the one chosen — the user's, kept on the hub
+// so every device shows it — and its face (a still avatar) and dot (the state's APNG, which the browser animates by itself). The default
+// dumpling (MochiFace) is drawn locally and also shows while a chosen package is not there. An older hub without /looks gets the packages
+// from /personas and the choice stays this browser's. The picker UI lives in PersonaPicker.tsx so it stays off the cold first screen.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, ApiError, errorText, getToken } from "../../lib/api";
 import {
-  avatarFile, BUILTIN_PERSONA, dotFile, isBuiltinPersona, localized, lookPackages, normalizePersonaChoice, PERSONA_STATES, personaFileURL,
+  avatarFile, BUILTIN_PERSONA, dotFile, isBuiltinPersona, localized, lookPackages, normalizePersonaChoice, personaFileURL,
   personaFiles, usablePersonas, withChosenReady, type LookCurrent, type LookView, type PersonaInfo, type PersonaState,
 } from "../../lib/persona";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent } from "../../lib/store";
-import { Button, cx } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { cx } from "../../ui/atoms";
 import { MochiFace } from "./MochiFace";
 import { useReducedMotion } from "./face-motion";
 import { personaAccent, setPersonaAccent } from "../../ui/look";
 import { currentLanguage, t } from "../../i18n";
-import { tRich } from "../../i18n/rich";
-import { BASE } from "../../lib/base";
-import { navigate } from "../../lib/router";
-import { settingsHref } from "../settings/nav";
 import { setLookIcon } from "../../lib/look-icon";
 
 const CHOSEN_KEY = "persona.persona";
 
-interface PersonaStoreState {
+export interface PersonaStoreState {
   list: PersonaInfo[];
   /** GET /looks's list; null on a hub without it. */
   looks: LookView[] | null;
@@ -44,6 +38,8 @@ let synced = false;
 let choices = 0;
 /** A choice made before the hub was known to keep it (no /looks answer yet): it is sent once one comes. */
 let unsent = false;
+/** Counts the looks uploaded, edited and deleted from this page: a list read that left before one is older than what it shows. */
+let edits = 0;
 
 function readChosen() {
   try {
@@ -106,6 +102,9 @@ export function refreshPersonas(): Promise<void> {
   if (loading) return loading;
   // the hub's `current` is its choice when the request left: one made since (here, or another device's push) stays
   const asked = choices;
+  // a look uploaded, edited or deleted here while this read is on its way: what it lists is older, and another read follows
+  const edited = edits;
+  let again = false;
   loading = api<{ looks: LookView[]; current: LookCurrent }>("/looks")
     .then(async (r) => {
       synced = true;
@@ -124,6 +123,10 @@ export function refreshPersonas(): Promise<void> {
       const shown = ps.list.find((p) => p.id === chosen);
       const ready = !next || !shown || next.rev === shown.rev || (await preload(next));
       const now = pick(); // chosen again while the files loaded: that one was not waited for, it shows as it comes
+      if (edits !== edited) {
+        again = true;
+        return;
+      }
       if (now === answered) saveChosen(now);
       setPS({ list: withChosenReady(list, ps.list, now, now === chosen ? ready : true), looks, chosen: now, loaded: true, error: "" });
       // chosen before the hub was known to keep the choice: it goes now
@@ -135,8 +138,16 @@ export function refreshPersonas(): Promise<void> {
     .catch((e) => setPS({ loaded: true, error: e instanceof ApiError && e.status === 404 ? t("assistant-persona.hub_unsupported") : t("assistant-persona.load_failed", { error: errorText(e) }) }))
     .finally(() => {
       loading = null;
+      if (again) void refreshPersonas();
     });
   return loading;
+}
+
+/** A read that leaves after now: one already on its way left before, so another follows it. */
+export function readPersonasAgain() {
+  const again = () => void refreshPersonas();
+  if (loading) loading.then(again, again);
+  else again();
 }
 
 /** Every file of the package in the browser's cache before it is shown; false when one did not come. */
@@ -162,9 +173,7 @@ onHubEvent("personas", () => void refreshPersonas());
 // A read already on its way left before the drop: another one follows it.
 onHubEvent("hello", (msg) => {
   if (isResumed(msg) || !ps.loaded) return;
-  const again = () => void refreshPersonas();
-  if (loading) loading.then(again, again);
-  else again();
+  readPersonasAgain();
 });
 // Another device chose a look (or the hub went back to the default when its extension went).
 onHubEvent("look", (m) => {
@@ -189,6 +198,36 @@ export function choosePersona(choice: string) {
   else unsent = true; // the list being read says whether this hub keeps it
 }
 
+/** Store hooks for PersonaPicker.tsx (kept lazy off the first screen). */
+export function personaSnapshot(): PersonaStoreState {
+  return ps;
+}
+export function patchPersonaStore(patch: Partial<PersonaStoreState>) {
+  setPS(patch);
+}
+export function recordPersonaEdit() {
+  edits++;
+}
+/** Where the choices stand: taken as a request that makes the hub choose (an upload, a delete) leaves. */
+export function personaChoiceMark(): number {
+  return choices;
+}
+/**
+ * The hub's choice in the answer to an upload or a delete that left at `since` (personaChoiceMark): the newest, as a
+ * `look` push would be, unless another choice came meanwhile (another device's push, or one made here) — the hub pushes
+ * its own before it answers, so which of the two it kept last only the hub can say. Then the one on screen stays and a
+ * fresh read settles it.
+ */
+export function takePersonaChoice(id: string, since: number): string {
+  if (choices !== since && id !== ps.chosen) {
+    readPersonasAgain();
+    return ps.chosen;
+  }
+  choices++;
+  saveChosen(id);
+  return id;
+}
+
 function subscribe(l: () => void) {
   listeners.add(l);
   return () => {
@@ -196,8 +235,10 @@ function subscribe(l: () => void) {
   };
 }
 
-function usePersonaStore(): PersonaStoreState {
-  const s = useSyncExternalStore(subscribe, () => ps);
+export function usePersonaStore(): PersonaStoreState {
+  // The third arg is the server snapshot, so views rendered with renderToStaticMarkup work (the same shape as
+  // useRoster); the module-level state is its stable value.
+  const s = useSyncExternalStore(subscribe, () => ps, () => ps);
   useEffect(() => {
     if (!ps.loaded && !loading) void refreshPersonas();
   }, []);
@@ -318,122 +359,4 @@ function StillFrame({ url, size, className, onError }: { url: string; size: numb
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, size]);
   return <canvas ref={ref} aria-hidden className={cx("shrink-0", className)} style={{ width: size, height: size }} />;
-}
-
-/** The palette's colors as small dots (a card in the picker); they are the package's own, data rather than page tokens. */
-function Swatches({ p }: { p: PersonaInfo }) {
-  const c = p.manifest.colors?.light ?? p.manifest.colors?.dark;
-  const keys = ["primary", "secondary", "accent", "bubble"].filter((k) => c?.[k]);
-  if (!keys.length) return <span className="text-[11px] text-ink-3">{t("assistant-persona.no_colors")}</span>;
-  return (
-    <span className="flex items-center gap-1" aria-hidden>
-      {keys.map((k) => (
-        <span key={k} className="size-3 rounded-full shadow-hairline" style={{ background: c![k] }} />
-      ))}
-    </span>
-  );
-}
-
-/**
- * Avatar (Settings › General and the profile page; the app's Settings › Appearance › Avatar): the one setting for Persona's face, name, the
- * page's mark and icon (#3200): the default dumpling, then the hub's packages (including the bundled frog) and the
- * extensions' looks, and the chosen one's dot in each state. On a hub that keeps the choice every device follows it; the
- * page's colors follow it only with theme color "Match avatar" (ui/look.ts).
- */
-/**
- * What the picker says when the hub has no looks beyond the built-in ones: where to get one, with Settings › Extensions as a link
- * (#3597). onExtensions opens it in place (Settings keeps its own tab state); without it the link goes to the page.
- */
-export function NoOtherLooks({ onExtensions }: { onExtensions?: () => void }) {
-  const to = settingsHref("extensions", null, false);
-  const open = (e: React.MouseEvent) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-    e.preventDefault();
-    if (onExtensions) onExtensions();
-    else navigate(to);
-  };
-  return (
-    <p className="px-1 text-[11.5px] leading-relaxed text-ink-3">
-      {tRich("assistant-persona.none", {
-        extensions: (
-          <a href={BASE + to} onClick={open} className="text-accent hover:underline">
-            {t("assistant-persona.none_extensions")}
-          </a>
-        ),
-      })}
-    </p>
-  );
-}
-
-export function PersonaPicker({ onExtensions }: { onExtensions?: () => void } = {}) {
-  const s = usePersonaStore();
-  const current = usePersona();
-  const lang = currentLanguage();
-  const [refreshing, setRefreshing] = useState(false);
-  const load = () => {
-    setRefreshing(true);
-    void refreshPersonas().finally(() => setRefreshing(false));
-  };
-  useEffect(load, []);
-  const sub = (text: string) => <span className="max-w-full truncate text-[11px] whitespace-nowrap text-ink-3">{text}</span>;
-  const lookOf = (id: string) => s.looks?.find((l) => l.id === id);
-  const cards: { id: string; title: string; label: string; sub: React.ReactNode; face: React.ReactNode }[] = [
-    { id: BUILTIN_PERSONA, title: t("assistant-persona.mochi"), label: t("assistant-persona.mochi_default"), sub: sub(t("assistant-persona.default_avatar")), face: <MochiFace size={56} /> },
-    ...s.list.map((p) => {
-      const title = localized(p.manifest.name, p.manifest.names, lang);
-      const from = lookOf(p.id)?.extension_name ?? p.manifest.source?.extension_name;
-      return {
-        id: p.id,
-        title,
-        label: title,
-        sub: p.manifest.about ? sub(p.manifest.about) : from ? sub(t("assistant-persona.from_extension", { name: from })) : <Swatches p={p} />,
-        face: <PersonaAvatar size={56} persona={p} fallback={<MochiFace size={56} />} />,
-      };
-    }),
-  ];
-  const missing = !isBuiltinPersona(s.chosen) && s.loaded && !s.list.some((p) => p.id === s.chosen);
-  return (
-    <div className="flex flex-col gap-3 p-3">
-      <div role="radiogroup" aria-label={t("assistant-persona.avatar")} className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-        {cards.map((c) => {
-          const selected = c.id === (current.info?.id ?? BUILTIN_PERSONA);
-          return (
-            <button
-              key={c.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              aria-label={c.label}
-              onClick={() => choosePersona(c.id)}
-              className={cx(
-                "flex min-w-0 flex-col items-center gap-2 rounded-card px-2 pt-3.5 pb-2.5 transition-[background-color,box-shadow] duration-150",
-                selected ? "bg-accent-tint shadow-[inset_0_0_0_1.5px_var(--accent)]" : "bg-inset shadow-hairline hover:bg-hover",
-              )}
-            >
-              <span className="flex h-14 items-center justify-center">{c.face}</span>
-              <span className="flex max-w-full items-center gap-1 text-[12.5px] font-medium whitespace-nowrap text-ink">
-                {selected && <Icon name="check" size={12} stroke={2.6} className="shrink-0 text-accent-ink" />}
-                <span className="truncate">{c.title}</span>
-              </span>
-              {c.sub}
-            </button>
-          );
-        })}
-      </div>
-      <div className="grid grid-cols-5 gap-1 rounded-card bg-inset py-2.5 shadow-hairline" aria-label={t("assistant-persona.states_label", { name: current.name })} role="img">
-        {PERSONA_STATES.map((st) => (
-          <span key={st.id} className="flex flex-col items-center gap-1">
-            <PersonaDot size={40} state={st.id} />
-            <span className="text-[11px] whitespace-nowrap text-ink-3">{st.title}</span>
-          </span>
-        ))}
-      </div>
-      {missing && <p className="px-1 text-[11.5px] text-ink-3">{t("assistant-persona.missing")}</p>}
-      {s.error && <div className="flex items-center gap-3 px-1">
-        <p role="alert" className="min-w-0 flex-1 text-[11.5px] break-words text-orange">{s.error}</p>
-        <Button icon="retry" onClick={load} busy={refreshing}>{t("assistant-persona.retry")}</Button>
-      </div>}
-      {s.loaded && !s.error && !s.list.length && <NoOtherLooks onExtensions={onExtensions} />}
-    </div>
-  );
 }

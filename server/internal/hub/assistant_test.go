@@ -15,7 +15,7 @@ func TestAskUserReturnsAnswers(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
 	h.machines, h.byID["box"] = []*Machine{m}, m
 	connectAssistant(t, h)
-	args := json.RawMessage(`{"questions":[{"question":"发吗？","options":[{"label":"发"},{"label":"不发"}]}]}`)
+	args := json.RawMessage(`{"why_owner":"visible_to_others","questions":[{"question":"发吗？","options":[{"label":"发"},{"label":"不发"}]}]}`)
 	done := make(chan proto.ToolResult, 1)
 	go func() { done <- h.callAssistantTool(context.Background(), m, "conv-1", "ask_user", args) }()
 	eventually(t, 10*time.Second, "the question on the phone", func() bool { return len(h.pendingInteractions()) > 0 })
@@ -32,7 +32,7 @@ func TestAskUserReturnsAnswers(t *testing.T) {
 	}
 }
 
-func TestAgentsListAndFind(t *testing.T) {
+func TestAgentsList(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
 	h.machines, h.byID["box"] = []*Machine{m}, m
@@ -51,12 +51,6 @@ func TestAgentsListAndFind(t *testing.T) {
 	}
 	if all := agents(`{"state":"all","query":"old"}`); !strings.Contains(all, "旧的") || strings.Contains(all, "修登录") {
 		t.Fatalf("query filter:\n%s", all)
-	}
-	if _, s, err := h.findAgent("", "aaaaaaaa"); err != nil || s.SessionID != "aaaaaaaa-1" {
-		t.Fatalf("prefix lookup: %v %+v", err, s)
-	}
-	if _, _, err := h.findAgent("box", "cccccccc"); err == nil {
-		t.Fatal("unknown id should fail")
 	}
 }
 
@@ -77,6 +71,9 @@ func TestAssistantToolsOnlyForAssistant(t *testing.T) {
 	})
 	connectAssistant(t, h)
 	for _, tool := range h.mcpTools(false) {
+		if tool.Name == "resource_status" {
+			continue // Shared read-only status is available to both conversation types.
+		}
 		if h.isAssistantTool(context.Background(), tool.Name) || strings.HasPrefix(tool.Name, "lark_") {
 			t.Fatalf("%s leaked to ordinary sessions", tool.Name)
 		}
@@ -89,16 +86,14 @@ func TestAssistantToolsOnlyForAssistant(t *testing.T) {
 			t.Fatalf("%s schema: %v", tool.Name, err)
 		}
 	}
-	for _, want := range []string{"ask_user", "notify_user", "schedule_followup", "agents_list", "agent_read", "lark_search", "examplenotes_search"} {
+	for _, want := range []string{"resource_status", "ask_user", "notify_user", "schedule_followup", "agents_list", "agent_read", "lark_search", "examplenotes_search"} {
 		if !names[want] {
 			t.Fatalf("assistant is missing %s", want)
 		}
 	}
-}
-
-func TestCompactJSONPrunes(t *testing.T) {
-	out := compactJSON(json.RawMessage(`{"a":{"avatarUrl":"x","name":"n","empty":"","no":false},"list":[{"thumbnail":"t","v":1}]}`), 1000)
-	if strings.Contains(out, "avatar") || strings.Contains(out, "thumbnail") || strings.Contains(out, "empty") || !strings.Contains(out, `"name":"n"`) {
-		t.Fatalf("got %s", out)
+	for _, name := range []string{"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel"} {
+		if names[name] {
+			t.Fatalf("assistant model was offered resource lease control %s", name)
+		}
 	}
 }

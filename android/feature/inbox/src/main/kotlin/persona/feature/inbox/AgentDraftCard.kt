@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.navigation.Navigator
 import kotlinx.coroutines.CoroutineScope
+import persona.core.inbox.*
 
 /**
  * The AI twin's work on an item, in its row and on its page: busy or failed as a status line, and an AI draft (the AI
@@ -94,7 +95,8 @@ class ReplyComposers(private val repository: InboxRepository, private val scope:
 internal fun rememberReplyComposers(repository: InboxRepository): ReplyComposers {
     val paired by repository.replyComposers.collectAsStateWithLifecycle()
     paired?.let { return it }
-    if (repository is InboxExperienceRepository) return repository.composers
+    val shared = (repository as? PinnedInboxRepository)?.base ?: repository
+    if (shared is InboxExperienceRepository) return shared.composers
     val scope = rememberCoroutineScope()
     return remember(repository, scope) { ReplyComposers(repository, scope) }
 }

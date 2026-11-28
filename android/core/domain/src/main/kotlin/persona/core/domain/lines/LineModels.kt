@@ -10,16 +10,20 @@ import java.time.Instant
 
 /** Domain-only additions keep the existing wire Item compatible with its current callers. */
 data class LineItem(
-    val item: Item, val fold: Fold? = null, val task: TaskNote? = null,
+    val item: Item, val fold: Fold? = null, val task: TaskNote? = item.task?.let {
+        TaskNote(it.kind, it.title, it.status, it.toolUseId, it.taskId, it.detail, it.exitCode, it.outputFile)
+    },
     /** Set by [foldCompactions] on the notice that stands for a compaction; the chat draws it as one divider. */
     val compaction: Compaction? = null,
+    /** A hub fold's original exchange anchor, retained when its first actual step replaces it. Not a wire ID. */
+    val exchangeId: String? = null,
 ) {
     val id get() = item.id
     val seq get() = item.seq
     val part get() = blockPart(id)
     val kind get() = item.kind
     val text get() = item.text
-    val time: Instant? get() = item.ts?.let(Instant::parse)
+    val time: Instant? get() = item.ts?.let(::parseLineInstant)
     /** Persona typed it in for the model (a task's notice, a scheduled run…): the chat shows its line, not a bubble. */
     val injected: Injected? by lazy { injectedOf(item) }
     internal val isWork get() = kind in setOf("thinking", "tool_use", "tool_result", "fold") ||
@@ -44,18 +48,35 @@ data class TaskNote(
     val outputFile: String? = null,
 ) {
     val failed get() = status == "failed" || (exitCode != null && exitCode != 0)
+    val terminal get() = status in setOf("completed", "failed", "killed", "stopped", "ended")
 }
 
 internal fun blockPart(id: String): Int = id.substringAfterLast('#', "").toIntOrNull() ?: 0
+internal fun parseLineInstant(iso: String): Instant? {
+    if (iso.isNotEmpty()) {
+        val last = iso[iso.length - 1]
+        if (last == 'Z' || last == 'z') {
+            val fast = persona.core.contracts.parseTime(iso)
+            if (fast != null) return fast
+        }
+    }
+    return runCatching { Instant.parse(iso) }.getOrNull()
+}
 internal fun positionCompare(seq: Int, part: Int, otherSeq: Int, otherPart: Int): Int =
     if (seq == otherSeq) part.compareTo(otherPart) else seq.compareTo(otherSeq)
 internal val itemOrder = compareBy<LineItem> { it.seq }.thenBy { it.part }
 
-data class ToolCall(val use: LineItem, val result: LineItem?, val images: List<LineItem>) {
+data class ToolCall(
+    val use: LineItem, val result: LineItem?, val images: List<LineItem>,
+    /** Launch receipts and every handback retain their own item identity and full-output endpoint. */
+    val results: List<LineItem> = listOfNotNull(result),
+) {
     val id get() = use.id
     val name get() = use.item.toolName ?: "tool"
-    val running get() = result == null
-    val failed get() = result?.item?.isError == true
+    private val agentState get() = results.lastOrNull { it.task?.kind == "agent" }?.task
+    val running get() = agentState?.let { !it.terminal } ?: (result == null ||
+        (name in setOf("Agent", "Task") && result.text?.let(TaskIndex::isLaunchReceipt) == true))
+    val failed get() = agentState?.failed == true || result?.item?.isError == true
 }
 
 sealed interface WorkItem {
@@ -93,6 +114,16 @@ sealed interface WorkItem {
 
 data class ChatRow(val type: String, val item: LineItem? = null, val steps: List<WorkItem> = emptyList()) {
     val id get() = item?.id ?: "tools-" + steps.firstOrNull()?.id.orEmpty()
+    internal val exchangeId: String get() {
+        val first = item ?: when (val step = steps.firstOrNull()) {
+            is WorkItem.Tool -> step.call.use
+            is WorkItem.Thought -> step.item
+            is WorkItem.Folded -> step.item
+            is WorkItem.Narration -> step.item
+            null -> null
+        }
+        return first?.exchangeId ?: id
+    }
     val isUserInput get() = type == "user" ||
         (type == "image" && item?.item?.role == "user" && item.item.toolUseId == null)
     val start get() = item?.time ?: steps.firstNotNullOfOrNull { it.start }
@@ -118,6 +149,8 @@ data class ChatTurn(
 
 sealed interface ChatLine {
     val id: String
+    /** Stable composition identity; a turn's latest reply replaces its predecessor without changing wire identity. */
+    val contentKey: String get() = id
     val isInput: Boolean get() = false
     fun holds(messageId: String?): Boolean = messageId != null && when (this) {
         is Row -> row.id == messageId
@@ -125,7 +158,7 @@ sealed interface ChatLine {
         else -> false
     }
 
-    data class Row(val row: ChatRow) : ChatLine {
+    data class Row(val row: ChatRow, override val contentKey: String = row.id) : ChatLine {
         override val id get() = row.id
         override val isInput get() = row.type == "user"
     }
@@ -169,9 +202,28 @@ sealed interface ChatLine {
     data class Recaps(val items: List<LineItem>) : ChatLine {
         override val id get() = "rc-" + items.first().id
     }
+    /**
+     * What an exchange's work looked at, between its work line and its answer ([ViewedImages], iOS `ChatLine.viewed`). Its id
+     * stays as pictures come in and the answer changes, so the strip grows sideways in place.
+     */
+    data class Viewed(override val id: String, val images: List<ViewedImage>) : ChatLine
+    /**
+     * What an exchange's work sent to Lark ([botmuxReplies]), after its answer: a BotMux chat shows each reply as the
+     * agent's message while it decodes (web `BotmuxReplies`). Only exchanges with such replies have one.
+     */
+    data class BotmuxReplies(override val id: String, val replies: List<BotmuxReply>) : ChatLine
     /** What the assistant's conversation adds to the transcript (docs/assistant/unified-entry.md, `tasks.AssistantLines`): the
      *  hub's feed items, quick results, day lines; [payload] is drawn by the chat's host. */
     data class Extra(override val id: String, val payload: Any) : ChatLine
+    /**
+     * The replies' model changed here ([ModelChanges], the web's `ModelChangeDivider`, #5055): the exchange after this
+     * line was written by [to], the visible one before it by [from], as the transcript names them.
+     */
+    data class ModelChange(override val id: String, val from: String, val to: String) : ChatLine
+    /** The agent continued in the other engine from a handoff or resumed a previous session. */
+    data class EngineChanged(override val id: String, val change: EngineChange) : ChatLine
+    /** A permission mode change recorded outside the transcript, merged at presentation time (#10297). */
+    data class ModeChange(override val id: String, val change: persona.core.contracts.ModeChange) : ChatLine
 }
 
 data class WorkSummary(val full: List<CoreText>, val short: List<CoreText>) {

@@ -63,7 +63,7 @@ func TestWorkQuestionCancelAndPauseThroughPhoneLifecycle(t *testing.T) {
 			s, f, ix := deferredCardFixture(t, work)
 			s.waitWorkEvents()
 			store := &workQuestionFlowStore{fleetMem: newFleetMem(), work: work}
-			s.store = func() Store { return store }
+			s.setStore(func() Store { return store })
 			if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -106,7 +106,7 @@ func TestWorkQuestionCancelAndPauseThroughPhoneLifecycle(t *testing.T) {
 				t.Fatal("restart replay reopened old question")
 			}
 			s.askOnPhone(nil)
-			c := stopped("s1", "Choose when to continue")
+			c := stopped("s1", "Continue now?")
 			c.UpdatedAt = time.Now().UTC()
 			f.setSessions("box", c)
 			triage(t, s, "s1")

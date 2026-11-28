@@ -8,6 +8,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -104,6 +107,13 @@ type Spec struct {
 
 	// Init is what initialize sends, asked at each start (the configuration and secrets of the moment).
 	Init func(ctx context.Context) (extension.InitializeParams, error)
+	// Version, for an attached plugin that speaks the protocol, is the version it must be: before Init is asked it must
+	// answer manifest as ID at Version, or it is refused and gets nothing Init makes (a token, the settings, secrets).
+	Version string
+	// Release is called after each run that never became ready (a start that failed or was refused, or stopped first),
+	// and after every run of an attached plugin, whose program goes on elsewhere once its run ends: what Init or StartEnv
+	// handed out for it must not outlive it.
+	Release func()
 	// Check runs before each start (a built-in program must be the hub's build); its error is the status's.
 	Check func(ctx context.Context) error
 	// Accept holds what the program said to what the hub expects; an error stops it.
@@ -182,6 +192,7 @@ func (r refused) Unwrap() error { return r.error }
 
 // session is one run's protocol connection.
 type session struct {
+	run    string // host-minted identity of callbacks from this exact process attempt
 	peer   *rpc.Peer
 	result extension.InitializeResult
 }
@@ -251,6 +262,24 @@ func (p *Proc) Stop() {
 	if p.client != nil {
 		p.client.CloseIdleConnections()
 	}
+}
+
+type invocationRunKey struct{}
+
+// InvocationRun identifies the trusted transport's exact process attempt, also
+// during initialization. It is not a guest field or an authorization credential.
+func InvocationRun(ctx context.Context) string {
+	run, _ := ctx.Value(invocationRunKey{}).(string)
+	return run
+}
+
+// OwnsInvocation reports whether this callback came from the initialized
+// process currently serving requests. A restart creates a new run identity.
+func (p *Proc) OwnsInvocation(ctx context.Context) bool {
+	run := InvocationRun(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return run != "" && ctx.Err() == nil && p.ready && p.sess != nil && p.sess.run == run
 }
 
 // Generation identifies the active initialized process run, never a source claim.
@@ -347,8 +376,8 @@ func (p *Proc) Hold() (release func()) {
 	}
 }
 
-// Wait waits until it is ready or stops trying: nil once ready; ctx's error, or the run's error after it failed and
-// nothing will start it again before a backoff.
+// Wait waits until it is ready or stops trying: nil once ready; ctx's error, ErrNotRunning once the Proc has stopped,
+// or the run's error after it failed and nothing will start it again before a backoff.
 func (p *Proc) Wait(ctx context.Context) error {
 	for {
 		p.mu.Lock()
@@ -361,10 +390,24 @@ func (p *Proc) Wait(ctx context.Context) error {
 			return i18n.ErrEnglish("extension-status.host_failure", i18n.Args{"name": p.spec.Name, "err": why})
 		}
 		select {
+		case <-p.done:
+			return p.notRunningErr()
+		default:
+		}
+		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-p.done:
+			return p.notRunningErr()
 		case <-ch:
 		}
+	}
+}
+
+func (p *Proc) notRunningErr() error {
+	return &callFailure{
+		message: i18n.ErrEnglish("extension-status.host_failure", i18n.Args{"name": p.spec.Name, "err": ErrNotRunning}),
+		cause:   ErrNotRunning,
 	}
 }
 
@@ -430,7 +473,7 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 	}
 	if s == nil {
 		if !lazy && !starting {
-			return &callFailure{message: i18n.ErrEnglish("extension-status.host_failure", i18n.Args{"name": p.spec.Name, "err": ErrNotRunning}), cause: ErrNotRunning}
+			return p.notRunningErr()
 		}
 		wctx, cancel := context.WithTimeout(ctx, ReadyWithin)
 		err := p.Wait(wctx)
@@ -442,7 +485,7 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 		s = p.sess
 		p.mu.Unlock()
 		if s == nil {
-			return &callFailure{message: i18n.ErrEnglish("extension-status.host_failure", i18n.Args{"name": p.spec.Name, "err": ErrNotRunning}), cause: ErrNotRunning}
+			return p.notRunningErr()
 		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, p.spec.callTimeout())
@@ -474,14 +517,18 @@ func (p *Proc) Notify(event string, params any) error {
 // strike counts a timeout or a missed ping; enough in a row restart the program.
 func (p *Proc) strike(why string) {
 	p.mu.Lock()
-	p.strikes++
 	kill := p.kill
+	if kill == nil {
+		p.mu.Unlock()
+		return
+	}
+	p.strikes++
 	n := p.strikes
 	if n >= StrikesToKill {
 		p.strikes = 0
 	}
 	p.mu.Unlock()
-	if n >= StrikesToKill && kill != nil {
+	if n >= StrikesToKill {
 		p.note("%s, %d times in a row: restarting it", why, n)
 		kill()
 	}
@@ -490,18 +537,26 @@ func (p *Proc) strike(why string) {
 // BeginHTTP is a request about to be relayed to the plugin's HTTP side: a plugin started by requests is started and
 // waited for. end is called when the request is over (a WebSocket's end included).
 func (p *Proc) BeginHTTP(ctx context.Context) (end func(), err error) {
+	select {
+	case <-p.done:
+		return nil, p.notRunningErr()
+	default:
+	}
 	p.mu.Lock()
 	p.openHTTP++
 	p.lastUse = time.Now()
 	ready := p.ready
 	p.mu.Unlock()
 	p.poke()
+	var once sync.Once
 	end = func() {
-		p.mu.Lock()
-		p.openHTTP--
-		p.lastUse = time.Now()
-		p.mu.Unlock()
-		p.poke()
+		once.Do(func() {
+			p.mu.Lock()
+			p.openHTTP--
+			p.lastUse = time.Now()
+			p.mu.Unlock()
+			p.poke()
+		})
 	}
 	if !ready && p.spec.OnHTTP {
 		wctx, cancel := context.WithTimeout(ctx, ReadyWithin)
@@ -510,9 +565,21 @@ func (p *Proc) BeginHTTP(ctx context.Context) (end func(), err error) {
 			end()
 			return nil, err
 		}
+	} else {
+		select {
+		case <-p.done:
+			end()
+			return nil, p.notRunningErr()
+		default:
+		}
 	}
 	return end, nil
 }
+
+// healthBodyMost is how much of a /health answer Healthy reads. The verdict is the status code alone; the body is read
+// only so the connection can be reused, and one that goes on longer (or forever) costs a new connection on the next
+// check instead of being read for the whole HealthTimeout.
+const healthBodyMost = 4 << 10
 
 // Healthy says whether its HTTP side answers GET /health with 200.
 func (p *Proc) Healthy(ctx context.Context) bool {
@@ -526,7 +593,7 @@ func (p *Proc) Healthy(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, res.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, healthBodyMost))
 	res.Body.Close()
 	return res.StatusCode == http.StatusOK
 }
@@ -543,11 +610,10 @@ func (p *Proc) loop(ctx context.Context) {
 			return
 		}
 		start := time.Now()
-		err := p.runOnce(ctx)
-		p.mu.Lock()
-		wasUp := p.ready
-		p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
-		p.mu.Unlock()
+		wasUp, err := p.runOnce(ctx)
+		if (!wasUp || p.spec.attached()) && p.spec.Release != nil {
+			p.spec.Release()
+		}
 		if ctx.Err() != nil {
 			p.set(StateStopped, "")
 			return
@@ -666,7 +732,8 @@ type child struct {
 }
 
 // runOnce runs the plugin once: nil when it was stopped because nothing needed it, the reason otherwise.
-func (p *Proc) runOnce(ctx context.Context) error {
+// wasUp reports whether the run became ready before teardown cleared readiness.
+func (p *Proc) runOnce(ctx context.Context) (wasUp bool, _ error) {
 	// An attached plugin keeps the state its last try left (offline): each try is not a start of its own.
 	switch st, _ := p.Status(); {
 	case !p.spec.attached():
@@ -679,29 +746,41 @@ func (p *Proc) runOnce(ctx context.Context) error {
 	}
 	if p.spec.Check != nil {
 		if err := p.spec.Check(ctx); err != nil {
-			return err
+			return false, err
 		}
 	}
 	ch, out, err := p.spawn(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !p.spec.attached() { // an attached one's run starts when it comes online (up)
 		p.run(RunStart, "")
 	}
-	runCtx, stopRun := context.WithCancel(ctx)
+	runCtx, stopRun := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, rand.Text()))
 	defer stopRun()
 	var s *session
 	if p.spec.RPC {
 		peer := rpc.New("h", writerOf(ch))
 		peer.Limits = p.spec.RPCBounds
-		peer.OnRequest = p.spec.Handle
+		if p.spec.Handle != nil {
+			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+				call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
+				stop := context.AfterFunc(runCtx, cancel)
+				defer stop()
+				defer cancel()
+				if err := runCtx.Err(); err != nil {
+					return nil, err
+				}
+				return p.spec.Handle(call, method, params)
+			}
+		}
 		peer.OnEvent = p.spec.OnEvent
 		go func() { _ = peer.Serve(context.Background(), out) }()
-		s = &session{peer: peer}
+		s = &session{peer: peer, run: InvocationRun(runCtx)}
 		if err := p.initialize(runCtx, s); err != nil {
+			stopRun()
 			p.end(ch, peer)
-			return err
+			return false, err
 		}
 	}
 	killed := make(chan struct{})
@@ -709,9 +788,23 @@ func (p *Proc) runOnce(ctx context.Context) error {
 	p.mu.Lock()
 	p.generation++
 	p.sess = s
+	p.strikes = 0
 	p.kill = func() { once.Do(func() { close(killed) }) }
 	p.mu.Unlock()
 	defer func() {
+		// Fence host callbacks and clear readiness/session before waiting for
+		// child/peer cleanup so callers during slow teardown cannot observe a
+		// dying run as ready or dial its closing peer.
+		stopRun()
+		p.mu.Lock()
+		wasUp = p.ready
+		changed := p.sess != nil || p.ready
+		p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
+		if changed {
+			close(p.change)
+			p.change = make(chan struct{})
+		}
+		p.mu.Unlock()
 		var peer *rpc.Peer
 		if s != nil {
 			peer = s.peer
@@ -740,29 +833,29 @@ func (p *Proc) runOnce(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return false, nil
 		case <-ch.exited:
 			if ch.waitErr == nil {
-				return i18n.ErrEnglish("extension-status.exited")
+				return false, i18n.ErrEnglish("extension-status.exited")
 			}
-			return ch.waitErr
+			return false, ch.waitErr
 		case <-peerDone:
-			return i18n.ErrEnglish("extension-status.connection_closed", i18n.Args{"err": s.peer.Err()})
+			return false, i18n.ErrEnglish("extension-status.connection_closed", i18n.Args{"err": s.peer.Err()})
 		case <-killed:
-			return i18n.ErrEnglish("extension-status.not_answering")
+			return false, i18n.ErrEnglish("extension-status.not_answering")
 		case <-p.kick:
 			p.mu.Lock()
 			wanted := p.wantedLocked()
 			p.mu.Unlock()
 			if !wanted {
-				return nil
+				return false, nil
 			}
 		case <-health.C:
 			p.mu.Lock()
 			wanted := p.wantedLocked()
 			p.mu.Unlock()
 			if !wanted {
-				return nil
+				return false, nil
 			}
 			if !p.spec.HTTP {
 				continue
@@ -772,11 +865,11 @@ func (p *Proc) runOnce(ctx context.Context) error {
 			} else if healthMisses++; healthMisses >= StrikesToKill && p.spec.Command != "" && !p.spec.RPC {
 				// A hung HTTP-only program the hub runs: end the run so it is restarted. One elsewhere has
 				// nothing to restart, and a protocol one is covered by its pings.
-				return i18n.ErrEnglish("extension-status.missed_health", i18n.Args{"count": healthMisses})
+				return false, i18n.ErrEnglish("extension-status.missed_health", i18n.Args{"count": healthMisses})
 			}
 			if !readyBy.IsZero() && time.Now().After(readyBy) {
 				if st, _ := p.Status(); st == StateStarting {
-					return i18n.ErrEnglish("extension-status.health_timeout", i18n.Args{"duration": ReadyWithin.String()})
+					return false, i18n.ErrEnglish("extension-status.health_timeout", i18n.Args{"duration": ReadyWithin.String()})
 				}
 				readyBy = time.Time{} // it came up; later failures are the health check's
 			}
@@ -789,7 +882,7 @@ func (p *Proc) runOnce(ctx context.Context) error {
 			cancel()
 			if err != nil {
 				if misses++; misses >= StrikesToKill {
-					return i18n.ErrEnglish("extension-status.missed_ping", i18n.Args{"count": misses})
+					return false, i18n.ErrEnglish("extension-status.missed_ping", i18n.Args{"count": misses})
 				}
 			} else {
 				misses = 0
@@ -861,6 +954,11 @@ func (p *Proc) checkHealth(ctx context.Context, t *time.Ticker) (missed bool) {
 
 // initialize sends initialize and holds the answer to the spec.
 func (p *Proc) initialize(ctx context.Context, s *session) error {
+	if p.spec.attached() && p.spec.Version != "" {
+		if err := p.sameProgram(ctx, s); err != nil {
+			return err
+		}
+	}
 	params := extension.InitializeParams{Protocol: extension.Protocol}
 	if p.spec.Init != nil {
 		var err error
@@ -904,6 +1002,36 @@ func (p *Proc) initialize(ctx context.Context, s *session) error {
 	if res.UIPageCancellation == 1 {
 		// Negotiate before readiness; older installed SDKs never receive rpc.cancel.
 		s.peer.Cancels = map[string]bool{"ui.page.mount": true, "ui.page.event": true, "ui.page.resume": true}
+	}
+	return nil
+}
+
+// sameProgram asks an attached plugin which program it is (manifest) before initialize hands it anything: one that
+// says another id or version, or will not say, is refused.
+func (p *Proc) sameProgram(ctx context.Context, s *session) error {
+	mctx, cancel := context.WithTimeout(ctx, ReadyWithin)
+	defer cancel()
+	var m extension.Manifest
+	err := s.peer.Call(mctx, extension.MManifest, struct{}{}, &m)
+	said := ""
+	if err == nil && m.ID == p.spec.ID {
+		said = m.Version // another program's version (or the one before this, when it will not say) says nothing
+	}
+	p.mu.Lock()
+	p.said = said
+	p.mu.Unlock()
+	if err != nil {
+		var re *rpc.Error
+		if errors.As(err, &re) { // it is there and answered
+			return refused{i18n.Err("extension-status.not_ready", i18n.Args{"err": "manifest: " + re.Message})}
+		}
+		return i18n.Err("extension-status.not_ready", i18n.Args{"err": err.Error()})
+	}
+	if m.ID != p.spec.ID {
+		return refused{i18n.ErrEnglish("extension-status.wrong_id", i18n.Args{"current": m.ID, "required": p.spec.ID})}
+	}
+	if m.Version != p.spec.Version {
+		return refused{i18n.ErrEnglish("extension-status.wrong_version", i18n.Args{"current": m.Version, "required": p.spec.Version})}
 	}
 	return nil
 }
@@ -1107,7 +1235,11 @@ func (p *Proc) logLine(raw []byte, dropped bool) {
 		return
 	}
 	if dropped || len(line) > LogLineMost {
-		line = line[:min(len(line), LogLineMost)] + "…"
+		cut := min(len(line), LogLineMost)
+		for cut > 0 && cut < len(line) && !utf8.RuneStart(line[cut]) { // not inside a character
+			cut--
+		}
+		line = line[:cut] + "…"
 	}
 	p.spec.Logf("plugin %s: %s", p.spec.ID, line)
 	if p.spec.Observe != nil {

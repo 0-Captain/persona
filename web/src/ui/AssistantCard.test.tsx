@@ -1,11 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { CardConversation, CardItem, LiveCard, VIEWS_FEATURE } from "./AssistantCard";
-import { applyAction, applyBlock, applyView, resetCards, updateDraft } from "../lib/assistant-views";
+import { applyAction, applyBlock, applySnapshot, applyView, resetCards, updateDraft } from "../lib/assistant-views";
 import { getState } from "../lib/store";
 import { Markdown } from "./Markdown";
 import { UserBubble } from "../views/chat/SegmentView";
 import type { AssistantView } from "../lib/extension-wire";
+import { loadPages } from "../lib/lazy-page";
+
+// The cards draw the renderer through a lazy chunk (#3614); these tests draw without waiting for it.
+beforeAll(() => loadPages(), 60_000);
 
 const EXAMPLES = import.meta.glob("../../../schema/extension/examples/assistant/*.json", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 const example = (name: string) => JSON.parse(Object.entries(EXAMPLES).find(([p]) => p.endsWith(`/${name}.json`))![1]);
@@ -37,17 +41,34 @@ describe("正文卡片", () => {
     const text = "结论\n" + fence(decision);
     const before = draw(text);
     expect(before).toContain('data-card-key="item-1/0"');
-    expect(before).toContain("回复完成并经 hub 确认后可以回答");
+    expect(before).toContain("待回复完成并经 hub 确认后即可回复");
     applyBlock("c1", "item-1/0");
     const after = draw(text);
-    expect(after).not.toContain("回复完成并经 hub 确认后可以回答");
+    expect(after).not.toContain("待回复完成并经 hub 确认后即可回复");
+    expect(enabledButtons(after)).toBeGreaterThan(enabledButtons(before));
+  });
+
+  it("unlocks an Antigravity reply when the feed acknowledges its exported item ID", () => {
+    const conversation = "agy-fixture";
+    const item = "8@0123456789abcdef0123#1";
+    const previous = "8@abcdef0123456789abcd#0/0";
+    const text = fence(decision);
+    applySnapshot(conversation, { view_blocks: [previous] });
+    applySnapshot("other-conversation", { view_blocks: [`${item}/0`] });
+    const before = draw(text, { conversation, item });
+    expect(before).toContain(`data-card-key="${item}/0"`);
+    expect(before).toContain("待回复完成并经 hub 确认后即可回复");
+
+    applySnapshot(conversation, { view_blocks: [previous, `${item}/0`] });
+    const after = draw(text, { conversation, item });
+    expect(after).not.toContain("待回复完成并经 hub 确认后即可回复");
     expect(enabledButtons(after)).toBeGreaterThan(enabledButtons(before));
   });
 
   it("a hub without assistant_views takes no answer", () => {
     Object.assign(getState(), { features: ["lark"] });
     applyBlock("c1", "item-1/0");
-    expect(draw(fence(decision))).toContain("这个 hub 还不支持在卡片上回答");
+    expect(draw(fence(decision))).toContain("当前 hub 暂不支持在卡片上直接回复");
   });
 
   it("an agent's chat (no assistant conversation) draws the card, nothing answers", () => {
@@ -82,9 +103,23 @@ describe("正文卡片", () => {
   it("a card with html shows its fallback in the assistant's frame; nothing runs", () => {
     const html = draw(fence(example("html")));
     expect(html).toContain('data-assistant-card="html-fallback"');
-    expect(html).toContain("助手画的页面");
+    expect(html).toContain("助手生成的页面");
     expect(html).toContain(example("html").fallback);
     expect(html).not.toMatch(/<iframe|<script|onclick=/i);
+  });
+
+  it("a card with html runs it where the hub has the bridge and the card is kept: no fallback, the card's body instead", () => {
+    applyBlock("c1", "m-html/0");
+    Object.assign(getState(), { features: [VIEWS_FEATURE, "assistant_html_bridge"] });
+    const text = fence(example("html"));
+    const html = draw(text, { item: "m-html" });
+    expect(html).not.toContain('data-assistant-card="html-fallback"');
+    expect(html).toContain('data-assistant-card="persona-view"');
+    // without the bridge, or outside an assistant conversation (an agent's chat: no card to keep), its words as before
+    Object.assign(getState(), { features: [VIEWS_FEATURE] });
+    expect(draw(text, { item: "m-html" })).toContain('data-assistant-card="html-fallback"');
+    Object.assign(getState(), { features: [VIEWS_FEATURE, "assistant_html_bridge"] });
+    expect(draw(text, { conversation: "", item: "m-html" })).toContain('data-assistant-card="html-fallback"');
   });
 
   it("a card with a component the web does not draw shows its fallback, not an empty or partial card", () => {

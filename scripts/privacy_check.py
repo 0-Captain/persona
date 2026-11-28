@@ -4,9 +4,14 @@
     python3 scripts/privacy_check.py            # tracked files (content and paths)
     python3 scripts/privacy_check.py --staged   # what `git commit` is about to record, plus its message file if given
     python3 scripts/privacy_check.py --staged --commit-msg .git/COMMIT_EDITMSG   # the commit-msg hook (commit_msg_lines)
-    python3 scripts/privacy_check.py --range origin/master..HEAD   # what those commits change, and their messages
-    python3 scripts/privacy_check.py --range origin/<base>..<head> --message <file>   # plus text recorded as it is,
-                                                     # every line (merge-pr.sh: the PR's title and body, the squash message)
+    python3 scripts/privacy_check.py --range origin/main..HEAD   # what those commits change, and their messages;
+                                                     # all of HEAD when the two share no history (an orphan branch)
+    python3 scripts/privacy_check.py --range <base sha>..<head> --message <file>   # plus text recorded as it is, every
+                                                     # line (merge-pr.sh: the fetched base sha, the squash message)
+
+Every mode reads what Git records: a symlink is scanned as its link text, never the file it points to; --staged and
+--range take added, copied, modified, renamed and type-changed files (a file turned into a symlink); the tracked-files
+scan reads a tracked file the worktree lacks (sparse checkout, skip-worktree, deleted but not staged) from the index.
 
 What counts as private comes from this machine, never from the repo: the values of ~/.config/persona/config.json
 (hosts, hub address, machine names, Apple ids, emails), ~/.config/persona/private-words.txt (one word per line:
@@ -15,6 +20,11 @@ address, any email outside example.* domains, and the names in BANNED_NAMES (ven
 only extensions may name). A hit says what kind of value matched and where it comes from (a config key path such as
 `machines.id`, private-words.txt, CLAUDE.local.md, the home directory), never the value. Install as a hook:
 scripts/hooks/pre-commit (docs/operations/testing.md).
+
+Values match as substrings, ignoring case, with two narrower rules: a short value (under six letters and digits) only as
+a word of its own, and an app identifier (a reverse-DNS value held only under a `bundle_id`, `application_id` or
+`app_group` key) only as a whole identifier, so what is derived from it with dots (group.<id>, <id>.widgets) matches
+and a longer identifier that merely starts the same way (<id>d, <id>-node) does not (#9461).
 
 Not private: loopback addresses (127.0.0.0/8, ::1, also with a port or as a URL's host) even when the config or
 CLAUDE.local.md holds one, hosts under the example domains (RFC 2606, RFC 6761: example and example.com/.net/.org,
@@ -25,15 +35,18 @@ mapping/fixture (only under app_store.provisioning_profiles), a config value mad
 private-words.txt takes back (an ordinary word, a machine id named after a room), the repo's own Go module path (it
 names the GitHub owner),
 CLAUDE.local.md spans that only name repo files, commands or config keys, a listed word of one case run where the text
-spells it only across a camel-case join ("fooBar", only_in_camel_joins), and in site/ the contact address and domain
-the App Store and the OAuth consent screen publish anyway.
+spells it only across a camel-case join ("fooBar", only_in_camel_joins), and in site/ and the public installation docs
+the contact address and domain the App Store and the OAuth consent screen publish anyway. Generic email-pattern
+hits are also exempt only in the hash-pinned Harmony SSH third-party license bundle; config values, private words,
+banned names and private IPs still scan.
 """
-import ast, io, ipaddress, json, os, plistlib, re, subprocess, sys
+import ast, hashlib, io, ipaddress, json, os, plistlib, re, stat, subprocess, sys
 from functools import lru_cache
+from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 from xml.parsers.expat import ExpatError
 
-ROOT = subprocess.run(["git", "-C", os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+ROOT = subprocess.run(["git", "-C", os.environ.get("PERSONA_PRIVACY_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
 HOME = os.path.expanduser("~")
 # Environment variables that name a build config, current name first (config_values reads each one set).
@@ -42,6 +55,17 @@ CONFIG_ENV = ("PERSONA_CONFIG", "JARVIS_CONFIG")
 IGNORE = {"darwin", "linux", "local", "ssh", "true", "false", "server", "localhost"}
 # Files that may hold placeholders that look like the real thing.
 SKIP_FILES = {"scripts/privacy_check.py"}
+PUBLIC_ATTRIBUTION_MANIFEST = "harmony/native/ssh/licenses/public-attribution.json"
+PUBLIC_ATTRIBUTION_INVENTORIES = (
+    "harmony/native/ssh/licenses/locked-inventory.json",
+    "harmony/native/ssh/licenses/sdk-runtime/supplemental-inventory.json",
+)
+PUBLIC_ATTRIBUTION_HTML = "harmony/entry/src/main/resources/rawfile/native-ssh-licenses.html"
+PUBLIC_ATTRIBUTION_SUPPORT = (PUBLIC_ATTRIBUTION_MANIFEST, *PUBLIC_ATTRIBUTION_INVENTORIES,
+                              PUBLIC_ATTRIBUTION_HTML)
+SHA256 = re.compile(r"[0-9a-f]{64}")
+PUBLIC_CRATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+PUBLIC_CRATE_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]*")
 # Config keys whose values are published on purpose (App Store contact, the site's address, where personad is published):
 # fine in PUBLIC_DIRS.
 PUBLIC_KEYS = {"feedback_email", "privacy_url", "site_url"}
@@ -76,7 +100,8 @@ def strings(o, key=()):
 
 def example_values():
     try:
-        return {v for _, v in strings(json.load(open(os.path.join(ROOT, "config.example.json"))))}
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.example.json")) as source:
+            return {v for _, v in strings(json.load(source))}
     except (OSError, ValueError):
         return set()
 
@@ -154,6 +179,10 @@ def config_values():
     paths.update(os.path.expanduser(os.environ[key]) for key in CONFIG_ENV if os.environ.get(key))
     defaults = example_values()
     for path in paths:
+        # The runtime's hub.json contains credentials. A build config override
+        # or symlink must never make the repository scanner open that file.
+        if any(os.path.normcase(os.path.basename(p)) == "hub.json" for p in (path, os.path.realpath(path))):
+            continue
         try:
             with open(path) as source:
                 cfg = json.load(source)
@@ -200,6 +229,18 @@ WAIVABLE = re.compile(r"[A-Za-z]+")
 # How a hit names a config key. Schema keys are snake_case words; any other key (provisioning_profiles is keyed by
 # bundle ids), or one that is itself a private value, shows as `*`: the report never carries a value.
 KEY_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+# App identifiers (#9461): a config value held only under one of these keys (app.bundle_id,
+# app.watch_widget_bundle_id, android.application_id, app.app_group, …) and shaped like a reverse-DNS id. Everything
+# the apps derive from one adds dot-separated parts (group.<id>, <id>.watchkitapp.widgets, <TEAM ID>.<id>), so it is
+# matched as a whole identifier: not continued by a letter, digit, `_` or `-`. A substring match also flagged another
+# identifier that only starts the same way, a public default committed on purpose, failing every whole-repo scan.
+APP_ID_KEY = re.compile(r"(?:[a-z0-9_]*_)?(?:bundle_id|application_id|app_group)")
+REVERSE_DNS = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+class AppIdentifier(str):
+    """A private value problems() matches as a whole identifier (APP_ID_KEY); otherwise the plain value."""
 
 
 def word_list():
@@ -301,11 +342,74 @@ def term_sources():
         found.setdefault(v, set()).update(files)
     found = {v: where for v, where in found.items()
              if len(v) >= 4 and v.lower() not in IGNORE and not loopback(v) and not reserved(v)}
+    # held only under app-identifier keys and not also listed plainly: matched as a whole identifier (#9461)
+    app_ids = {v for v, paths in config.items()
+               if v in found and v.lower() not in plain and REVERSE_DNS.fullmatch(v)
+               and all(path and APP_ID_KEY.fullmatch(path[-1]) for path in paths)}
+    found = {(AppIdentifier(v) if v in app_ids else v): where for v, where in found.items()}
     user = os.path.basename(HOME)
     if len(user) >= 3:
         for v in ("/Users/" + user, "/home/" + user):
             found.setdefault(v, set()).add("the home directory")
     return {v: sorted(found[v]) for v in sorted(found, key=len, reverse=True)}, public, waivable
+
+
+# Exact governance references, not a global waiver for an administrator's coincident private first name (#2568).
+# A changed line cannot approve itself: both the owner and each rendered line must already exist on origin/main.
+PUBLIC_ADMIN_LINES = {
+    ".github/CODEOWNERS": ("/docs/SUPER_RULES.md @{login}",),
+    "CLAUDE.md": ("GitHub issue and explicit approval from administrator `{login}` in that issue before editing or opening a PR.",),
+    "docs/README.md": ("file require explicit approval from administrator `{login}` in a GitHub issue before editing or opening a linked PR.",),
+    "docs/SUPER_RULES.md": (
+        "   Wait for administrator `{login}` to explicitly approve the proposed change in that issue. Only after that approval",
+        "   open the issue and wait for `{login}`'s explicit approval before proceeding.",
+    ),
+}
+PUBLIC_ADMIN_SOURCES = frozenset({"config app_store.external.review.first_name", "config app_store.testers.first_name"})
+
+
+def regular_governance_files(head=None):
+    """A symlink's target is not governance prose, even if its text equals an approved reference."""
+    args = ["ls-tree", "-z", head] if head else ["ls-files", "--stage", "-z"]
+    records = subprocess.run(["git", "-C", ROOT, *args, "--", *PUBLIC_ADMIN_LINES],
+                             capture_output=True, check=True, timeout=10).stdout.split(b"\0")
+    return {record.split(b"\t", 1)[1].decode("utf-8") for record in records
+            if b"\t" in record and record.split(b" ", 1)[0] in (b"100644", b"100755")}
+
+
+PUBLIC_ADMIN_OWNER = re.compile(r"/docs/SUPER_RULES\.md @([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
+
+
+def public_admin_lines():
+    """Exact published references by path; missing/unreadable evidence grants no exception."""
+    try:
+        base = subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "origin/main^{commit}"],
+                              capture_output=True, check=True, text=True, timeout=10).stdout.strip()
+        regular = regular_governance_files(base)
+        published = git_file_data(list(regular), base + ":")
+        # The reference line sits among .github/CODEOWNERS's generated owner block, so only a whole line is
+        # one; an unmatched line (two owners, trailing text) and two different owners both grant nothing.
+        logins = {owner.group(1)
+                  for line in published.get(".github/CODEOWNERS", b"").decode("utf-8").splitlines()
+                  for owner in (PUBLIC_ADMIN_OWNER.fullmatch(line),) if owner}
+        if len(logins) != 1:
+            return {}
+        login = logins.pop()
+        return {path: {line: login for template in templates
+                       for line in (template.format(login=login),)
+                       if line in published.get(path, b"").decode("utf-8").splitlines()}
+                for path, templates in PUBLIC_ADMIN_LINES.items()}
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {}
+
+
+def governance_words(path, line, words, sources, published):
+    """Only the exact published login loses its first-name sources on an exact authorized line."""
+    login = published.get(path, {}).get(line)
+    if login is None:
+        return words
+    return [w for w in words if not (w == login and sources.get(w)
+                                    and set(sources[w]) <= PUBLIC_ADMIN_SOURCES)]
 
 
 def terms():
@@ -348,6 +452,9 @@ REAL_TLDS = {"com", "net", "org", "io", "cn", "dev", "app", "ai", "co", "me", "c
              "gov", "uk", "jp", "us", "de", "fr", "hk", "tw", "sg", "in", "ru", "kr", "tech", "cloud", "site", "work", "biz"}
 # The public site (site/) shows a contact address on purpose: the OAuth consent screen requires one.
 PUBLIC_DIRS = ("site/",)
+# The site's own address is also quoted by the public install and getting-started entry points. Keep its configured
+# value out of the private-word set in exactly these files; other config values and addresses remain private.
+PUBLIC_SITE_DOCS = {"README.md", "README.zh-CN.md", "docs/operations/getting-started.md"}
 
 # Names that are never in the repository, in any spelling (#4967): vendors and internal repositories Persona only
 # reaches through extensions, which bring their own names. Case-insensitive, with a hyphen, underscore, space or
@@ -380,9 +487,13 @@ def problems(text, words, emails=True):
     found = []
     low = text.lower()
     for w in words:
+        if isinstance(w, AppIdentifier):
+            # a whole identifier, with what is derived from it by dot-separated parts (#9461)
+            if re.search(r"(?<![a-z0-9_-])" + re.escape(w.lower()) + r"(?![a-z0-9_-])", low):
+                found.append(w)
         # Short values (a name of 4–5 letters) only as a word of their own: inside identifiers ("inboxItem") they
         # matched by accident and flagged whole files.
-        if len(w) < 6 and w.isalnum():
+        elif len(w) < 6 and w.isalnum():
             if re.search(r"(?<![a-z0-9])" + re.escape(w.lower()) + r"(?![a-z0-9])", low):
                 found.append(w)
         elif w.lower() in low and not only_in_camel_joins(text, w):
@@ -499,16 +610,32 @@ def git(*args):
     return subprocess.run(["git", "-C", ROOT, *args], capture_output=True, check=True).stdout
 
 
+# Git's exit status for an option it does not know (parse-options' usage error).
+GIT_USAGE_ERROR = 129
+
+
+def git_batch(names, prefix):
+    """`git cat-file --batch` output for prefix + each name, in order (no name holds a line break). Requests are
+    NUL-separated with -z; Git before 2.36 has no -z for cat-file and refuses it as an unknown option (#3224), so
+    they then go one per line, which reads the same objects."""
+    for z in (True, False):
+        end = b"\0" if z else b"\n"
+        requests = b"".join((prefix + name).encode() + end for name in names)
+        try:
+            return subprocess.run(["git", "-C", ROOT, "cat-file", "--batch", *(["-z"] if z else [])],
+                                  input=requests, capture_output=True, check=True, timeout=120).stdout
+        except subprocess.CalledProcessError as e:
+            if not z or e.returncode != GIT_USAGE_ERROR:
+                raise
+
+
 def git_file_data(files, prefix):
     """Read the same index/commit blobs as git show, using one bounded Git process."""
     safe = [name for name in files if "\n" not in name and "\r" not in name]
     data = {}
     fallback = [name for name in files if "\n" in name or "\r" in name]
     if safe:
-        requests = b"".join((prefix + name).encode() + b"\0" for name in safe)
-        output = subprocess.run(["git", "-C", ROOT, "cat-file", "--batch", "-z"],
-                                input=requests, capture_output=True, check=True, timeout=120).stdout
-        stream = io.BytesIO(output)
+        stream = io.BytesIO(git_batch(safe, prefix))
         for name in safe:
             header = stream.readline()
             if header.endswith(b" missing\n"):
@@ -535,27 +662,235 @@ def git_file_data(files, prefix):
     return data
 
 
+def safe_public_path(value):
+    if (not isinstance(value, str) or not value or "\\" in value or
+            any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        return None
+    path = PurePosixPath(value)
+    if (str(path) != value or path.is_absolute() or
+            any(part in ("", ".", "..") for part in path.parts)):
+        return None
+    return path
+
+
+def inventory_notice_records(data, inventory_path):
+    """Read only the pinned notice paths and hashes from the two exact SSH attribution inventories."""
+    try:
+        inventory = json.loads(data)
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    expected = {}
+    if inventory_path == PUBLIC_ATTRIBUTION_INVENTORIES[0]:
+        if not isinstance(inventory, list) or not inventory:
+            return None
+        entries = inventory
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            name, version = entry.get("name"), entry.get("version")
+            if (not isinstance(name, str) or not PUBLIC_CRATE_NAME.fullmatch(name) or
+                    not isinstance(version, str) or not PUBLIC_CRATE_VERSION.fullmatch(version)):
+                return None
+            identity = name + "-" + version
+            prefix = "licenses/" + identity + "/"
+            notices = entry.get("notices")
+            if not isinstance(notices, list) or not notices:
+                return None
+            for notice in notices:
+                if not isinstance(notice, dict):
+                    return None
+                raw_path, digest = notice.get("path"), notice.get("sha256")
+                relative = safe_public_path(raw_path)
+                if (relative is None or len(relative.parts) < 3 or relative.parts[0] != "licenses" or
+                        relative.parts[1] != identity or not raw_path.startswith(prefix) or
+                        not isinstance(digest, str) or not SHA256.fullmatch(digest)):
+                    return None
+                path = "harmony/native/ssh/" + raw_path
+                if path in expected:
+                    return None
+                expected[path] = digest
+    elif inventory_path == PUBLIC_ATTRIBUTION_INVENTORIES[1]:
+        if (not isinstance(inventory, dict) or type(inventory.get("schema_version")) is not int or
+                inventory.get("schema_version") != 1 or not isinstance(inventory.get("items"), list) or
+                not inventory["items"]):
+            return None
+        for entry in inventory["items"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("notices"), list) or not entry["notices"]:
+                return None
+            for notice in entry["notices"]:
+                if not isinstance(notice, dict):
+                    return None
+                raw_path, digest = notice.get("path"), notice.get("sha256")
+                relative = safe_public_path(raw_path)
+                if (relative is None or len(relative.parts) < 3 or
+                        relative.parts[:2] != ("licenses", "sdk-runtime") or
+                        not isinstance(digest, str) or not SHA256.fullmatch(digest)):
+                    return None
+                path = "harmony/native/ssh/" + raw_path
+                if path in expected:
+                    return None
+                expected[path] = digest
+    else:
+        return None
+    return expected or None
+
+
+def public_attribution_records(manifest_data, support_data):
+    """Validate the fixed public bundle and return only its exact, inventory-backed files."""
+    try:
+        manifest = json.loads(manifest_data)
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return {}
+    if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or
+            manifest.get("schema_version") != 1 or
+            set(manifest) != {"schema_version", "inventories", "notices", "generated_html"}):
+        return {}
+
+    inventory_records = manifest.get("inventories")
+    if not isinstance(inventory_records, list) or len(inventory_records) != len(PUBLIC_ATTRIBUTION_INVENTORIES):
+        return {}
+    inventory_hashes = {}
+    for record in inventory_records:
+        if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+            return {}
+        path, digest = record.get("path"), record.get("sha256")
+        if path not in PUBLIC_ATTRIBUTION_INVENTORIES or not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            return {}
+        if path in inventory_hashes:
+            return {}
+        data = support_data.get(path)
+        if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != digest:
+            return {}
+        inventory_hashes[path] = digest
+    if set(inventory_hashes) != set(PUBLIC_ATTRIBUTION_INVENTORIES):
+        return {}
+
+    html_record = manifest.get("generated_html")
+    if not isinstance(html_record, dict) or set(html_record) != {"path", "sha256"}:
+        return {}
+    if html_record.get("path") != PUBLIC_ATTRIBUTION_HTML:
+        return {}
+    html_hash = html_record.get("sha256")
+    html_data = support_data.get(PUBLIC_ATTRIBUTION_HTML)
+    if (not isinstance(html_hash, str) or not SHA256.fullmatch(html_hash) or not isinstance(html_data, bytes) or
+            hashlib.sha256(html_data).hexdigest() != html_hash):
+        return {}
+
+    expected_notices = {}
+    for path in PUBLIC_ATTRIBUTION_INVENTORIES:
+        expected = inventory_notice_records(support_data[path], path)
+        if expected is None or expected_notices.keys() & expected.keys():
+            return {}
+        expected_notices.update(expected)
+    manifest_notices = manifest.get("notices")
+    if not isinstance(manifest_notices, list) or not manifest_notices:
+        return {}
+    noticed = {}
+    paths = []
+    for record in manifest_notices:
+        if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+            return {}
+        path, digest = record.get("path"), record.get("sha256")
+        relative = safe_public_path(path)
+        if (relative is None or not path.startswith("harmony/native/ssh/licenses/") or
+                path == PUBLIC_ATTRIBUTION_MANIFEST or not isinstance(digest, str) or not SHA256.fullmatch(digest) or
+                path in noticed):
+            return {}
+        noticed[path] = digest
+        paths.append(path)
+    if paths != sorted(paths) or noticed != expected_notices:
+        return {}
+
+    return {**noticed, **inventory_hashes, PUBLIC_ATTRIBUTION_HTML: html_hash}
+
+
+def repo_regular_file(path):
+    """Whether a safe repository path is a regular, nonsymlink worktree file."""
+    relative = safe_public_path(path)
+    if relative is None:
+        return False
+    current = ROOT
+    try:
+        for part in relative.parts:
+            current = os.path.join(current, part)
+            mode = os.lstat(current).st_mode
+            if stat.S_ISLNK(mode):
+                return False
+        return stat.S_ISREG(mode)
+    except OSError:
+        return False
+
+
+def git_regular_files(files, prefix):
+    """The regular-file paths in the same index or commit snapshot as a staged/range scan."""
+    if not files:
+        return set()
+    if prefix == ":":
+        output = git("ls-files", "--stage", "-z", "--", *files)
+        groups = {}
+        for record in output.split(b"\0"):
+            if not record:
+                continue
+            header, separator, raw_path = record.partition(b"\t")
+            fields = header.split()
+            if not separator or len(fields) != 3:
+                raise ValueError("invalid staged file mode output")
+            name = raw_path.decode("utf-8")
+            groups.setdefault(name, []).append((fields[0], fields[2]))
+        return {name for name, entries in groups.items()
+                if len(entries) == 1 and entries[0][0] in (b"100644", b"100755") and entries[0][1] == b"0"}
+    if not prefix.endswith(":"):
+        raise ValueError("invalid attribution snapshot")
+    head = prefix[:-1]
+    output = git("ls-tree", "-r", "-z", "--full-tree", head, "--", *files)
+    regular = set()
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        header, separator, raw_path = record.partition(b"\t")
+        fields = header.split()
+        if not separator or len(fields) != 3:
+            raise ValueError("invalid commit file mode output")
+        if fields[0] in (b"100644", b"100755") and fields[1] == b"blob":
+            regular.add(raw_path.decode("utf-8"))
+    return regular
+
+
 GIT_OID = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
+# Git's empty tree, by object id length (SHA-1, SHA-256): the base of a range whose two ends share no history.
+EMPTY_TREE = {40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+              64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"}
 
 
 def commit_messages(base, head):
-    """(commit, message) of every commit in base..head, newest first, from one `git log` instead of one per commit (a
-    long range spent most of its time starting git). Git ends %B at a NUL byte, so NULs only separate the fields; no
-    signature check output, which log.showSignature would mix into the messages."""
-    parts = git("log", "-z", "--no-show-signature", "--format=%H%x00%B", base + ".." + head).split(b"\0")
+    """(commit, message) of every commit in base..head (every commit reachable from head when base is the empty tree),
+    newest first, from one `git log` instead of one per commit (a long range spent most of its time starting git). Git
+    ends %B at a NUL byte, so NULs only separate the fields; no signature check output, which log.showSignature would
+    mix into the messages."""
+    commits = head if base in EMPTY_TREE.values() else base + ".." + head
+    parts = git("log", "-z", "--no-show-signature", "--format=%H%x00%B", commits).split(b"\0")
     if len(parts) % 2 != 1 or parts[-1] or not all(GIT_OID.fullmatch(c) for c in parts[0:-1:2]):
         raise ValueError("unexpected git log output")
     return [(parts[i].decode(), parts[i + 1].decode("utf-8", "replace")) for i in range(0, len(parts) - 1, 2)]
 
 
 def commit_range(spec):
-    """<base>..<head>: the fork point of the two (what a branch adds on top of base), and head."""
+    """<base>..<head>: the fork point of the two (what a branch adds on top of base), and head. Two ends that share no
+    history (an orphan branch, a base left from a rewritten history) give the empty tree: all of head is scanned."""
     base, sep, head = spec.partition("..")
     if not sep or not base or not head or head.startswith("."):
         sys.exit("privacy_check: --range wants <base>..<head>")
-    head = git("rev-parse", "--verify", head + "^{commit}").decode().strip()
-    base = git("merge-base", base, head).decode().strip()
-    return base, head
+    try:
+        head = git("rev-parse", "--verify", head + "^{commit}").decode().strip()
+        base = git("rev-parse", "--verify", base + "^{commit}").decode().strip()
+    except subprocess.CalledProcessError:
+        sys.exit("privacy_check: --range %s does not name two commits; scan did not complete" % spec)
+    fork = subprocess.run(["git", "-C", ROOT, "merge-base", base, head], capture_output=True)
+    if fork.returncode == 1 and not fork.stdout:  # no common ancestor
+        return EMPTY_TREE[len(head)], head
+    if fork.returncode:
+        sys.exit("privacy_check: git merge-base failed; scan did not complete")
+    return fork.stdout.decode().strip(), head
 
 
 def git_config(key):
@@ -604,8 +939,12 @@ def commit_msg_lines(path):
 
 
 def option(name):
-    """The argument after name on the command line (None without name)."""
-    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+    """The argument after name on the command line (None without name); name as the last argument is an error."""
+    if name not in sys.argv:
+        return None
+    if sys.argv.index(name) + 1 == len(sys.argv):
+        sys.exit("privacy_check: %s wants a value" % name)
+    return sys.argv[sys.argv.index(name) + 1]
 
 
 def main():
@@ -615,21 +954,67 @@ def main():
     span = commit_range(option("--range")) if "--range" in sys.argv else None
     sources, public_words, waivable = term_sources()
     words = list(sources)
+    governance = public_admin_lines() if any(set(where) <= PUBLIC_ADMIN_SOURCES for where in sources.values()) else {}
+    if governance:
+        try:
+            regular = regular_governance_files(span[1] if span and not staged else None)
+            governance = {path: lines for path, lines in governance.items() if path in regular}
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            governance = {}
     modules = module_paths()
     if staged:
-        files = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").decode().split("\0")
+        files = git("diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z").decode().split("\0")
     elif span:
-        files = git("diff", "--name-only", "--diff-filter=ACMR", "-z", span[0], span[1]).decode().split("\0")
+        files = git("diff", "--name-only", "--diff-filter=ACMRT", "-z", span[0], span[1]).decode().split("\0")
     else:
         files = git("ls-files", "-z").decode().split("\0")
     files = list(filter(None, files))
-    snapshots = {}
     if staged or span:
+        from_git = [name for name in files if name not in SKIP_FILES]
+    else:
+        # Tracked files the worktree lacks (sparse checkout, skip-worktree, deleted but not staged): the index's copy.
+        from_git = [name for name in files if name not in SKIP_FILES and not os.path.lexists(os.path.join(ROOT, name))]
+    snapshots = {}
+    if from_git:
         try:
-            snapshots = git_file_data([name for name in files if name not in SKIP_FILES],
-                                      ":" if staged else span[1] + ":")
+            snapshot_prefix = span[1] + ":" if span and not staged else ":"
+            snapshots = git_file_data(list(dict.fromkeys(from_git + list(PUBLIC_ATTRIBUTION_SUPPORT))), snapshot_prefix)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             sys.exit("privacy_check: cannot read Git objects; scan did not complete")
+    from_git = set(from_git)
+
+    snapshot_prefix = span[1] + ":" if span and not staged else ":"
+    if staged or span:
+        attribution_support = {path: snapshots.get(path) for path in PUBLIC_ATTRIBUTION_INVENTORIES +
+                              (PUBLIC_ATTRIBUTION_HTML,)}
+        attribution_manifest = snapshots.get(PUBLIC_ATTRIBUTION_MANIFEST)
+    else:
+        attribution_support = {}
+        for path in PUBLIC_ATTRIBUTION_INVENTORIES + (PUBLIC_ATTRIBUTION_HTML,):
+            if repo_regular_file(path):
+                try:
+                    with open(os.path.join(ROOT, path), "rb") as source:
+                        attribution_support[path] = source.read()
+                except OSError:
+                    pass
+        attribution_manifest = None
+        if repo_regular_file(PUBLIC_ATTRIBUTION_MANIFEST):
+            try:
+                with open(os.path.join(ROOT, PUBLIC_ATTRIBUTION_MANIFEST), "rb") as source:
+                    attribution_manifest = source.read()
+            except OSError:
+                pass
+    attribution = public_attribution_records(attribution_manifest, attribution_support)
+    if attribution:
+        try:
+            regular_paths = git_regular_files(list(attribution) + [PUBLIC_ATTRIBUTION_MANIFEST], snapshot_prefix) \
+                if staged or span else {
+                    path for path in list(attribution) + [PUBLIC_ATTRIBUTION_MANIFEST] if repo_regular_file(path)
+                }
+        except (OSError, UnicodeDecodeError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            regular_paths = set()
+        if regular_paths != (set(attribution) | {PUBLIC_ATTRIBUTION_MANIFEST}):
+            attribution = {}
     bad, hit = [], set()
 
     def report(f, where, w):
@@ -638,18 +1023,22 @@ def main():
 
     for f in files:
         public = f.startswith(PUBLIC_DIRS)
-        allowed = [w for w in words if w not in public_words] if public else words
+        allowed = ([w for w in words if w not in public_words]
+                   if public or f in PUBLIC_SITE_DOCS else words)
         for w in problems(f, words):
             report(f, "path", w)
         if f in SKIP_FILES:
             continue
+        path = os.path.join(ROOT, f)
         try:
-            if staged or span:
+            if f in from_git:
                 data = snapshots.get(f)
                 if data is None:
                     continue
+            elif os.path.islink(path):
+                data = os.fsencode(os.readlink(path))  # the link text git records, never the file it points to
             else:
-                data = open(os.path.join(ROOT, f), "rb").read()
+                data = open(path, "rb").read()
         except (OSError, subprocess.CalledProcessError):
             continue
         npm_lock = os.path.basename(f) in NPM_LOCK_FILES
@@ -665,8 +1054,11 @@ def main():
                 bad.extend((f, n, kind) for n, kind in npm_lock_problems(lock_text))
         if modules:
             text = modules.sub("", text)
+        published_lines = governance if f in from_git or not os.path.islink(path) else {}
+        public_attribution = (f in attribution and hashlib.sha256(data).hexdigest() == attribution[f])
         for n, line in enumerate(text.splitlines(), 1):
-            for w in problems(line, allowed, emails=not public):
+            line_words = governance_words(f, line, allowed, sources, published_lines)
+            for w in problems(line, line_words, emails=not public and not public_attribution):
                 report(f, n, w)
     if span:
         try:
@@ -678,9 +1070,12 @@ def main():
                 for w in problems(line, words):
                     report("commit " + c[:9] + " message", n, w)
     lines = []
-    if message and os.path.exists(message):
+    for name, path in (("--message", message), ("--commit-msg", commit_msg)):
+        if path is not None and not os.path.isfile(path):
+            sys.exit("privacy_check: %s %s is not a file; scan did not complete" % (name, path))
+    if message is not None:
         lines.extend(enumerate(open(message).read().splitlines(), 1))
-    if commit_msg and os.path.exists(commit_msg):
+    if commit_msg is not None:
         lines.extend(commit_msg_lines(commit_msg))
     for n, line in lines:
         for w in problems(line, words):
@@ -688,7 +1083,7 @@ def main():
     for f, where, kind in bad:
         print("%s:%s: %s" % (f, where, kind))
     if bad:
-        print("privacy_check: %d hit(s). Use placeholders (<hub 地址>, me@example.com); see CLAUDE.md." % len(bad), file=sys.stderr)
+        print("privacy_check: %d hit(s). Use placeholders (<hub address>, me@example.com); see CLAUDE.md." % len(bad), file=sys.stderr)
         if hit & waivable:
             print("privacy_check: a config value that is an ordinary word and names nobody (a machine id like a room's "
                   "name) can be marked not private with a !<word> line in private-words.txt "

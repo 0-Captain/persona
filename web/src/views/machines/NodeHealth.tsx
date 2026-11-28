@@ -1,4 +1,4 @@
-// "What this computer can do" on a machine's page (docs/server/machines.md "Self-check", Moshi's Doctor tab): what `personad node doctor` finds on
+// "What this computer can do" on a machine's page (docs/server/machines.md "Doctor: what this computer can do", Moshi's Doctor tab): what `personad node doctor` finds on
 // the computer, first as features ("Approval cards on your phone", "Status and notifications", "Terminal and engine", …) with "Ready" / "Partly working" / "Problem" / "Off", then all
 // the individual checks behind "Show all checks". It checks when the page opens and on "Check again"; "Fix" (after one confirmation)
 // has the node write its own generated files again and re-check. A node too old for the self-check says so, with the
@@ -151,6 +151,7 @@ export function NodeHealth({ machine, heading }: { machine: Machine; heading: Re
                   <span className={cx("mt-[7px] size-1.5 shrink-0 rounded-full", STATE_TONE[f.state].dot)} aria-hidden />
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[13px] font-medium text-ink">{f.name}</p>
+                    {f.finding && <p className="mt-0.5 break-words text-submeta leading-relaxed text-ink-2">{f.finding}</p>}
                     <p className="mt-0.5 break-words text-[11.5px] leading-relaxed text-ink-3">{f.state === "ready" || !f.note ? f.detail : f.note}</p>
                   </div>
                   <span className={cx("inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 text-[11px] font-medium", STATE_TONE[f.state].pill)}>{FEATURE_STATE_LABEL[f.state]}</span>

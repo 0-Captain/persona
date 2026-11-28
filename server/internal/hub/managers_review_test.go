@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -438,6 +439,91 @@ func TestDefaultOwnerCache(t *testing.T) {
 	}
 }
 
+// expireOwners ages what ownerCache keeps (the default, the identities) past defaultOwnerTTL.
+func (h *Hub) expireOwners() {
+	h.owners.mu.Lock()
+	h.owners.until, h.owners.identsUntil = time.Time{}, time.Time{}
+	h.owners.mu.Unlock()
+}
+
+// rosterSettings counts the default's reads besides the roster's.
+type rosterSettings struct {
+	*rosterReads
+	settings atomic.Int32
+}
+
+func (r *rosterSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == managerDefaultKey {
+		r.settings.Add(1)
+	}
+	return r.DB.Setting(ctx, key, out)
+}
+
+// The roster's identities and the default are read once for the lists of a moment; a token the hub makes or revokes
+// shows at once, and a roster that cannot be read once the moment passed still fails what needs it.
+func TestRosterKeptAMoment(t *testing.T) {
+	h, srv, store := newBusHub(t)
+	busToken(t, h, "m-0b0b0b", "B")
+	reads := &rosterSettings{rosterReads: &rosterReads{DB: store}}
+	h.bus.idents = reads
+	managers := func() (int, []string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", srv.URL+"/api/v1/managers", nil)
+		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct{ Managers []managerInfo }
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		var ids []string
+		for _, m := range out.Managers {
+			ids = append(ids, m.ID)
+		}
+		return resp.StatusCode, ids
+	}
+	reads.lists.Store(0)
+	for range 5 {
+		if code, ids := managers(); code != 200 || !slices.Contains(ids, "m-0b0b0b") {
+			t.Fatalf("%d %v", code, ids)
+		}
+		if ids, err := h.retainedListManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
+			t.Fatalf("%v %v", ids, err)
+		}
+	}
+	if l, s := reads.lists.Load(), reads.settings.Load(); l != 1 || s != 1 {
+		t.Fatalf("10 lists read the identities %d times and the default %d times, want once each", l, s)
+	}
+
+	busToken(t, h, "m-0c0c0c", "C")
+	if _, ids := managers(); !slices.Contains(ids, "m-0c0c0c") {
+		t.Fatalf("a new token: %v", ids)
+	}
+	if _, err := h.revokeBusToken(t.Context(), "m-0b0b0b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ids := managers(); slices.Contains(ids, "m-0b0b0b") {
+		t.Fatalf("a revoked token: %v", ids)
+	}
+	if ids, _ := h.retainedListManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
+		t.Fatalf("a revoked token in the kept lists: %v", ids)
+	}
+
+	reads.away.Store(true)
+	h.expireOwners()
+	if code, _ := managers(); code != http.StatusServiceUnavailable {
+		t.Fatalf("the roster unreadable: %d", code)
+	}
+	if _, err := h.retainedListManagers(t.Context()); err == nil {
+		t.Fatal("the roster unreadable, yet the kept lists' managers")
+	}
+	reads.away.Store(false)
+	if code, ids := managers(); code != 200 || !slices.Contains(ids, "m-0c0c0c") {
+		t.Fatalf("back: %d %v", code, ids)
+	}
+}
+
 // The install script checks the download against the sha256 the hub puts in it, from the release it read: not a
 // SHA256SUMS fetched from the same place as the download (that only when the hub knows none).
 func TestManagerInstallScriptCarriesChecksums(t *testing.T) {
@@ -601,7 +687,7 @@ func TestManagerRevokeWaitsForAJoinInFlight(t *testing.T) {
 	revokeDuringJoin(t, h, store, joined.ID, move.Code)
 }
 
-// An install script carries the sums of the release on the site now: when the hub read latest.json a minute ago or
+// An install script carries the sums of the release on the site now: when the hub read the feed a minute ago or
 // more, /i/<code> reads it again (the download is the new one), at most once a minute; when that fails the old sums
 // stay. Only a read that worked counts: a periodic check that failed does not make the old release fresh.
 func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
@@ -609,18 +695,26 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 	p := newPublisher(t, "v1.2.4", 202611060900)
 	var reads atomic.Int32
 	p.asked = func(path string) {
-		if path == "/dl/latest.json" {
+		if path == testFeedPath() {
 			reads.Add(1)
 		}
 	}
 	h.build = update.Make("v1.2.3-202611021500", update.Release, "202611021500", p.srv.URL+"/dl")
 	h.upd.client = p.srv.Client()
-	name := "personad-" + runtime.GOOS + "-" + runtime.GOARCH + ".gz"
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	name := "personad-" + platform + ".gz"
+	servedName := update.ThisEdition.Served(name)
 	old := strings.Repeat("ab", 32)
+	file := update.File{Name: name, SHA256: old}
+	if servedName != name {
+		file.Served = servedName
+	}
 	setRelease := func(read time.Time) {
 		h.upd.mu.Lock()
-		h.upd.release = &update.Published{Manifest: &update.Manifest{Version: "v1.2.3", Build: 202611021500,
-			Files: map[string]update.File{runtime.GOOS + "-" + runtime.GOARCH: {Name: name, SHA256: old}}}}
+		h.upd.release = &update.Published{Manifest: &update.Manifest{
+			Version: "v1.2.3", Build: 202611021500, Edition: update.ThisEdition.Marker(),
+			Files: map[string]update.File{platform: file},
+		}}
 		h.upd.lastCheck, h.upd.releaseRead, h.upd.refreshTried = read, read, time.Time{}
 		h.upd.mu.Unlock()
 	}
@@ -640,12 +734,18 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 		return string(b)
 	}
 	// The sha256 of the bytes the site serves for this computer now.
-	resp, err := http.Get(p.srv.URL + "/dl/" + name)
+	resp, err := http.Get(p.srv.URL + "/dl/" + servedName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	served, _ := io.ReadAll(resp.Body)
+	served, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetch %s: HTTP %d", servedName, resp.StatusCode)
+	}
 	sum := sha256.Sum256(served)
 	newer := hex.EncodeToString(sum[:])
 	reads.Store(0)
@@ -660,7 +760,7 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 	setRelease(time.Now().Add(-6 * time.Hour))
 	fresh("read 6 hours ago")
 	if n := reads.Load(); n != 1 {
-		t.Fatalf("latest.json read %d times", n)
+		t.Fatalf("release feed read %d times", n)
 	}
 	// Read 2 minutes ago (the release came out since): read again too.
 	setRelease(time.Now().Add(-2 * time.Minute))
@@ -686,7 +786,7 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 		}
 	}
 	if n := reads.Load(); n != 1 {
-		t.Fatalf("tried latest.json %d times within a minute", n)
+		t.Fatalf("tried the release feed %d times within a minute", n)
 	}
 	if s := script(); !strings.Contains(s, "A release may have come out since the hub last checked") {
 		t.Fatalf("the mismatch message:\n%s", s)

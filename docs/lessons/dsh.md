@@ -2,6 +2,9 @@
 
 Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runtime support (`server/internal/node/runtimes.go`, `integrations/runtime-sdk`, spec in `docs/integrations/runtimes.md`).
 
+- **A native rename can leave an earlier summary intact** (#8902). Grok's `_x.ai/session/rename` persists the current name in `generated_title` and marks it manual, but can keep the earlier `session_summary`. Register the SDK's rename handler, wait for native success, and prefer `generated_title` on every scan. Test a second rename followed by a fresh runtime, as a first rename alone can populate both fields and hide the bug.
+
+- **A session's directory does not attach it to a DSH workspace** (#5485). `sessionController.create({cwd})` leaves it ungrouped even when a workspace has that path. Use the registry's existing `resolveByPath` (exact canonical path, including symlinks), then pass only `{workspaceId}` for a match: DSH rejects both fields together. Only `ENOENT` keeps the controller's supported new-directory creation path; other lookup failures must not create an ungrouped session as if nothing matched. Verify the actual registry/controller and persisted `sessionIds`, not just a fake controller accepting a directory.
 - **DSH approvals / questions are a responder chain, not a broadcast** (`approval/request` and `user-questions/request` are Cordis waterfalls: they run in registration order and stop at whoever doesn't call `next()`).
   The browser link in the chain only withdraws its card when the request's own `signal` ends; the plugin can't withdraw it on the browser's behalf. So the phone and the Web GUI can't "both pop up, first answer wins". The plugin can only go to the phone first,
   and call `next()` once the phone hands it back to the computer or it expires. The plugin needs `prepend: true` to get ahead of the browser (the browser only registers its listener when it connects).
@@ -20,7 +23,7 @@ Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runti
   answer requests with `tools` (the Agent's own) separately from those without (side calls like the title), or the scripted tool calls get consumed by the title request and the order falls apart.
 - **`blocked` makes the hub fabricate a terminal card** (found 2026-11-01 when merging the Codex source into master): for a `blocked` session with no matching card, the hub reads the screen
   and fabricates a "terminal is waiting for you" card. While a DSH question waits for someone in its own web page, the session is `blocked` and `session.screen` returns an empty screen, so an extra blank terminal card shows up on the phone.
-  Now sources without terminal capability (`capabilities.terminal` false) never get one; the manager makes these cards (`assistant.syncScreenInteractions` in `assistant/fleet_ix.go`). An end-to-end test with the harness acting as hub can't catch hub-side or manager-side problems like this;
+  Now sources without terminal capability (`capabilities.terminal` false) never get one; the manager makes these cards (`assistant.syncScreenInteractions` in `assistant/fleet_ix_screen.go`). An end-to-end test with the harness acting as hub can't catch hub-side or manager-side problems like this;
   when adding such behavior, add a case to that side's tests (`hub/runtime_test.go`, or `assistant/fleet_cards_test.go`, e.g. `TestNoScreenCardWithoutATerminal`).
 - **A card without `agent` is drawn as Claude's**: iOS / Android / web all offer "Always Allow in Session" on approval cards without `agent`. DSH can only treat that as "allow once", so pressing it still asks again.
   node tags runtime cards with `agent` / `agent_label`, and the apps only offer "always allow" on Claude's cards or cards with `always_label`.
@@ -56,10 +59,15 @@ Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runti
 - **DSH plugin management can't be called from a session driven by the phone** (2026-11-02): when enabling `persona-dsh-runtime` in plugin management, DSH's hot reload uses `AsyncLocalStorage` to mark "inside a transaction",
   and the socket the plugin creates inside the transaction carries that mark into every later callback. Every turn started by a message coming in through the plugin (sent from the phone) is treated as "still inside the transaction", so `plugin_manager`'s
   `set_bundle` always reports `HMR transactions cannot be nested`, and sending a sub-agent to call it fails the same way (it inherits the same context). Messages sent from the DSH web page are unaffected.
-  Plugins installed by link aren't in hot reload's watched directory either, so swapping files doesn't reload them. So the plugin updates itself (`docs/integrations/dsh.md` ("Auto-update")) instead of relying on plugin management.
+  Plugins installed by link aren't in hot reload's watched directory either, so swapping files doesn't reload them. So the plugin updates itself (`docs/integrations/dsh.md` ("Automatic updates")) instead of relying on plugin management.
 - **Re-importing the same path in the same process gets the old code** (same day): Node's ESM cache is keyed by URL, even if the file changed. When the plugin reloads inside DSH (plugin management off and on again),
   the `lib/dsh.js` imported earlier is still the first copy, and the new version is swapped in for nothing. So the loader loads from `<store>/<hash>/`, and the bundled copy is copied there first too: when the content changes, the path changes.
   The loader's unit test found this (change the bundled file, start another loader in the same process, and it still runs the old version).
 - **When a pi extension sends itself a `/command`, a command that doesn't exist becomes a message to the model** (2026-11-02, pi auto-update): pi only gives extensions `reload()` inside a command context, so to switch versions the extension
   registers a command and runs it on itself with `pi.sendUserMessage("/persona-reload", {expandPromptTemplates: true})`. pi looks for an extension command first and, if none is found, hands the string to the model as a user message,
   so only send it to sessions that really registered the command (an old pi without `registerCommand` doesn't switch). pi-web rejects reload while it is replying; wait until between turns.
+- **An entry check that compares `argv[1]` with `import.meta.url` as given skips the program under a symlink** (2026-11-22, #12848): Node loads the
+  entry module by its real path but leaves `process.argv[1]` as typed, so on a machine whose home is a symlink (common on Linux) the built-in
+  opencode companion skipped `main()` and exited 0 without a word, and the node started it again every minute. Compare
+  `realpathSync(process.argv[1])` with `realpathSync(fileURLToPath(import.meta.url))`, returning false when `argv[1]` has no file. A test that
+  starts the script through a symlinked directory catches it; one that starts it from the checkout passes unless the checkout's own path has a symlink.

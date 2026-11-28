@@ -6,10 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- moving a machine or a source to another manager ----
@@ -95,6 +100,12 @@ func (h *Hub) moveMachine(ctx context.Context, mid, to string) (from string, err
 	if h.knownEntry(mid) == nil {
 		return "", errNotMovable
 	}
+	// Not while it switches, and no switch begins until the move is done (link_switch.go).
+	release, err := h.holdLinkSwitch(ctx, mid)
+	if err != nil {
+		return h.entryOwner(mid), err
+	}
+	defer release()
 	h.moving.managers.RLock() // not while its manager is being removed (removingManager)
 	defer h.moving.managers.RUnlock()
 	d := &h.devices
@@ -120,6 +131,12 @@ func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from strin
 	from = h.entryOwner(mid)
 	if from == to {
 		return from, nil
+	}
+	if err := h.carryEngine(ctx, mid, from, to); err != nil {
+		return from, err
+	}
+	if err := h.retireShareMachine(ctx, mid); err != nil {
+		return from, err
 	}
 	if h.keptBy(mid) != "" && h.cfgEntry(mid) == nil { // its manager keeps it (machines_kept.go)
 		if err := h.moveKept(ctx, mid, from, to); err != nil {
@@ -156,8 +173,7 @@ func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from strin
 	// A manager that keeps its own list does not go by the hand-over: from lets it go here, and to is put it from
 	// hub.json once it reports (settleOwnList, after this move).
 	if h.keepsList(from) {
-		var out devicewire.MachineRemoved
-		if err := h.keeperCall(ctx, from, devicewire.MethodMachinesRemove, devicewire.MachineRef{MachineID: mid}, &out); err != nil {
+		if _, err := keeperCall(ctx, h, from, devicewire.MachinesRemoveMethod, devicewire.MachineRef{MachineID: mid}); err != nil {
 			h.logf("managers: [%s] moved away from %s, which could not take it out of its own list: %v", mid, from, err)
 		}
 	}
@@ -165,6 +181,32 @@ func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from strin
 		go h.settleOwnList(to)
 	}
 	return from, nil
+}
+
+// carryEngine puts machine mid's engine choice, as from keeps it, in to before the move (#3611): each manager keeps its
+// machines' choices in its own settings, and a machine its new manager has none for would go back to herdr. A from that
+// can't say (offline, removed, older) leaves to as it is, logged: a move away from a broken manager still goes; so does
+// a to too old to keep one. A choice to fails to take stops the move, so a change of owner never changes the engine.
+func (h *Hub) carryEngine(ctx context.Context, mid, from, to string) error {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	got, err := buswire.Call(cctx, h.managerCaller(from), devicewire.EngineGetMethod, devicewire.MachineRef{MachineID: mid})
+	if err != nil {
+		h.logf("managers: [%s] engine choice not carried from %s: %v", mid, from, err)
+		return nil
+	}
+	if got.Choice == nil {
+		return nil
+	}
+	_, err = buswire.Call(cctx, h.managerCaller(to), devicewire.EnginePutMethod, devicewire.MachineEngine{MachineID: mid, Choice: got.Choice})
+	if re := (*rpc.Error)(nil); errors.As(err, &re) && re.Code == bus.CodeUnknownMethod {
+		h.logf("managers: [%s] %s is too old to keep its engine choice: moved without it", mid, to)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s could not take machine %s's engine choice: %w", to, mid, err)
+	}
+	return nil
 }
 
 // readOwnersMoving reads the owners if the hub could not when it started, and hands the machines another manager
@@ -206,6 +248,7 @@ func (h *Hub) machineHandedOver(mid, to string) {
 		h.sessionsChanged(m)
 	}
 	h.devicesConfigChanged()
+	h.fleetClientsRefresh()
 }
 
 // releaseMachines gives the machines removed manager id carried back to the carrier. Called under removingManager.
@@ -246,6 +289,7 @@ func (h *Hub) releaseMachines(ctx context.Context, id string) {
 		}
 		h.forgetMachineEntry(mid)
 		h.machineGone(mid)
+		h.dropPending(ctx, mid, "gone with the manager that kept it") // no pending place or Persona Link left behind
 		h.logf("managers: [%s] kept by %s in its own list: gone with it", mid, id)
 	}
 	for _, mid := range mine {
@@ -280,25 +324,36 @@ func (h *Hub) withdrawCardsOn(mid, to string) {
 	}
 	f := &h.reported
 	f.mu.Lock()
-	var gone []string
+	var gone []proto.Interaction
+	withdrawn := map[string]bool{}
 	for id, ix := range f.interactions {
 		if cmp.Or(ix.Manager, assistantwire.AssistantID) == to {
 			continue
 		}
 		if ix.MachineID == mid || ix.MachineID == "" && ix.SessionID != "" && on[ix.SessionID] {
-			gone = append(gone, id)
+			gone = append(gone, ix)
+			withdrawn[id] = true
+			delete(f.interactions, id)
+		}
+	}
+	for id, ix := range f.interactions {
+		if withdrawn[ix.MirrorOf] {
+			// A display copy lives at Main's destination, not on the moved
+			// machine. It must end with its authoritative card nonetheless.
+			gone = append(gone, ix)
 			delete(f.interactions, id)
 		}
 	}
 	f.mu.Unlock()
-	for _, id := range gone {
-		h.broadcast(map[string]any{"type": "interaction_resolved", "id": id})
+	for _, ix := range gone {
+		h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
 	}
 }
 
 // forgetMachineOwner drops who carries machine mid, a hub.json entry removed (removeMachineLive): an entry added
 // again later starts at the carrier.
 func (h *Hub) forgetMachineOwner(ctx context.Context, mid string) {
+	_ = h.retireShareMachine(ctx, mid)
 	d := &h.devices
 	d.moving.Lock()
 	defer d.moving.Unlock()

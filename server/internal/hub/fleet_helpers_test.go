@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,12 +43,21 @@ func reportResolved(t *testing.T, h *Hub, id, by string) {
 	busEvents[assistantwire.EventFleetResolved](h, nil, b)
 }
 
+func reportResolvedAt(t *testing.T, h *Hub, id string, at time.Time) {
+	t.Helper()
+	b, _ := json.Marshal(assistantwire.FleetResolved{ID: id, CreatedAt: at})
+	busEvents[assistantwire.EventFleetResolved](h, nil, b)
+}
+
 // reportLive is the manager's fleet.live.
 func reportLive(t *testing.T, h *Hub, st FleetState, stats FleetStats) {
 	t.Helper()
 	b, _ := json.Marshal(assistantwire.FleetLive{State: st, Stats: stats})
 	busEvents[assistantwire.EventFleetLive](h, nil, b)
 }
+
+// applyDeviceStates is applyDeviceStatesFrom the manager that carries hub.json's machines.
+func (h *Hub) applyDeviceStates(st devicewire.States) { h.applyDeviceStatesFrom(devicesOwner, st) }
 
 // testAsks plays the manager for the hub's own cards in the hub's tests (Hub.askVia): a card is shown to the apps
 // (fleet.interaction) and waits for h.resolve.
@@ -133,7 +143,10 @@ func (h *Hub) mcpTools(assistant bool) []proto.Tool {
 	agents, assistantOnly := fakeExtOf(h).AgentTools(ctx, assistant) // the extensions' (the manager's, faked)
 	tools := append(h.phoneToolList(), agents...)
 	if !assistant {
-		for _, n := range []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread"} { // the agents' own, the manager's (assistant AgentTools)
+		for _, n := range []string{
+			"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel",
+			"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread",
+		} { // the agent tools the manager lists (assistant mcpTools and AgentTools)
 			t := prompts.Tool(n)
 			tools = append(tools, proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 		}
@@ -151,7 +164,7 @@ func (h *Hub) callTool(ctx context.Context, machineID, name string, args json.Ra
 		return r
 	}
 	b, _ := json.Marshal(map[string]any{"name": name, "args": args})
-	out, ok, err := h.fleetAppCall(ctx, assistantwire.AppCall{AppID: assistantwire.AppPhone, Method: assistantwire.PhoneCall, Params: b})
+	out, ok, err := h.fleetAppCall(ctx, assistantwire.AssistantID, assistantwire.AppCall{AppID: assistantwire.AppPhone, Method: assistantwire.PhoneCall, Params: b})
 	if !ok || err != nil {
 		return proto.TextResult("unknown tool "+name, true)
 	}

@@ -8,6 +8,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 func termClient(h *Hub, role string) *client {
@@ -97,6 +101,8 @@ func TestPaneScreenReadsNeedAFullDevice(t *testing.T) {
 	}
 }
 
+// A full device's; cwd (#5832) only to a node with pane_cwd and new_space (#6362) only to one with pane_new_space,
+// else node_outdated before the node is asked.
 func TestNewShellIsAFullDevicesAndNamesNoDirectory(t *testing.T) {
 	tn := newTermNode(t)
 	h := tn.hub
@@ -119,6 +125,18 @@ func TestNewShellIsAFullDevicesAndNamesNoDirectory(t *testing.T) {
 	}
 	if got := tn.await(t, 1); len(got) != 1 || got[0] != "panes.new" {
 		t.Errorf("node log = %q", got)
+	}
+	m.mu.Lock()
+	m.info.Protocol, m.info.Capabilities = 1, nil // a node from before pane_cwd
+	m.mu.Unlock()
+	if code := post(roleFull, `{"workspace_id":"w1","cwd":"~/proj"}`); code != http.StatusConflict {
+		t.Errorf("cwd to an old node: %d, want 409", code)
+	}
+	m.mu.Lock()
+	m.info.Protocol, m.info.Capabilities = 1, []string{nodeproto.PaneCwd} // has pane_cwd, not pane_new_space (#6362)
+	m.mu.Unlock()
+	if code := post(roleFull, `{"kind":"herdr","cwd":"~","new_space":true}`); code != http.StatusConflict {
+		t.Errorf("new_space to a node without pane_new_space: %d, want 409", code)
 	}
 }
 
@@ -144,17 +162,25 @@ var actionBodies = map[string]string{
 	"tabs/close":       `{"tab_id":"w1:t2"}`,
 	"tabs/rename":      `{"tab_id":"w1:t2","label":"build"}`,
 	"worktree/prepare": `{"workspace_id":"w1"}`,
+	"worktree/source":  `{"workspace_id":"w1","kind":"orca"}`,
+	"worktree/preset":  `{"workspace_id":"w1","kind":"orca","name":"UI","directories":"src"}`,
+	"worktree/delete":  `{"workspace_id":"w1","kind":"orca","preview":true}`,
 	"worktree/rename":  `{"workspace_id":"w1","kind":"orca","name":"Renamed tree"}`,
 	"worktree/create":  `{"workspace_id":"w1","branch":"feat/x","path":"/tmp/wt/feat-x"}`,
 	"worktree/add":     `{"cwd":"/tmp/proj","name_hint":"fix the crash"}`,
 	"worktree/status":  `{"cwd":"/tmp/wt/persona-fix-the-crash"}`,
 	"worktree/remove":  `{"path":"/tmp/wt/persona-fix-the-crash","delete_branch":true}`,
+	// #4754 Close finished terminals: the panes the user confirmed
+	"panes/close_finished": `{"panes":"w1:p4,w2:p1"}`,
 }
 
 func postAction(h *Hub, role, path, body string) int {
+	return postActionAs(h, principal{Role: role, ID: "dev"}, path, body)
+}
+func postActionAs(h *Hub, actor principal, path, body string) int {
 	r := httptest.NewRequest("POST", "/api/v1/machines/m1/"+path, strings.NewReader(body))
 	r.SetPathValue("mid", "m1")
-	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: role, ID: "dev"}))
+	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, actor))
 	w := httptest.NewRecorder()
 	h.nodeAction(nodeActions[path])(w, r)
 	return w.Code
@@ -172,6 +198,24 @@ func TestNodeActionsAreMountedOnTheHTTPRouter(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Errorf("mounted route %s: HTTP %d", path, w.Code)
 		}
+	}
+}
+
+func TestHerdrWorkspaceCloseModeIsForwardedAsAStrictBoolean(t *testing.T) {
+	tn := newTermNode(t)
+	if code := postAction(tn.hub, roleFull, "worktree/delete", `{"workspace_id":"w1","kind":"herdr","preview":true,"close_only":true}`); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	tn.await(t, 1)
+	var got map[string]any
+	if err := json.Unmarshal([]byte(tn.args["worktree.delete"]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["close_only"] != true || got["kind"] != "herdr" {
+		t.Fatal(got)
+	}
+	if code := postAction(tn.hub, roleFull, "worktree/delete", `{"workspace_id":"w1","kind":"herdr","preview":true,"close_only":"true"}`); code != http.StatusBadRequest {
+		t.Fatal(code)
 	}
 }
 
@@ -198,7 +242,7 @@ func TestNodeActionsNeedAFullDevice(t *testing.T) {
 		}
 	}
 	want := map[string]bool{"panes.close": true, "panes.split": true, "panes.agent": true, "panes.git": true, "tabs.close": true, "tabs.rename": true,
-		"worktree.prepare": true, "worktree.create": true, "worktree.add": true, "worktree.status": true, "worktree.remove": true}
+		"worktree.source": true, "worktree.preset": true, "worktree.delete": true, "worktree.rename": true, "worktree.prepare": true, "worktree.create": true, "worktree.add": true, "worktree.status": true, "worktree.remove": true}
 	for _, m := range tn.await(t, len(want)) {
 		delete(want, m)
 	}
@@ -250,6 +294,84 @@ func TestNodeActionsPassOnlyTheirFields(t *testing.T) {
 	}
 }
 
+// Removing a closed Agent's worktree on a runtime engine waits for the runtime's archive as deleting one does (the
+// node gives both 145 s): the hub gives the user's request as long, not an answer of its own first (#8135).
+func TestWorktreeRemoveWaitsAsLongAsDelete(t *testing.T) {
+	if remove, del := nodeActions["worktree/remove"].timeout, nodeActions["worktree/delete"].timeout; remove < del {
+		t.Fatalf("worktree/remove %s, worktree/delete %s", remove, del)
+	}
+}
+
+func TestHerdrCleanupPreviewUsesTheAuthenticatedDevice(t *testing.T) {
+	tn := newTermNode(t)
+	store := newPairStore()
+	tn.hub.store = store
+	tn.hub.cfg = &Config{Token: "synthetic-master"}
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev", Role: roleFull}, hashToken("synthetic-enrolled-phone")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreatePairToken(t.Context(), hashToken("jp_synthetic"), time.Now().Add(time.Hour), ""); err != nil {
+		t.Fatal(err)
+	}
+	phone, ok := tn.hub.authenticate(t.Context(), "synthetic-enrolled-phone")
+	if !ok || !phone.registeredDevice {
+		t.Fatal("missing authenticated device")
+	}
+	for i, c := range []struct{ body, want string }{
+		{`{"kind":"herdr","locale":"en","workspace_id":"w","preview":true,"preview_device":"other"}`, `{"kind":"herdr","locale":"en","preview":true,"preview_device":"dev","workspace_id":"w"}`},
+		{`{"kind":"herdr","locale":"en","workspace_id":"w","reconcile":true,"revoke_preview":true,"preview_token":"token","preview_device":"other"}`, `{"kind":"herdr","locale":"en","preview_device":"dev","preview_token":"token","reconcile":true,"revoke_preview":true,"workspace_id":"w"}`},
+		{`{"kind":"orca","locale":"en","workspace_id":"w","preview":true,"preview_device":"dev"}`, `{"kind":"orca","locale":"en","preview":true,"workspace_id":"w"}`},
+	} {
+		if code := postActionAs(tn.hub, phone, "worktree/delete", c.body); code != http.StatusOK {
+			t.Fatalf("HTTP %d for %s", code, c.body)
+		}
+		tn.await(t, i+1)
+		tn.mu.Lock()
+		got := tn.args["worktree.delete"]
+		tn.mu.Unlock()
+		if got != c.want {
+			t.Fatalf("node received %s, want %s", got, c.want)
+		}
+	}
+	for _, body := range []string{
+		`{"kind":"herdr","workspace_id":"w","reconcile":true,"revoke_preview":"true","preview_token":"token"}`,
+		`{"kind":"herdr","workspace_id":"w","revoke_preview":true,"preview_token":"token"}`,
+		`{"kind":"herdr","workspace_id":"w","reconcile":true,"revoke_preview":true}`,
+		`{"kind":"herdr","workspace_id":"w","reconcile":true,"revoke_preview":true,"force":true,"preview_token":"token"}`,
+		`{"kind":"orca","workspace_id":"w","reconcile":true,"revoke_preview":true,"preview_token":"token"}`,
+	} {
+		if code := postAction(tn.hub, roleFull, "worktree/delete", body); code != http.StatusBadRequest {
+			t.Fatalf("malformed request HTTP %d: %s", code, body)
+		}
+	}
+	if got := tn.await(t, 3); len(got) != 3 {
+		t.Fatalf("malformed flag reached node: %v", got)
+	}
+	preview := `{"kind":"herdr","workspace_id":"w","locale":"en","preview":true,"preview_device":"dev"}`
+	for i, token := range []string{"synthetic-master", "jp_synthetic"} {
+		actor, ok := tn.hub.authenticate(t.Context(), token)
+		if !ok || actor.registeredDevice || actor.Role != roleFull {
+			t.Fatalf("unexpected principal for legacy full credential: %+v", actor)
+		}
+		if code := postActionAs(tn.hub, actor, "worktree/delete", preview); code != http.StatusOK {
+			t.Fatal(code)
+		}
+		tn.await(t, i+4)
+		tn.mu.Lock()
+		got := tn.args["worktree.delete"]
+		tn.mu.Unlock()
+		if got != `{"kind":"herdr","locale":"en","preview":true,"workspace_id":"w"}` {
+			t.Fatalf("unregistered credential gained preview ownership: %s", got)
+		}
+	}
+	if code := postActionAs(tn.hub, principal{Role: roleExtension, ID: "extension:example"}, "worktree/delete", preview); code != http.StatusForbidden {
+		t.Fatalf("extension HTTP %d", code)
+	}
+	if got := tn.await(t, 5); len(got) != 5 {
+		t.Fatalf("extension reached native checkout: %v", got)
+	}
+}
+
 // Not on the lists of what an answer-only device may call, and credentials-only in the extension scopes.
 func TestNodeActionRoutesAreFullCredentialsOnly(t *testing.T) {
 	data, err := os.ReadFile("testdata/route_scopes.txt")
@@ -283,7 +405,8 @@ func TestWorktreeCreatePassesOnlyItsFields(t *testing.T) {
 	tn.mu.Lock()
 	got := tn.args["worktree.create"]
 	tn.mu.Unlock()
-	if got != `{"branch":"feat/x","kind":"herdr","path":"/tmp/wt/feat-x","workspace_id":"w1"}` {
+	// and the language its refusals are written in: the user's, the request naming none (nodeAction)
+	if got != `{"branch":"feat/x","kind":"herdr","locale":"zh-Hans","path":"/tmp/wt/feat-x","workspace_id":"w1"}` {
 		t.Errorf("the node was sent %s", got)
 	}
 	for _, role := range []string{roleAnswer, roleLink, roleExtension} {
@@ -296,6 +419,44 @@ func TestWorktreeCreatePassesOnlyItsFields(t *testing.T) {
 	}
 	if got := tn.await(t, 1); len(got) != 1 {
 		t.Errorf("a refused request reached the node: %q", got)
+	}
+}
+
+// The node writes its worktree refusals in the request's language: the locale the client sent, else its
+// Accept-Language; only to the actions that take one (a new agent's worktree among them).
+func TestNodeActionsSendTheRequestsLanguage(t *testing.T) {
+	tn := newTermNode(t)
+	post := func(path, body, accept string) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/v1/machines/m1/"+path, strings.NewReader(body))
+		r.SetPathValue("mid", "m1")
+		if accept != "" {
+			r.Header.Set("Accept-Language", accept)
+		}
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: roleFull, ID: "dev"}))
+		w := httptest.NewRecorder()
+		tn.hub.nodeAction(nodeActions[path])(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s = %d", path, w.Code)
+		}
+		tn.await(t, 1)
+		tn.mu.Lock()
+		raw := tn.args[nodeActions[path].method]
+		tn.mu.Unlock()
+		got := map[string]any{}
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := post("worktree/add", `{"cwd":"/tmp/proj","kind":"paseo"}`, "ja-JP,ja;q=0.9"); got["locale"] != "ja" || got["kind"] != "paseo" {
+		t.Errorf("add: %v", got)
+	}
+	if got := post("worktree/create", `{"workspace_id":"w1","branch":"x","path":"/tmp/wt/x","locale":"en"}`, "ja"); got["locale"] != "en" {
+		t.Errorf("the client's own locale: %v", got)
+	}
+	if got := post("worktree/status", `{"cwd":"/tmp/proj"}`, "ja"); got["locale"] != nil {
+		t.Errorf("an action that takes no language was sent one: %v", got)
 	}
 }
 
@@ -324,7 +485,7 @@ func TestAutomaticWorktreeCreateRequiresABooleanFlagAndFullCredentials(t *testin
 	tn.mu.Lock()
 	got := tn.args["worktree.create"]
 	tn.mu.Unlock()
-	if got != `{"auto_name":true,"kind":"orca","parent_workspace_id":"folder","workspace_id":"w1"}` {
+	if got != `{"auto_name":true,"kind":"orca","locale":"zh-Hans","parent_workspace_id":"folder","workspace_id":"w1"}` {
 		t.Fatalf("automatic create fields: %s", got)
 	}
 }

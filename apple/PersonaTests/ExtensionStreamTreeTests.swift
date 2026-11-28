@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 @MainActor @Suite struct ExtensionStreamTreeTests {
     typealias Raw = ExtensionStreamJSON
@@ -104,11 +105,12 @@ import Testing
         #expect(try raw("1000e-5").numeric?.integer == false)
     }
 
-    @Test func declarationsDoNotAdvertiseUndrawnMediaOrHTML() {
+    @Test func declarationsAdvertiseOnlyWhatTheAppDraws() {
         #expect(!ExtensionPageStream.components.contains("html"))
-        #expect(!ExtensionPageStream.components.contains("image"))
-        #expect(!ExtensionPageStream.components.contains("grid"))
-        #expect(!ExtensionPageStream.components.contains("carousel"))
+        // UI version 6's pictures and tiles: drawn on iOS (#827).
+        for media in ["image", "grid", "carousel"] {
+            #expect(ExtensionPageStream.components.contains(media))
+        }
         let watchFeatures = LiveConnection.queryItems(EventCursor()).first?.value ?? ""
         #expect(!watchFeatures.contains(ExtensionPageStream.feature))
         let appFeatures = LiveConnection.queryItems(EventCursor(), extensionStream: true).first?.value ?? ""

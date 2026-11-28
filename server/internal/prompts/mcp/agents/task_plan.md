@@ -1,4 +1,18 @@
-Hand the user a plan of one or more tasks for agents on their computers, instead of starting agents yourself. Use it for any work that takes an agent (code, research in a repo, anything longer than a few tool calls); one task per independent piece of work. Check machines_list for current machine resources and availability before choosing a machine. Fill in every field from what you know (the knowledge base, agents_list: which machine works in which directory, the user's habits); the user sees each choice as a chip they can change, with your one-line reason. Read-only tasks, tasks the user asked for themselves (user_requested), and kinds the user told you to start without asking, start at once; the rest wait as a card for the user's 开始. Either way this returns at once: don't wait, carry on. Each queued task is a todo (todo id) whose progress shows in your context snapshot; send to a task's agent with agent_send. Quick things you can do with a tool yourself (a reminder, an event) are not tasks. A task stays on its requested machine by default (machine_policy=fixed), including retries. An unavailable launcher fails there; do not reroute machine-local work. Use machine_policy=flexible only when the task may run on another computer: a failed health check can then move it, and its why says so. The response confirms queued dispatch, not a successful Agent start; inspect the task outcome. From the main conversation you supervise what you hand out: give each task done_when (results you can check) and expect_minutes; you get a 督办 message when one needs you, and you close it with task_review, not by repeating its agent's words. The answer lists work already going on that looks like the same task: check it before you let both go on. A todo this conversation opened that has no agent yet (one opened from a Lark topic: the message that handed it to you names its id) is the task's own: give that id as the task's todo_id and the agent works on it, instead of a new todo being made; any other todo_id is refused with why.
+Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse suitable Agents via agent_send. Keep reminders and events separate.
+
+An explicit machine is fixed by default. Use flexible for portable work or omit machine for automatic placement. Leads own their tasks and escalate needs_user to main. Main can select a lead (agent_transfer persists). Use supervision_policy for incompatible leads. Match open issue or PR work with continues, todo_id or distinct_from. Other duplicate hints are advisory.
+
+Writable tasks need done_when and read-only tasks need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.
+
+Edits need readonly=false and write permission. With readonly, Claude/agy uses bypassPermissions, Codex uses plan unless assistant.readonly_mode=prompt, and pi/cursor refuse. A leader can plan and review direct workers.
+
+Use repositories_list or repository_get when needed. An explicit repository URL or path takes precedence. Set machine and cwd separately from bindings. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Only the owner can close terminals on acceptance.
+
+Pass todo_id with a saved backend or container operation_id. Repositories for a new container must be ready. Host selects an enabled engine.
+
+Workspace new isolates and can name a branch (default task/<todo id>). Existing needs a clean, unused checkout. Queue waits FIFO if requested or the owner waits. Scratch uses a managed isolated dir (omit cwd). None creates nothing. Omit for none on readonly or the writable default (new if busy). Engine setup failure stops dispatch. Acceptance keeps workspaces. Respect org read-only refusals.
+
+`wait_seconds` observes up to 50 seconds after dispatch. Inline observation includes `completed` with this input's `reply`, `question` with a pending `interaction_id`, or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session ids. Observation never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out rather than return an unrelated reply. Only an immediately dispatchable single task waits.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -7,6 +21,15 @@ Hand the user a plan of one or more tasks for agents on their computers, instead
     "tasks"
   ],
   "properties": {
+    "wait_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0/omitted: normal receipt"
+    },
+    "supervisor": {
+      "type": "string",
+      "description": "optional leader id (assistant.leaders), selected by main; omitted: planning lead or main"
+    },
     "tasks": {
       "type": "array",
       "minItems": 1,
@@ -16,67 +39,123 @@ Hand the user a plan of one or more tasks for agents on their computers, instead
         "required": [
           "title",
           "prompt",
-          "machine",
-          "cwd",
+          "role",
           "readonly",
           "user_requested",
           "why"
         ],
+        "anyOf": [
+          {"required": ["cwd"]},
+          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string", "enum": ["scratch"]}}},
+          {"type": "object", "required": ["workspace", "todo_id"], "properties": {"workspace": {"type": "object", "required": ["backend"]}}},
+          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "object", "required": ["container"]}}}
+        ],
         "properties": {
           "title": {
             "type": "string",
-            "description": "the task in a short line the user reads on the card (Chinese, under 20 characters)"
+            "description": "{{if eq .Lang "en"}}Card title in English, under 20 characters.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Card title in Chinese, under 20 characters.{{end}}"
           },
+          "context": {"type": "string", "description": "extra facts; no project background"},
           "prompt": {
             "type": "string",
-            "description": "the agent's first message: everything it needs to do the task without asking you"
+            "description": "goal, bounds and facts; manager adds context, criteria and rules"
+          },
+          "skip_project_memory": {
+            "type": "boolean",
+            "description": "default false; true skips project/direction memory in prompt"
           },
           "machine": {
             "type": "string",
-            "description": "machine id; fixed target by default"
+            "description": "Machine id; omit for automatic placement."
           },
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed (default): keep this machine through preview, dispatch and retries; fail there if unavailable. flexible: explicitly permit health-based placement on another computer, only for work that is portable"
+            "description": "fixed (default) or flexible (health-based moves for portable work)"
+          },
+          "placement_constraints": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional auto-placement constraints when machine is omitted.",
+            "properties": {
+              "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
+              "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+              "require_hub": {"type": "boolean", "description": "default false (excludes hub)"},
+              "workload": {"type": "string", "enum": ["light", "standard", "heavy"]},
+              "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
+            }
           },
           "cwd": {
             "type": "string",
-            "description": "the project directory: absolute path or ~/…"
+            "description": "Abs or ~/ dir; omit for scratch/backend/container."
+          },
+          "workspace": {
+            "type": ["string", "object"],
+            "description": "policy; existing: path/id",
+            "oneOf": [
+              { "type": "string", "enum": ["new", "none", "scratch"] },
+              { "type": "object", "required": ["backend"], "additionalProperties": false, "properties": { "backend": { "type": "object", "required": ["operation_id"], "additionalProperties": false, "properties": { "operation_id": { "type": "string", "minLength": 1 }, "host": { "type": "string" } } } } },
+              { "type": "object", "required": ["container"], "additionalProperties": false, "properties": { "container": { "type": "object", "additionalProperties": false, "properties": { "selected_repo_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }, "operation_id": { "type": "string", "minLength": 1 }, "host": { "type": "string" } } } } },
+              { "type": "object", "required": ["existing"], "additionalProperties": false, "properties": { "existing": { "type": "string", "minLength": 1 }, "queue": { "type": "boolean" } } },
+              { "type": "object", "required": ["new"], "additionalProperties": false, "properties": { "new": { "type": "object", "additionalProperties": false, "properties": { "branch": { "type": "string" } } } } }
+            ]
           },
           "launcher": {
             "type": "string",
-            "description": "launcher name; empty: the default"
+            "description": "listed launcher; empty: default/fallback, claude first"
+          },
+          "host": {
+            "type": "string",
+            "description": "agy (companion) or enabled engine"
           },
           "model": {
             "type": "string",
-            "description": "model id (an alias such as opus, or a gateway's own id; letters, digits and . _ - / : @ [ ] only, or a leading ~ as in ~vendor/model-latest); empty: the launcher's default"
+            "description": "model id/alias; empty: launcher default"
           },
+          "model_aliases": {"type":"object","description":"Claude Code IDs: sonnet_model, haiku_model, opus_model, fable_model, subagent_model.","additionalProperties":{"type":"string"}},
           "permission": {
             "type": "string",
             "enum": [
               "default",
               "acceptEdits",
               "plan",
+              "auto",
               "bypassPermissions"
             ],
-            "description": "permission mode; empty: the default"
+            "description": "mode; empty: writable default; TRAE/omp take none"
+          },
+          "role": {
+            "type": "string",
+            "enum": ["worker", "leader"],
+            "description": "worker or leader (starts/reviews direct workers)"
           },
           "ultracode": {
             "type": "boolean",
-            "description": "true for a large task (many files, checks from several angles): Claude Code runs every substantial step as a multi-agent workflow, slower and costlier; false for small or quick work. Claude Code agents only (2.1.284 or later): any other agent, or an older Claude Code, fails to start. Never put the word in the prompt or title instead"
+            "description": "large tasks only (Claude Code 2.1.284+ multi-agent); small: false; never in prompt/title"
           },
+          "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
-            "description": "true when the task only reads (looks things up, reads code, writes nothing anywhere)"
+            "description": "true only for read-only tasks; false for authorized edits. Adds「本任务只读：不改项目文件、不提交、不对外写入」when true"
+          },
+          "work_mode": {
+            "type": "string",
+            "enum": ["execute", "research", "coordinate"],
+            "description": "New task only. Defaults to research for readonly and execute otherwise."
+          },
+          "completion_mode": {
+            "type": "string",
+            "enum": ["inherit", "draft", "ready", "landed", "verified"],
+            "description": "New task. Inherit uses assistant settings. Draft is a draft artifact, ready is for review, landed is merged or published, verified is confirmed live."
           },
           "user_requested": {
             "type": "boolean",
-            "description": "true when the user asked for this very task in their latest message (told you to do it, to have an agent do it, to go ahead and start); false when it is your own idea or inferred from something they did not ask for"
+            "description": "True only if user's latest message asked for it."
           },
+          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "money, outward speech, or unagreed irreversible step"},
           "why": {
             "type": "string",
-            "description": "one line (Chinese) on why this machine, directory and model"
+            "description": "{{if eq .Lang "en"}}One-line reason in English for the machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ、ディレクトリ、モデルを選ぶ理由を日本語で一行に記述します。{{else}}Chinese one-line reason for machine, directory and model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -84,24 +163,117 @@ Hand the user a plan of one or more tasks for agents on their computers, instead
             "items": {
               "type": "string"
             },
-            "description": "what done means: results you will check before you accept it (Chinese, one each), e.g. 「PR 合并到 master」「浅色 / 深色截图贴进 PR」「线上 hub 已部署并验证」; the agent is told them"
+            "description": "{{if eq .Lang "en"}}Checkable acceptance results in English, one per entry, shared with the Agent. Nonempty for writable tasks; ignored with continues.{{else if eq .Lang "ja"}}Agent に伝える確認可能な完了条件を日本語で一項目ずつ記述します。書き込み可能なタスクは一つ以上必須です。continues 指定時は無視されます。{{else}}Chinese checkable acceptance results told to Agent, one per entry. Nonempty for writable tasks; ignored with continues.{{end}}"
+          },
+          "goal": {
+            "type": "string",
+            "description": "{{if eq .Lang "en"}}Owner's one-line outcome in English. Required for read-only tasks; writable tasks default to the title.{{else if eq .Lang "ja"}}ユーザーが得る結果を日本語で一行に記述します。読み取り専用タスクでは必須です。書き込み可能なタスクで省略した場合はタイトルを使います。{{else}}Owner's one-line Chinese outcome. Required read-only; writable defaults to title.{{end}}"
+          },
+          "out_of_bounds": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "string"
+            },
+            "description": "{{if eq .Lang "en"}}Optional forbidden actions or areas in English, one per entry.{{else if eq .Lang "ja"}}任意の禁止事項や対象外の範囲を日本語で一項目ずつ記述します。{{else}}Optional forbidden actions/areas, in Chinese, one per entry.{{end}}"
+          },
+          "continues": {
+            "type": "string",
+            "description": "Original todo id (needs continues_why); reuses todo/brief, stops prior Agents, reopens if closed."
+          },
+          "scope_revision": {
+            "type": "string",
+            "description": "With continues after scope change: exact task_scope scope_revision."
+          },
+          "continues_why": {
+            "type": "string",
+            "description": "With continues: one-line replacement reason."
+          },
+          "distinct_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "todo_id",
+                "reason"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "todo_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "description": "new tasks only: explain each conflicting open todo. Reasons stay in the brief"
+          },
+          "started_why": {
+            "type": "string",
+            "description": "Non-owner-requested start reason saved in brief."
+          },
+          "attachments": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "string"
+            },
+            "description": "Abs paths of chat files (Claude/app); copied with updated mentions."
           },
           "expect_minutes": {
             "type": "integer",
             "minimum": 0,
-            "description": "about how long the task should take, in minutes; a task with no progress for 1.5× that (at least 20 minutes) counts as stuck"
+            "description": "Optional minutes override (0/omit: auto or 60m)."
+          },
+          "project": {
+            "type": "string",
+            "description": "Existing kb_list projects slug/name; no near-duplicates."
+          },
+          "audience": {
+            "type": "string",
+            "enum": [
+              "human",
+              "autonomous"
+            ],
+            "description": "Optional to-do audience."
+          },
+          "direction_id": {
+            "type": "string",
+            "description": "Direction id."
+          },
+          "part_of": {
+            "type": "string",
+            "description": "Request todo this is a piece of."
+          },
+          "after": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "With part_of: prerequisite pieces."
           },
           "todo_id": {
             "type": "string",
-            "description": "optional: the todo this task runs on instead of a new one, when this conversation opened it and no agent is on it yet (the id the Lark-topic message gave you); at most one task per todo; leave it out for a task with no such todo"
+            "description": "Caller's open/failed-start todo with no live Agent; equals continues if both set."
+          },
+          "inbox_item": {
+            "type": "string",
+            "description": "Inbox ID or 'none' to skip. Omit for strong-match inference outside continuations. Never files or replies."
           },
           "tier": {
             "type": "string",
-            "description": "Execution tier from the active model profile (strong, standard, fast, bulk, longread or a custom tier). Resolved at actual start. Explicit launcher/model/effort override its defaults."
+            "description": "Agent preset from 模型档位; explicit launcher/model/effort/speed override."
+          },
+          "speed": {
+            "type": "string",
+            "enum": ["standard", "fast", "ultrafast"],
+            "description": "new-start speed; standard/omitted: default; Codex: fast/ultrafast; Claude Code: fast"
           },
           "effort": {
             "type": "string",
-            "description": "Explicit effort override; omit to use the tier or purpose default."
+            "description": "Explicit effort; omit for tier/purpose default."
           }
         }
       }

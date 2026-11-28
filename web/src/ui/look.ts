@@ -1,8 +1,9 @@
 // Settings › General › Appearance's "Theme color" and "Text size" (the app's Settings › Appearance › Theme color and Interface style › Text size, apple/Shared/Design/ColorSpec.swift and
-// TextSize.swift; docs/web/web.md "Appearance"). Both live in this browser only. The defaults add nothing to the page: no attribute,
+// TextSize.swift; docs/web/web.md "Theme color and text size"). Both live in this browser only. The defaults add nothing to the page: no attribute,
 // no style element, so the page is what it was before these existed. An extension theme (ExtensionThemePicker) still
 // lays its colors over whichever theme color is chosen: its tokens are inline on <html>, above any stylesheet.
 import { useSyncExternalStore } from "react";
+import { SCHEME_ATTR } from "../lib/terminal-appearance";
 import { meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST } from "./extension-theme";
 
 type Scheme = "light" | "dark";
@@ -60,6 +61,7 @@ export function personaAccent(colors: { light?: Record<string, string>; dark?: R
  * The stylesheet for a choice; empty for "Default", and for "Match avatar" while the persona brings no colors (then it is "Default").
  * Under an extension theme (`extension`) my bubble is left out: the extension owns the accent, so the bubble must not
  * carry the theme color's tint (on the app the extension theme is a theme color of its own, ColorSpec(extensionTheme:over:)).
+ * Each scheme's tokens also go on its terminal scope (SCHEME_ATTR), which a terminal of the other scheme reads.
  */
 export function accentCSS(choice: AccentChoice, persona: Pair | null, extension = false): string {
   const pair = choice === "persona" ? persona : choice === "default" ? null : PRESET_COLORS[choice]?.accent;
@@ -67,7 +69,8 @@ export function accentCSS(choice: AccentChoice, persona: Pair | null, extension 
   const t = accentTokens(pair, choice === "persona" || choice === "default" ? undefined : PRESET_COLORS[choice].bubble);
   if (extension) for (const scheme of ["light", "dark"] as const) delete t[scheme]["--user-bubble"];
   const block = (sel: string, tokens: Record<string, string>) => `${sel} { ${Object.entries(tokens).map(([k, v]) => `${k}: ${v};`).join(" ")} }`;
-  return `${block(":root[data-accent]", t.light)}\n${block(":root.dark[data-accent]", t.dark)}`;
+  const scoped = (scheme: Scheme) => `[data-accent] [${SCHEME_ATTR}="${scheme}"]`;
+  return [block(":root[data-accent]", t.light), block(":root.dark[data-accent]", t.dark), block(scoped("light"), t.light), block(scoped("dark"), t.dark)].join("\n");
 }
 
 // ── Text size ─────────────────────────────────────────────
@@ -76,12 +79,21 @@ export function accentCSS(choice: AccentChoice, persona: Pair | null, extension 
 export const TEXT_SIZES = ["small", "standard", "large"] as const;
 export type TextSize = (typeof TEXT_SIZES)[number];
 
+/** Window material style (#16607): "default" keeps the opaque surface intact; "liquid-glass" is opt-in under Appearance. */
+export const SURFACE_STYLES = ["default", "liquid-glass"] as const;
+export type SurfaceStyle = (typeof SURFACE_STYLES)[number];
+export const DEFAULT_GLASS_TRANSLUCENCY = 75;
+
 // ── the saved choices ─────────────────────────────────────
 
 const ACCENT_KEY = "persona.accent";
 const PERSONA_ACCENT_KEY = "persona.accent.persona";
 /** index.html reads this one before the first paint. */
 export const TEXT_SIZE_KEY = "persona.text-size";
+/** index.html reads this one before the first paint. */
+export const SURFACE_STYLE_KEY = "persona.surface-style";
+/** index.html reads this one before the first paint. */
+export const GLASS_TRANSLUCENCY_KEY = "persona.glass-translucency";
 
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());
@@ -126,6 +138,22 @@ export function textSize(): TextSize {
   return (TEXT_SIZES as readonly string[]).includes(v ?? "") ? (v as TextSize) : "standard";
 }
 
+export function surfaceStyle(): SurfaceStyle {
+  const v = read(SURFACE_STYLE_KEY);
+  return v === "liquid-glass" ? "liquid-glass" : "default";
+}
+
+function clampTranslucency(v: number): number {
+  return Math.round(Math.min(100, Math.max(0, v)));
+}
+
+export function glassTranslucency(): number {
+  const raw = read(GLASS_TRANSLUCENCY_KEY);
+  if (raw === null || raw.trim() === "") return DEFAULT_GLASS_TRANSLUCENCY;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? clampTranslucency(parsed) : DEFAULT_GLASS_TRANSLUCENCY;
+}
+
 const STYLE_ID = "persona-accent";
 let extensionActive = false;
 
@@ -156,7 +184,38 @@ export function applyLook(doc: Document = document) {
   const size = textSize();
   if (size === "standard") delete root.dataset.textSize;
   else root.dataset.textSize = size;
+  const style = surfaceStyle();
+  if (style === "default") {
+    delete root.dataset.surfaceStyle;
+    delete root.dataset.desktopGlass;
+    root.style.removeProperty("--glass-t");
+  } else {
+    root.dataset.surfaceStyle = style;
+    root.style.setProperty("--glass-t", (glassTranslucency() / 100).toFixed(2));
+    const desktopGlass =
+      typeof window !== "undefined" &&
+      doc === document &&
+      window.personaDesktop?.platform === "darwin" &&
+      typeof window.personaDesktop.setSurfaceStyle === "function";
+    if (desktopGlass) root.dataset.desktopGlass = "1";
+    else delete root.dataset.desktopGlass;
+  }
+  if (typeof window !== "undefined" && doc === document) {
+    const rawTheme = read("persona.theme");
+    const theme = rawTheme === "light" || rawTheme === "dark" ? rawTheme : "system";
+    window.personaDesktop?.setThemeSource?.(theme);
+    window.personaDesktop?.setSurfaceStyle?.(style);
+  }
 }
+
+// Another tab of this browser changed one (or its storage was cleared): this one follows at once, as with the appearance
+// (views/theme.ts), and its Settings show the choice it shows.
+if (typeof window !== "undefined")
+  addEventListener("storage", (e) => {
+    if (e.key !== null && e.key !== ACCENT_KEY && e.key !== PERSONA_ACCENT_KEY && e.key !== TEXT_SIZE_KEY && e.key !== SURFACE_STYLE_KEY && e.key !== GLASS_TRANSLUCENCY_KEY) return;
+    applyLook();
+    notify();
+  });
 
 export function setAccentChoice(c: AccentChoice) {
   write(ACCENT_KEY, c === "default" ? null : c);
@@ -180,8 +239,23 @@ export function setTextSize(s: TextSize) {
   notify();
 }
 
+export function setSurfaceStyle(s: SurfaceStyle) {
+  write(SURFACE_STYLE_KEY, s === "default" ? null : s);
+  applyLook();
+  notify();
+}
+
+export function setGlassTranslucency(value: number) {
+  const clamped = clampTranslucency(value);
+  write(GLASS_TRANSLUCENCY_KEY, clamped === DEFAULT_GLASS_TRANSLUCENCY ? null : String(clamped));
+  applyLook();
+  notify();
+}
+
 export const useAccentChoice = () => useSyncExternalStore(subscribe, accentChoice);
 export const useTextSize = () => useSyncExternalStore(subscribe, textSize);
+export const useSurfaceStyle = () => useSyncExternalStore(subscribe, surfaceStyle);
+export const useGlassTranslucency = () => useSyncExternalStore(subscribe, glassTranslucency);
 /** Serialized so useSyncExternalStore sees the same value until it changes. */
 const personaAccentRaw = () => read(PERSONA_ACCENT_KEY);
 export function usePersonaAccent(): Pair | null {

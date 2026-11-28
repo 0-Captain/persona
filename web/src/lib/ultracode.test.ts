@@ -4,7 +4,7 @@ import { getSession, getState, upsertSession } from "./store";
 import type { Session } from "./types";
 import type { UsageAccount } from "./usage-windows";
 import {
-  askSpent, dismissUltracodeLost, isUltracodeQueued, lostShown, quotaText, quotaWarnShown, resetUltracodeAsks, setUltracode, shownOn, startBlocked,
+  askSpent, dismissUltracodeLost, isUltracodeQueued, lostShown, quotaAge, quotaText, quotaWarnShown, resetUltracodeAsks, setUltracode, shownOn, startBlocked,
   ultracodeErrorText, ultracodeOffered, ultracodeOn, ultracodeQueueDone, ultracodeQuota, ultracodeRefused, ultracodeStartOffered, ultracodeSwitch,
   useUltracodeAsk, versionTooOld, type UltracodeAsk,
 } from "./ultracode";
@@ -38,6 +38,8 @@ describe("where the switch is offered", () => {
     expect(ultracodeOffered(claude({ agent: "agy" }), FEATURES)).toBe(false);
     expect(ultracodeOffered(claude({ status: "offline" }), FEATURES)).toBe(false);
     expect(ultracodeOffered(claude({ source_kind: "claude_bg" }), FEATURES)).toBe(false);
+    // Orca's Claude has the mode chips (capabilities.modes) but no terminal to type the switch into (#1843)
+    expect(ultracodeOffered(claude({ source_kind: "runtime", capabilities: { read: true, send: true, modes: true } }), FEATURES)).toBe(false);
     expect(ultracodeOffered(undefined, FEATURES)).toBe(false);
   });
 
@@ -69,7 +71,7 @@ describe("version gate", () => {
   });
 
   it("says why New agent grays it", () => {
-    expect(startBlocked("2.1.250")).toBe("这台电脑的 Claude Code 是 2.1.250，要 2.1.284 或更新才能开 ultracode");
+    expect(startBlocked("2.1.250")).toBe("此电脑上的 Claude Code 版本为 2.1.250，需要 2.1.284 或更高版本才能开启 ultracode");
     expect(startBlocked("2.1.320")).toBe("");
     expect(startBlocked(undefined)).toBe("");
   });
@@ -77,7 +79,7 @@ describe("version gate", () => {
 
 describe("the switch as drawn", () => {
   it("off: what it does, usable", () => {
-    expect(ultracodeSwitch(claude({ ultracode: false }))).toEqual({ on: false, disabled: false, pending: false, line: "每个任务都编排多 Agent workflow · 很费额度 · 只对本会话", caution: false });
+    expect(ultracodeSwitch(claude({ ultracode: false }))).toEqual({ on: false, disabled: false, pending: false, line: "每个任务都将以多 Agent 工作流运行 · 消耗较多额度 · 仅对当前会话生效", caution: false });
   });
 
   it("the node's reason takes the line's place in the caution colour, and the switch stays usable", () => {
@@ -101,7 +103,7 @@ describe("the switch as drawn", () => {
 
   it("a change queued elsewhere: the node's value stands, and the line says a change waits without tying it to the switch", () => {
     const s = claude({ ultracode: false, ultracode_pending: true, status: "working" });
-    expect(ultracodeSwitch(s)).toEqual({ on: false, disabled: false, pending: true, line: "有一次切换在排队，这一轮结束后生效", caution: false });
+    expect(ultracodeSwitch(s)).toEqual({ on: false, disabled: false, pending: true, line: "已有切换请求正在等待，将于本轮结束后生效", caution: false });
   });
 
   it("grayed only while its request is out", () => {
@@ -201,7 +203,7 @@ describe("requests", () => {
     expect(ultracodeSwitch(s, seen.at(-1))).toMatchObject({ on: false, disabled: false });
     act(() => root.unmount());
     vi.stubGlobal("fetch", vi.fn(async () => response({ code: "ultracode_unsupported", error: "" }, 409)));
-    expect(await setUltracode(claude({ session_id: "s2" }), true)).toEqual({ ok: false, error: "这个会话不能开 ultracode" });
+    expect(await setUltracode(claude({ session_id: "s2" }), true)).toEqual({ ok: false, error: "当前会话无法使用 ultracode" });
     vi.stubGlobal("fetch", vi.fn(async () => response({ error: "未能确认 ultracode 状态，请在终端里确认" }, 502)));
     expect(await setUltracode(claude({ session_id: "s3" }), true)).toEqual({ ok: false, error: "未能确认 ultracode 状态，请在终端里确认" });
   });
@@ -259,7 +261,8 @@ describe("quota under the switch", () => {
 
   it("the 5-hour and weekly use, and the warning past 80%", () => {
     const q = ultracodeQuota([account({ windows: [win("5h", 300, 42.4), win("7d", 10080, 61)] })], now)!;
-    expect(q).toEqual({ name: "Claude", windows: [{ kind: "5h", percent: 42.4 }, { kind: "week", percent: 61 }], warn: false });
+    expect(q).toEqual({ name: "Claude", windows: [{ kind: "5h", percent: 42.4 }, { kind: "week", percent: 61 }], warn: false, stale: false, sampled_at: iso(now - 60_000) });
+    expect(quotaAge(q, now)).toBe("");
     expect(quotaText(q)).toBe("5 小时 42% · 每周 61%");
     expect(ultracodeQuota([account({ windows: [win("5h", 300, 86), win("7d", 10080, 41)] })], now)!.warn).toBe(true);
   });
@@ -270,6 +273,17 @@ describe("quota under the switch", () => {
     expect(ultracodeQuota([gateway, local], now)!.name).toBe("work");
     const fuller = account({ id: "f", name: "fuller", local: true, windows: [win("5h", 300, 70)] });
     expect(ultracodeQuota([local, fuller], now)!.name).toBe("fuller");
+  });
+
+  it("says when its numbers are out of date, and puts any fresh account first (#1906)", () => {
+    const old = account({ id: "o", name: "work", local: true, stale: true, sampled_at: iso(now - 2 * 3600_000), windows: [win("7d", 10080, 62)] });
+    const q = ultracodeQuota([old], now)!;
+    expect(q.stale).toBe(true);
+    expect(quotaAge(q, now)).toBe("已过期 · 2小时前");
+    const pool = account({ id: "p", name: "pool", sources: ["Relay"], windows: [win("7d", 10080, 30)] }); // fresh, only a gateway has it
+    expect(ultracodeQuota([old, pool], now)!.name).toBe("pool");
+    const staleGateway = account({ id: "g", name: "stale pool", sources: ["Relay"], stale: true, windows: [win("7d", 10080, 90)] });
+    expect(ultracodeQuota([staleGateway, old], now)!.name).toBe("work"); // both old: the computer's still first
   });
 });
 

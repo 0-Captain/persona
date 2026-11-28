@@ -1,6 +1,74 @@
 import Foundation
 import Observation
 
+/// Entry availability is independent of the personal list's search, unread filters and removed rows.
+@MainActor @Observable final class PersonalAgentEntryModel {
+    nonisolated struct Connection: Hashable, Sendable {
+        var configuration: ServerConfig
+        var group: String
+
+        init(_ api: APIClient) { configuration = api.config; group = api.group }
+    }
+
+    private var connection: Connection?
+    private var available = false
+    private var sessions: Int?
+    private var revision = UUID()
+
+    func isAvailable(for api: APIClient?) -> Bool {
+        guard let api, connection == Connection(api) else { return false }
+        return available
+    }
+
+    /// How many personal agent conversations the entry leads to, for its heading; nil while unknown.
+    func count(for api: APIClient?) -> Int? {
+        guard isAvailable(for: api) else { return nil }
+        return sessions
+    }
+
+    /// Subscribe before loading so an account/session created during the first request is not missed.
+    func watch(_ api: APIClient?) async {
+        guard let api else { connection = nil; available = false; return }
+        let changes = PersonalAgentSync.shared.changes()
+        await refresh(api)
+        for await _ in changes {
+            guard !Task.isCancelled else { return }
+            await refresh(api)
+        }
+    }
+
+    func refresh(_ api: APIClient) async {
+        let key = Connection(api)
+        if connection != key { connection = key; available = false; sessions = nil }
+        let request = UUID()
+        revision = request
+        do {
+            let sources = try await api.personalAgentSources()
+            let configured = Set(sources.filter {
+                $0.enabled && !["missing", "disabled", "no_accounts"].contains($0.setup ?? "")
+                    && !($0.accounts ?? []).isEmpty
+            }.map(\.source))
+            var shown = 0
+            var more = false
+            var total: Int?
+            if !configured.isEmpty {
+                let page = try await api.personalAgentListPage(SessionListQuery())
+                shown = page.sessions.filter { configured.contains($0.source) }.count
+                more = page.hasMore == true
+                total = page.total
+            }
+            guard !Task.isCancelled, connection == key, revision == request else { return }
+            available = shown > 0
+            // A first page with more after it counts what the hub says there is in all.
+            sessions = more ? total.map { max($0, shown) } : shown
+        } catch {
+            guard !Task.isCancelled, connection == key, revision == request else { return }
+            available = false
+            sessions = nil
+        }
+    }
+}
+
 @MainActor @Observable final class PersonalAgentListModel {
     private(set) var page: SessionListModel<PersonalAgentSession>?
     /// Removed here and not re-pulled yet: their rows leave at once, and come back if the hub refuses.

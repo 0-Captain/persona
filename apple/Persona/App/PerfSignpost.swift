@@ -2,17 +2,23 @@
 import os
 import QuartzCore
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
 
 nonisolated enum PerfTrace {
     private static let log = OSLog(subsystem: "Persona.Performance", category: .pointsOfInterest)
 
     static func event(_ name: StaticString, _ detail: String = "") {
         os_signpost(.event, log: log, name: name, "%{public}@", detail as NSString)
+    }
+
+    /// The root's first appearance, immediately before SwiftUI hands its first frame to Core Animation. This is the
+    /// closest app-side launch boundary; XCTApplicationLaunchMetric supplies the actual displayed-frame timestamp.
+    /// Later root appearances (for example a look change) are not launches. The static Bool adds no allocation or IO.
+    @MainActor private static var firstFrameMarked = false
+    @MainActor static func firstFrame() {
+        guard !firstFrameMarked else { return }
+        firstFrameMarked = true
+        event("First frame (root appeared)")
     }
 
     /// A view's body was evaluated: a signpost (Instruments' Points of Interest) and a count (`PerfCount`).
@@ -43,17 +49,13 @@ nonisolated enum PerfTrace {
     static func body(_ name: String) {
         guard enabled else { return }
         bodies[name, default: 0] += 1
-        #if os(iOS) || os(visionOS)
         if PerfScroll.shared.scrolling { PerfScroll.shared.bodies[name, default: 0] += 1 }
-        #endif
     }
 
     static func pushArrived(_ kind: String) {
         guard enabled else { return }
         events += 1
-        #if os(iOS) || os(visionOS)
         PerfScroll.shared.pushed(kind)
-        #endif
         guard started == nil else { return }
         started = CACurrentMediaTime()
         // After Core Animation's commit (order 2,000,000), when the main run loop has nothing left to do.
@@ -74,12 +76,15 @@ nonisolated enum PerfTrace {
 
     static var summary: String {
         let b = bodies.sorted { $0.key < $1.key }.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",")
-        #if os(iOS) || os(visionOS)
         let scroll = ",\"scroll\":" + PerfScroll.shared.summary
-        #else
-        let scroll = ""
-        #endif
-        return "{\"bodies\":{\(b)},\"events\":\(events),\"passes\":\(passes),\"ms\":\(String(format: "%.1f", totalMS)),\"max\":\(String(format: "%.1f", maxMS))\(scroll)}"
+        let blocks: String
+        if let data = try? JSONSerialization.data(withJSONObject: MainThreadWatchdog.shared.report, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            blocks = ",\"main_thread_blocks\":" + json
+        } else {
+            blocks = ""
+        }
+        return "{\"bodies\":{\(b)},\"events\":\(events),\"passes\":\(passes),\"ms\":\(String(format: "%.1f", totalMS)),\"max\":\(String(format: "%.1f", maxMS))\(blocks)\(scroll)}"
     }
 }
 
@@ -93,14 +98,11 @@ struct PerfCountProbe: View {
             }
             .frame(width: Theme.Size.dotXS, height: Theme.Size.dotXS)
             .clipped()
-            #if os(iOS) || os(visionOS)
             .onAppear { PerfScroll.shared.start() }
-            #endif
         }
     }
 }
 
-#if os(iOS) || os(visionOS)
 /// Scrolling under the hub's pushes (`-perfCounts YES`; `ScrollUnderPushTests`, docs/archive/apple/live-updates.md). Every frame
 /// a scroll view is dragged or gliding, where what is on it sits on screen: its cells (a `List`), or the layers SwiftUI
 /// draws a `ScrollView`'s rows in. Under the finger and in a glide everything on screen moves together and smoothly;
@@ -117,7 +119,7 @@ struct PerfCountProbe: View {
 /// Each is put down to the kind of push that came in the 0.6 s before it (`causes`, "kind:push"), or "none".
 /// One in the 0.3 s after a page let go of what it held (`released()`: the Agents list), or in the first 0.5 s of the
 /// first scroll after it let go at rest, is that landing: the update arriving as designed, which UIKit lays out under
-/// the next touch (docs/apple/ios-state.md「及时性」). Counted apart (`landed`), not as the above.
+/// the next touch (docs/apple/ios-state.md「Timely」). Counted apart (`landed`), not as the above.
 @MainActor final class PerfScroll {
     static let shared = PerfScroll()
     private(set) var scrolling = false
@@ -335,7 +337,6 @@ struct PerfCountProbe: View {
         os_log(.default, log: Self.log, "PERFSCROLL %{public}@ %{public}@ cause=%{public}@", what, detail, cause)
     }
 }
-#endif
 
 @MainActor private final class PerfTabLifetime: ObservableObject {
     nonisolated let name: String
@@ -371,7 +372,6 @@ struct PerfCountProbe: View {
     }
 }
 
-#if os(iOS) || os(visionOS)
 @MainActor private struct PerfWindowProbe: UIViewRepresentable {
     let name: String
     func makeUIView(context: Context) -> PerfProbeView { PerfProbeView(name) }
@@ -400,31 +400,4 @@ struct PerfCountProbe: View {
     }
     deinit { PerfTrace.event("Tab UIView destroy", detail) }
 }
-#else
-/// The Mac's probe: when the tab's view joins or leaves a window.
-@MainActor private struct PerfWindowProbe: NSViewRepresentable {
-    let name: String
-    func makeNSView(context: Context) -> PerfProbeView { PerfProbeView(name) }
-    func updateNSView(_ view: PerfProbeView, context: Context) { PerfTrace.event("Tab NSView update", view.detail) }
-}
-
-@MainActor private final class PerfProbeView: NSView {
-    nonisolated let name: String
-    nonisolated let token = UUID()
-    nonisolated var detail: String { "\(name) \(token)" }
-
-    init(_ name: String) {
-        self.name = name
-        super.init(frame: .zero)
-        PerfTrace.event("Tab NSView create", detail)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        PerfTrace.event("Tab window", "\(detail) attached=\(window != nil)")
-    }
-    deinit { PerfTrace.event("Tab NSView destroy", detail) }
-}
-#endif
 #endif

@@ -41,6 +41,10 @@ func TestMain(m *testing.M) {
 			serveRawRecall()
 			os.Exit(0)
 		}
+		if os.Getenv("PERSONA_PROC_KIND") == "raw-auto-confirm" { // raw protocol extension testing guarded auto-confirm (auto_confirm_test.go)
+			serveRawAutoConfirm()
+			os.Exit(0)
+		}
 		err := serve.Main(context.Background(), os.Stdin, os.Stdout, func(cfg json.RawMessage, s connector.Secrets) (connector.Connector, error) {
 			switch os.Getenv("PERSONA_PROC_KIND") {
 			case "recall-go", "recall-go-undeclared":
@@ -57,8 +61,16 @@ func TestMain(m *testing.M) {
 				return &chattyProgram{}, nil
 			case "refs":
 				return refProgram{&exampleProgram{secrets: s}}, nil
+			case "images":
+				return imageProgram{&exampleProgram{secrets: s}}, nil
+			case "views":
+				return viewProgram{&exampleProgram{secrets: s}}, nil
+			case "catalog":
+				return &catalogProgram{exampleProgram: &exampleProgram{secrets: s}}, nil
 			case "history":
 				return &historyProgram{exampleProgram: &exampleProgram{secrets: s}}, nil
+			case "chat":
+				return chatProgram{}, nil
 			}
 			return &exampleProgram{secrets: s, exitSoon: os.Getenv("PERSONA_PROC_EXIT") == "1"}, nil
 		})
@@ -479,18 +491,6 @@ func TestProgramRestarts(t *testing.T) {
 	c := New(program(t, sec, "PERSONA_PROC_EXIT=1"))
 	go c.Run(ctx)
 	waitUntil(t, "a restart", func() bool { _, loads := sec.get(); return loads >= 2 })
-}
-
-// Signing out while the connector is switched off (the program not running) runs the program just for that.
-func TestLogoutWhileStopped(t *testing.T) {
-	sec := &memSecrets{data: []byte("example session")}
-	c := New(program(t, sec))
-	if err := c.Logout(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if d, _ := sec.get(); d != nil {
-		t.Fatal("still signed in")
-	}
 }
 
 // A connector whose program never ran (switched off from the start) answers with the manifest it was registered

@@ -4,39 +4,20 @@
 import { useCallback, useEffect, useState } from "react";
 import { formatList, t } from "../../i18n";
 import { isAbort } from "../../lib/api";
-import { clock, secondsLeft } from "../../lib/connect-device";
 import { ago } from "../../lib/format";
 import {
-  createManager, deleteBlocked, deleteManager, listManagers, makeDefault, managerError, NAME_MAX, renameManager, renewCode, statusLine,
+  deleteBlocked, deleteManager, hideManager, listManagers, makeDefault, managerError, NAME_MAX, renameManager, renewCode, statusLine,
   unsupported, validName, whereText, type BotConflict, type InstallCode, type Manager, type Tone,
 } from "../../lib/managers";
 import { loadNotifyPrefs, managerMuted, saveManagerPush, useNotifyPrefs, useNotifyPrefsGeneration } from "../../lib/notify";
 import { onHubEvent, useStore } from "../../lib/store";
-import { Button, copyText, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
+import { Button, cx, Dialog, Loading, toast, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { inputClass } from "../assistant/parts";
+import { CodeDialog, NewManager, type ShownCode } from "../ManagerInstall";
 import { Group, Pill, Row, Switch } from "./SettingsParts";
 
 const DOT: Record<Tone, string> = { green: "bg-green", grey: "bg-line-strong", accent: "bg-accent" };
-
-/** Re-renders every `ms`, for the countdowns. */
-function useNow(ms: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(tick);
-  }, [ms]);
-  return now;
-}
-
-/** A code on screen: the manager it installs, and whether it replaces one already installed somewhere. */
-interface Shown {
-  id: string;
-  name: string;
-  code: InstallCode;
-  /** Never installed: once its code runs out the hub may have dropped it, and a new code makes it again (renewCode). */
-  fresh?: boolean;
-}
 
 export function ManagersSettings() {
   const [list, setList] = useState<Manager[] | null>(null);
@@ -45,7 +26,7 @@ export function ManagersSettings() {
   const [old, setOld] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [shown, setShown] = useState<Shown | null>(null);
+  const [shown, setShown] = useState<ShownCode | null>(null);
   const now = useNow(15_000);
 
   const load = useCallback(
@@ -133,6 +114,7 @@ function ManagerRow({ m, now, onOpen }: { m: Manager; now: number; onOpen: () =>
         <div className="flex items-center gap-2">
           <span className={cx("truncate text-[13px]", m.online || m.installing ? "text-ink" : "text-ink-2")}>{m.name}</span>
           {m.default && <Pill tone="accent">{t("settings-managers.default")}</Pill>}
+          {m.pending_restart && <Pill tone="orange">{t("settings-managers.pending_restart")}</Pill>}
           {m.needs_update && <Pill tone="orange">{t("settings-managers.needs_update")}</Pill>}
         </div>
         <div className="mt-0.5 truncate text-[11.5px] text-ink-3">{[status.text, where].filter(Boolean).join(" · ")}</div>
@@ -163,6 +145,34 @@ function PushSwitch({ id }: { id: string }) {
         </Row>
       </div>
       <p className="px-1 text-[11.5px] leading-snug text-ink-3">{t("settings-managers.push_note")}</p>
+    </div>
+  );
+}
+
+/** The built-in assistant's place in the switcher (#9055): off keeps it out while it is not used. The hub refuses to
+ *  hide it while it is the default or has a computer, so the switch cannot turn off then; it can always turn on. */
+function SwitcherSwitch({ m, ownMachines, onChanged }: { m: Manager; ownMachines: number; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const inUse = !!m.default || ownMachines > 0;
+  const on = !m.hide;
+  const save = (next: boolean) => {
+    setBusy(true);
+    hideManager(m.id, !next)
+      .then(onChanged, (e) => {
+        if (!isAbort(e)) toast(t("settings-managers.in_switcher_failed", { error: managerError(e) }), "error");
+      })
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="overflow-hidden rounded-card bg-inset shadow-hairline">
+        <Row label={t("settings-managers.in_switcher")}>
+          <Switch on={on} label={t("settings-managers.in_switcher")} disabled={busy || (on && inUse)} onChange={save} />
+        </Row>
+      </div>
+      <p className="px-1 text-submeta leading-snug text-ink-3">
+        {t(inUse ? "settings-managers.in_switcher_in_use" : "settings-managers.in_switcher_note")}
+      </p>
     </div>
   );
 }
@@ -264,6 +274,7 @@ function ManagerDetail({ m, onClose, onChanged, onCode }: { m: Manager | null; o
       <div className="flex flex-col gap-4">
         <div className="divide-y divide-line overflow-hidden rounded-card bg-inset shadow-hairline">
           <Row label={t("settings-managers.row_status")}>
+            {shownM.pending_restart && <Pill tone="orange">{t("settings-managers.pending_restart")}</Pill>}
             {shownM.needs_update && <Pill tone="orange">{t("settings-managers.needs_update")}</Pill>}
             <span aria-hidden className={cx("size-2 shrink-0 rounded-full", DOT[status.tone])} />
             <span className="truncate">{status.text}</span>
@@ -273,8 +284,10 @@ function ManagerDetail({ m, onClose, onChanged, onCode }: { m: Manager | null; o
           {shownM.online && shownM.since && <Row label={t("settings-managers.row_since")}>{ago(shownM.since)}</Row>}
           {!shownM.online && shownM.last_seen && <Row label={t("settings-managers.row_last_seen")}>{ago(shownM.last_seen)}</Row>}
         </div>
+        {shownM.pending_restart && <p className="-mt-2 px-1 text-submeta leading-snug text-orange" data-testid="pending-restart-note">{t("settings-managers.pending_restart_note")}</p>}
         {shownM.needs_update && <p className="-mt-2 px-1 text-[11.5px] leading-snug text-ink-3">{t("settings-managers.needs_update_note")}</p>}
         {!installing && <PushSwitch id={shownM.id} />}
+        {shownM.builtin && !installing && <SwitcherSwitch m={shownM} ownMachines={ownMachines} onChanged={onChanged} />}
         <div className="flex flex-wrap gap-2">
           {!installing && (
             <Button icon="pencil" disabled={busy} onClick={() => (setName(shownM.name), setStep("rename"))}>{t("settings-managers.rename")}</Button>
@@ -319,132 +332,5 @@ function ManagerDetail({ m, onClose, onChanged, onCode }: { m: Manager | null; o
       {body}
       {error && <p role="alert" className="mt-3 text-[12.5px] text-red">{error}</p>}
     </Dialog>
-  );
-}
-
-function NewManager({ open, onClose, onMade }: { open: boolean; onClose: () => void; onMade: (m: Manager, code: InstallCode) => void }) {
-  const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!open) return;
-    setName("");
-    setError("");
-  }, [open]);
-  const ok = validName(name);
-  const make = async () => {
-    if (!ok || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      const r = await createManager(name.trim());
-      onMade(r.manager, r);
-    } catch (e) {
-      setError(managerError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      width={400}
-      title={t("settings-managers.new")}
-      footer={
-        <>
-          <Button tone="quiet" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
-          <Button tone="primary" busy={busy} disabled={!ok} onClick={() => void make()}>{t("settings-managers.create")}</Button>
-        </>
-      }
-    >
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void make();
-        }}
-      >
-        <input
-          autoFocus
-          value={name}
-          maxLength={NAME_MAX * 2}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={t("settings-managers.name_placeholder")}
-          aria-label={t("settings-managers.name")}
-          className={inputClass}
-        />
-      </form>
-      <p className="mt-2 text-[11.5px] leading-relaxed text-ink-3">{t("settings-managers.new_hint")}</p>
-      {error && <p role="alert" className="mt-2 text-[12.5px] text-red">{error}</p>}
-    </Dialog>
-  );
-}
-
-/** The install code (and commands), its countdown, and once it ran out New installation code. */
-function CodeDialog({ shown, onClose, onCode }: { shown: Shown | null; onClose: () => void; onCode: (c: InstallCode, id: string) => void }) {
-  const now = useNow(1000);
-  const [busy, setBusy] = useState(false);
-  const [last, setLast] = useState<Shown | null>(null);
-  useEffect(() => void (shown && setLast(shown)), [shown]);
-  const s = shown ?? last;
-  if (!s) return null;
-  const left = secondsLeft(s.code.expires_at, now);
-  const again = async () => {
-    setBusy(true);
-    try {
-      const r = await renewCode(s.id, s.name, !!s.fresh);
-      onCode(r.code, r.id);
-    } catch (e) {
-      toast(managerError(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const commands = [
-    { label: t("settings-managers.install_service"), text: s.code.commands?.service },
-    { label: t("settings-managers.install_docker"), text: s.code.commands?.docker },
-  ].filter((c): c is { label: string; text: string } => !!c.text);
-  return (
-    <Dialog open={!!shown} onClose={onClose} width={480} title={t("settings-managers.code_for", { name: s.name })} footer={<Button tone="primary" onClick={onClose}>{t("settings-managers.done")}</Button>}>
-      {left === 0 ? (
-        <div className="flex flex-col items-center gap-3 py-6 text-center">
-          <p className="text-[13px] text-ink-2">{t("settings-managers.expired")}</p>
-          <Button tone="primary" busy={busy} onClick={() => void again()}>{t("settings-managers.new_code")}</Button>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-3">
-          <div>
-            <div className="mb-1 flex items-center gap-2 text-[12px] text-ink-3">
-              <span className="flex-1">{t("settings-managers.code_title")}</span>
-              <span className="tabular-nums">{t("settings-managers.expires_in", { time: clock(left) })}</span>
-            </div>
-            <CopyLine text={s.code.code} big />
-          </div>
-          {commands.map((c) => (
-            <div key={c.label}>
-              <div className="mb-1 text-[12px] text-ink-3">{c.label}</div>
-              <CopyLine text={c.text} />
-            </div>
-          ))}
-          <p className="text-[12px] leading-relaxed text-ink-3">{t(commands.length ? "settings-managers.commands_note" : "settings-managers.code_note")}</p>
-        </div>
-      )}
-    </Dialog>
-  );
-}
-
-function CopyLine({ text, big }: { text: string; big?: boolean }) {
-  return (
-    <div className="flex items-center gap-2 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline">
-      {/* a command wraps so all of it can be read before it is pasted; the code is one short line */}
-      <code className={cx("min-w-0 flex-1 font-mono text-ink select-all", big ? "truncate text-[14px]" : "break-all text-[12px] leading-relaxed")} title={text}>{text}</code>
-      <IconButton
-        icon="copy"
-        label={t("settings-managers.copy")}
-        size={24}
-        iconSize={12}
-        onClick={() => void copyText(text)}
-      />
-    </div>
   );
 }

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   AWAIT_FULL_MS,
@@ -11,9 +12,13 @@ import {
   decodeBase64,
   decodeShortcuts,
   encodeKey,
-  fitGrid,
   fontLoadQuery,
   historyAnchor,
+  historyEnd,
+  POLL_FAST_FOR_MS,
+  POLL_MIN_MS,
+  POLL_MS,
+  pollDelay,
   keyDecision,
   keyNameForBytes,
   isStale,
@@ -157,14 +162,14 @@ describe("link status", () => {
   });
 
   it("says how old the screen is", () => {
-    expect(linkHeadline(null, 0)).toBe("还没有拿到终端");
-    expect(linkHeadline(1000, 13_400)).toBe("上次更新 12 秒前");
-    expect(linkHeadline(0, 125_000)).toBe("上次更新 2 分钟前");
-    expect(linkHeadline(new Date(2026, 10, 2, 9, 5).getTime(), new Date(2026, 10, 2, 11, 0).getTime())).toBe("上次更新 09:05");
+    expect(linkHeadline(null, 0)).toBe("暂未连接到终端");
+    expect(linkHeadline(1000, 13_400)).toBe("12 秒前更新");
+    expect(linkHeadline(0, 125_000)).toBe("2 分钟前更新");
+    expect(linkHeadline(new Date(2026, 10, 2, 9, 5).getTime(), new Date(2026, 10, 2, 11, 0).getTime())).toBe("更新于 09:05");
   });
 
   it("says when it tries again and why", () => {
-    expect(linkDetail(null, 0, 0)).toBe("等待电脑回应…");
+    expect(linkDetail(null, 0, 0)).toBe("正在等待电脑响应…");
     expect(linkDetail("连不上 hub", 4000, 200)).toBe("4 秒后重试 · 连不上 hub");
     expect(linkDetail("连不上 hub", 4000, 4000)).toBe("正在重试… · 连不上 hub");
   });
@@ -201,9 +206,7 @@ describe("input", () => {
     expect(w.add(0, 0, 16, 30)).toBe(0);
   });
 
-  it("fits a grid to the panel and drives only a usable one", () => {
-    expect(fitGrid(800, 480, 7.8, 16)).toEqual({ cols: 102, rows: 30 });
-    expect(fitGrid(800, 480, 0, 16)).toBeNull();
+  it("drives only a usable grid", () => {
     expect(usableGrid({ cols: 102, rows: 30 })).toBe(true);
     expect(usableGrid({ cols: 9, rows: 30 })).toBe(false);
     expect(usableGrid({ cols: 40, rows: 3 })).toBe(false);
@@ -325,6 +328,26 @@ describe("history anchor", () => {
     expect(a.anchor[0]).toBe("line 0");
     expect(historyAnchor(["", ""])).toEqual({ anchor: [], loaded: 0 });
   });
+
+  it("says where scrolling up stopped: more, the start, older output not kept, herdr's cap", () => {
+    expect(historyEnd({ has_more: true, at_limit: false })).toBe("more");
+    expect(historyEnd({ has_more: false, at_limit: false })).toBe("start");
+    expect(historyEnd({ has_more: false, at_limit: true, dropped: true })).toBe("dropped");
+    expect(historyEnd({ has_more: false, at_limit: true })).toBe("limit"); // a node without `dropped`
+    expect(historyEnd({})).toBe("start");
+  });
+});
+
+describe("poll pace", () => {
+  it("reads at the node's pace while the screen changes, once a second when it is idle or no pace is given", () => {
+    const now = 100_000;
+    expect(pollDelay(undefined, now, now)).toBe(POLL_MS);
+    expect(pollDelay(250, now - 100, now)).toBe(250);
+    expect(pollDelay(250, now - POLL_FAST_FOR_MS - 1, now)).toBe(POLL_MS);
+    expect(pollDelay(50, now, now)).toBe(POLL_MIN_MS);
+    expect(pollDelay(5000, now, now)).toBe(POLL_MS);
+    expect(pollDelay(Number.NaN, now, now)).toBe(POLL_MS);
+  });
 });
 
 describe("key names from xterm's bytes", () => {
@@ -337,10 +360,22 @@ describe("key names from xterm's bytes", () => {
 });
 
 describe("font stack", () => {
-  it("puts a family before the generic monospace, once", () => {
-    expect(withFamily('"JetBrains Mono", Menlo, monospace', "X")).toBe('"JetBrains Mono", Menlo, "X", monospace');
-    expect(withFamily("Menlo", "X")).toBe('Menlo, "X", monospace');
-    expect(withFamily('Menlo, "X", monospace', "X")).toBe('Menlo, "X", monospace');
+  it("puts a range-limited fallback before named families, once", () => {
+    expect(withFamily('"JetBrains Mono", Menlo, monospace', "X")).toBe('"X", "JetBrains Mono", Menlo, monospace');
+    expect(withFamily("Menlo", "X")).toBe('"X", Menlo, monospace');
+    expect(withFamily('Menlo, "X", monospace', "X")).toBe('"X", Menlo, monospace');
+  });
+
+  it("prefers Linux monospace faces before UI and substituted desktop fallbacks", () => {
+    const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    const stack = /--font-mono:\s*([^;]+);/.exec(css)?.[1] ?? "";
+    const families = stack.split(",").map((family) => family.trim().replaceAll('"', ""));
+    expect(families.at(-1)).toBe("monospace");
+    for (const family of ["DejaVu Sans Mono", "Liberation Mono"]) {
+      expect(families.indexOf(family)).toBeGreaterThanOrEqual(0);
+      expect(families.indexOf(family)).toBeLessThan(families.indexOf("ui-monospace"));
+      expect(families.indexOf(family)).toBeLessThan(families.indexOf("Menlo"));
+    }
   });
 });
 

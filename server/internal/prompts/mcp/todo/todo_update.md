@@ -1,13 +1,15 @@
-Change one of the user's Persona to-dos: its title, notes, due date, reminder or priority. Only what you give changes; "" clears notes, due or remind. A new reminder time is pushed again even when the old one already was. Done at once, nothing to confirm, also for a task's to-do. To mark it done or open it again use todo_complete / todo_reopen.
+Update supplied fields immediately, including task to-dos; no confirmation. Omitted fields stay; "" clears notes/due/remind/project/part_of/audience/direction_id, [] clears after. New remind notifies again. Close/reopen via todo_complete/todo_reopen.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "required": ["id"],
+  "required": [
+    "id"
+  ],
   "properties": {
     "id": {
       "type": "string",
-      "description": "the to-do's id (todo_…), as todo_list gives it"
+      "description": "To-do id from todo_list."
     },
     "title": {
       "type": "string",
@@ -15,19 +17,46 @@ Change one of the user's Persona to-dos: its title, notes, due date, reminder or
     },
     "notes": {
       "type": "string",
-      "description": "the new notes (they replace the old ones: keep what should stay); \"\" clears them"
+      "description": "Replacement notes; retain anything still needed. \"\" clears."
     },
     "due": {
       "type": "string",
-      "description": "the new due date: a day (2026-11-15) or a moment (2026-11-15 18:00 in the user's time zone, RFC 3339); \"\" clears it"
+      "description": "YYYY-MM-DD or datetime (local/RFC3339); \"\" clears."
     },
     "remind": {
       "type": "string",
-      "description": "the new reminder: a moment (2026-11-14 09:00, RFC 3339) or 30m / 2h / 1d from now, not in the past; \"\" clears it"
+      "description": "Future datetime (local/RFC3339) or 30m/2h/1d; \"\" clears."
     },
     "priority": {
       "type": "string",
-      "enum": ["high", "normal", "low"]
+      "enum": [
+        "high",
+        "normal",
+        "low"
+      ]
+    },
+    "project": {
+      "type": "string",
+      "description": "Existing kb_list project slug/name; only when clear, no near-duplicates. \"\" clears."
+    },
+    "audience": {
+      "type": "string",
+      "description": "human, autonomous, or \"\" clears."
+    },
+    "direction_id": {
+      "type": "string",
+      "description": "Direction id, or \"\" clears."
+    },
+    "part_of": {
+      "type": "string",
+      "description": "Request to-do this is a piece of; changing clears after."
+    },
+    "after": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Sibling piece ids it waits for; replaces old."
     }
   }
 }

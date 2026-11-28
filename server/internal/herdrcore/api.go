@@ -2,9 +2,11 @@ package herdrcore
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +30,9 @@ type Terminal struct {
 	// Status is the program's own OSC 7501 report; nil when it never said, or after it exited.
 	Status     *Status     `json:"status"`
 	Foreground *Foreground `json:"foreground"`
+	// Parent is the terminal that started this one (its address, "machine/t7" on another machine), "" when it belongs to
+	// no other terminal: a sub-agent, a worker, a terminal a terminal started.
+	Parent string `json:"parent"`
 }
 
 // Status is an OSC 7501 record: the program's words, untranslated.
@@ -109,18 +114,62 @@ func (c *Client) Version(ctx context.Context) string {
 	return out.Version
 }
 
+// RunOpts is what terminal.run starts (the fields Persona sets).
+type RunOpts struct {
+	// Argv is the program and its arguments; none: the machine's own shell, as the Herdr app opens one.
+	Argv   []string          `json:"argv,omitempty"`
+	Cwd    string            `json:"cwd,omitempty"`
+	Env    map[string]string `json:"env,omitempty"`
+	Labels map[string]string `json:"labels,omitempty"`
+	// Keep replaces a program that is lost (killed by a signal, its holder gone) with a shell; an exit or a kill is final.
+	Keep bool `json:"keep,omitempty"`
+	// NoParent: the terminal belongs to no other terminal (it would end with its parent's program).
+	NoParent bool `json:"no_parent,omitempty"`
+}
+
+// Run is terminal.run without waiting: it starts the program in a new terminal and returns the terminal.
+func (c *Client) Run(ctx context.Context, o RunOpts) (*Terminal, error) {
+	var t Terminal
+	if err := c.Call(ctx, runTimeout, "terminal.run", o, &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// Label updates terminal labels without replacing labels owned by other callers.
+func (c *Client) Label(ctx context.Context, terminal string, labels map[string]string) error {
+	return c.Call(ctx, callTimeout, "terminal.label", map[string]any{"terminal": terminal, "labels": labels}, nil)
+}
+
 // Doc is doc.get: an app's JSON document on the core (null when never written).
 func (c *Client) Doc(ctx context.Context, name string, out any) error {
-	var res struct {
-		Value json.RawMessage `json:"value"`
-	}
-	if err := c.Call(ctx, listTimeout, "doc.get", map[string]any{"name": name}, &res); err != nil {
+	raw, _, err := c.DocRaw(ctx, name)
+	if err != nil || raw == nil {
 		return err
 	}
-	if len(res.Value) == 0 || string(res.Value) == "null" {
-		return nil
+	return json.Unmarshal(raw, out)
+}
+
+// DocRaw is doc.get as it comes: the document (nil when never written or deleted) and its version, which DocSet
+// takes.
+func (c *Client) DocRaw(ctx context.Context, name string) (json.RawMessage, uint64, error) {
+	var res struct {
+		Value   json.RawMessage `json:"value"`
+		Version uint64          `json:"version"`
 	}
-	return json.Unmarshal(res.Value, out)
+	if err := c.Call(ctx, listTimeout, "doc.get", map[string]any{"name": name}, &res); err != nil {
+		return nil, 0, err
+	}
+	if len(res.Value) == 0 || string(res.Value) == "null" {
+		return nil, res.Version, nil
+	}
+	return res.Value, res.Version, nil
+}
+
+// DocSet is doc.set: writes the document while it is still at version (Error kind "conflict" when someone wrote it
+// since: read it again and redo the change). The core emits a doc event, which the Herdr app follows.
+func (c *Client) DocSet(ctx context.Context, name string, value any, version uint64) error {
+	return c.Call(ctx, callTimeout, "doc.set", map[string]any{"name": name, "value": value, "version": version}, nil)
 }
 
 // Event is one change events.subscribe pushes: its type ("created", "status", "removed", "doc"…), its terminal
@@ -146,8 +195,14 @@ func (c *Client) Subscribe(ctx context.Context, started func(), fn func(Event)) 
 }
 
 func (c *Client) subscribe(ctx context.Context, started func(), fn func(Event)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conn, err := c.dial(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	defer conn.Close()
@@ -155,11 +210,18 @@ func (c *Client) subscribe(ctx context.Context, started func(), fn func(Event)) 
 	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(callTimeout))
 	id := c.seq.Add(1)
+	idStr := strconv.FormatInt(id, 10)
 	if err := writeRequest(conn, id, "events.subscribe", map[string]any{}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("herdr-core events.subscribe: %w", err)
 	}
 	r := bufio.NewReaderSize(conn, 64<<10)
 	for live := false; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line, err := readLine(r, maxLine)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -167,21 +229,36 @@ func (c *Client) subscribe(ctx context.Context, started func(), fn func(Event)) 
 			}
 			return fmt.Errorf("herdr-core events: %w", err)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
 		var msg response
 		if json.Unmarshal(line, &msg) != nil {
 			continue
 		}
+		if live {
+			_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
+		}
 		if !live {
 			if msg.Method != "" {
+				continue
+			}
+			rawID := bytes.TrimSpace(msg.ID)
+			if msg.Error != nil && (len(rawID) == 0 || string(rawID) == "null") {
+				return msg.decode(nil)
+			}
+			if string(rawID) != idStr {
 				continue
 			}
 			if err := msg.decode(nil); err != nil {
 				return err
 			}
 			_ = conn.SetWriteDeadline(time.Time{})
+			_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
 			live = true
-			started()
+			if started != nil {
+				started()
+			}
+			continue
+		}
+		if fn == nil {
 			continue
 		}
 		switch msg.Method {

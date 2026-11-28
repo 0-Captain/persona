@@ -2,7 +2,7 @@ import PersonaKit
 import SwiftUI
 import WebKit
 
-/// An .html file previewed in isolation (docs/apple/ios.md「HTML 预览」): a web view of its own with no website data kept,
+/// An .html file previewed in isolation (docs/apple/ios.md「File viewer」): a web view of its own with no website data kept,
 /// scripts off and every network load blocked unless the ⋯ menu turns them on; the page cannot navigate (a link is
 /// opened the app's way instead). Files next to it (pictures, style sheets, fonts, scripts) are read from the machine
 /// through the hub and put into the page first (`HTMLResources`), so they show with the network off.
@@ -49,7 +49,7 @@ struct HTMLFileView: View {
     }
 }
 
-/// An HTML piece shown inline in isolation (a notebook's HTML result, docs/apple/ios.md「Jupyter 笔记本」): scripts and the
+/// An HTML piece shown inline in isolation (a notebook's HTML result, docs/apple/ios.md「File viewer」): scripts and the
 /// network off, a light stylesheet for tables, as tall as its content (sideways inside when wide); `failed` when it
 /// does not load, for the text version to stand in.
 struct HTMLSnippetView: View {
@@ -88,10 +88,11 @@ private func isolatedWebView(scripts: Bool, network: Bool, coordinator: Isolated
     config.websiteDataStore = .nonPersistent()
     config.defaultWebpagePreferences.allowsContentJavaScript = scripts
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
-    #if os(iOS) || os(visionOS)
     config.dataDetectorTypes = []
-    #endif
     let web = WKWebView(frame: .zero, configuration: config)
+    #if os(iOS)
+    CallMediaGuard.shared.register(web) // a file's media stays still while a system call is live
+    #endif
     web.navigationDelegate = coordinator
     web.uiDelegate = coordinator
     return web
@@ -156,7 +157,6 @@ final class IsolatedWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDele
     }
 }
 
-#if os(iOS) || os(visionOS)
 struct IsolatedWebView: UIViewRepresentable {
     let html: String
     let scripts: Bool
@@ -183,31 +183,3 @@ struct IsolatedWebView: UIViewRepresentable {
         context.coordinator.load(html, in: web, network: network)
     }
 }
-#else
-struct IsolatedWebView: NSViewRepresentable {
-    let html: String
-    let scripts: Bool
-    let network: Bool
-    var onLink: (URL) -> Void
-    var onHeight: ((CGFloat) -> Void)? = nil
-    var onFail: (() -> Void)? = nil
-
-    func makeCoordinator() -> IsolatedWebViewCoordinator {
-        let c = IsolatedWebViewCoordinator(onLink: onLink)
-        c.onHeight = onHeight
-        c.onFail = onFail
-        return c
-    }
-
-    func makeNSView(context: Context) -> WKWebView {
-        let web = isolatedWebView(scripts: scripts, network: network, coordinator: context.coordinator)
-        context.coordinator.load(html, in: web, network: network)
-        return web
-    }
-
-    func updateNSView(_ web: WKWebView, context: Context) {
-        context.coordinator.onLink = onLink
-        context.coordinator.load(html, in: web, network: network)
-    }
-}
-#endif

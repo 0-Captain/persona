@@ -54,11 +54,7 @@ struct UltracodeMenuSection: View {
 
     /// Declared before the effort it goes under: the menus that list their items the other way round (iOS, visionOS).
     static var leadsEffort: Bool {
-        #if os(macOS)
-        false
-        #else
         true
-        #endif
     }
 
     /// The menu draws a header line by line and cuts a subtitle (iOS, visionOS), or wraps a subtitle and draws a header
@@ -166,7 +162,12 @@ struct UltracodeStartRow: View {
                         .foregroundStyle(blocked == nil ? Color.secondary : Theme.cautionText)
                         .fixedSize(horizontal: false, vertical: true)
                     if let q = quota {
+                        // out of date: faded as on the usage bars, with its age on a line of its own (#1906)
                         Text(Ultracode.quotaLine(q)).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                            .opacity(q.stale ? 0.6 : 1)
+                        if let age = Ultracode.quotaAge(q) {
+                            Text(age).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1).opacity(0.6)
+                        }
                         if q.warn, blocked == nil {
                             Text(Ultracode.quotaWarning).font(Theme.Font.label).foregroundStyle(Theme.cautionText)
                                 .fixedSize(horizontal: false, vertical: true)

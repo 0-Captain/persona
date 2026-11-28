@@ -38,14 +38,6 @@ func init() {
 	handleBus("test.echo", func(_ *Hub, _ context.Context, c *busConn, params json.RawMessage) (any, error) {
 		return map[string]any{"from": c.ident.ID, "params": params}, nil
 	})
-	handleBusCall("test.typed", func(_ *Hub, _ context.Context, p struct {
-		N int `json:"n"`
-	}) (map[string]int, error) {
-		if p.N < 0 {
-			return nil, &rpc.Error{Code: "negative", Message: "n < 0"}
-		}
-		return map[string]int{"double": 2 * p.N}, nil
-	})
 }
 
 // newBusHub is a hub on the lane's test database with no bus identities and no machine moved to a manager, served
@@ -244,7 +236,11 @@ func TestBusHello(t *testing.T) {
 		Hello: assistantwire.Hello{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(), Locale: "zh-Hans", // the user's language
 			Mutes: &assistantwire.Mutes{Spaces: []string{}, Sessions: []string{}}, // the hub's mutes (none)
 			// the finished push's timings: the manager's to apply (fleet_push.go there)
-			Notify: assistantwire.NotifyTimings{DoneDelayMS: 60000, LongTurnMS: 60000, BackgroundHoldMS: 7200000}}}
+			Notify:      assistantwire.NotifyTimings{DoneDelayMS: 60000, LongTurnMS: 60000, BackgroundHoldMS: 7200000},
+			PersonaView: true, HTMLViews: true, // the cards, always on, for a manager from before #5509
+			SecretHandoffGate: true,  // this hub checks who approves a hand-off card (secret_handoff.go)
+			ArchivedApart:     true,  // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
+			ApprovalMirrors:   true}} // display-only approval copies are capability-negotiated per client
 	if !jsonEqual(reply, want) {
 		t.Fatalf("hello answer %+v, want %+v", reply, want)
 	}
@@ -307,7 +303,7 @@ func TestBusWrongIdentity(t *testing.T) {
 
 // Only a bus token opens the bus, and it opens nothing else; a revoked or replaced token is cut off at once.
 func TestBusRejectsTokens(t *testing.T) {
-	h, srv, store := newBusHub(t)
+	h, srv, _ := newBusHub(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, tok := range []string{"", "jb_" + randomHex(24), h.cfg.Token} {
@@ -350,19 +346,28 @@ func TestBusRejectsTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// What createBusToken refuses; an identity of another role (none is made yet) is refused at the upgrade.
+	// What createBusToken refuses.
 	for _, id := range []string{"", "Bad", "a.b", strings.Repeat("a", 33)} {
 		if _, err := h.createBusToken(ctx, id, ""); err == nil {
 			t.Errorf("createBusToken(%q) took it", id)
 		}
 	}
-	other := "jb_" + randomHex(24)
-	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bus.Dial(ctx, srv.URL, other, nil); !errors.Is(err, bus.ErrRejected) {
-		t.Fatalf("a token of another role: %v", err)
-	}
+	t.Run("unsupported role", func(t *testing.T) {
+		// The database CHECK permits only manager on new writes. Inject an unsupported identity through the
+		// existing bus store seam to keep testing the upgrade's independent role check (including legacy rows).
+		h := newTestHub(t)
+		idents := &memIdents{}
+		h.bus.idents = idents
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+		other := "jb_" + randomHex(24)
+		if err := idents.SaveBusIdentity(ctx, db.BusIdentity{ID: "later", Role: "app"}, hashToken(other)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bus.Dial(ctx, srv.URL, other, nil); !errors.Is(err, bus.ErrRejected) {
+			t.Fatalf("a token of another role: %v", err)
+		}
+	})
 }
 
 // A second connection of the same identity takes over when it says its handshake; the first is hung up.
@@ -429,16 +434,6 @@ func TestBusCallsBothWays(t *testing.T) {
 	}
 	if err := r.call("test.echo", map[string]any{"a": 1}, &echo); err != nil || echo.From != "assistant" || echo.Params["a"] != float64(1) {
 		t.Fatalf("a registered method: %+v %v", echo, err)
-	}
-	var typed map[string]int
-	if err := r.call("test.typed", map[string]any{"n": 21}, &typed); err != nil || typed["double"] != 42 {
-		t.Fatalf("a typed method: %v %v", typed, err)
-	}
-	if err := r.call("test.typed", map[string]any{"n": "x"}, nil); rpcCode(err) != bus.CodeInvalidParams {
-		t.Fatalf("params that do not fit: %v", err)
-	}
-	if err := r.call("test.typed", map[string]any{"n": -1}, nil); rpcCode(err) != "negative" {
-		t.Fatalf("the function's own error: %v", err)
 	}
 	_ = r.peer.Notify("test.event", map[string]any{"n": "after"})
 	_ = r.peer.Notify("no.such.event", map[string]any{})

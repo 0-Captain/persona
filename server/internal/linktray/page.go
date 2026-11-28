@@ -2,6 +2,7 @@ package linktray
 
 import (
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -30,15 +31,17 @@ type Theme struct {
 
 // Boot is the data a page starts with.
 type Boot struct {
-	Labels  map[string]string `json:"labels"`
-	Glyphs  map[string]string `json:"glyphs"`
-	Theme   Theme             `json:"theme"`
-	Version string            `json:"version"`
-	View    *View             `json:"view,omitempty"`    // the panel
-	Pair    *PairState        `json:"pair,omitempty"`    // the pairing window
-	Prefill string            `json:"prefill,omitempty"` // a link opened from outside, for the pairing window
-	Preview *LinkPreview      `json:"preview,omitempty"` // what Prefill is, so the window shows it at once
-	Tab     string            `json:"tab,omitempty"`
+	Labels map[string]string `json:"labels"`
+	Glyphs map[string]string `json:"glyphs"`
+	// Helper is the Persona helper as a data: URL, the mark in the panel's header (the tray icon's art).
+	Helper  string       `json:"helper,omitempty"`
+	Theme   Theme        `json:"theme"`
+	Version string       `json:"version"`
+	View    *View        `json:"view,omitempty"`    // the panel
+	Pair    *PairState   `json:"pair,omitempty"`    // the pairing window
+	Prefill string       `json:"prefill,omitempty"` // a link opened from outside, for the pairing window
+	Preview *LinkPreview `json:"preview,omitempty"` // what Prefill is, so the window shows it at once
+	Tab     string       `json:"tab,omitempty"`
 }
 
 // Page is the named page ("panel" or "pair") ready to load, in language l.
@@ -63,6 +66,11 @@ func Page(name string, l i18n.Lang, boot Boot) (string, error) {
 	}
 	if boot.Glyphs == nil {
 		boot.Glyphs = Glyphs
+	}
+	if boot.Helper == "" {
+		if b, err := helperArt.ReadFile("art/helper-48.png"); err == nil {
+			boot.Helper = "data:image/png;base64," + base64.StdEncoding.EncodeToString(b)
+		}
 	}
 	data, err := json.Marshal(boot)
 	if err != nil {

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,6 +235,54 @@ func TestFsWatchCapsTheSet(t *testing.T) {
 	}
 }
 
+// A folder over the cap is watched as the tree shows it (the first maxDirEntries in treeOrder), not as os.ReadDir lists
+// it: an edit or rename of a shown entry that sorts past the cap in byte order is a change, and an edit of an entry the
+// tree leaves out is not.
+func TestFsWatchSignatureFollowsTheTreeOrderPastTheCap(t *testing.T) {
+	n, home := testNode(t)
+	dir := filepath.Join(home, "big")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxDirEntries {
+		writeEmpty(t, dir, fmt.Sprintf("B%05d", i))
+	}
+	writeEmpty(t, dir, "a-first")
+	if err := os.Mkdir(filepath.Join(dir, "zz-sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := fsWatchDir{Path: dir}
+	sig := n.dirSignature(w)
+	changed := func(what string) {
+		t.Helper()
+		now := n.dirSignature(w)
+		if now == sig {
+			t.Fatalf("%s: signature unchanged", what)
+		}
+		sig = now
+	}
+
+	// Shown second (after zz-sub) but past the 2000th name in byte order.
+	writeWhole(t, home, filepath.Join(dir, "a-first"), []byte("edited"))
+	changed("edit of a-first")
+	if err := os.Rename(filepath.Join(dir, "a-first"), filepath.Join(dir, "a-second")); err != nil {
+		t.Fatal(err)
+	}
+	changed("rename of a-first")
+	// A file added inside the subfolder changes its time, which the tree shows.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "zz-sub"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed("new time of zz-sub")
+
+	// B01998 and B01999 are past the cap in the tree's order: the listing does not show them.
+	writeWhole(t, home, filepath.Join(dir, fmt.Sprintf("B%05d", maxDirEntries-1)), []byte("hidden"))
+	if now := n.dirSignature(w); now != sig {
+		t.Fatal("an edit of an entry the tree does not show changed the signature")
+	}
+}
+
 // A folder outside what the path guard allows is never read by the poll: its signature is the error's.
 func TestFsWatchRefusesGuardedFolders(t *testing.T) {
 	n := &Node{home: t.TempDir()}
@@ -277,17 +326,16 @@ func TestFsWatchGitStatusChanges(t *testing.T) {
 	n.fsw.set(n, fsWatchParams{Git: []string{dir}})
 	ev.none(t, 300*time.Millisecond)
 
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("two\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Each edit is written whole (writeWhole): a look between os.WriteFile's truncate and its write sees an empty
+	// file, a real change of its own (#2174). Staged outside the repository, or the staged file is an untracked change.
+	staging := t.TempDir()
+	writeWhole(t, staging, filepath.Join(dir, "a.txt"), []byte("two\n"))
 	if c := ev.next(t); len(c.Git) != 1 || c.Git[0] != dir || len(c.Dirs) != 0 {
 		t.Fatalf("modified: %+v", c)
 	}
 	// Editing a file that is already modified leaves the status text alone; its time and size still move.
 	time.Sleep(20 * time.Millisecond)
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("three lines\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeWhole(t, staging, filepath.Join(dir, "a.txt"), []byte("three lines\n"))
 	if c := ev.next(t); len(c.Git) != 1 {
 		t.Fatalf("modified again: %+v", c)
 	}
@@ -333,6 +381,108 @@ func TestListDirMarksIgnored(t *testing.T) {
 		if e.Ignored {
 			t.Errorf("%s marked ignored outside a repository", e.Name)
 		}
+	}
+}
+
+// A name git would read as pathspec magic (":!x", ":(glob)y") used to stop check-ignore with a fatal error at that
+// name; it sorts before letters, so a.log and every other name after it lost its Ignored mark.
+func TestListDirMarksIgnoredBesideMagicNames(t *testing.T) {
+	hasGit(t)
+	reviewGitEnv(t)
+	list := func(odd []string) map[string]bool {
+		t.Helper()
+		dir := t.TempDir()
+		gitIn(t, dir, "init", "-q")
+		files := map[string]string{".gitignore": "*.log\n", "a.log": "", "keep.txt": ""}
+		for _, name := range odd {
+			files[name] = ""
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := (&Node{home: dir}).listDir(dir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ignored := map[string]bool{}
+		for _, e := range res["entries"].([]DirEntry) {
+			if e.Name != ".git" {
+				ignored[e.Name] = e.Ignored
+			}
+		}
+		if len(ignored) != len(files) {
+			t.Fatalf("listed %v, want the %d files written", ignored, len(files))
+		}
+		return ignored
+	}
+	want := map[string]bool{".gitignore": false, "a.log": true, "keep.txt": false}
+	check := func(got map[string]bool, odd []string) {
+		t.Helper()
+		for name, w := range want {
+			if got[name] != w {
+				t.Errorf("with %q: %s ignored=%v, want %v", odd, name, got[name], w)
+			}
+		}
+		for _, name := range odd {
+			if got[name] {
+				t.Errorf("with %q: %s marked ignored", odd, name)
+			}
+		}
+	}
+	check(list(nil), nil)
+	if runtime.GOOS == "windows" { // ':' cannot be part of a file name there
+		return
+	}
+	odd := []string{":!odd.txt", ":(glob)y", ":^x"}
+	check(list(odd), odd)
+}
+
+func TestFsWatchGenerationRejectsLateOlderSet(t *testing.T) {
+	n, dir := testNode(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.fsw.start(ctx, func(fsChanged) {})
+	defer n.fsw.close()
+	old, fresh := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	n.fsw.beforeSet = func() {
+		select {
+		case <-entered:
+			// The newer set has no reason to wait for the older one.
+		default:
+			close(entered)
+			<-release
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.fsw.set(n, fsWatchParams{Dirs: []fsWatchDir{{Path: old, Cwd: dir}}, Generation: 1})
+	}()
+	<-entered
+	n.fsw.set(n, fsWatchParams{Dirs: []fsWatchDir{{Path: fresh, Cwd: dir}}, Generation: 2})
+	close(release)
+	<-done
+	current := func() string {
+		n.fsw.mu.Lock()
+		defer n.fsw.mu.Unlock()
+		if len(n.fsw.dirs) != 1 {
+			return fmt.Sprintf("%v", n.fsw.dirs)
+		}
+		for d := range n.fsw.dirs {
+			return d.Path
+		}
+		return ""
+	}
+	if got := current(); got != fresh {
+		t.Fatalf("a late generation-1 set replaced generation 2: %q", got)
+	}
+	n.fsw.set(n, fsWatchParams{Dirs: []fsWatchDir{{Path: old, Cwd: dir}}, Generation: 1})
+	if got := current(); got != fresh {
+		t.Fatalf("an older generation accepted later: %q", got)
 	}
 }
 

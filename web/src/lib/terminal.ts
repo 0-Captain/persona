@@ -108,6 +108,10 @@ export class FrameOrder {
 
 /** Older than this without a fresh screen counts as stale even before anything fails (a request may hang). */
 export const STALE_AFTER_MS = 4000;
+/** How long a subscription may go unanswered (no first frame, no word on taking the terminal over) before the feed
+ * gives up on it, says why and tries again: the takeover went with a node connection that dropped, or the computer
+ * doesn't answer (iOS TerminalFeed.answerLimit, #6327). */
+export const ANSWER_LIMIT_MS = 10_000;
 
 /** Seconds to wait after the n-th failure in a row: 1, 2, 4, 8, then every 15. */
 export function backoff(failures: number): number {
@@ -181,25 +185,19 @@ export class WheelLines {
   }
 }
 
-/** The grid a panel of this size holds at this cell size (what the browser asks to drive the terminal at). */
-export function fitGrid(width: number, height: number, cellWidth: number, cellHeight: number): { cols: number; rows: number } | null {
-  if (!(cellWidth > 0 && cellHeight > 0 && width > 0 && height > 0)) return null;
-  return { cols: Math.floor(width / cellWidth), rows: Math.floor(height / cellHeight) };
-}
-
 /** A grid worth driving at (smaller than this, Claude Code cannot lay itself out). */
 export function usableGrid(g: { cols: number; rows: number } | null | undefined): g is { cols: number; rows: number } {
   return Boolean(g && g.cols >= 10 && g.rows >= 4);
 }
 
 /**
- * A font stack with `family` before its generic family (the fallback the browser reaches for characters the
- * monospaced fonts lack): `"JetBrains Mono", Menlo, monospace` → `"JetBrains Mono", Menlo, "<family>", monospace`.
+ * A font stack with a range-limited `family` first. Named desktop fallbacks can resolve to a CJK face, so the
+ * size-adjusted face must precede them as well as the generic family. Its unicode-range limits which glyphs it draws.
  */
 export function withFamily(stack: string, family: string): string {
   const parts = stack.split(",").map((s) => s.trim()).filter(Boolean);
   const generic = parts.length && /^monospace$/i.test(parts[parts.length - 1]) ? parts.pop()! : "monospace";
-  return [...parts.filter((p) => p !== `"${family}"`), `"${family}"`, generic].join(", ");
+  return [`"${family}"`, ...parts.filter((p) => p !== `"${family}"`), generic].join(", ");
 }
 
 // ── colors ──────────────────────────────────────────────
@@ -499,4 +497,34 @@ export function historyAnchor(lines: string[]): { anchor: string[]; loaded: numb
   const all = lines.map((l) => l.replace(/\s+$/, ""));
   while (all.length && !all[all.length - 1]) all.pop();
   return { anchor: all.slice(0, 20), loaded: all.length };
+}
+
+/** Where scrolling up stopped (`POST …/screen/before`'s answer): more above; the start of the output; the start of what the
+ *  computer keeps, older output let go (`dropped`, #17048); herdr's ~1000-line cap (`at_limit` from a node that predates
+ *  `dropped`). */
+export type HistoryEnd = "more" | "start" | "dropped" | "limit";
+
+export function historyEnd(r: { has_more?: boolean; at_limit?: boolean; dropped?: boolean }): HistoryEnd {
+  if (r.has_more) return "more";
+  if (r.dropped) return "dropped";
+  if (r.at_limit) return "limit";
+  return "start";
+}
+
+/** Polling a screen that can't stream: once a second, as before. */
+export const POLL_MS = 1000;
+/** The quickest pace a node may ask for (the panel's loop runs four times a second). */
+export const POLL_MIN_MS = 250;
+/** How long the screen keeps being read at the node's pace after it last changed. */
+export const POLL_FAST_FOR_MS = 3000;
+
+/**
+ * When to read the screen again while polling (#17048): at the pace the node gave (`refresh_ms`, for a computer whose
+ * screen reads are cheap) while the screen changes and for a few seconds after, else once a second. An idle terminal
+ * costs no more than before.
+ */
+export function pollDelay(refreshMs: number | undefined, changedAt: number, now: number): number {
+  if (!refreshMs || !Number.isFinite(refreshMs) || refreshMs >= POLL_MS) return POLL_MS;
+  if (now - changedAt > POLL_FAST_FOR_MS) return POLL_MS;
+  return Math.max(POLL_MIN_MS, refreshMs);
 }

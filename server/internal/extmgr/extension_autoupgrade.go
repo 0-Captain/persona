@@ -16,10 +16,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Plugins upgrade themselves from their markets (docs/extensions/extensions.md "Automatic upgrades"): the hub reads the registered
+// Plugins upgrade themselves from their markets (docs/extensions/extensions.md "Auto-upgrade"): the hub reads the registered
 // markets every few hours and installs a newer version of a plugin it installed from one, when the version asks for
-// nothing more than the user granted and nothing is using the plugin. One that asks for more waits for the user; one
-// that does not come up is rolled back (watchUpgrade) and not tried again. One switched off waits until it is on again:
+// nothing more than the user granted and nothing is using the plugin, after a snapshot of its data
+// (extension_upgrade_backup.go). One that asks for more waits for the user; one that does not come up is rolled back
+// with its data (watchUpgrade) and not tried again. One switched off waits until it is on again:
 // with no program running, watchUpgrade could not tell whether the new version comes up. Built-in, hub.json's and
 // plugins installed from elsewhere (a directory, a file, a URL, a remote socket) are never upgraded by the hub.
 
@@ -51,9 +52,11 @@ const (
 // from by hand, as opposed to one that did not come up.
 const skippedByUser = "user"
 
-// autoUpgradePausedDisabled is ExtensionView.AutoUpgradePaused for an extension switched off: its own switch is kept,
-// and applies again once the extension is on.
-const autoUpgradePausedDisabled = "disabled"
+// Reasons why ExtensionView.AutoUpgradePaused suspends the saved auto-upgrade switch without changing it.
+const (
+	autoUpgradePausedDisabled      = "disabled"
+	autoUpgradePausedMarketRemoved = "market_removed"
+)
 
 // extensionUpgradeSettings are the switches and what the hub remembers (the hub's settings, key plugin_upgrades).
 type extensionUpgradeSettings struct {
@@ -66,6 +69,11 @@ type extensionUpgradeSettings struct {
 	// SkippedBy: plugin → skippedByUser when its skipped version is one the user rolled back from (absent: it did not
 	// come up).
 	SkippedBy map[string]string `json:"skipped_by,omitempty"`
+}
+
+// autoOff: automatic upgrades are off for plugin id (its storage key), by the switch for all or by its own.
+func (s *extensionUpgradeSettings) autoOff(id string) bool {
+	return (s.Auto != nil && !*s.Auto) || slices.Contains(s.Off, id)
 }
 
 // ExtensionUpgradeNote is what happened last with a plugin's upgrade, for its page in the app.
@@ -131,17 +139,19 @@ func (h *Manager) extensionBusy(id string) string {
 	if hp := h.extensions.get(id); hp != nil && hp.proc != nil && !hp.proc.Idle() {
 		return i18n.T(h.userLang(), "hub-extension_autoupgrade.busy_extension")
 	}
+	working := func(s *proto.Session) bool {
+		return s.Assistant && (s.State == proto.StateWorking || s.Status == proto.StatusWorking)
+	}
 	for _, m := range h.machinesNow() {
-		for _, s := range h.decorated(m) {
-			if s.Assistant && (s.State == proto.StateWorking || s.Status == proto.StatusWorking) {
-				return i18n.T(h.userLang(), "hub-extension_autoupgrade.busy_assistant")
-			}
+		if h.findSession(m, working) {
+			return i18n.T(h.userLang(), "hub-extension_autoupgrade.busy_assistant")
 		}
 	}
 	return ""
 }
 
-// extensionUpgradeLoop looks for newer versions until ctx ends.
+// extensionUpgradeLoop looks for newer versions until ctx ends. Each look also drops the previews past their time, so
+// a package staged for one nobody installed leaves the disk on an idle hub too.
 func (h *Manager) extensionUpgradeLoop(ctx context.Context) {
 	u := h.extensionUpgrades()
 	if u == nil {
@@ -155,6 +165,7 @@ func (h *Manager) extensionUpgradeLoop(ctx context.Context) {
 	t := time.NewTicker(extensionUpgradeEvery)
 	defer t.Stop()
 	for {
+		h.extensions.reg.DropExpiredPreviews()
 		u.check(ctx)
 		select {
 		case <-ctx.Done():
@@ -358,17 +369,29 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		return up, rec, nil, false
 	}
 	rec, e, err := u.h.marketEntry(mid, p.Record.ID)
-	if err != nil || !extension.NewerVersion(e.Parsed.Version, p.Record.Version) {
+	if err != nil {
 		return up, rec, nil, false
 	}
 	m := e.Parsed
+	version, engineProblem := m.Version, e.EngineProblem(u.h.build.Number)
+	if !extension.NewerVersion(version, p.Record.Version) {
+		// The active release is already installed. A later release can still explain how to get an update.
+		version, engineProblem = e.LatestIncompatible()
+		if engineProblem == nil || !extension.NewerVersion(version, p.Record.Version) {
+			return up, rec, nil, false
+		}
+	}
 	if m.ID != p.Record.ID && (e.Replaces != p.Record.ID || p.Record.Origin != "market:"+mid+"/"+p.Record.ID || u.h.extensions.reg.Get(m.ID) != nil) {
 		return up, rec, nil, false
 	}
 	id := p.Record.StorageKey()
-	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: m.Version}
+	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: version}
 	if m.ID != p.Record.ID {
 		up.RenameFrom, up.RenameTo = p.Record.ID, m.ID
+	}
+	if engineProblem != nil {
+		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engineProblem, l)
+		return up, rec, nil, true
 	}
 	bundleConsent := false
 	if len(m.Depends) > 0 || len(m.ExtensionPack) > 0 {
@@ -380,14 +403,15 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 			}
 		}
 	}
+	saved := u.h.extensions.reg.SavedConfig(p) // kept by the upgrade: the address an added config: entry names (#8570)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	s := u.settings
-	switch _, engines := extension.CheckEngines(m, u.h.build.Number); {
+	switch {
 	case e.PackageFor(extension.Platform()) == nil:
 		up.State, up.Detail = upgradeIncompatible, i18n.T(l, "hub-extension_autoupgrade.no_package", i18n.Args{"platform": extension.Platform()})
-	case engines != nil:
-		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engines, l)
+	case u.h.cantRunHere(m) != nil:
+		up.State, up.Detail = upgradeIncompatible, i18n.Localize(u.h.cantRunHere(m), l)
 	case s.Skipped[id] == m.Version:
 		up.State, up.Detail = upgradeSkipped, i18n.T(l, "hub-extension_autoupgrade.skipped")
 		if s.SkippedBy[id] == skippedByUser {
@@ -395,15 +419,15 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		}
 	case !p.Record.Enabled: // before asking for consent: the user is not told of versions of one they switched off
 		up.State, up.Detail = upgradeOff, i18n.T(l, "hub-extension_autoupgrade.paused_disabled")
-	case up.RenameFrom != "" && ((s.Auto != nil && !*s.Auto) || slices.Contains(s.Off, id)):
+	case up.RenameFrom != "" && s.autoOff(id):
 		up.State = upgradeOff
 	case up.RenameFrom != "":
 		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "extension-identity.confirmation", i18n.Args{"from": up.RenameFrom, "to": up.RenameTo})
 	case extension.MorePermissions(p, m) || extension.Digest(m) != granted(p):
-		up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedIn(l, p.Manifest, m)
+		up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Manifest, m, saved)
 	case bundleConsent:
 		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "hub-extension_autoupgrade.bundle_confirmation")
-	case (s.Auto != nil && !*s.Auto) || slices.Contains(s.Off, id):
+	case s.autoOff(id):
 		up.State = upgradeOff
 	case u.failed[id] == m.Version:
 		up.State = upgradeFailed
@@ -418,7 +442,9 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	return up, rec, e, true
 }
 
-// upgrade installs every newer version that may go in now, and tells the user once of one that asks for more.
+// upgrade installs every newer version that may go in now, and tells the user once of one that asks for more while
+// automatic upgrades are on for it. With either switch off a version that asks for more is only shown on the plugin's
+// page (#1828): no note, no broadcast, no push, as for any other new version; the user is told once both are on again.
 func (u *extensionUpgrades) upgrade(ctx context.Context) {
 	h := u.h
 	for _, p := range h.extensions.reg.List() {
@@ -437,8 +463,9 @@ func (u *extensionUpgrades) upgrade(ctx context.Context) {
 		case upgradeNeedsConsent:
 			u.mu.Lock()
 			told := u.settings.Notified[id] == up.To
+			quiet := u.settings.autoOff(id) // only shown on its page while a switch is off
 			u.mu.Unlock()
-			if !told {
+			if !told && !quiet {
 				n := ExtensionUpgradeNote{Kind: upgradeNeedsConsent, From: up.From, To: up.To, Detail: upgradeConsentText(h.userLang(), up), At: time.Now()}
 				_ = u.change(ctx, func(s *extensionUpgradeSettings) {
 					if s.Notified == nil {
@@ -521,6 +548,14 @@ func (u *extensionUpgrades) install(ctx context.Context, p *extension.Extension,
 		reg.Discard(pv.ID) // the index said the same as the package, so this does not happen
 		err = i18n.Err("hub-extension_autoupgrade.package_more_permissions")
 	}
+	backedUp := false
+	if err == nil { // its data is kept first (extension_upgrade_backup.go)
+		if err = h.extensions.backupBeforeUpgrade(ctx, p, pv.Manifest, up.To); err != nil {
+			reg.Discard(pv.ID)
+		} else {
+			backedUp = true
+		}
+	}
 	if err == nil {
 		u.mu.Lock()
 		if u.inflight == nil {
@@ -533,9 +568,15 @@ func (u *extensionUpgrades) install(ctx context.Context, p *extension.Extension,
 		h.opStep(op, extension.StepConsent, extension.StepSkipped) // nothing more than was granted: nobody is asked
 		var np *extension.Extension
 		if np, err = reg.UpgradePlan(ctx, id, pv.ID, "", nil, extensionUpgradeActor); err != nil {
+			// A refused plan keeps its preview for a retry, but nobody retries this one: the next try waits for a
+			// fresh index and previews again, so its staged package is dropped now instead of waiting to expire.
+			reg.Discard(pv.ID)
 			u.mu.Lock()
 			delete(u.inflight, key)
 			u.mu.Unlock()
+			if backedUp {
+				h.extensions.restartAfterUpgradeFailed(id) // the old version, stopped for its backup
+			}
 		} else {
 			go h.settle(context.WithoutCancel(ctx), op, np, true)
 		}
@@ -566,11 +607,14 @@ func (u *extensionUpgrades) watched(ctx context.Context, id, from, to string, ro
 	key := u.storageKey(id)
 	u.mu.Lock()
 	auto := u.inflight[key] == to
-	delete(u.inflight, key)
+	if auto {
+		delete(u.inflight, key)
+	}
 	u.mu.Unlock()
+	cur := u.h.extensions.reg.Get(id)
 	name := id
-	if p := u.h.extensions.reg.Get(id); p != nil {
-		name = p.Manifest.Name
+	if cur != nil {
+		name = cur.Manifest.Name
 	}
 	if rolledBack {
 		n := ExtensionUpgradeNote{Kind: "rolled_back", From: from, To: to, Detail: why, At: time.Now()}
@@ -584,6 +628,9 @@ func (u *extensionUpgrades) watched(ctx context.Context, id, from, to string, ro
 		})
 		u.tell(id, n, "rolled_back", func(i18n.Lang) i18n.Args { return i18n.Args{"name": name, "version": to, "from": from} })
 		return
+	}
+	if cur == nil || cur.Record.Version != to {
+		return // superseded by a newer upgrade, manual rollback, or uninstall
 	}
 	if !auto {
 		_ = u.change(ctx, func(s *extensionUpgradeSettings) { delete(s.Last, key) })
@@ -633,9 +680,18 @@ func (u *extensionUpgrades) decorate(ctx context.Context, v *ExtensionView, p *e
 	}
 	u.load(ctx)
 	_, own := u.auto(p.Record.ID)
-	v.AutoUpgrade = &own
+	v.AutoUpgrade, v.Market = &own, upgradesFrom(p)
 	if !p.Record.Enabled {
 		v.AutoUpgradePaused = autoUpgradePausedDisabled
+	}
+	// Load registration state before treating a missing entry as removal. An unreadable catalog is still registered.
+	if u.h.marketsLoad(ctx) == nil {
+		ms := u.h.marketsState()
+		ms.mu.Lock()
+		if ms.byID[upgradesFrom(p)] == nil {
+			v.AutoUpgradePaused = autoUpgradePausedMarketRemoved
+		}
+		ms.mu.Unlock()
 	}
 	if up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx)); ok {
 		v.Upgrade = &up

@@ -1,7 +1,5 @@
 package persona.feature.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.res.Resources
@@ -28,6 +26,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation3.runtime.NavKey
 import persona.core.contracts.api.BindPrompt
 import persona.core.contracts.api.ChannelDetail
@@ -119,12 +118,20 @@ private fun ChannelNote(text: String) = SettingsCaption(text, Modifier.padding(h
  * page when Android has one ([onOpen]). Persona's own apps, /agent in Feishu and voice are set up elsewhere: only shown.
  */
 @Composable
-internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null) {
+internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null,
+    larkBot: LarkBotEntry = LarkBotEntry.Offered) {
+    // The Lark bot's channel on a hub whose Lark module is off (#15995): its switch, linking and test cannot work.
+    if (larkBot.hides(channelId)) {
+        LarkBotOffPage(stringResource(R.string.settings_feishu_bot_title), onBack)
+        return
+    }
     if (channels == null) {
         JListPage(title = stringResource(R.string.settings_src_channels_title), onBack = onBack) { item { JNotice(stringResource(R.string.settings_src_channels_demo)) } }
         return
     }
     val res = LocalResources.current
+    // The page is the current assistant's (its Settings' first group): what it links to is that one's too.
+    val owner = currentAssistant().takeIf { it.roster != null }?.id
     val model = remember(channels, channelId) { ChannelModel(channels, channelId) }
     val state by model.state.collectAsState()
     val assistant by remember(channels) { channels.conversations }.collectAsState(emptyList())
@@ -133,9 +140,15 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
     var picking by remember { mutableStateOf(false) }
     var unbinding by remember { mutableStateOf(false) }
     LaunchedEffect(model) { model.load() }
-    // A code on screen: ask the hub again on its own until it is scanned or sent (and the page is open).
+    // A code on screen: ask the hub again on its own until it is scanned or sent, while the page is shown and for a
+    // while after (the user scans with another app); back in front, ask at once (`pollWhileShown`).
     val polled = state.bind.prompt?.takeIf { state.bind.polled }
-    LaunchedEffect(model, polled?.step, polled?.kind, polled?.userCode, polled?.url) { if (polled != null) model.poll() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // When the page left, once per sign-in: a new code (the effect below starting again) keeps it.
+    val away = remember(model, polled != null) { SignInAway() }
+    LaunchedEffect(model, lifecycle, away, polled?.step, polled?.kind, polled?.userCode, polled?.url) {
+        if (polled != null) pollWhileShown(lifecycle.startedFlow(), away, catchUp = { model.catchUp() }, poll = { model.poll() })
+    }
     LaunchedEffect(state.boundAs) {
         val who = state.boundAs ?: return@LaunchedEffect
         feedback?.notice(if (who.isBlank()) res.getString(R.string.settings_src_channel_bound) else res.getString(R.string.settings_src_channel_bound_as, who))
@@ -169,7 +182,7 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
                     ChannelNote(stringResource(R.string.settings_src_channel_test_note))
                 }
             }
-            val more = ChannelText.settingsDestination(detail.settingsUrl)
+            val more = ChannelText.settingsDestination(detail.settingsUrl, owner)
             if (more != null && onOpen != null) item("more") {
                 Column {
                     JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.l)) {
@@ -259,6 +272,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
     val context = LocalContext.current
     val res = LocalResources.current
     val feedback = LocalAppFeedback.current
+    val copy = rememberCopy()
     val uri = LocalUriHandler.current
     Column(Modifier.fillMaxWidth().padding(top = Tokens.Space.xs), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
         // Words line up with the notes and rows' text (the style's row padding); the buttons span the page like the others.
@@ -271,6 +285,11 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
         val view = StepView.of(prompt)
         when (view) {
             StepView.QrCode -> {
+                // The page the code points at, opened directly: on the phone that has the chat app.
+                prompt.link?.takeIf { StepView.isWebLink(it) }?.let { link ->
+                    JButton(prompt.linkText?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(link) } },
+                        Modifier.fillMaxWidth(), icon = PhIcons.ArrowSquareOut)
+                }
                 JQrCode(rows, Modifier.align(Alignment.CenterHorizontally), label = stringResource(R.string.settings_src_channel_qr_label, channel.label))
                 Waiting(stringResource(R.string.settings_src_channel_waiting_scan, channel.label))
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
@@ -289,15 +308,12 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
                 if (code.isNotEmpty()) Row(Modifier.padding(start = rowPadding), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                     JCodeDisplay(code, Modifier.weight(1f))
-                    JIconButton(PhIcons.Copy, stringResource(R.string.settings_src_channel_copy_code), {
-                        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(res.getString(R.string.settings_src_channel_code_clip), code))
-                        feedback?.notice(res.getString(R.string.settings_src_copied))
-                    })
+                    JIconButton(PhIcons.Copy, stringResource(R.string.settings_src_channel_copy_code), { copy(code, null) })
                 }
                 Waiting(if (prompt.kind == "pair_code") stringResource(R.string.settings_src_channel_waiting_send, channel.label) else stringResource(R.string.settings_src_channel_waiting_authorize))
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     prompt.url?.takeIf { prompt.kind == "device_code" && StepView.isWebLink(it) }?.let { url ->
-                        JButton(stringResource(R.string.settings_src_open_web), { runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
+                        JButton(stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
                     }
                     JButton(stringResource(R.string.settings_src_cancel), model::cancelBind, Modifier.weight(1f), kind = JButtonKind.Secondary)
                 }

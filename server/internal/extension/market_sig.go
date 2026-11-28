@@ -47,6 +47,10 @@ type catalogError struct{ kind, err error }
 func (e *catalogError) Error() string   { return e.err.Error() }
 func (e *catalogError) Unwrap() []error { return []error{e.kind, e.err} }
 
+// Text is the reason in l: a translated reason inside another kind of error (a rate limit is also ErrRateLimited)
+// still reads in the client's language.
+func (e *catalogError) Text(l i18n.Lang) string { return i18n.Localize(e.err, l) }
+
 func catalogFailure(kind, err error) error {
 	if err == nil || errors.Is(err, kind) {
 		return err
@@ -219,29 +223,63 @@ func strictJSON(raw []byte) error {
 // document; Payload is exactly the decoded UTF-8 string, never trimmed or marshaled.
 // Every failure is ErrCatalogUnverified.
 func ParseCatalog(raw []byte, trusted string) (*Fetched, error) {
-	f, err := parseCatalog(raw, trusted)
+	var keys []string
+	if trusted != "" {
+		keys = []string{trusted}
+	}
+	f, err := parseCatalog(raw, keys, "extension-market_security.signature", 0)
 	if err != nil {
 		return nil, catalogFailure(ErrCatalogUnverified, err)
 	}
 	return f, nil
 }
 
-func parseCatalog(raw []byte, trusted string) (*Fetched, error) {
+// ParseCatalogKeys is ParseCatalog for a market that trusts any one of keys (a private market's owner-configured keys,
+// several during a rotation). No keys: the catalog is parsed but not verified, as for an unsigned market. With keys,
+// one valid signature by any of them verifies it, and Fetched.SignedBy is the first key (in keys' order) that signed.
+func ParseCatalogKeys(raw []byte, keys []string) (*Fetched, error) {
+	return ParseCatalogKeysForBuild(raw, keys, 0)
+}
+
+// ParseCatalogKeysForBuild verifies the same raw payload and resolves entries against the given hub build.
+func ParseCatalogKeysForBuild(raw []byte, keys []string, build int64) (*Fetched, error) {
+	refused := "extension-market_security.private_signature"
+	if len(keys) == 1 && keys[0] == Official.SigningKey {
+		refused = "extension-market_security.signature"
+	}
+	f, err := parseCatalog(raw, keys, refused, build)
+	if err != nil {
+		return nil, catalogFailure(ErrCatalogUnverified, err)
+	}
+	return f, nil
+}
+
+// parseCatalog verifies with any one of keys (none: not verified); refused is the message key of a signature no key
+// verifies.
+func parseCatalog(raw []byte, keys []string, refused string, build int64) (*Fetched, error) {
 	if len(raw) > IndexMost {
 		return nil, i18n.Err("extension-market_security.catalog")
+	}
+	// A web page or another document says what it is (notCatalog); a JSON object strictJSON refuses stays malformed.
+	if !json.Valid(raw) {
+		return nil, notCatalog(raw)
 	}
 	if err := strictJSON(raw); err != nil {
 		return nil, i18n.Err("extension-market_security.catalog")
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, i18n.Err("extension-market_security.catalog")
+		return nil, notCatalog(raw)
 	}
 	payload := raw
 	var signatures []catalogSignature
 	_, hasPayload := fields["payload"]
 	_, hasSignatures := fields["signatures"]
 	if hasPayload || hasSignatures {
+		if p := bytes.TrimSpace(fields["payload"]); !hasSignatures && len(p) > 0 && p[0] != '"' {
+			// Not an envelope at all: some other document with a "payload" (a GitHub file page's own data).
+			return nil, notCatalog(raw)
+		}
 		if !hasPayload || !hasSignatures || len(fields) != 2 {
 			return nil, i18n.Err("extension-market_security.catalog")
 		}
@@ -266,26 +304,23 @@ func parseCatalog(raw []byte, trusted string) (*Fetched, error) {
 			}
 		}
 	}
-	if trusted != "" {
-		key, err := ParseSigningKey(trusted)
+	trusted := ""
+	for _, k := range keys {
+		key, err := ParseSigningKey(k)
 		if err != nil {
 			return nil, err
 		}
-		valid := false
 		for _, s := range signatures {
 			b, _ := base64.StdEncoding.DecodeString(s.Sig)
-			if s.KeyID == KeyID(key) && ed25519.Verify(key, payload, b) {
-				valid = true
+			if trusted == "" && s.KeyID == KeyID(key) && ed25519.Verify(key, payload, b) {
+				trusted = k
 			}
 		}
-		if !valid {
-			return nil, i18n.Err("extension-market_security.signature")
-		}
 	}
-	if err := catalogFields(payload, reflect.TypeFor[MarketIndex]()); err != nil {
-		return nil, err
+	if len(keys) > 0 && trusted == "" {
+		return nil, i18n.Err(refused)
 	}
-	ix, warnings, err := ParseIndex(payload)
+	ix, warnings, err := parseIndex(payload, build)
 	if err != nil {
 		return nil, err
 	}
@@ -295,5 +330,5 @@ func parseCatalog(raw []byte, trusted string) (*Fetched, error) {
 			e.verifiedKey, e.verifiedEntry = trusted, entryFingerprint(e)
 		}
 	}
-	return &Fetched{Index: ix, Warnings: warnings, Raw: append([]byte(nil), raw...), Payload: payload}, nil
+	return &Fetched{Index: ix, Warnings: warnings, Raw: append([]byte(nil), raw...), Payload: payload, SignedBy: trusted}, nil
 }

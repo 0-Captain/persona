@@ -1,13 +1,19 @@
 import { CONTEXT_RE, FILE_RE, PERSONA_SERVERS, canonicalTool } from "./compatibility";
-// Items → what the chat shows (docs/apple/ios.md "Display logic"): every user message opens a segment; the segment shows
+import { splitInlineTrailer } from "./inline-mentions";
+// Items → what the chat shows (docs/apple/ios.md "Information architecture"): every user message opens a segment; the segment shows
 // the message, one work row folding the tools / thoughts / notices / intermediate replies, and the agent's last
 // words before the next message as the answer.
 
 import { t } from "../i18n";
 import { errorSignature, isRetryText, parseAPIError, type APIErrorInfo } from "./api-errors";
 import { foldCompactions, isCompaction } from "./compaction";
+import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { injectedOf } from "./injected";
-import type { Injected, Item } from "./types";
+import { markModelChanges, type ModelChange } from "./model-change";
+import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
+import { attachedAgentNotices, taskCalls } from "./task-association";
+import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
+import type { Botmux, Injected, Item, MessageSource, TokenUsage } from "./types";
 
 export type Step =
   | { kind: "tool"; id: string; use: Item; result?: Item; images: Item[] }
@@ -15,11 +21,14 @@ export type Step =
   | { kind: "text"; id: string; item: Item }
   | { kind: "notice"; id: string; item: Item }
   | { kind: "image"; id: string; item: Item }
+  | { kind: "visualization"; id: string; item: Item }
   | { kind: "fold"; id: string; item: Item };
 
 export interface UserMessage {
   id: string;
   text: string;
+  /** The optional inline reference map at the end of this message's wire body. */
+  inlineTrailer?: string;
   images: Item[];
   queued?: boolean;
   ts?: string;
@@ -36,8 +45,20 @@ export interface UserMessage {
   photos?: string[];
   /** Persona typed it in for the model (a task's notice, a scheduled run…): one line, not a bubble (lib/injected.ts). */
   injected?: Injected;
-  /** Original injected input blocks, before display parsing or shortening. */
+  source?: MessageSource;
+  /** The previous visible message has the same source and no intervening reply or work. */
+  continuedSource?: boolean;
+  /** Original input blocks, before display parsing or shortening. */
   rawInput?: Item[];
+  /** A scheduled task's or follow-up's input while background rounds fold (docs/assistant/assistant.md "Background
+   *  rounds"): only its one line is shown, never the prompt (`injected.detail`, `rawInput`). */
+  promptHidden?: boolean;
+  /** Inside an opened background round: drawn as its source block, not as the raw model input supervision shows. */
+  sourceInTrace?: boolean;
+  /** What botmux wrapped, as the node read it (Item.botmux): drawn as written in Lark while the chip decodes (lib/botmux.ts). */
+  botmux?: Botmux;
+  /** An explicitly promoted main-chat round keeps this conversation input behind its source disclosure by default. */
+  promotedRelay?: boolean;
 }
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
@@ -54,6 +75,8 @@ export interface Context {
   title?: string;
   url?: string;
   text: string;
+  /** Its other attributes as written (a forward's `msg` and metadata, a workspace's `machine`); absent when it has none. */
+  attrs?: Record<string, string>;
 }
 
 export interface Segment {
@@ -69,13 +92,38 @@ export interface Segment {
   folds: Item[];
   /** Part of a supervision round: its visibility tools stay outside the ordinary work fold. */
   supervision?: boolean;
+  /** Its reply came from another model than the previous visible reply (lib/model-change.ts): a divider before it. */
+  modelChange?: ModelChange;
+  /** Its message is the first the conversation's new engine got (#5054, lib/engine-switch.ts): the switch divider
+   *  before it, with the handoff its block carried (never a context chip). */
+  engineSwitch?: EngineSwitch;
+  /** The exchange ended in a model API error or an interruption after everything in it (turnLines, lineError): its last
+   *  words are not a finished reply, and say so (cindy's "This reply did not complete", #5314). */
+  cut?: boolean;
+  /** A settled user turn without a visible response or an explicit closing notice. */
+  emptyResponse?: boolean;
+  /** The transcript recorded an assistant reply consisting of whitespace. */
+  blankReply?: boolean;
+  /** What its items used (#5426, lib/turn-usage.ts): every item counts, those it does not show too (a tool's result, a
+   *  Codex turn's duration, a stopped turn's notice); each subagent counts once in the chat, in the exchange that
+   *  launched it (chatLines' lineUsage). Absent when none of them carries tokens. */
+  usage?: TurnUsage;
+  /** First observed streaming time-to-first-token (ms) in this exchange (proto.Item.TTFTMS, #12542). */
+  ttftMs?: number;
 }
 
-function blockOrder(a: Item, b: Item) {
-  if (a.seq !== b.seq) return a.seq - b.seq;
-  const ia = Number(a.id.split("#")[1] ?? 0);
-  const ib = Number(b.id.split("#")[1] ?? 0);
-  return ia - ib;
+function blockPart(id: string) {
+  return Number(id.split("#")[1] ?? 0);
+}
+
+function blockOrder(a: Pick<Item, "id" | "seq">, b: Pick<Item, "id" | "seq">) {
+  return a.seq - b.seq || (blockPart(a.id) || 0) - (blockPart(b.id) || 0);
+}
+
+/** Fold bounds are seq + numeric block, not seq alone: a final answer can share the fold's last line. */
+export function insideFold(i: Item, f: Item) {
+  if (!f.fold || blockOrder(i, f) < 0 || i.seq > f.fold.through_seq) return false;
+  return i.seq < f.fold.through_seq || !f.fold.through_id || blockPart(i.id) <= blockPart(f.fold.through_id);
 }
 
 export function sortItems(items: Item[]): Item[] {
@@ -93,22 +141,45 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
     byId.set(it.id, next);
   }
   const all = [...byId.values()];
-  const work = all.filter((i) => i.kind === "tool_use" || i.kind === "tool_result" || i.kind === "thinking");
+  const work = all.filter((i) => i.kind === "tool_use" || i.kind === "tool_result" || i.kind === "thinking" ||
+    (i.kind === "text" && i.role === "assistant")); // text inside a fold's range is its narration; outside it is the answer
   const promotedFolds = all.filter((i) => i.fold?.supervision_user);
-  const kept = all.filter((f) => f.kind !== "fold" || !f.fold || !work.some((i) => i.seq >= f.seq && i.seq <= f.fold!.through_seq));
+  const kept = all.filter((f) => f.kind !== "fold" || !f.fold || !work.some((i) => insideFold(i, f)));
   // An overlapping page may replace only part of a fold. Its authoritative promotion must survive that replacement,
   // even if the real visibility tool is on the part that has not arrived yet, or a later receipt says silent.
   if (!promotedFolds.length) return sortItems(kept);
   const realWork = new Set(work);
-  return sortItems(kept.map((i) => realWork.has(i) && promotedFolds.some((f) => i.seq >= f.seq && i.seq <= f.fold!.through_seq) ? { ...i, supervisionUser: true } : i));
+  return sortItems(kept.map((i) => realWork.has(i) && promotedFolds.some((f) => insideFold(i, f)) ? { ...i, supervisionUser: true } : i));
+}
+
+/** `have` without what a fold of this fresh page now stands for. Left in, a step kept from before the fold existed
+ *  would make mergeItems drop the fold as if it had been expanded, and every other step in it would be lost. */
+export function withoutFolded(have: Item[], page: Item[]): Item[] {
+  const folds = page.filter((f) => f.fold);
+  if (!folds.length) return have;
+  return have.filter((i) => !((i.kind === "thinking" || (i.kind === "text" && i.role === "assistant") || i.kind === "fold" || i.tool_use_id) && folds.some((f) => insideFold(i, f))));
 }
 
 // Only the canonical persona-context tag is recognized.
 
 const ATTR_RE = /(\w+)="([^"]*)"/g;
 
+const NAMED_ENTITIES: Record<string, string> = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
+
+/** One pass, so an escaped entity stays itself; numeric ones too (Go's html.EscapeString writes `&#34;` and `&#39;`). */
 function unescapeAttr(s: string) {
-  return s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  return s.replace(/&(quot|apos|lt|gt|amp|#\d+|#[xX][0-9a-fA-F]+);/g, (m, e: string) => {
+    if (e[0] !== "#") return NAMED_ENTITIES[e];
+    const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+  });
+}
+
+/** A tag's `name="value"` attributes, unescaped. */
+export function tagAttrs(attrs: string): Record<string, string> {
+  const a: Record<string, string> = {};
+  for (const m of attrs.matchAll(ATTR_RE)) a[m[1]] = unescapeAttr(m[2]);
+  return a;
 }
 
 
@@ -146,19 +217,43 @@ export function formatDuration(seconds: number): string {
   return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
 
-export function parseUserText(raw: string): { text: string; contexts: Context[]; files: AttachedFile[]; photos: string[] } {
+// The node's <persona-view-errors> feedback after the assistant's snapshot (its last rich views failed their check):
+// for the model, never the user's words. A hub before #4315 gave it as a user item of its own, or before the message.
+const VIEW_ERRORS_RE = /<persona-view-errors\b[^>]*>[\s\S]*?<\/persona-view-errors>\s*/g;
+
+/** What a user line says without the view feedback the node put before it (#4315). */
+export function withoutViewErrors(raw: string): string {
+  return raw.includes("<persona-view-errors") ? raw.replace(VIEW_ERRORS_RE, "") : raw;
+}
+
+/** An older hub's user item holding nothing but that feedback: no message of the user's. */
+export function viewFeedbackOnly(it: Item): boolean {
+  return it.role === "user" && it.kind === "text" && !!it.text?.includes("<persona-view-errors") && !withoutViewErrors(it.text).trim();
+}
+
+/** The hub's mid-turn interject note (server/internal/prompts/assistant/interject.md): instructions for the model
+ *  inside `<persona-context kind="context" title="插话">`, never a quote the owner picked, so it never renders as one.
+ *  The title is pinned by server/internal/node/assistant_interject_test.go. */
+export const INTERJECT_TITLE = "插话"; // i18n-ignore: canonical hub prompt title
+
+/** A persona-context block that is the hub's interject note rather than user-picked context. */
+export function isInterjectContext(attrs: { kind?: string; title?: string }): boolean {
+  return (attrs.kind ?? "context") === "context" && attrs.title === INTERJECT_TITLE;
+}
+
+export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[] } {
   const contexts: Context[] = [];
   const files: AttachedFile[] = [];
   const photos: string[] = [];
-  let text = raw.replace(CONTEXT_RE, (_, attrs: string, body: string) => {
-    const a: Record<string, string> = {};
-    for (const m of attrs.matchAll(ATTR_RE)) a[m[1]] = unescapeAttr(m[2]);
-    contexts.push({ kind: a.kind ?? "context", title: a.title, url: a.url, text: body.trim() });
+  let text = withoutViewErrors(raw).replace(CONTEXT_RE, (_, attrs: string, body: string) => {
+    const { kind, title, url, ...rest } = tagAttrs(attrs);
+    if (kind === "skill-instructions" || isInterjectContext({ kind, title })) return "";
+    const words = body.trim();
+    contexts.push({ kind: kind ?? "context", title, url, text: kind === "forward" ? splitInlineTrailer(words).text : words, ...(Object.keys(rest).length ? { attrs: rest } : {}) });
     return "";
   });
   text = text.replace(FILE_RE, (_, attrs: string) => {
-    const a: Record<string, string> = {};
-    for (const m of attrs.matchAll(ATTR_RE)) a[m[1]] = unescapeAttr(m[2]);
+    const a = tagAttrs(attrs);
     if (!a.path) return "";
     const num = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : undefined);
     files.push({ kind: a.kind || "file", path: a.path, name: a.name || a.path.split("/").pop() || a.path, size: num(a.size), duration: num(a.duration) });
@@ -178,7 +273,7 @@ export function parseUserText(raw: string): { text: string; contexts: Context[];
     })
     .replace(/\[Image #\d+\]\s?/g, "")
     .trim();
-  return { text, contexts, files, photos };
+  return { ...splitInlineTrailer(text), contexts, files, photos };
 }
 
 function isUserMessage(i: Item) {
@@ -186,6 +281,7 @@ function isUserMessage(i: Item) {
 }
 
 export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Segment[] {
+  const attached = attachedAgentNotices(items);
   const out: Segment[] = [];
   let cur: Segment | null = null;
   let lastUserEntry = "";
@@ -198,7 +294,9 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   };
 
   for (const it of items) {
+    if (attached.has(it.id)) continue; // what its subagent used: chatLines counts it where it was launched
     const entry = it.id.split("#")[0];
+    if (viewFeedbackOnly(it)) continue;
     if (isUserMessage(it)) {
       if (cur?.user?.injected && entry === lastUserEntry && !cur.steps.length && !cur.answer && !cur.user.rawInput!.some((i) => i.id === it.id)) {
         cur.user.rawInput!.push(it);
@@ -209,7 +307,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       if (injected) {
         // The line stands for the input; the complete original remains available in the supervision trace.
         cur = open(`seg:${it.id}`);
-        cur.user = { id: it.id, text: injected.line, images: [], ts: it.ts, contexts: [], injected, rawInput: [it] };
+        cur.user = { id: it.id, text: injected.line, images: [], ts: it.ts, contexts: [], injected, source: sourceOf(it, injected), rawInput: [it] };
         cur.start = it.ts;
         lastUserEntry = entry;
         continue;
@@ -217,16 +315,28 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       // blocks of one transcript line (text + its images) are one message
       if (!cur || !cur.user || cur.user.injected || entry !== lastUserEntry || cur.steps.length || cur.answer) {
         cur = open(`seg:${it.id}`);
-        cur.user = { id: it.id, text: "", images: [], queued: it.queued, ts: it.ts, contexts: [], from: it.from || undefined };
+        cur.user = { id: it.id, text: "", images: [], queued: it.queued, ts: it.ts, contexts: [], from: it.from || undefined, source: sourceOf(it, null), rawInput: [it] };
         cur.start = it.ts;
+      } else {
+        cur.user.rawInput!.push(it);
       }
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
       if (it.kind === "image") cur.user!.images.push(it);
       else {
+        if (it.botmux) cur.user!.botmux ??= it.botmux;
         const p = parseUserText(it.text ?? "");
-        cur.user!.text = cur.user!.text ? `${cur.user!.text}\n${p.text}` : p.text;
-        cur.user!.contexts.push(...p.contexts);
+        if (p.text) {
+          cur.user!.text = cur.user!.text ? `${cur.user!.text}\n${p.text}` : p.text;
+          cur.user!.inlineTrailer = p.inlineTrailer;
+        }
+        for (const c of p.contexts) {
+          if (c.kind === "message-source") continue;
+          // a real switch is the divider, not a chip; a block that only looks like one (pasted, naming no engines) stays a chip
+          const sw = engineSwitchOf(c);
+          if (sw) cur.engineSwitch ??= sw;
+          else cur.user!.contexts.push(c);
+        }
         if (p.files.length) cur.user!.files = [...(cur.user!.files ?? []), ...p.files];
         if (p.photos.length) cur.user!.photos = [...new Set([...(cur.user!.photos ?? []), ...p.photos])];
       }
@@ -237,6 +347,10 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur.start = it.ts;
     }
     if (it.ts) cur.end = it.ts;
+    countUsage(cur, it);
+    if (cur.ttftMs === undefined && typeof it.ttft_ms === "number" && Number.isFinite(it.ttft_ms) && it.ttft_ms >= 0) {
+      cur.ttftMs = it.ttft_ms;
+    }
     switch (it.kind) {
       case "tool_use": {
         const st: Extract<Step, { kind: "tool" }> = { kind: "tool", id: it.id, use: it, result: it.tool_use_id ? results?.get(it.tool_use_id) : undefined, images: [] };
@@ -247,7 +361,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       }
       case "tool_result": {
         const st = it.tool_use_id ? tools.get(it.tool_use_id) : undefined;
-        if (st) st.result = it;
+        if (st && !results?.has(it.tool_use_id!)) st.result = it;
         break; // a result without its call (the call is on an earlier page) has nothing to show
       }
       case "image": {
@@ -256,6 +370,9 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
         else cur.steps.push({ kind: "image", id: it.id, item: it });
         break;
       }
+      case "visualization":
+        cur.steps.push({ kind: "visualization", id: it.id, item: it });
+        break;
       case "thinking":
         // an empty thought (Claude Code mostly writes them without words) still shows as "Thinking Ns"
         cur.steps.push({ kind: "thinking", id: it.id, item: it });
@@ -263,6 +380,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
         break;
       case "text":
         if (it.text?.trim()) cur.steps.push({ kind: "text", id: it.id, item: it });
+        else if (it.role === "assistant" && it.text) cur.blankReply = true;
         break;
       case "notice":
         cur.steps.push({ kind: "notice", id: it.id, item: it });
@@ -291,7 +409,22 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     }
     s.replies = s.steps.filter((x) => x.kind === "text").length;
   }
-  return out;
+  return groupSourceLabels(out);
+}
+
+/** Keep consecutive provenance labels quiet without hiding any individual message. */
+function groupSourceLabels(segs: Segment[]): Segment[] {
+  let previous: string | undefined;
+  for (const seg of segs) {
+    const source = seg.user?.source;
+    if (source && seg.user) {
+      const key = sourceKey(source);
+      seg.user.continuedSource = previous === key;
+      previous = key;
+    } else previous = undefined;
+    if (seg.steps.length || seg.answer) previous = undefined;
+  }
+  return segs;
 }
 
 /** The agent's words in a pushed batch that the chat did not have yet: they just came in (their words fade in once). */
@@ -309,6 +442,15 @@ export function exchangeSteps(s: Segment): Step[] {
   return at < 0 ? [...s.steps, step] : [...s.steps.slice(0, at), step, ...s.steps.slice(at)];
 }
 
+/** Presentation identity for an exchange without input: a fold and its real nonzero block share the source sequence. */
+export function segmentIdentity(s: Segment): string {
+  if (s.user) return s.id;
+  const first = s.steps[0];
+  let seq = first ? (first.kind === "tool" ? first.use.seq : first.item.seq) : undefined;
+  if (s.answer && (seq === undefined || s.answer.seq < seq)) seq = s.answer.seq;
+  return seq !== undefined && Number.isFinite(seq) ? `exchange-${seq}` : s.id;
+}
+
 // The first line worth showing for a tool call: the command, the file, the pattern…
 export function toolChip(use: Item): string {
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
@@ -319,18 +461,123 @@ export function toolChip(use: Item): string {
     }
     return "";
   };
-  const name = use.tool_name ?? "";
+  const name = canonicalMcpToolName(use.tool_name) ?? "";
+  const tool = name.startsWith("mcp__") && !isPersonaTool(name) ? "" : name;
+  const newer = ownEntry(CLAUDE_TOOL_CHIP, tool);
   let v = "";
-  if (name === "Bash" || name === "exec_command" || name === "shell") v = pick("description", "command", "cmd");
-  else if (/^(Read|Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) v = shortFile(pick("file_path", "notebook_path"));
-  else if (name === "Grep" || name === "Glob") v = pick("pattern");
-  else if (name === "WebFetch") v = pick("url");
-  else if (name === "WebSearch") v = pick("query");
-  else if (name === "Task" || name === "Agent") v = pick("description", "prompt");
-  else if (name === "TodoWrite") v = t("lib-turns.update_todos");
-  else v = pick("description", "command", "file_path", "path", "query", "url", "prompt", "pattern", "name");
+  if (tool === "Bash" || tool === "exec_command" || tool === "shell" || tool === "PowerShell") v = pick("description", "command", "cmd");
+  else if (/^(Read|Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) v = shortFile(pick("file_path", "notebook_path"));
+  else if (tool === "Grep" || tool === "Glob") v = pick("pattern");
+  else if (tool === "WebFetch") v = pick("url");
+  else if (tool === "WebSearch") v = pick("query");
+  else if (tool === "Task" || tool === "Agent") v = pick("description", "prompt");
+  else if (tool === "TodoWrite") v = t("lib-turns.update_todos");
+  else if (newer) v = newer(inp, pick);
+  else v = pickSubject(inp);
   if (!v && Array.isArray(inp.command)) v = (inp.command as unknown[]).join(" ");
-  return v.split("\n")[0].slice(0, 200);
+  return v.split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 200) ?? "";
+}
+
+/** The fields that say what an unknown tool's call is about, the most telling first (iOS ToolNaming.subjectKeys). */
+export const SUBJECT_KEYS = ["description", "title", "subject", "name", "file_path", "filePath", "notebook_path", "path", "url", "uri", "query", "pattern", "command", "prompt"];
+const PATH_KEYS = new Set(["file_path", "filePath", "notebook_path", "path"]);
+
+/** An unknown tool's subject: the first of SUBJECT_KEYS it has (a path by its file's name), else its first string by field name. */
+export function pickSubject(inp: Record<string, unknown>): string {
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  for (const k of SUBJECT_KEYS) if (str(inp[k])) return PATH_KEYS.has(k) ? baseFileName(str(inp[k])) : str(inp[k]);
+  for (const k of Object.keys(inp).sort()) if (str(inp[k])) return str(inp[k]);
+  return "";
+}
+
+const baseFileName = (p: string) => p.split(/[/\\]/).filter(Boolean).pop() ?? p;
+
+type PickToolField = (...keys: string[]) => string;
+/** What Claude Code's newer tools are about (iOS ToolPresentation.subject). */
+const CLAUDE_TOOL_CHIP: Record<string, (inp: Record<string, unknown>, pick: PickToolField) => string> = {
+  TaskCreate: (_, pick) => pick("subject", "description"),
+  TaskUpdate: (inp, pick) => pick("subject", "activeForm") || (inp.taskId != null ? `#${String(inp.taskId)}` : ""),
+  TaskGet: (inp) => (inp.taskId != null ? `#${String(inp.taskId)}` : ""),
+  TaskList: () => "",
+  ListAgents: () => "",
+  CronList: () => "",
+  ExitWorktree: () => "",
+  TaskStop: (_, pick) => pick("task_id", "shell_id"),
+  KillShell: (_, pick) => pick("shell_id", "task_id"),
+  KillBash: (_, pick) => pick("shell_id", "task_id"),
+  TaskOutput: (_, pick) => pick("task_id"),
+  BashOutput: (_, pick) => pick("bash_id", "task_id"),
+  SendMessage: (_, pick) => [pick("to", "recipient"), pick("summary") || pick("message", "content").split("\n")[0]].filter(Boolean).join(" · "),
+  Monitor: (inp, pick) => pick("description", "command") || String((inp.ws as Record<string, unknown> | undefined)?.url ?? ""),
+  ScheduleWakeup: (_, pick) => pick("reason"),
+  CronCreate: (_, pick) => [pick("cron"), pick("prompt").split("\n")[0]].filter(Boolean).join(" · "),
+  CronDelete: (_, pick) => pick("id"),
+  RemoteTrigger: (_, pick) => [humanizeTool(pick("action")), pick("trigger_id")].filter(Boolean).join(" · "),
+  LSP: (inp, pick) =>
+    inp.operation === "workspaceSymbol" && pick("query") ? pick("query") : [baseFileName(pick("filePath")), inp.line != null ? String(inp.line) : ""].filter(Boolean).join(":"),
+  EnterWorktree: (_, pick) => pick("name") || baseFileName(pick("path")),
+  SendUserFile: (inp, pick) => {
+    const list = [inp.files, inp.file_paths, inp.paths].find(Array.isArray) as unknown[] | undefined;
+    const paths = (list ?? []).map((f) => (typeof f === "string" ? f : String((f as Record<string, unknown>)?.path ?? (f as Record<string, unknown>)?.file_path ?? ""))).filter(Boolean);
+    if (pick("file_path", "path")) paths.push(pick("file_path", "path"));
+    return paths.length ? paths.map(baseFileName).join(", ") : pick("caption");
+  },
+  Artifact: (_, pick) => pick("title") || baseFileName(pick("file_path")) || pick("url"),
+  PushNotification: (_, pick) => pick("message"),
+  ReportFindings: (inp) => {
+    const findings = Array.isArray(inp.findings) ? (inp.findings as Record<string, unknown>[]) : [];
+    if (findings.length === 1) return String(findings[0]?.short_summary ?? findings[0]?.summary ?? "");
+    return findings.length ? t("lib-turns.findings", { count: findings.length }) : "";
+  },
+  ToolSearch: (_, pick) => (pick("query").startsWith("select:") ? pick("query").slice(7).split(",").join(", ") : pick("query")),
+  WaitForMcpServers: (inp, pick) => (Array.isArray(inp.servers) ? (inp.servers as unknown[]).map(String).join(", ") : pick("server")),
+  ListMcpResourcesTool: (_, pick) => pick("server"),
+  ReadMcpResourceTool: (_, pick) => pick("uri", "server"),
+  Skill: (_, pick) => pick("skill", "command"),
+};
+
+/** A table's entry for a key that comes from data (a tool's name, a word of it): its own entries only, so a tool or a
+ *  word called "constructor" or "toString" is not mistaken for one of Object's methods. */
+export function ownEntry<T>(table: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/** Words spelled their own way wherever they show up in a name (iOS ToolNaming.spelled). */
+// i18n-ignore-start: product names and acronyms, the same in every language
+const SPELLED: Record<string, string> = {
+  api: "API", ai: "AI", aws: "AWS", ci: "CI", cli: "CLI", csv: "CSV", devtools: "DevTools", dns: "DNS", gcp: "GCP", github: "GitHub",
+  gitlab: "GitLab", graphql: "GraphQL", html: "HTML", http: "HTTP", https: "HTTPS", id: "ID", ids: "IDs", ide: "IDE", ios: "iOS",
+  json: "JSON", llm: "LLM", lsp: "LSP", macos: "macOS", mcp: "MCP", oauth: "OAuth", openai: "OpenAI", pdf: "PDF", pr: "PR", prs: "PRs",
+  sdk: "SDK", sql: "SQL", ssh: "SSH", ui: "UI", uri: "URI", url: "URL", urls: "URLs", youtube: "YouTube",
+};
+// i18n-ignore-end
+const SPELLED_VALUES = new Set(Object.values(SPELLED));
+
+/** An identifier cut into words at _ - . / : and spaces, and where camel case turns ("getPRComments": get, PR, Comments). */
+export function nameWords(id: string): string[] {
+  return id
+    .split(/[_\-./: ]+/)
+    .flatMap((part) => part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
+    .filter(Boolean);
+}
+
+/** An identifier in words, the first capitalized: "create_issue" is "Create issue", "getPRComments" "Get PR comments" (iOS ToolNaming.humanize). */
+export function humanizeTool(id: string): string {
+  const words = nameWords(id).map((w) => ownEntry(SPELLED, w.toLowerCase()) ?? (w.length > 1 && /^[A-Z0-9]+$/.test(w) ? w : w.toLowerCase()));
+  if (!words.length) return "";
+  const [first, ...rest] = words;
+  return [SPELLED_VALUES.has(first) ? first : first.charAt(0).toUpperCase() + first.slice(1), ...rest].join(" ");
+}
+
+/** An MCP server's name as a name: "github" is "GitHub", "chrome-devtools" "Chrome DevTools"; a plugin's server and a
+ *  claude.ai connector read as their own name, once (iOS ToolNaming.serverName). */
+export function mcpServerName(server: string): string {
+  let s = server;
+  for (const prefix of ["plugin_", "claude_ai_"]) if (s.startsWith(prefix) && s.length > prefix.length) s = s.slice(prefix.length);
+  let words = nameWords(s);
+  const half = words.length / 2;
+  if (half >= 1 && Number.isInteger(half) && words.slice(0, half).join(" ").toLowerCase() === words.slice(half).join(" ").toLowerCase()) words = words.slice(0, half);
+  return words.map((w) => ownEntry(SPELLED, w.toLowerCase()) ?? w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
 export function shortFile(p: string) {
@@ -360,9 +607,28 @@ export const TOOL_LABEL: Record<string, string> = {
   apply_patch: t("lib-turns.tool_change"),
 };
 
-export function toolLabel(name?: string): string {
+const AGY_PERSONA_MCP_RE = new RegExp(`^mcp_(?:${[...PERSONA_SERVERS].join("|")})(?:_[0-9a-fA-F]{8,16})?_([a-z][a-z0-9_]*)$`);
+const AGY_TOOL_RESULT_HEADER_RE = /^(?:Created At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\r?\nCompleted At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})(?:\r?\n|$))+/;
+
+/** Normalize Antigravity's single-underscore Persona MCP names (`mcp_persona_<tool>`, `mcp_persona_<hex>_<tool>`) to `mcp__persona__<tool>`. */
+export function canonicalMcpToolName(name?: string): string | undefined {
+  if (!name || !name.startsWith("mcp_") || name.startsWith("mcp__")) return name;
+  const m = AGY_PERSONA_MCP_RE.exec(name);
+  return m ? `mcp__persona__${m[1]}` : name;
+}
+
+/** Strip leading Antigravity Created At / Completed At RFC3339 wrapper lines (and an immediate Output: line) from tool results. */
+export function stripToolResultTimestampHeaders(text: string): string {
+  if (!text.startsWith("Created At: ")) return text;
+  const m = AGY_TOOL_RESULT_HEADER_RE.exec(text);
+  return m ? text.slice(m[0].length).replace(/^Output:\r?\n/, "") : text;
+}
+
+export function toolLabel(rawName?: string): string {
+  const name = canonicalMcpToolName(rawName);
   if (!name) return t("lib-turns.tool");
-  if (TOOL_LABEL[name]) return TOOL_LABEL[name];
+  const label = ownEntry(TOOL_LABEL, name);
+  if (label) return label;
   // mcp__<server>__<tool>, and the server may have underscores itself (mcp__plugin_x_y__tool), like the apps
   if (name.startsWith("mcp__")) return name.slice(name.lastIndexOf("__") + 2).replace(/_/g, " ");
   return name;
@@ -375,33 +641,44 @@ export function mcpServerLabel(server: string): string {
 }
 
 /** The server part of mcp__<server>__<tool> ("mcp__<server>" alone for a server-wide request), else null. */
-export function mcpServer(name?: string): string | null {
+export function mcpServer(rawName?: string): string | null {
+  const name = canonicalMcpToolName(rawName);
   if (!name?.startsWith("mcp__")) return null;
   const rest = name.slice(5);
   const i = rest.lastIndexOf("__");
   return i > 0 ? rest.slice(0, i) : rest || null;
 }
 
-/** A tool's name for a sentence (a permission card): an MCP tool as "Persona · mail send", others as written. */
-export function toolDisplayName(name?: string): string {
+/** A tool's name for a sentence (a permission card): Persona's own MCP tool as "Persona · mail send", another server's
+ *  in words ("GitHub · Create issue", #2986), others as written. */
+export function toolDisplayName(rawName?: string): string {
+  const name = canonicalMcpToolName(rawName);
   const server = mcpServer(name);
   if (server === null) return name || toolLabel();
-  const tool = name!.slice(5 + server.length + 2).replace(/_/g, " ");
-  return tool ? `${mcpServerLabel(server)} · ${tool}` : mcpServerLabel(server);
+  const raw = name!.slice(5 + server.length + 2);
+  if (PERSONA_SERVERS.has(server.replace(/^plugin_/, ""))) return raw ? `Persona · ${raw.replace(/_/g, " ")}` : "Persona";
+  const tool = humanizeTool(raw);
+  return tool ? `${mcpServerName(server)} · ${tool}` : mcpServerName(server);
+}
+
+/** The tool a card asks about, for its title: the manager's name for its own tools when it gave one (tool_title). */
+export function cardToolName(ix: { tool_name?: string; tool_title?: string }): string {
+  return ix.tool_title || toolDisplayName(ix.tool_name);
 }
 
 /** The MCP server ids that are Persona itself (`persona` today, `persona` if it is ever renamed; plugin_ dropped). */
 
 
 /** Whether a tool is one of Persona's own MCP tools (mcp__persona__agent_read…). */
-export function isPersonaTool(name?: string): boolean {
+export function isPersonaTool(rawName?: string): boolean {
+  const name = canonicalMcpToolName(rawName);
   const server = mcpServer(name);
   return server !== null && PERSONA_SERVERS.has(server.replace(/^plugin_/, "")) && name!.length > 5 + server.length + 2;
 }
 
 /** Persona's tools with a verb of their own, by their bare name (iOS PersonaToolNames + ToolPresentation.verb). */
 const PERSONA_VERB_KEY: Record<string, string> = {
-  // Agents on the user's computers (docs/assistant/assistant.md "Agents and Lark tools")
+  // Agents on the user's computers (docs/assistant/assistant.md "Current structure", Agents)
   agent_read: "persona_agent_read",
   agent_send: "persona_agent_send",
   send_to_agent: "persona_agent_send",
@@ -451,10 +728,11 @@ const PERSONA_VERB_KEY: Record<string, string> = {
 /** How one of Persona's own tools reads in a step: a verb ("Read agent chat"), or for the phone and mail families the
  *  family and what it did ("iPhone" + "contacts search"); null for every other tool and the Persona tools without one
  *  (they keep "Persona · agent read"). Display only: the server stays `persona` on the wire. */
-export function personaToolVerb(name?: string): { verb: string; what?: string } | null {
+export function personaToolVerb(rawName?: string): { verb: string; what?: string } | null {
+  const name = canonicalMcpToolName(rawName);
   if (!isPersonaTool(name)) return null;
   const base = name!.slice(name!.lastIndexOf("__") + 2);
-  const key = PERSONA_VERB_KEY[canonicalTool(base)];
+  const key = ownEntry(PERSONA_VERB_KEY, canonicalTool(base));
   if (key) return { verb: t(`lib-turns.${key}`) };
   const family = /^(phone|mail)_(.+)$/.exec(base);
   if (family) return { verb: t(family[1] === "phone" ? "lib-turns.persona_phone" : "lib-turns.persona_mail"), what: family[2].replace(/_/g, " ") };
@@ -464,7 +742,8 @@ export function personaToolVerb(name?: string): { verb: string; what?: string } 
 // ── exchanges and lines (iOS ChatBlock.build + ChatLines) ──────────────────────────
 // Items group into exchanges (`Turn`): what you said (messages typed while the agent worked join the exchange they were
 // sent during), everything the agent did, and its answer; recaps stand between them. A background task that wakes the
-// idle agent stays in the exchange; the lines are then what the chat draws, one per row.
+// idle agent starts an exchange of its own (#9140): the turn before it had ended, and its last words stay its answer.
+// The lines are then what the chat draws, one per row.
 
 export interface Turn {
   id: string;
@@ -475,10 +754,6 @@ export interface Turn {
   answer?: Item;
   /** Notices that close the exchange visibly ("Interrupted"). */
   trailing: Item[];
-  /** Background tasks that woke the agent during this exchange (their notices). */
-  wakes: Item[];
-  /** Everything from the first wake on, for the "Background task done" drawer. */
-  afterWake: Item[];
   /** Messages and steps in arrival order (how the exchange is drawn). */
   ordered: Item[];
 }
@@ -494,84 +769,108 @@ function isAnswerText(i: Item): boolean {
   return i.role === "assistant" && i.kind === "text" && Boolean(i.text?.trim());
 }
 
-const isWake = (i: Item) => i.kind === "notice" && i.wake === true;
+/** What woke the idle agent (docs/protocol/protocol.md `wake`): a background task's notice, or a subagent's report as
+ *  its call's result. The turn before it was over, so it starts an exchange as a message does (#9140). */
+const isWake = (i: Item) => i.wake === true;
 
 function newTurn(id: string): Turn {
-  return { id, users: [], process: [], trailing: [], wakes: [], afterWake: [], ordered: [] };
-}
-
-function cloneTurn(t: Turn): Turn {
-  return { ...t, users: [...t.users], process: [...t.process], trailing: [...t.trailing], wakes: [...t.wakes], afterWake: [...t.afterWake], ordered: [...t.ordered] };
-}
-
-/** Background tasks split an exchange into runs (before the first wake, after each one), each ending in the agent's
- *  words. The answer is the latest words, like any exchange's (#3783: the longest run's used to be, and everything
- *  after it went behind the chip, so a long-running agent's newest words were out of sight for hours); the drawer
- *  holds the runs since the first wake. */
-function collectWakeRuns(t: Turn) {
-  const first = t.ordered.findIndex(isWake);
-  if (first >= 0) t.afterWake = t.ordered.slice(first).filter((x) => !isUserInput(x));
+  return { id, users: [], process: [], trailing: [], ordered: [] };
 }
 
 /** Only Persona's visibility tools, not similarly named tools on unrelated MCP servers. */
-export function supervisionTool(name?: string): "notify_user" | "ask_user" | "supervision_finish" | "task_review" | undefined {
+export function supervisionTool(rawName?: string): "notify_user" | "ask_user" | "supervision_finish" | "task_review" | undefined {
+  const name = canonicalMcpToolName(rawName);
   const bare = name?.startsWith("mcp__") && isPersonaTool(name) ? name.slice(name.lastIndexOf("__") + 2) : name;
   return bare === "notify_user" || bare === "ask_user" || bare === "supervision_finish" || bare === "task_review" ? bare : undefined;
 }
 
 /** Visibility is round-wide and derived again after every page merge. Arguments alone never prove success. */
-export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string, Item>, live: boolean): boolean {
-  if (ordered.some((i) => i.supervisionUser || i.fold?.supervision_user || (injectedOf(i)?.state === "supervise" && injectedOf(i)?.level === "user"))) return true;
+function supervisionVisibility(ordered: Item[], results: ReadonlyMap<string, Item> | undefined, live: boolean, routineMainRelay = false, attentionReply?: string): { visible: boolean; completedSilent: boolean; promoted: boolean } {
+  if (ordered.some((i) => i.supervisionUser || i.fold?.supervision_user || (injectedOf(i)?.state === "supervise" && injectedOf(i)?.level === "user"))) return { visible: true, completedSilent: false, promoted: true };
+  let silent = false;
   for (const use of ordered) {
     if (use.kind !== "tool_use") continue;
     const name = supervisionTool(use.tool_name);
     if (!name) continue;
-    const result = use.tool_use_id ? results.get(use.tool_use_id) : undefined;
+    const result = use.tool_use_id ? results?.get(use.tool_use_id) : undefined;
     // ask_user waits for a person before it has a result; never bury its pending answer card.
     if (!result) {
-      if (name === "ask_user" && live) return true;
+      if (name === "ask_user" && live) return { visible: true, completedSilent: false, promoted: true };
       continue;
     }
     if (result.is_error) continue;
     if (name === "task_review") {
-      if (use.tool_input?.verdict === "accepted" || use.tool_input?.verdict === "needs_user") return true;
+      const verdict = use.tool_input?.verdict;
+      let internalAccepted = false;
+      if (verdict === "accepted" && use.tool_input?.user_check !== true) {
+        try {
+          const { background } = JSON.parse(stripToolResultTimestampHeaders(result.text ?? ""));
+          internalAccepted = background === true;
+        } catch {
+          // Legacy and malformed receipts keep the accepted review visible.
+        }
+      }
+      if ((verdict === "accepted" || verdict === "needs_user") && !internalAccepted) return { visible: true, completedSilent: false, promoted: true };
       continue;
     }
-    if (name !== "supervision_finish") return true;
+    if (name !== "supervision_finish") return { visible: true, completedSilent: false, promoted: true };
     try {
-      const value: unknown = JSON.parse(result.text ?? "");
-      if (value && typeof value === "object" && !Array.isArray(value) && "visibility" in value && value.visibility === "user") return true;
+      const { visibility } = JSON.parse(stripToolResultTimestampHeaders(result.text ?? ""));
+      if (visibility === "user") return { visible: true, completedSilent: false, promoted: true };
+      if (visibility === "silent") silent = true;
     } catch {
-      // A failed or malformed receipt cannot promote the round from its requested visibility.
+      // A failed or malformed receipt does not decide visibility.
     }
   }
-  return false;
+  const visible = !live && hasBackgroundReply(ordered, routineMainRelay, attentionReply, silent);
+  return { visible, completedSilent: !live && silent && !visible, promoted: false };
 }
 
-export function buildBlocks(items: Item[]): Block[] {
+export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string, Item>, live: boolean, routineMainRelay = false, attentionReply?: string): boolean {
+  return supervisionVisibility(ordered, results, live, routineMainRelay, attentionReply).visible;
+}
+
+/** An answer ends the round's work. Older runtimes also emit plain intermediate text before their next call. */
+function hasBackgroundReply(items: Item[], routineMainRelay: boolean, attentionReply: string | undefined, silent: boolean): boolean {
+  let last: Item | undefined;
+  for (const item of items) {
+    const relevant = isAnswerText(item) || item.kind === "tool_use" || item.kind === "thinking" || item.kind === "fold" ||
+      item.wake || item.model_refusal || isInterruptNotice(item);
+    if (relevant && (!last || blockOrder(last, item) < 0)) last = item;
+  }
+  if (!last || !isAnswerText(last) || last.narration || last.codex_heartbeat_quiet) return false;
+  const needsAttention = last.id === attentionReply || parseAPIError(last.text) !== null;
+  return (!routineMainRelay || needsAttention) && (!silent || needsAttention);
+}
+
+/** Message sources whose rounds fold in the main conversation while `assistant.main_background_folded` is on
+ *  (docs/assistant/assistant.md "Background rounds"). */
+const BACKGROUND_SOURCES: ReadonlySet<string> = new Set(["conversation", "followup", "patrol", "notice"]);
+
+/** The input's source when it starts a background round. A `followup` is one only as a scheduled follow-up (the hub
+ *  titles those): Persona continuing the user's own work after a usage limit reset (`limit_continue`) or waking the chat
+ *  for what it said it waits on (`wake`) carries the same source, and folding it would hide the answer to the user. */
+export function backgroundSource(it: Item): MessageSource | undefined {
+  if (!isUserInput(it) || it.kind !== "text") return undefined;
+  const injected = injectedOf(it);
+  const source = sourceOf(it, injected);
+  if (!source || !BACKGROUND_SOURCES.has(source.kind)) return undefined;
+  if (source.kind === "followup" && (injected?.state === "limit_continue" || injected?.state === "wake" || !source.title?.trim())) return undefined;
+  return source;
+}
+
+/** `background`: background rounds are separate rounds like supervision ones (a queued real message never joins them). */
+export function buildBlocks(items: readonly Item[], background = false): Block[] {
   const blocks: Block[] = [];
   let cur: Turn | null = null;
-  // the last exchange as it was before closing, and where it sits: a background task that reports back after a recap
-  // (Claude Code writes one when a finished session sits idle) still belongs to that exchange
-  // (a holder: the closure assigns these, which the loop's narrowing would not see)
-  const last: { raw: Turn | null; index: number; reopenedAt: number | null } = { raw: null, index: 0, reopenedAt: null };
   let lastUserEntry = "";
   let supervisionRound = false;
 
   const close = () => {
     if (!cur) return;
-    const t: Turn = cur;
-    last.raw = cloneTurn(t);
-    if (t.wakes.length) collectWakeRuns(t);
-    t.answer = [...t.process].reverse().find(isAnswerText);
-    if (last.reopenedAt !== null) {
-      blocks.splice(last.reopenedAt, 0, { kind: "turn", turn: t }); // back in its place, the recap still after it
-      last.index = last.reopenedAt;
-    } else {
-      last.index = blocks.length;
-      blocks.push({ kind: "turn", turn: t });
-    }
-    last.reopenedAt = null;
+    // the answer is the exchange's latest words
+    cur.answer = [...cur.process].reverse().find(isAnswerText);
+    blocks.push({ kind: "turn", turn: cur });
     cur = null;
   };
   const add = (t: Turn, it: Item, process = true) => {
@@ -580,12 +879,13 @@ export function buildBlocks(items: Item[]): Block[] {
   };
 
   for (const [i, it] of items.entries()) {
+    if (viewFeedbackOnly(it)) continue;
     if (isUserInput(it)) {
       const entry = it.id.split("#")[0];
       const prev: Item | undefined = cur ? cur.ordered[cur.ordered.length - 1] : undefined;
       // Supervision is a separate round even when queued. A later real message must never join its fold.
       const sameMessage = prev && isUserInput(prev) && entry === lastUserEntry;
-      const supervision = injectedOf(it)?.state === "supervise";
+      const supervision = injectedOf(it)?.state === "supervise" || (background && !!backgroundSource(it));
       const supervising = supervisionRound;
       if (cur && (sameMessage || (it.queued && !supervision && !supervising))) {
         cur.users.push(it);
@@ -598,6 +898,16 @@ export function buildBlocks(items: Item[]): Block[] {
       }
       if (!sameMessage) supervisionRound = supervision;
       lastUserEntry = entry;
+      continue;
+    }
+    if (isWake(it)) {
+      // A background task woke the idle agent: the turn before it was over, and the last words of that turn stay its
+      // answer. The work it woke is an exchange of its own that opens with the notice, where a message would be
+      // (#9140: kept in the exchange before it, each woken turn's last words took the answer's place and the real
+      // answer folded into the work). After a recap it simply follows the recap.
+      close();
+      cur = newTurn(it.id);
+      add(cur, it);
       continue;
     }
     // a compaction is a divider of its own after the exchange; in the middle of work (more of it follows) it stays a
@@ -617,23 +927,19 @@ export function buildBlocks(items: Item[]): Block[] {
       blocks.push({ kind: "row", item: it });
       continue;
     }
+    if (it.kind === "notice" && it.model_refusal) {
+      // #2528: an upstream refusal (and the model Claude Code moved to) is a line of its own after the exchange, never
+      // folded into the work row where it would go unseen
+      if (!cur) cur = newTurn(it.id);
+      cur.trailing.push(it);
+      continue;
+    }
     if (it.kind === "notice") {
-      const raw = last.raw;
-      const closed = blocks[last.index];
-      if (isWake(it) && !cur && raw && closed?.kind === "turn" && closed.turn.id === raw.id) {
-        blocks.splice(last.index, 1); // reopen the exchange the recap closed
-        last.reopenedAt = last.index;
-        cur = cloneTurn(raw);
-      }
-      if (isWake(it) && cur) {
-        // a background task woke the idle agent: still the same exchange (the answer is picked at close)
-        cur.wakes.push(it);
-        add(cur, it);
-      } else if (!cur) {
+      if (!cur) {
         // e.g. a background command finishing after a recap: part of the (next) work, never its own line
         cur = newTurn(it.id);
         add(cur, it);
-      } else if (!it.task && (it.text ?? "").includes("中断")) { // i18n-ignore: the transcript's interrupt notice
+      } else if (isInterruptNotice(it)) {
         cur.trailing.push(it);
       } else {
         add(cur, it);
@@ -647,11 +953,20 @@ export function buildBlocks(items: Item[]): Block[] {
   return blocks;
 }
 
+/** The transcript's "Interrupted" notice: a line of its own after the exchange it stopped. */
+export function isInterruptNotice(it: Item): boolean {
+  // The hub may already have localized the canonical transcript marker.
+  return it.kind === "notice" && !it.task && (it.text === "已中断" || it.text === "Interrupted" || it.text === "中断しました"); // i18n-ignore: transcript markers
+}
+
 export type ChatLine =
-  /** A quiet supervision round, including all its segments and notices, never the next real input. */
-  | { kind: "supervision"; id: string; lines: ChatLine[]; live: boolean }
+  /** A quiet supervision round, including all its segments and notices, never the next real input. `source`: a
+   *  background round's (another conversation, a scheduled task, a follow-up); absent for supervision. */
+  | { kind: "supervision"; id: string; lines: ChatLine[]; live: boolean; source?: MessageSource;
+    /** Main only: a successful silent receipt ended this unpromoted round. Its full trace belongs in Background activity. */
+    completedSilent?: boolean; start?: string; until?: string }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
-  | { kind: "segment"; id: string; seg: Segment; live: boolean; wakes?: Turn }
+  | { kind: "segment"; id: string; seg: Segment; live: boolean }
   /** A notice of its own line: a wake that opens new work, "Interrupted" after an exchange. */
   | { kind: "notice"; id: string; item: Item }
   /** Where the context was compacted: a divider across the chat (lib/compaction.ts). */
@@ -664,86 +979,214 @@ export type ChatLine =
 export interface ChatLinesOptions {
   /** The agent is at work: the last exchange is the live one. */
   live?: boolean;
+  /** Fold quiet background rounds in the main and leader conversations. A scheduled task's prompt stays hidden
+   *  (docs/assistant/assistant.md "Background rounds"). */
+  background?: boolean;
+  /** This is the main conversation: completed canonical silent rounds belong in Background activity. */
+  main?: boolean;
+  /** The main conversation opted in to folding ordinary nonempty relay replies. Explicit promotions stay visible. */
+  foldRoutineRelayReplies?: boolean;
+  /** The current session needs attention, even if its latest completed reply came from a relay. */
+  latestReplyNeedsAttention?: boolean;
+  /** The items may predate what the transcript holds: a cached page shown before the hub's newest page landed, or after
+   *  that read failed. A turn without an answer there may have one the page has not read, so none is called empty. */
+  stale?: boolean;
+  /** The latest turn is paused waiting for the user (needs_you or an open interaction card on this session) and has not
+   *  finished yet, so it is not marked empty even while not actively working. */
+  needsYou?: boolean;
+  /** The session's live state is currently unknown (for example, a runtime summary lagging behind the transcript):
+   *  the latest turn may still be running or finalizing, so it is not marked empty until a definite settled state lands. */
+  statusUnknown?: boolean;
 }
 
-/** The work of these items as one segment without a message: every step, the agent's words included (no answer). */
-export function workSegment(id: string, items: Item[]): Segment {
-  const segs = segments(items.filter((i) => !isUserInput(i)));
-  const out: Segment = { id, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
-  for (const s of segs) {
-    out.steps.push(...s.steps);
-    if (s.answer) out.steps.push({ kind: "text", id: s.answer.id, item: s.answer });
-    out.tools += s.tools;
-    out.thoughts += s.thoughts;
-    out.folds.push(...s.folds);
-    out.start ??= s.start;
-    out.end = s.end ?? out.end;
-  }
-  out.replies = out.steps.filter((x) => x.kind === "text").length;
-  return out;
+const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;
+const SLASH_COMMAND_RE = /^\/[a-zA-Z][\w:-]*(?:\s|$)/;
+
+/** Local slash commands (/compact with or without args, or another slash command answered only by non-error local
+ *  notices) never produce an assistant reply and must not be marked empty or offered for Retry. */
+function isLocalCommandTurn(user: UserMessage, steps: readonly Step[]): boolean {
+  const text = user.text.trim();
+  if (COMPACT_COMMAND_RE.test(text)) return true;
+  return !user.images.length && SLASH_COMMAND_RE.test(text) && steps.length > 0 &&
+    steps.every((step) => step.kind === "notice" && !step.item.task && !step.item.wake && !parseAPIError(step.item.text));
 }
 
-function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>): ChatLine[] {
+function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, stale = false, waiting = false): ChatLine[] {
   const out: ChatLine[] = [];
   let ordered = t.ordered;
-  let wokeAt: string | undefined;
-  // work a background task woke the agent for opens with that notice, where a message would be
-  if (ordered[0] && isWake(ordered[0])) {
-    out.push({ kind: "notice", id: ordered[0].id, item: ordered[0] });
-    wokeAt = ordered[0].ts;
+  // work a background task woke the agent for opens with that notice, where a message would be (a subagent's report
+  // that woke it is drawn under its call, so it opens with the work)
+  const woke = ordered[0] && isWake(ordered[0]) ? ordered[0] : undefined;
+  if (woke) {
+    if (woke.kind === "notice") out.push({ kind: "notice", id: woke.id, item: woke });
     ordered = ordered.slice(1);
   }
   const segs = segments(ordered, results);
+  // woken and at work with nothing of it here yet: its work row
+  if (woke && live && !segs.length) segs.push({ id: `seg:${woke.id}`, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] });
+  // what the background task that woke it used is the work it woke
+  if (woke && segs[0]) {
+    countUsage(segs[0], woke);
+    if (segs[0].ttftMs === undefined && typeof woke.ttft_ms === "number" && Number.isFinite(woke.ttft_ms) && woke.ttft_ms >= 0) {
+      segs[0].ttftMs = woke.ttft_ms;
+    }
+  }
+  // stopped after everything it did (not an exchange that went on after it): its last words are not a finished reply
+  const end = segs.at(-1), at = t.ordered.at(-1)?.seq ?? 0;
+  if (end && !live && t.trailing.some((n) => isInterruptNotice(n) && (!end.answer || n.seq > at))) end.cut = true;
+  const user = end?.user;
+  if (end && user && !live && !waiting && !stale && !end.answer && !t.trailing.length && isOwnMessage(user) && !user.queued && !isLoopTick(user) &&
+      !isLocalCommandTurn(user, end.steps) &&
+      !end.steps.some((step) => step.kind === "visualization" || (step.kind === "image" && step.item.role === "assistant") ||
+        (step.kind === "tool" && !step.result && supervisionTool(step.use.tool_name) === "supervision_finish" && step.use.tool_input?.visibility === "silent")) &&
+      !supervisionVisibility(ordered, results, false).completedSilent) {
+    end.emptyResponse = true;
+  }
+  // what a stopped turn's notice carries (a Codex turn's total) is its last exchange's
+  if (end) for (const n of t.trailing) countUsage(end, n);
   segs.forEach((seg, k) => {
-    if (k === 0 && !seg.user && wokeAt) seg.start = wokeAt;
-    const last = k === segs.length - 1;
-    // woken by background tasks: the chip with the runs since the first wake sits above the newest words (#3783)
-    out.push({ kind: "segment", id: seg.id, seg, live: live && last, ...(last && t.wakes.length ? { wakes: t } : {}) });
+    const opening = k === 0 && !seg.user && woke;
+    // the work a wake opened is known by the wake: its row keeps its key from before its first step to its last
+    if (opening) Object.assign(seg, { id: `seg:${woke.id}`, start: woke.ts });
+    out.push({ kind: "segment", id: opening ? `exchange-${woke.seq}` : segmentIdentity(seg), seg, live: live && k === segs.length - 1 });
   });
   for (const n of t.trailing) out.push({ kind: "notice", id: n.id, item: n });
   return out;
 }
 
-/** The chat as lines (iOS ChatLines.lines): exchanges, their wakes and notices, recaps, API errors as cards. */
+/** The chat as lines (iOS ChatLines.lines): exchanges, the notices that opened or closed them, recaps, API errors as cards. */
 export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[] {
-  const blocks = buildBlocks(foldCompactions(items));
-  const last = blocks[blocks.length - 1];
-  const liveId = opts.live && last?.kind === "turn" ? last.turn.id : undefined;
+  const attached = attachedAgentNotices(items);
+  const feed = items.filter((i) => !attached.has(i.id));
+  const background = opts.background === true;
+  const blocks = buildBlocks(foldCompactions(feed), background);
+  const source = feed.at(-1);
+  // The live exchange is the owner of the latest source item, not the last drawn block.
+  const attentionReply = opts.latestReplyNeedsAttention && opts.foldRoutineRelayReplies ? feed.findLast(isAnswerText)?.id : undefined;
+  const latestTurn = (opts.live || opts.needsYou || opts.statusUnknown) && source
+    ? blocks.find((b) => b.kind === "turn" && (b.turn.ordered.some((i) => i.id === source.id) || b.turn.trailing.some((i) => i.id === source.id)))
+    : undefined;
+  const latestTurnId = latestTurn && latestTurn.kind === "turn" ? latestTurn.turn.id : undefined;
+  const liveId = opts.live ? latestTurnId : undefined;
+  const waitingId = (opts.needsYou || opts.statusUnknown) ? latestTurnId : undefined;
   const out: ChatLine[] = [];
   // A result can land after another segment or user input; associate it with its original call, not its position.
   const results = new Map(items.filter((i) => i.kind === "tool_result" && i.tool_use_id).map((i) => [i.tool_use_id!, i]));
   // A recap or compaction can split one round into several blocks. Supervision lasts until the next actual input,
   // not merely until one Turn closes; orphan continuation segments and live prose still belong to that round.
-  let round: { lines: ChatLine[]; ordered: Item[]; live: boolean } | undefined;
-  const flush = () => {
+  let round: { lines: ChatLine[]; ordered: Item[]; live: boolean; source?: MessageSource } | undefined;
+  const flush = (until?: string) => {
     if (!round) return;
-    if (supervisionVisible(round.ordered, results, round.live)) out.push(...round.lines);
-    else out.push({ kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live });
+    const visibility = supervisionVisibility(round.ordered, results, round.live, opts.foldRoutineRelayReplies === true && round.source?.kind === "conversation", attentionReply);
+    if (visibility.visible) {
+      if (opts.main === true && visibility.promoted && round.source?.kind === "conversation") {
+        for (const line of round.lines) {
+          if (line.kind === "segment" && line.seg.user?.source?.kind === "conversation") line.seg.user.promotedRelay = true;
+        }
+      }
+      out.push(...round.lines);
+    } else out.push({
+      kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live,
+      ...(round.source ? { source: round.source } : {}),
+      ...(opts.main && visibility.completedSilent ? { completedSilent: true, start: round.ordered.find((i) => i.ts)?.ts, until } : {}),
+    });
     round = undefined;
   };
   const append = (lines: ChatLine[], ordered: Item[], live: boolean) => {
     if (!round) { out.push(...lines); return; }
-    for (const line of lines) if (line.kind === "segment") line.seg.supervision = true;
+    for (const line of lines) if (line.kind === "segment") {
+      line.seg.supervision = true;
+      if (round.source && line.seg.user) line.seg.user.sourceInTrace = true;
+    }
     round.lines.push(...lines);
     round.ordered.push(...ordered);
     round.live ||= live;
   };
   for (const b of blocks) {
     if (b.kind === "turn" && b.turn.users.length) {
-      flush();
+      flush(b.turn.users[0]?.ts);
+      const source = background && b.turn.users[0] ? backgroundSource(b.turn.users[0]) : undefined;
       if (b.turn.users.some((i) => injectedOf(i)?.state === "supervise")) round = { lines: [], ordered: [], live: false };
+      else if (source) round = { lines: [], ordered: [], live: false, source };
     }
     if (b.kind === "row") {
       append([isCompaction(b.item) ? { kind: "compact", id: b.item.id, item: b.item } : { kind: "recaps", id: b.item.id, items: [b.item] }], [b.item], false);
     } else {
       const live = b.turn.id === liveId;
-      append(turnLines(b.turn, live, results), b.turn.ordered, live);
+      const waiting = b.turn.id === waitingId;
+      append(turnLines(b.turn, live, results, opts.stale, waiting), round ? [...b.turn.ordered, ...b.turn.trailing] : b.turn.ordered, live);
     }
   }
   // Working with nothing of this run yet (the last thing is a recap): retain the supervision round's visibility.
   if (opts.live && !liveId) append([{ kind: "segment", id: "live", seg: { id: "live", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] }, live: true }], [], true);
   flush();
-  return foldRecaps(foldAPIErrors(out));
+  lineUsage(out, items);
+  const lines = markModelChanges(foldRecaps(foldAPIErrors(out)));
+  if (background) hideScheduledPrompts(lines);
+  let previous: string | undefined;
+  for (const line of lines) {
+    if (line.kind === "supervision") {
+      groupSourceLabels(line.lines.filter((child): child is Extract<ChatLine, { kind: "segment" }> => child.kind === "segment").map((child) => child.seg));
+    }
+    if (line.kind !== "segment" || !line.seg.user?.source) { previous = undefined; continue; }
+    const key = sourceKey(line.seg.user.source);
+    line.seg.user.continuedSource = previous === key;
+    previous = line.seg.steps.length || line.seg.answer ? undefined : key;
+  }
+  return lines;
+}
+
+const KINDS = ["in", "out", "cache_read", "cache_write", "cache_write_1h"] as const;
+
+/** What the exchanges' subagents used, across the chat (lib/turn-usage.ts): each subagent (an entry's `id`, its model and
+ *  speed) once, at the largest count of each kind any of its reports gives (a later report includes the work it did
+ *  after being resumed), in the earliest exchange that launched an item carrying it (the item's call, its task's, or
+ *  the call taskCalls finds); with none of those on the page, where its first report is. Then only the chat's first
+ *  exchange that used tokens is its first round. */
+function lineUsage(lines: ChatLine[], items: Item[]) {
+  const segs = lines.flatMap((l) => (l.kind === "segment" ? [l.seg] : l.kind === "supervision" ? l.lines.flatMap((c) => (c.kind === "segment" ? [c.seg] : [])) : []));
+  if (items.some((it) => itemUsage(it, true).length)) {
+    // each item's exchange, and each call's: the first exchange that has it
+    const at = new Map<string, number>();
+    const own = (id: string | undefined, k: number) => id && !at.has(id) && at.set(id, k);
+    segs.forEach((s, k) => {
+      for (const i of s.user?.rawInput ?? []) own(i.id, k);
+      for (const st of s.steps) {
+        own(st.kind === "tool" ? st.use.id : st.item.id, k);
+        if (st.kind === "tool") {
+          own(`call:${st.use.tool_use_id}`, k);
+          own(st.result?.id, k);
+        }
+      }
+      own(s.answer?.id, k);
+    });
+    const calls = taskCalls(items);
+    const reports = new Map<string, { u: TokenUsage; k: number; launched?: boolean }>();
+    let here = 0; // the exchange the walk is in: an item none draws (a result, a notice on a card) lands in the one before
+    for (const it of items) {
+      here = at.get(it.id) ?? here;
+      const list = itemUsage(it, true);
+      if (!list.length) continue;
+      const launch = [it.tool_use_id, it.task?.tool_use_id, calls.get(it.id)].map((c) => at.get(`call:${c}`)).find((k) => k !== undefined);
+      for (const u of list) {
+        const key = `${u.id}\n${u.model ?? ""}\n${u.fast ? 1 : 0}`;
+        const r = reports.get(key) ?? reports.set(key, { u: { id: u.id, ...(u.model ? { model: u.model } : {}), ...(u.fast ? { fast: true } : {}) }, k: here }).get(key)!;
+        for (const kind of KINDS) if ((u[kind] ?? 0) > (r.u[kind] ?? 0)) r.u[kind] = u[kind];
+        if (launch !== undefined && (!r.launched || launch < r.k)) Object.assign(r, { k: launch, launched: true });
+      }
+    }
+    for (const { u, k } of reports.values()) if (segs[k]) addUsage(segs[k], [u]);
+  }
+  markFirstUsage(segs);
+}
+
+/** A scheduled task's or follow-up's input shows its one line, never its prompt, folded or not. */
+function hideScheduledPrompts(lines: ChatLine[]) {
+  for (const line of lines) {
+    if (line.kind === "supervision") hideScheduledPrompts(line.lines);
+    const user = line.kind === "segment" ? line.seg.user : undefined;
+    if (user && (user.source?.kind === "patrol" || user.source?.kind === "followup")) user.promptHidden = true;
+  }
 }
 
 /** The API error a line ends in: an answer, or a notice of its own line. `rest`: the line without it (null: nothing). */
@@ -755,7 +1198,9 @@ function lineError(l: ChatLine): { item: Item; info: APIErrorInfo; rest: ChatLin
   if (l.kind !== "segment" || !l.seg.answer) return null;
   const info = parseAPIError(l.seg.answer.text);
   if (!info) return null;
-  const seg = { ...l.seg, answer: undefined };
+  const seg: Segment = { ...l.seg, answer: undefined };
+  // the error came after everything else the exchange did: the words before it are cut short (Segment.cut)
+  if (!l.live && exchangeSteps(l.seg).at(-1)?.id === l.seg.answer.id) seg.cut = true;
   const empty = !seg.user && !seg.steps.length && !l.live;
   return { item: l.seg.answer, info, rest: empty ? null : { ...l, seg } };
 }
@@ -811,47 +1256,16 @@ export function openRecap(lines: ChatLine[], pending?: Item): OpenRecap | undefi
   return { line: last.id, earlier: last.items.slice(0, -1), newest: pending };
 }
 
-/** The drawer behind the wakes chip: each wake (its task reports, then what the agent answered to them), newest wake
- *  first, but the exchange's answer, which the chat shows below the chip; the steps in between fold into one work row
- *  at the end. */
-export function wakeDrawer(t: Turn): { groups: { id: string; notices: Item[]; answer?: Item }[]; process: Item[] } {
-  const groups: { id: string; notices: Item[]; answer?: Item }[] = [];
-  const process: Item[] = [];
-  let chunk: Item[] = [];
-  const flush = () => {
-    let answer = -1;
-    for (let i = chunk.length - 1; i >= 0; i--) if (isAnswerText(chunk[i])) { answer = i; break; }
-    const notices: Item[] = [];
-    chunk.forEach((r, i) => {
-      if (i === answer) return;
-      if (r.kind === "notice" && (r.task || r.wake)) notices.push(r);
-      else process.push(r);
-    });
-    if (notices.length || answer >= 0) groups.push({ id: (notices[0] ?? chunk[answer]).id, notices, answer: answer >= 0 ? chunk[answer] : undefined });
-    chunk = [];
-  };
-  for (const r of t.afterWake) {
-    if (isWake(r)) flush(); // each wake starts its own answer
-    chunk.push(r);
-  }
-  flush();
-  // the exchange's answer (the newest words) is in the chat below the chip, not again in here
-  for (const g of groups) if (g.answer && g.answer.id === t.answer?.id) g.answer = undefined;
-  return { groups: groups.filter((g) => g.notices.length || g.answer).reverse(), process };
-}
-
-/** The title of the context a message another Persona conversation sent carries (prompts/assistant/relay.md). */
-const RELAY_TITLE = "来自对话「"; // i18n-ignore: matches the hub's relay text
-
 /** Sent by another Persona conversation (conversation_new / conversation_send), not typed by you. */
 export function isRelayed(msg: UserMessage): boolean {
-  return msg.contexts.some((c) => c.title?.startsWith(RELAY_TITLE));
+  if (msg.client_msg_id || msg.rawInput?.some((item) => userSourceSentinel(item.text ?? ""))) return false;
+  return msg.source?.kind === "conversation";
 }
 
 /** Typed (or dictated, or a quick command expanded) by you: the pale blue bubble. Persona's own messages, another
  *  session's and another conversation's are not. */
 export function isOwnMessage(msg: UserMessage): boolean {
-  return !msg.injected && !msg.from && !isRelayed(msg);
+  return !msg.source && !msg.injected && !msg.from && !isRelayed(msg);
 }
 
 /** A /loop wakeup (the transcript records each as the "/loop …" prompt again): a quiet line, not a bubble. */

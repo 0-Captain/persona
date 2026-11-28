@@ -30,6 +30,12 @@ func TestWireTypesAreTagged(t *testing.T) {
 			if !f.IsExported() {
 				continue
 			}
+			if f.Anonymous && f.Tag.Get("json") == "" && f.Type.Kind() == reflect.Struct {
+				// An untagged embedded struct's fields are the parent's on the wire (encoding/json inlines them):
+				// each of them needs its own name.
+				walk(f.Type, path+"."+f.Name)
+				continue
+			}
 			name, _, _ := splitTag(f.Tag.Get("json"))
 			if name == "" || name == "-" || !snake.MatchString(name) {
 				t.Errorf("%s.%s has no snake_case json name (%q)", path, f.Name, f.Tag.Get("json"))
@@ -37,7 +43,7 @@ func TestWireTypesAreTagged(t *testing.T) {
 			walk(f.Type, path+"."+f.Name)
 		}
 	}
-	for _, v := range []any{serve.Manifest{}, serve.InitParams{}, serve.LoginParams{}, serve.ChangesParams{}, serve.ChangesResult{},
+	for _, v := range []any{connector.CatalogResult{}, connector.CatalogQuery{}, serve.Manifest{}, serve.InitParams{}, serve.LoginParams{}, serve.ChangesParams{}, serve.ChangesResult{},
 		serve.CollectResult{}, serve.ReplyParams{}, serve.ToolsResult{}, serve.CallParams{}, serve.CallResult{}, serve.DescribeResult{}, serve.DoParams{}, serve.ThreadParams{}, serve.MediaParams{}, connector.ThreadPage{}, connector.Media{}, serve.SecretData{},
 		serve.ChangedEvent{}, connector.Status{}, connector.Prompt{}, connector.InboxThing{}, connector.ChatBatch{}, kb.SourceMessage{},
 		serve.HistoryChatsResult{}, serve.HistoryParams{}, serve.HistoryAnchorsParams{}, connectorwire.HistoryPage{}, connectorwire.HistoryAnchors{}} {

@@ -1,0 +1,20 @@
+{
+  "choose": "请选择",
+  "project": "项目目录",
+  "harness": "Agent 类型",
+  "launcher": "启动器",
+  "model": "模型",
+  "checking": "正在检查可用模型…",
+  "fixed": "固定：{model}",
+  "default": "启动器默认",
+  "no_override": "此启动器没有可选模型，将沿用其自身设置启动。",
+  "one_start": "所选模型仅对本次启动生效。",
+  "model_changed": "原选模型已不可用，请重新选择。",
+  "harness_changed": "此启动器对应的 Agent 类型已变更，请重新选择。",
+  "no_launchers": "这台电脑暂无可用的启动器。",
+  "launcher_unavailable": "此启动器当前无法在所选电脑上启动会话。",
+  "browse": "浏览所选目录",
+  "offline": "这台电脑已离线。你的草稿已保留，重新连接后将自动检查可用选项。",
+  "unconfirmed": "请先确认这台电脑。",
+  "remove_attachments": "此启动器不支持随第一条消息发送附件，请先移除附件或改用其他启动器。"
+}

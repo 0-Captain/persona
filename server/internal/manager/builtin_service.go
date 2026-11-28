@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -57,10 +60,14 @@ WantedBy=default.target
 `
 }
 
-// builtinPlist is the built-in manager's launchd agent, with the hub's agent's PATH; its log is manager.log in its
-// own directory.
-func builtinPlist(bin, home, userHome string) string {
+// builtinPlist is the built-in manager's launchd agent, with the hub's agent's PATH, keeping update.SplitEnv 0 when
+// splitOff; its log is manager.log in its own directory.
+func builtinPlist(bin, home, userHome string, splitOff bool) string {
 	x := html.EscapeString
+	keep := ""
+	if splitOff {
+		keep = "    <key>" + update.SplitEnv + "</key><string>0</string>\n"
+	}
 	path := strings.Join([]string{filepath.Join(userHome, ".local", "bin"), filepath.Join(userHome, "bin"),
 		filepath.Join(userHome, ".orbstack", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
 	log := filepath.Join(managerconf.DefaultDir(home), "manager.log")
@@ -73,7 +80,7 @@ func builtinPlist(bin, home, userHome string) string {
     <key>PERSONA_ASSISTANT_DEPLOY</key><string>` + assistant.DeployService + `</string>
     <key>PERSONA_HOME</key><string>` + x(home) + `</string>
     <key>PATH</key><string>` + x(path) + `</string>
-  </dict>
+` + keep + `  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
@@ -219,32 +226,18 @@ func (e *env) installBuiltin(ctx context.Context, home string, j builtinJoin) er
 	return e.builtinService(ctx, home, bin, traded)
 }
 
-// builtinBinary is what the built-in manager's service runs: on Linux persona-manager beside bin when it is bin's
-// build (docs/server/server.md "Programs"), else bin. A unit under its former name, or update.SplitEnv 0 (splitOff),
-// keeps bin. A Mac stays on personad, for now (macPersonad): bin, or, when bin is persona-manager (the running program,
-// with no personad in the data directory), the personad of its build beside it; with none it runs persona-manager and
-// says why.
+// builtinBinary is what the built-in manager's service runs: persona-manager beside bin when it is bin's build
+// (docs/server/server.md "Programs"), else bin. A unit or agent under its former name, or update.SplitEnv 0
+// (splitOff), keeps bin, and so does a Mac's agent that ran personad before (macKeepsPersonad).
 func (e *env) builtinBinary(ctx context.Context, bin string) string {
+	id := assistantwire.AssistantID
 	if e.goos == "darwin" {
-		if filepath.Base(bin) == "persona-manager" {
-			p, why := update.SplitBeside(ctx, bin, nodeproto.ProgramPersonad, e.version)
-			if p == "" {
-				if why == "" {
-					why = "none is beside it"
-				}
-				dir := filepath.Join(dataDir(), "bin")
-				fmt.Fprintf(e.stdout, "Program: %s (%s has no personad and %s, so the agent runs persona-manager; on macOS it is meant to stay on personad for now: put a personad of this build in %s and install again).\n",
-					bin, dir, why, dir)
-				return bin
-			}
-			bin = p
+		if p, ok := e.macKeepsPersonad(id, bin); ok {
+			return p
 		}
-		if fileExists(update.ProgramBeside(bin, "persona-manager")) {
-			fmt.Fprintf(e.stdout, "Program: %s (%s).\n", bin, macPersonad)
-		}
-		return bin
 	}
-	if id := assistantwire.AssistantID; e.splitOff() || e.compatUnit(id) != unitName(id) {
+	former := (e.goos == "linux" && e.compatUnit(id) != unitName(id)) || (e.goos == "darwin" && e.compatLabel(id) != launchdLabel(id))
+	if e.splitOff() || former {
 		return bin
 	}
 	pm, note := update.SplitBeside(ctx, bin, "persona-manager", e.version)
@@ -257,14 +250,63 @@ func (e *env) builtinBinary(ctx context.Context, bin string) string {
 	return pm
 }
 
+// hubLaunchdLabels are the hub's launchd agent's labels, today's (hub setup's hubLaunchdLabel) and the former one.
+var hubLaunchdLabels = []string{"com.persona.hub", compat.HubLabel}
+
+// macKeepsPersonad: this Mac was installed with personad, so the built-in manager's agent stays on it. That is the
+// manager's own agent when it runs personad, or, before it has one, the hub's agent running personad: with the hub
+// starting the manager as its child, the node of this computer runs under the hub's agent, so the user already allowed
+// personad in Full Disk Access (macOS holds an agent and what it starts to the agent's program; the node of this
+// computer runs under the manager's own agent once it has one). Staying keeps that entry; moving would need another
+// one added. It stays on bin, or on the personad the agent ran when bin is persona-manager; when that one is gone it
+// does not stay. Said when a persona-manager is beside it. An agent that runs personad for the opt-out keeps
+// update.SplitEnv, and so is not that: it follows splitOff, as on Linux.
+func (e *env) macKeepsPersonad(id, bin string) (string, bool) {
+	was, ok := macPersonadAgent(e.plistPath(id))
+	if !ok {
+		if fileExists(e.plistPath(id)) {
+			return "", false
+		}
+		for _, label := range hubLaunchdLabels {
+			if was, ok = macPersonadAgent(filepath.Join(e.home, "Library", "LaunchAgents", label+".plist")); ok {
+				break
+			}
+		}
+		if !ok {
+			return "", false
+		}
+	}
+	p := bin
+	if filepath.Base(bin) == "persona-manager" {
+		if !fileExists(was) {
+			return "", false
+		}
+		p = was
+	}
+	if fileExists(update.ProgramBeside(p, "persona-manager")) {
+		fmt.Fprintf(e.stdout, "Program: %s (this Mac was installed with personad, which Full Disk Access allows for this computer's "+
+			"node; it stays on it, so no new program has to be added there).\n", p)
+	}
+	return p, true
+}
+
+// macPersonadAgent is the personad a launchd agent's plist at path runs, true when it runs one (or the former name)
+// without update.SplitEnv in it.
+func macPersonadAgent(path string) (string, bool) {
+	text, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(text), "<key>"+update.SplitEnv+"</key>") {
+		return "", false
+	}
+	was := serviceProgram(string(text))
+	if name := filepath.Base(was); was == "" || name != nodeproto.ProgramPersonad && name != compat.DaemonBinary {
+		return "", false
+	}
+	return was, true
+}
+
 // splitOff says update.SplitEnv is 0 here. The unit written then keeps it, so the manager and the node it starts stay
 // on personad too, until install --builtin runs again without it.
 func (e *env) splitOff() bool { return strings.TrimSpace(e.getenv(update.SplitEnv)) == "0" }
-
-// macPersonad is why a Mac's agent stays on personad when persona-manager is beside it. macOS holds a LaunchAgent's
-// children (the node of the hub's computer) to the agent's program for its privacy permissions (Full Disk Access), so
-// the agents move together with that node, later.
-const macPersonad = "on macOS the built-in manager and the hub stay on personad until a later change moves them, together with this computer's node, to persona-manager and persona-hub"
 
 // serviceProgram is the program a unit's or an agent's text runs: its first ExecStart with a value, or the first
 // string of its ProgramArguments; "" when it has neither.
@@ -337,7 +379,7 @@ func (e *env) builtinBinding(ctx context.Context, home string, j builtinJoin) (b
 		return b, false, ConfigError{fmt.Errorf("the built-in manager is not bound to a hub, and %s has no code: "+
 			"persona-hub manager-code on the hub's machine prints one", managerconf.BuiltinCodeEnv)}
 	}
-	b, err = JoinBuiltin(ctx, JoinOptions{Hub: j.hub, Code: j.code, Fingerprint: j.fingerprint, AllowPlaintext: j.plaintext}, home)
+	b, err = JoinBuiltin(ctx, JoinOptions{Hub: j.hub, Code: j.code, Lang: e.l(), Fingerprint: j.fingerprint, AllowPlaintext: j.plaintext}, home)
 	return b, err == nil, err
 }
 
@@ -382,7 +424,7 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 	case "darwin":
 		path := e.plistPath(id)
 		label := e.compatLabel(id)
-		want := e.compatLabelText(id, builtinPlist(bin, home, e.home))
+		want := e.compatLabelText(id, builtinPlist(bin, home, e.home, e.splitOff()))
 		before, _ := os.ReadFile(path)
 		changed := string(before) != want
 		if err := os.MkdirAll(managerconf.DefaultDir(home), 0o700); err != nil { // its log's directory
@@ -412,8 +454,13 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 			}
 			what = "restarted"
 		}
+		moved := programSwitch("the agent", string(before), bin)
 		fmt.Fprintf(e.stdout, "Service: launchd agent %s, %s%s; it runs whenever you are logged in.\n  Log: %s\n", label, what,
-			programSwitch("the agent", string(before), bin), filepath.Join(managerconf.DefaultDir(home), "manager.log"))
+			moved, filepath.Join(managerconf.DefaultDir(home), "manager.log"))
+		if moved != "" {
+			fmt.Fprintf(e.stdout, "  Full Disk Access: this computer's node now reads with %s's permissions (macOS holds what an agent "+
+				"starts to its program); add it there if the node needs Desktop, Documents, Downloads or Messages.\n", filepath.Base(bin))
+		}
 		return nil
 	}
 	return fmt.Errorf("no service for it on %s", e.goos)
@@ -467,11 +514,20 @@ func (e *env) builtinStatus(ctx context.Context, always bool) {
 // that does not run, or that it cannot start on, is not tried again: it goes on with the code it runs until another
 // file is there.
 var (
-	binaryCheck = time.Minute      // how often it looks at the file
-	idleCheck   = 10 * time.Second // how often it asks whether it is idle, once a new binary passed its check
-	idleMost    = 30 * time.Minute // then it starts again anyway, and says so
-	versionWait = 30 * time.Second // how long the new binary's `version -v` may take
+	binaryCheck       = time.Minute      // how often it looks at the file
+	idleCheck         = 10 * time.Second // how often it asks whether it is idle, once a new binary passed its check
+	idleMost          = 30 * time.Minute // then it starts again anyway, and says so (RunBuiltin only)
+	versionWait       = 30 * time.Second // how long the new binary's `version -v` may take
+	restartLoopWindow = 5 * time.Minute  // cross-process restart-loop guard window for the same target binary
+	binaryWatchNow    = time.Now
 )
+
+const binaryRestartGuardFile = ".binary-restart.json"
+
+type binaryRestartRecord struct {
+	Target fileIdentity `json:"target"`
+	At     time.Time    `json:"at"`
+}
 
 // runningBinary is the file this process runs from and what it was when looked at; ok false when it cannot tell.
 var runningBinary = func() (path string, fi os.FileInfo, ok bool) {
@@ -479,10 +535,11 @@ var runningBinary = func() (path string, fi os.FileInfo, ok bool) {
 	if err != nil {
 		return "", nil, false
 	}
+	exe = strings.TrimSuffix(exe, " (deleted)")
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = r
 	}
-	fi, err = os.Stat(exe)
+	fi, err = runningBinaryInfo(exe)
 	if err != nil {
 		return "", nil, false
 	}
@@ -523,27 +580,149 @@ var checkBinary = func(ctx context.Context, path string) error {
 	return nil
 }
 
-// binaryWatch follows the file the built-in manager's service runs from.
+// binaryWatch follows the file a supervised manager service runs from.
 type binaryWatch struct {
 	path string
 	// seen is the file there last looked at that needs no restart: the one at start, or one that did not run or that
 	// it could not start on (not tried again).
 	seen os.FileInfo
 	out  io.Writer
+	// logPrefix names the component in log lines (defaults to "assistant").
+	logPrefix string
+	// guardPath optionally persists the last restart target identity across process restarts to break restart loops.
+	guardPath string
+	// waitUntilIdle, when true, never interrupts active turns past idleMost and cancels waiting if the file reverts.
+	waitUntilIdle bool
+	hostDataDir   string
+	hubVersion    atomic.Pointer[func() string]
 }
 
 // newBinaryWatch follows the file this process runs from; nil when it cannot tell which.
 func newBinaryWatch(out io.Writer) *binaryWatch {
+	return newBinaryWatchWithGuard(out, "")
+}
+
+// newBinaryWatchWithGuard follows the file this process runs from, cleaning up guardPath if the current process is
+// already running the previously targeted binary.
+func newBinaryWatchWithGuard(out io.Writer, guardPath string) *binaryWatch {
 	path, fi, ok := runningBinary()
 	if !ok {
 		return nil
 	}
-	return &binaryWatch{path: path, seen: fi, out: out}
+	w := &binaryWatch{path: path, seen: fi, out: out, logPrefix: "assistant", guardPath: guardPath}
+	if guardPath != "" {
+		if rec, ok := w.readRestartRecord(); ok && rec.Target == fileIdentityOf(fi) {
+			_ = os.Remove(guardPath)
+		}
+	}
+	return w
 }
 
+func (w *binaryWatch) prefix() string {
+	if w.logPrefix != "" {
+		return w.logPrefix
+	}
+	return "assistant"
+}
+
+// A service using the Hub's installed programs follows the slot that
+// actually took over. This also holds it back during a self-update trial.
+func (w *binaryWatch) confirmedReplacement(ctx context.Context) bool {
+	if w.hostDataDir == "" {
+		return true
+	}
+	bin, err := filepath.EvalSymlinks(filepath.Join(w.hostDataDir, "bin"))
+	if err != nil || filepath.Dir(w.path) != bin {
+		return true
+	}
+	pending := update.PendingPath(filepath.Join(w.hostDataDir, "update"))
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if _, err := os.Lstat(update.DevelopmentAdoptionPath(filepath.Dir(pending))); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	control := filepath.Join(w.hostDataDir, "run", "hub-edge.sock")
+	if info, err := os.Stat(control); err != nil || info.Mode()&os.ModeSocket == 0 {
+		return true // standalone host or a Hub without an edge
+	}
+	hubVersion := w.hubVersion.Load()
+	if hubVersion == nil {
+		return false
+	}
+	want := (*hubVersion)()
+	if want == "" {
+		return false
+	}
+	got, err := update.BuildOf(ctx, w.path)
+	version, _, _ := strings.Cut(got, "\n")
+	return err == nil && version == want && (*hubVersion)() == want
+}
+
+func (w *binaryWatch) setHubVersion(version func() string) {
+	if w != nil {
+		w.hubVersion.Store(&version)
+	}
+}
+
+func (w *binaryWatch) readRestartRecord() (binaryRestartRecord, bool) {
+	if w.guardPath == "" {
+		return binaryRestartRecord{}, false
+	}
+	b, err := os.ReadFile(w.guardPath)
+	if err != nil {
+		return binaryRestartRecord{}, false
+	}
+	var rec binaryRestartRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return binaryRestartRecord{}, false
+	}
+	return rec, true
+}
+
+func (w *binaryWatch) loopGuarded(fi os.FileInfo) bool {
+	if w.guardPath == "" || fi == nil {
+		return false
+	}
+	rec, ok := w.readRestartRecord()
+	if !ok || rec.At.IsZero() {
+		return false
+	}
+	if rec.Target != fileIdentityOf(fi) {
+		return false
+	}
+	age := binaryWatchNow().Sub(rec.At)
+	return age >= 0 && age < restartLoopWindow
+}
+
+func (w *binaryWatch) recordRestartAttempt(fi os.FileInfo) {
+	if w.guardPath == "" || fi == nil {
+		return
+	}
+	b, err := json.Marshal(binaryRestartRecord{Target: fileIdentityOf(fi), At: binaryWatchNow().UTC()})
+	if err != nil {
+		return
+	}
+	_ = managerconf.WriteFileAtomic(w.guardPath, b, 0o600)
+}
+
+type waitIdleResult int
+
+const (
+	waitIdleCanceled waitIdleResult = iota
+	waitIdleReady
+	waitIdleAborted
+)
+
 // next returns once another file is there that runs and the manager is idle (idle gives its Idle, nil while it has
-// none yet), or idleMost passed: true then. False when ctx ends first.
+// none yet), or idleMost passed (when waitUntilIdle is false): true then. False when ctx ends first.
 func (w *binaryWatch) next(ctx context.Context, idle func() assistant.Idle) bool {
+	return w.nextWith(ctx, idle, nil)
+}
+
+// nextWith is next, additionally notifying onPending(true) while waiting on busy work and onPending(false) if the
+// replaced file is reverted or invalidated before the manager becomes idle.
+func (w *binaryWatch) nextWith(ctx context.Context, idle func() assistant.Idle, onPending func(bool)) bool {
 	t := time.NewTicker(binaryCheck)
 	defer t.Stop()
 	for {
@@ -553,21 +732,38 @@ func (w *binaryWatch) next(ctx context.Context, idle func() assistant.Idle) bool
 		case <-t.C:
 		}
 		fi, err := os.Stat(w.path)
-		if err != nil || sameFile(fi, w.seen) {
+		if err != nil || sameFile(fi, w.seen) || !w.confirmedReplacement(ctx) {
+			continue
+		}
+		if w.loopGuarded(fi) {
+			fmt.Fprintf(w.out, "%s: %s was replaced, but a restart onto this same binary was already attempted recently "+
+				"(restart-loop guard): going on with this one until it is replaced again\n", w.prefix(), w.path)
+			w.seen = fi
 			continue
 		}
 		if err := checkBinary(ctx, w.path); err != nil {
 			if ctx.Err() != nil {
 				return false
 			}
-			fmt.Fprintf(w.out, "assistant: %s was replaced, but the new one does not run (%v): going on with this one until "+
-				"it is replaced again\n", w.path, err)
+			fmt.Fprintf(w.out, "%s: %s was replaced, but the new one does not run (%v): going on with this one until "+
+				"it is replaced again\n", w.prefix(), w.path, err)
 			w.seen = fi
 			continue
 		}
-		fmt.Fprintf(w.out, "assistant: %s was replaced (an update): starting again on the new one once nothing is going on "+
-			"(at most %s from now)\n", w.path, idleMost)
-		return w.waitIdle(ctx, idle)
+		if w.waitUntilIdle {
+			fmt.Fprintf(w.out, "%s: %s was replaced (an update): restarting gracefully once nothing is going on\n", w.prefix(), w.path)
+		} else {
+			fmt.Fprintf(w.out, "%s: %s was replaced (an update): starting again on the new one once nothing is going on "+
+				"(at most %s from now)\n", w.prefix(), w.path, idleMost)
+		}
+		switch w.waitIdle(ctx, fi, idle, onPending) {
+		case waitIdleReady:
+			return true
+		case waitIdleAborted:
+			continue
+		default:
+			return false
+		}
 	}
 }
 
@@ -577,17 +773,54 @@ type idleAnswer struct {
 	why  string
 }
 
-// waitIdle returns true once the manager is idle or idleMost passed (saying so), false when ctx ends first. An Idle
-// that does not answer within idleCheck (its database stuck, say) counts as busy, and is not asked again until it
-// has answered; that late answer is dropped (it is old by then), and it is asked anew. idleMost holds whatever it
-// does.
-func (w *binaryWatch) waitIdle(ctx context.Context, idle func() assistant.Idle) bool {
+// waitIdle returns waitIdleReady once the manager is idle (or idleMost passed when !waitUntilIdle), waitIdleAborted
+// if the replacement file disappeared/reverted/failed re-verification while waiting under waitUntilIdle, or
+// waitIdleCanceled when ctx ends first. An Idle that does not answer within idleCheck counts as busy, and is not
+// asked again until it has answered; that late answer is dropped (it is old by then), and it is asked anew.
+func (w *binaryWatch) waitIdle(ctx context.Context, target os.FileInfo, idle func() assistant.Idle, onPending func(bool)) waitIdleResult {
 	deadline := time.Now().Add(idleMost)
 	said := ""
+	reportedPending := false
+	setPending := func(v bool) {
+		if onPending != nil && reportedPending != v {
+			reportedPending = v
+			onPending(v)
+		}
+	}
 	var asked chan idleAnswer // an Idle asked and not answered yet
 	late := false             // asked has not answered in time
 	const noAnswer = "its check of what is going on does not answer"
+	first := true
 	for {
+		if w.waitUntilIdle && !first {
+			cur, err := os.Stat(w.path)
+			switch {
+			case err != nil || sameFile(cur, w.seen):
+				setPending(false)
+				fmt.Fprintf(w.out, "%s: pending restart for %s cancelled (file reverted or gone): continuing on current binary\n", w.prefix(), w.path)
+				return waitIdleAborted
+			case !sameFile(cur, target):
+				if w.loopGuarded(cur) {
+					setPending(false)
+					fmt.Fprintf(w.out, "%s: %s was replaced, but a restart onto this same binary was already attempted recently "+
+						"(restart-loop guard): going on with this one until it is replaced again\n", w.prefix(), w.path)
+					w.seen = cur
+					return waitIdleAborted
+				}
+				if err := checkBinary(ctx, w.path); err != nil {
+					if ctx.Err() != nil {
+						return waitIdleCanceled
+					}
+					setPending(false)
+					fmt.Fprintf(w.out, "%s: %s was replaced while waiting for idle, but the new one does not run (%v): "+
+						"going on with this one until it is replaced again\n", w.prefix(), w.path, err)
+					w.seen = cur
+					return waitIdleAborted
+				}
+				target = cur
+			}
+		}
+		first = false
 		why := "it is not running yet"
 		if p := idle(); p != nil {
 			if late {
@@ -612,33 +845,67 @@ func (w *binaryWatch) waitIdle(ctx context.Context, idle func() assistant.Idle) 
 				case a := <-asked:
 					asked = nil
 					if a.idle {
-						return true
+						return waitIdleReady
 					}
 					why = a.why
 				case <-time.After(idleCheck):
 					late = true
 				case <-ctx.Done():
-					return false
+					return waitIdleCanceled
 				}
 			}
 		}
 		if ctx.Err() != nil {
-			return false
+			return waitIdleCanceled
 		}
-		if !time.Now().Before(deadline) {
-			fmt.Fprintf(w.out, "assistant: still not idle after %s (%s): starting again on the new binary anyway\n", idleMost, why)
-			return true
+		setPending(true)
+		if !w.waitUntilIdle && !time.Now().Before(deadline) {
+			fmt.Fprintf(w.out, "%s: still not idle after %s (%s): starting again on the new binary anyway\n", w.prefix(), idleMost, why)
+			return waitIdleReady
 		}
 		if why != said {
-			fmt.Fprintf(w.out, "assistant: waiting to start again on the new binary: %s\n", why)
+			fmt.Fprintf(w.out, "%s: waiting to start again on the new binary: %s\n", w.prefix(), why)
 			said = why
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return waitIdleCanceled
 		case <-time.After(idleCheck):
 		}
 	}
+}
+
+// prepareExitForNew re-verifies the replaced file after the manager has stopped cleanly. When valid and not guarded,
+// it records the restart-loop guard and returns true so the process exits cleanly for systemd/launchd to restart onto
+// the new binary. Otherwise it updates w.seen when appropriate and returns false so the manager keeps running.
+func (w *binaryWatch) prepareExitForNew(ctx context.Context) bool {
+	fi, err := os.Stat(w.path)
+	switch {
+	case ctx.Err() != nil:
+		return false
+	case !w.confirmedReplacement(ctx):
+		return false
+	case err != nil:
+		fmt.Fprintf(w.out, "%s: the new %s is gone (%v): going on with this one\n", w.prefix(), w.path, err)
+		return false
+	case sameFile(fi, w.seen):
+		fmt.Fprintf(w.out, "%s: %s is a file it does not start on again (put back): going on with this one\n", w.prefix(), w.path)
+		return false
+	case w.loopGuarded(fi):
+		fmt.Fprintf(w.out, "%s: restart onto %s blocked by restart-loop guard: going on with this one\n", w.prefix(), w.path)
+		w.seen = fi
+		return false
+	}
+	if err := checkBinary(ctx, w.path); err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintf(w.out, "%s: the new %s does not run any more (%v): going on with this one\n", w.prefix(), w.path, err)
+			w.seen = fi
+		}
+		return false
+	}
+	w.recordRestartAttempt(fi)
+	fmt.Fprintf(w.out, "%s: exiting gracefully to restart on the new %s\n", w.prefix(), w.path)
+	return true
 }
 
 // restartOnNew starts this process again in place on the new file (the manager stopped). It checks the file once
@@ -648,6 +915,8 @@ func (w *binaryWatch) restartOnNew(ctx context.Context, env []string) {
 	fi, err := os.Stat(w.path)
 	switch {
 	case ctx.Err() != nil:
+		return
+	case !w.confirmedReplacement(ctx):
 		return
 	case err != nil:
 		fmt.Fprintf(w.out, "assistant: the new %s is gone (%v): going on with this one\n", w.path, err)

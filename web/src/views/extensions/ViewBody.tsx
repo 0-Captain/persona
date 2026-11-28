@@ -5,28 +5,35 @@
 // section's "Load more". An unknown item is left out. Shared by an extension's pages (settings/ExtensionView.tsx, which loads them and carries out what a
 // press answers) and the assistant's cards (ui/AssistantCard.tsx, which says which actions may be pressed now, which
 // one was answered, and when the fields are locked). A tone becomes a role color.
-import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, type ReactNode } from "react";
 import { useNativeState, type NativeLocal } from "./native-state";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "../../ui/remark-gfm-parse";
 import { lazyPage } from "../../lib/lazy-page";
 import { openLink } from "../../lib/links";
+import { useLinkManager } from "../../lib/manager-choice";
 import {
-  blocks, imageURL, initials, isHttps, numberProblem, percent, rowIcon, tableRows, toneOf,
-  type RowIcon, type UIAction, type UIItem, type UIMore, type UISection, type UITone, type UIView,
+  blocks, initials, isHttps, numberProblem, percent, tableRows, toneOf,
+  type UIAction, type UIItem, type UIMore, type UISection, type UITone, type UIView,
 } from "../../lib/extension-ui";
 import { presenceStyle, usePresence, type Present } from "../../ui/motion";
-import { Fading, Rolling } from "../../ui/Rolling";
+import { Rolling } from "../../ui/Rolling";
+import { scrollBehavior } from "../../ui/stream/motion";
 import { t } from "../../i18n";
 import { Button, cx, EASE, Loading, Spinner } from "../../ui/atoms";
-import { Icon, type IconName } from "../../ui/icons";
-import { Pill, Switch } from "../settings/SettingsParts";
+import { Icon } from "../../ui/icons";
+import { Switch } from "../settings/SettingsParts";
 import { ChartFrame, LABEL_H, plotHeight } from "./ChartFrame";
+import { ExtensionChart, GraphCanvas, SceneCanvas } from "./view-sections-lazy";
+import { ROW_ICON } from "./icon-map";
 import { SegmentedTrack } from "../../ui/Segmented";
+import { colorOf, hue, hueTint } from "../../lib/extension-ui-v6";
+import { Badge, Carousel, DateInput, glyphOf, Grid, ImageItem, MultiChoice, MultilineInput, SliderLine, Sparkline, TrailingControl, useImage, useRowMenu, type V6Handlers } from "./ViewBody6";
 
 // UI version 4's code hosting items (CodeViews.tsx, DiffReview.tsx) are their own chunks too: only an extension's code
 // review or file browser draws them, never the assistant's cards (ui/AssistantCard.tsx), which bring this file into the
-// app's first chunk (#1794). Each is drawn under CodeItem's Suspense, so the page-level one never shows.
+// app's first chunk (#1794). They load with the first such item, not at idle (lib/lazy-page.ts), and each is drawn under
+// CodeItem's Suspense, so the page-level one never shows.
 const codeViews = () => import("./CodeViews");
 const Header = lazyPage(() => codeViews().then((m) => m.Header));
 const Breadcrumb = lazyPage(() => codeViews().then((m) => m.Breadcrumb));
@@ -36,22 +43,41 @@ const CommentThread = lazyPage(() => codeViews().then((m) => m.CommentThread));
 const Composer = lazyPage(() => codeViews().then((m) => m.Composer));
 const DiffView = lazyPage(() => import("./DiffReview").then((m) => m.DiffView));
 
+// UI version 8's columns layout and a section's icon and link (ViewBody8.tsx) are a chunk of their own too: only an
+// extension's dashboard page draws them. They load with the first view that has them, not at idle, and that view shows
+// Loading meanwhile; ViewBody8 then draws it through ViewSections again, with its own head for the sections.
+const Sections8 = lazyPage<ViewHandlers & { view: UIView; embedded?: boolean; compact?: boolean }>(() => import("./ViewBody8").then((m) => m.Sections8));
+
+// Graph and scene canvases have separate on-demand chunks, registered in view-sections-lazy.tsx. Their shared fallback
+// keeps a compact card's 200 px preview height while the chunk arrives.
+
+// UI version 12's interactive vector map canvas (ViewBody12.tsx) is its own lazy chunk: only loaded when an extension
+// page, card or chat tool view renders a `map` item, keeping the first screen and idle preload clear.
+const MapCanvas = lazyPage<
+  {
+    item: UIItem;
+    compact?: boolean;
+    busy: string;
+    onPress: (a: UIAction, destructive?: boolean) => void;
+    canPress?: (a: UIAction) => boolean;
+  }
+>(() => import("./ViewBody12").then((m) => m.MapCanvas));
+
 function CodeItem({ children }: { children: ReactNode }) {
   return <Suspense fallback={<Loading />}>{children}</Suspense>;
 }
 
-// Only chart items draw it: its own chunk, fetched by the idle preload or the first chart (lib/lazy-page.ts).
-const ExtensionChart = lazyPage(() => import("./ExtensionChart").then((m) => m.ExtensionChart));
+// Only chart items draw it (ExtensionChart): registered on the first screen in view-sections-lazy.tsx, so the idle
+// preload still fetches it now that this file is a chunk of its own (#3614).
 
 const TEXT: Record<UITone, string> = { neutral: "text-ink", positive: "text-green", caution: "text-orange", danger: "text-red" };
 const BAR: Record<UITone, string> = { neutral: "bg-accent", positive: "bg-green", caution: "bg-orange", danger: "bg-red" };
-const BADGE: Record<UITone, "green" | "orange" | "red" | undefined> = { neutral: undefined, positive: "green", caution: "orange", danger: "red" };
 
 const inputClass =
   "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
 /** What every item of a view is drawn with: the fields' values, what is busy, and what a press does. */
-export interface ViewHandlers {
+export interface ViewHandlers extends V6Handlers {
   values: Record<string, string>;
   setValue: (name: string, v: string) => void;
   /** The id of the action under way ("" none). */
@@ -68,8 +94,9 @@ export interface ViewHandlers {
   chosen?: string;
   /** The fields cannot be changed (an answered card: what was sent shows). */
   locked?: boolean;
-  /** UI version 4: an action sent with values of the component's own (a file's path, a line, a comment typed). */
-  onAct?: (a: UIAction, values?: Record<string, string>) => void;
+  /** UI version 4: an action sent with values of the component's own (a file's path, a line, a comment typed); resolves
+   *  to whether it was done when the page can tell (CodeViews.tsx, CodeHandlers.act). */
+  onAct?: (a: UIAction, values?: Record<string, string>) => void | Promise<boolean>;
   onNativeAct?: (a: UIAction, values?: Record<string, string>) => Promise<boolean>;
   /** Opt-in native stream binding: callbacks and controlled drafts belong to the stable node, not an action ID. */
   nodeHandlers?: (key: string) => ViewHandlers;
@@ -79,13 +106,21 @@ export interface ViewHandlers {
   local?: NativeLocal;
   /** Native-only vocabulary supplement; undefined delegates to the unchanged legacy drawing. */
   renderItem?: (item: UIItem, handlers: ViewHandlers) => ReactNode | undefined;
+  /** An assistant card's html component (#4215): drawn only by a caller that runs it; extensions never pass this. */
+  renderHtml?: (item: UIItem) => ReactNode;
+  /** UI version 8 (ViewBody8.tsx): a section's title with its icon and link, or undefined for the plain one. */
+  head?: (at: SectionHeadAt, handlers: ViewHandlers) => ReactNode;
 }
 
-/** Nothing acts (an assistant's card): what a press would do is never asked for. */
-export const INERT: ViewHandlers = { values: {}, setValue: () => {}, busy: "", onPress: () => {}, onChoose: () => {} };
+/** Where a section's title is drawn: the section, the kind of place it is in, and whether it heads several cards. */
+export type SectionHeadAt = { section: UISection; card?: boolean; compact?: boolean; embedded?: boolean; bare?: boolean; runs: number };
+
+export { INERT } from "./view-sections-lazy";
 
 /** A view's sections. `embedded`: inside another page (lighter); `compact`: a card (no chrome, small charts). */
 export function ViewSections({ view, embedded, compact, ...handlers }: ViewHandlers & { view: UIView; embedded?: boolean; compact?: boolean }) {
+  if (!handlers.head && (view.layout === "columns" || view.sections.some((s) => s.icon || s.link || s.columns)))
+    return <Suspense fallback={<Loading />}><Sections8 view={view} embedded={embedded} compact={compact} {...handlers} /></Suspense>;
   if (view.layout === "split" && !compact && !embedded) return <SplitSections view={view} {...handlers} />;
   return (
     <>
@@ -99,7 +134,7 @@ export function ViewSections({ view, embedded, compact, ...handlers }: ViewHandl
 /** Scrolls the page to a file's diff (a file tree without an action, on a page of diffs). */
 function revealDiff(path: string) {
   const el = [...document.querySelectorAll<HTMLElement>("[data-diff-path]")].find((e) => e.dataset.diffPath === path);
-  el?.scrollIntoView({ behavior: "smooth", block: "start" });
+  el?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
 }
 
 /** The side pane's title on a narrow screen: its first section's, with how many files its tree has. */
@@ -155,14 +190,16 @@ interface SectionProps extends ViewHandlers {
   compact?: boolean;
   /** In a split view's side pane: no card of its own (the pane is one). */
   bare?: boolean;
+  /** UI version 8: in a card of a columns view (ViewBody8.tsx draws the card and the title): no card of its own. */
+  card?: boolean;
   /** A file was picked in the side pane. */
   onPicked?: () => void;
 }
 
 /** The components drawn as cards of their own, one under another, not inside the section's card. */
-const STANDALONE = new Set(["code", "diff", "comment_thread"]);
+const STANDALONE = new Set(["code", "diff", "comment_thread", "grid", "carousel", "html"]);
 
-function Section({ section, embedded, compact, bare, onPicked, ...rest }: SectionProps) {
+export function Section({ section, embedded, compact, bare, card, onPicked, ...rest }: SectionProps) {
   // Section-level callbacks (including MoreLine) use the section's key under the explicit stream adapter.
   if (section.key && rest.nodeHandlers) rest = { ...rest, ...rest.nodeHandlers(section.key), nodeHandlers: rest.nodeHandlers };
   const items = section.items ?? [];
@@ -170,31 +207,36 @@ function Section({ section, embedded, compact, bare, onPicked, ...rest }: Sectio
   // runs of ordinary items share the section's card; a code, a diff or a thread is a card of its own
   const runs: { standalone: boolean; items: UIItem[] }[] = [];
   for (const it of items) {
-    const standalone = STANDALONE.has(it.type) && !compact && !bare;
+    const standalone = STANDALONE.has(it.type) && !compact && !bare && !card;
     const last = runs[runs.length - 1];
     if (last && !standalone && !last.standalone) last.items.push(it);
     else runs.push({ standalone, items: [it] });
   }
   if (!runs.length) runs.push({ standalone: false, items: [] });
+  const head = rest.head?.({ section, card, compact, embedded, bare, runs: runs.length }, rest);
   return (
     <section style={{ animation: `fade-up 280ms ${EASE} both` }} className={cx(runs.length > 1 && "flex flex-col gap-3", bare && "py-0.5")}>
-      {section.title && <h3 className={cx("font-medium text-ink-3", compact ? "px-4 pt-1 text-[11.5px]" : embedded ? "mb-1.5 px-1 text-[11.5px]" : bare ? "px-3 pt-2 pb-0.5 text-[11.5px]" : "mb-1.5 px-1 text-[12px]", runs.length > 1 && "-mb-1.5")}>{section.title}</h3>}
+      {head ?? (section.title && <h3 className={cx("font-medium text-ink-3", compact ? "px-4 pt-1 text-[11.5px]" : embedded ? "mb-1.5 px-1 text-[11.5px]" : bare ? "px-3 pt-2 pb-0.5 text-[11.5px]" : "mb-1.5 px-1 text-[12px]", runs.length > 1 && "-mb-1.5")}>{section.title}</h3>)}
       {runs.map((run, ri) =>
         run.standalone ? (
           <div key={run.items[0].key ?? `s${ri}`}>
             <Item item={run.items[0]} compact={compact} onPicked={onPicked} {...rest} />
           </div>
         ) : (
-          <Run key={run.items[0]?.key ?? `r${ri}`} items={run.items} embedded={embedded} compact={compact} bare={bare} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
+          <Run key={run.items[0]?.key ?? `r${ri}`} items={run.items} embedded={embedded} compact={compact} bare={bare || card} cols={section.columns} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
         ),
       )}
       {more && runs[runs.length - 1].standalone && <MoreLine more={more} busy={rest.busy} onMore={rest.onMore!} onObserveMore={rest.onObserveMore} preserveObserver={!!rest.nodeHandlers} divided={false} />}
-      {section.footer && <p className={cx("leading-relaxed text-ink-3", compact ? "px-4 pb-1 text-[11px]" : "mt-1.5 px-1 text-[11.5px]")}>{section.footer}</p>}
+      {section.footer && <p className={cx("leading-relaxed text-ink-3", compact ? "px-4 pb-1 text-[11px]" : card ? "px-4 pt-1.5 pb-1 text-submeta" : "mt-1.5 px-1 text-[11.5px]")}>{section.footer}</p>}
     </section>
   );
 }
 
-function Run({ items, embedded, compact, bare, onPicked, more, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; more?: UIMore }) {
+// UI version 8: a section's rows side by side once its card is wide enough for each to keep about 18rem, everything else
+// across the whole width; side by side, rows have no hairlines between them
+const COLS: Record<number, string> = { 2: "grid @min-[36rem]:grid-cols-2", 3: "grid @min-[36rem]:grid-cols-2 @min-[54rem]:grid-cols-3" };
+
+function Run({ items, embedded, compact, bare, onPicked, more, cols, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; more?: UIMore; cols?: number }) {
   const bs = blocks(items);
   // the first row of the run: a row after it begins the list's next entry even when the one before has more lines under
   // its row (a progress, a text: an account and its quota), so the hairline goes above it too
@@ -207,11 +249,13 @@ function Run({ items, embedded, compact, bare, onPicked, more, ...rest }: Omit<S
     const afterRow = b.kind === "item" && (nextEntry || (b.item.type === "chart" && prev === "chart"));
     // an item's key keeps it (and the list's place) when the extension draws the view again
     const key = (b.kind === "item" ? b.item.key : b.items[0]?.key) ?? `#${i}`;
-    if (b.kind === "metrics" && !rest.renderItem) return { key, draw: (style) => <Metrics key={key} items={b.items} style={style} /> };
-    if (b.kind === "metrics") return { key, draw: (style) => <div key={key} style={style}>{b.items.map((item) => <Item key={item.key} item={item} {...rest} />)}</div> };
+    // UI version 8: with rows side by side, anything else takes the whole width
+    const span = cols ? (b.kind === "item" && b.item.type === "row" ? "@min-[36rem]:border-t-0" : "col-span-full") : undefined;
+    if (b.kind === "metrics" && !rest.renderItem) return { key, draw: (style) => <Metrics key={key} items={b.items} style={style} className={span} /> };
+    if (b.kind === "metrics") return { key, draw: (style) => <div key={key} className={span} style={style}>{b.items.map((item) => <Item key={item.key} item={item} {...rest} />)}</div> };
     if (b.kind === "buttons")
       return { key, draw: (style) => (
-        <div key={key} className="flex flex-wrap items-center gap-2 px-4 py-2.5" style={style}>
+        <div key={key} className={cx("flex flex-wrap items-center gap-2 px-4 py-2.5", span)} style={style}>
           {b.items.map((it, j) => (
             <ItemButton key={it.key ?? j} item={it} busy={rest.busy} onPress={rest.onPress} nodeHandlers={rest.nodeHandlers} canPress={rest.canPress} chosen={rest.chosen} />
           ))}
@@ -219,15 +263,15 @@ function Run({ items, embedded, compact, bare, onPicked, more, ...rest }: Omit<S
       ) };
     const divided = afterRow || (b.kind === "item" && i > 0 && b.item.type === "composer");
     return { key, draw: (style) => (
-      <div key={key} className={cx(divided && "border-t border-line")} style={style}>
+      <div key={key} className={cx(divided && "border-t border-line", span)} style={style}>
         <Item item={b.item} compact={compact} onPicked={onPicked} {...rest} />
       </div>
     ) };
   });
-  const drawn = usePresence(list);
+  const drawn = usePresence(list).map(({ entry, phase }) => entry.draw(presenceStyle(phase)));
   return (
-      <div className={cx("overflow-hidden", compact || bare ? "" : embedded ? "rounded-control bg-inset shadow-hairline" : "rounded-card bg-surface shadow-card")}>
-        {drawn.map(({ entry, phase }) => entry.draw(presenceStyle(phase)))}
+      <div className={cx("overflow-hidden", compact || bare ? "" : embedded ? "rounded-control bg-inset shadow-hairline" : "rounded-card bg-surface shadow-card", !!cols && "@container")}>
+        {cols ? <div className={COLS[cols]}>{drawn}</div> : drawn}
         {more && <MoreLine more={more} busy={rest.busy} onMore={rest.onMore!} onObserveMore={rest.onObserveMore} preserveObserver={!!rest.nodeHandlers} divided={bs.length > 0} />}
       </div>
   );
@@ -273,14 +317,22 @@ function MoreLine({ more, busy, onMore, onObserveMore, divided, preserveObserver
   );
 }
 
-function Metrics({ items, style }: { items: UIItem[]; style?: React.CSSProperties }) {
+function Metrics({ items, style, className }: { items: UIItem[]; style?: React.CSSProperties; className?: string }) {
+  const alone = items.length === 1;
   return (
-    <div className={cx("grid gap-x-4 gap-y-3 px-4 py-3", items.length === 1 ? "grid-cols-1" : items.length === 2 ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-3")} style={style}>
+    <div className={cx("grid gap-x-4 gap-y-3 px-4 py-3", alone ? "grid-cols-1" : items.length === 2 ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-3", className)} style={style}>
       {items.map((it, i) => (
         <div key={i} className="min-w-0">
-          <div className="truncate text-[11.5px] text-ink-3">{it.label}</div>
-          <div className={cx("mt-0.5 truncate text-[20px] leading-tight font-semibold tabular-nums", TEXT[toneOf(it.tone)])}>{it.value && <Rolling value={it.value} />}</div>
-          {it.detail && <div className="mt-0.5 truncate text-[11.5px] text-ink-3">{it.detail}</div>}
+          <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-3">
+            {/* UI version 6: the metric's icon, in its color */}
+            {glyphOf(it.icon, ROW_ICON) && <Icon name={glyphOf(it.icon, ROW_ICON)!} size={13} className="shrink-0" style={it.icon_color ? { color: hue(it.icon_color) } : undefined} />}
+            <span className={cx("min-w-0", alone ? "line-clamp-2 break-words" : "truncate")}>{it.label}</span>
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-end gap-2">
+            <span className={cx("min-w-0 truncate text-[20px] leading-tight font-semibold tabular-nums", TEXT[toneOf(it.tone)])}>{it.value && <Rolling value={it.value} />}</span>
+            {it.spark && <Sparkline spark={it.spark} width={64} height={22} className="mb-0.5" />}
+          </div>
+          {it.detail && <div className="mt-0.5 break-words text-[11.5px] text-ink-3">{it.detail}</div>}
         </div>
       ))}
     </div>
@@ -320,10 +372,14 @@ function Item(props: Omit<SectionProps, "section" | "embedded" | "onMore" | "bar
   return <div data-native-key={props.item.key}>{custom === undefined ? <NativeItem {...handlers} /> : custom}</div>;
 }
 
-function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
+function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable, renderHtml, ...v6 }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
+  const manager = useLinkManager();
   const pressable = (a: UIAction) => (canPress ? canPress(a) : true);
+  const tiles = { glyphs: ROW_ICON, busy, onPress, canPress, ...v6 };
   const code = { act: onAct ?? ((a: UIAction) => onPress(a)), busy: locked ? busy || "stream-locked" : busy, reveal: revealDiff, local, fetch: nativeFetch, canFetch: nativeAvailable };
   switch (it.type) {
+    case "html":
+      return renderHtml ? renderHtml(it) : null;
     case "header":
       return <CodeItem><Header item={it} native={!!local} /></CodeItem>;
     case "breadcrumb":
@@ -346,6 +402,13 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
           <ExtensionChart item={it} compact={compact} />
         </Suspense>
       );
+    // UI version 6
+    case "image":
+      return <ImageItem item={it} compact={compact} onImageFailed={v6.onImageFailed} />;
+    case "grid":
+      return <Grid item={it} compact={compact} {...tiles} />;
+    case "carousel":
+      return <Carousel item={it} compact={compact} {...tiles} />;
     case "markdown":
       return <ViewMarkdown text={it.text ?? ""} compact={compact} />;
     case "table":
@@ -359,6 +422,33 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
           <span className="truncate">{it.title || t("extensions-viewbody.loading")}</span>
         </div>
       );
+    // UI version 10: a graph is a canvas of its own (ViewBody10.tsx), drawn from its own chunk; the space keeps its
+    // height meanwhile, so the page does not jump when it comes in. The canvas itself reads whose view it is (the
+    // extension, else the page's own path) from lib/extension-owner.tsx's context, so two owners' canvases never share
+    // what a key keeps.
+    case "graph":
+    case "scene": {
+      const Canvas = it.type === "graph" ? GraphCanvas : SceneCanvas;
+      return (
+        <div className={compact ? "" : "graph-shell"}>
+          <Suspense fallback={<div className={compact ? "px-4 py-3" : "graph-canvas w-full"} aria-hidden>{compact && <div className="graph-preview" />}</div>}>
+            <Canvas item={it} compact={compact} busy={busy} onPress={onPress} canPress={canPress} />
+          </Suspense>
+        </div>
+      );
+    }
+    case "map":
+      return (
+        <Suspense
+          fallback={(
+            <div className={compact ? "px-4 py-3" : "w-full"} style={compact ? undefined : { height: "clamp(320px, 70dvh, 900px)" }} aria-hidden>
+              {compact && <div style={{ height: 200 }} />}
+            </div>
+          )}
+        >
+          <MapCanvas item={it} compact={compact} busy={busy} onPress={onPress} canPress={canPress} />
+        </Suspense>
+      );
     case "stat_grid":
       return <StatGrid item={it} compact={compact} />;
     case "segmented":
@@ -371,6 +461,11 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
             <pre className="overflow-x-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-ink-2 shadow-hairline select-text">{it.text}</pre>
           </div>
         );
+      // UI version 6: a section's big title and a small heading (headings, so a screen reader can move by them)
+      if (style === "title" || style === "headline") {
+        const H = style === "title" ? "h3" : "h4";
+        return <H className={cx("px-4 break-words text-ink select-text", style === "title" ? "pt-3 pb-1 text-[17px] leading-snug font-semibold" : "pt-2.5 pb-0.5 text-[14px] leading-snug font-semibold")}>{it.text}</H>;
+      }
       return (
         <p className={cx("px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words select-text", style === "secondary" ? "text-[12.5px] text-ink-2" : style === "caption" ? "text-[11.5px] text-ink-3" : "text-[13px] text-ink")}>
           {it.text}
@@ -394,33 +489,8 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
         </div>
       );
     }
-    case "row": {
-      const body = (
-        <>
-          <RowLead item={it} />
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] text-ink">{it.title}</div>
-            {it.subtitle && <div className="mt-0.5 truncate text-[11.5px] text-ink-3">{it.subtitle}</div>}
-          </div>
-          {it.value && <span className="shrink-0 truncate text-[12.5px] text-ink-2 tabular-nums"><Rolling value={it.value} /></span>}
-          {it.badge?.text && <Pill tone={BADGE[toneOf(it.badge.tone)]} animated><Fading text={it.badge.text} /></Pill>}
-          {it.action && (busy === it.action.id ? <Spinner /> : <Icon name={chosen === it.action.id ? "check" : "chevronRight"} size={12} stroke={2} className={cx("shrink-0", chosen === it.action.id ? "text-accent" : "text-ink-3")} />)}
-        </>
-      );
-      return it.action ? (
-        <button
-          type="button"
-          disabled={!!busy || !pressable(it.action)}
-          aria-pressed={chosen ? chosen === it.action.id : undefined}
-          onClick={() => onPress(it.action!)}
-          className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint")}
-        >
-          {body}
-        </button>
-      ) : (
-        <div className="flex items-center gap-3 px-4 py-2.5 whitespace-nowrap">{body}</div>
-      );
-    }
+    case "row":
+      return <Row item={it} busy={busy} onPress={onPress} pressable={pressable} chosen={chosen} h={v6} />;
     case "button":
       return (
         <div className="px-4 py-2.5">
@@ -438,7 +508,7 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
           onClick={(e) => {
             if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
             e.preventDefault();
-            openLink(it.url!, it.title);
+            openLink(it.url!, it.title, manager);
           }}
           className="flex items-center gap-3 px-4 py-2.5 whitespace-nowrap transition-colors hover:bg-hover"
         >
@@ -481,6 +551,8 @@ function StatGrid({ item, compact }: { item: UIItem; compact?: boolean }) {
               <div className={cx("mt-0.5 truncate leading-tight font-semibold text-ink", compact ? "text-[18px]" : "text-[20px]")} title={st.value}>
                 <Rolling value={st.value} />
               </div>
+              {/* UI version 6: the stat's trend, under its number (beside it, a narrow column would cut the number short) */}
+              {st.spark && <Sparkline spark={st.spark} width={64} height={18} className="mt-1" />}
               {st.detail && <div className={cx("mt-0.5 truncate text-[11.5px] tabular-nums", tone === "neutral" ? "text-ink-3" : TEXT[tone])}>{st.detail}</div>}
             </div>
           );
@@ -526,14 +598,21 @@ function Field({ item: it, value, locked, onChange }: { item: UIItem; value: str
   const id = `extension-ui-${it.name}`;
   if (it.kind === "toggle")
     return (
-      <div className="flex items-center gap-3 px-4 py-2.5">
-        <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{it.label}</span>
-        <Switch on={value === "true"} disabled={locked} onChange={(on) => onChange(on ? "true" : "false")} label={it.label || it.name || ""} />
+      <div className="px-4 py-2.5">
+        <div className="flex items-center gap-3">
+          <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{it.label}</span>
+          <Switch on={value === "true"} disabled={locked} onChange={(on) => onChange(on ? "true" : "false")} label={it.label || it.name || ""} />
+        </div>
+        {it.detail && <p className="mt-1 text-[11.5px] leading-relaxed text-ink-3">{it.detail}</p>}
       </div>
     );
   const problem = it.kind === "number" ? numberProblem(value) : "";
   let control: React.ReactNode;
-  if (it.kind === "choice") {
+  // UI version 6
+  if (it.kind === "date" || it.kind === "time" || it.kind === "datetime") control = <DateInput id={id} item={it} value={value} locked={locked} onChange={onChange} />;
+  else if (it.kind === "multiline") control = <MultilineInput id={id} item={it} value={value} locked={locked} onChange={onChange} />;
+  else if (it.kind === "multichoice") control = <MultiChoice id={id} item={it} value={value} locked={locked} onChange={onChange} />;
+  else if (it.kind === "choice") {
     const choices = it.choices ?? [];
     control =
       choices.length <= 4 ? (
@@ -591,6 +670,7 @@ function Field({ item: it, value, locked, onChange }: { item: UIItem; value: str
         {it.label}
       </label>
       {control}
+      {it.detail && <p className="mt-1 text-[11.5px] leading-relaxed text-ink-3">{it.detail}</p>}
       {problem && (
         <p role="alert" className="mt-1 text-[11.5px] text-red">
           {problem}
@@ -603,41 +683,102 @@ function Field({ item: it, value, locked, onChange }: { item: UIItem; value: str
 
 // ── UI version 3 ─────────────────────────────────────────
 
-/** A row's icon from the fixed vocabulary, as one of the web's icons. */
-export const ROW_ICON: Record<RowIcon, IconName> = {
-  extension: "extension", plugin: "extension", chart: "chart", gauge: "gauge", list: "list", bell: "bell", doc: "read", calendar: "calendar",
-  money: "money", person: "person", chat: "chat", mail: "mail", link: "link", folder: "folder", star: "star", check: "check",
-  warning: "warning", clock: "clock", tag: "tag", search: "search", settings: "gear", branch: "branch", commit: "commit", code: "code",
-  pull_request: "pullRequest", merge: "merge", file: "read",
-};
+/** A row's icon from the fixed vocabulary, as one of the web's icons (icon-map.ts, shared with a nav_page's, #16281). */
+export { ROW_ICON };
 
-/** What leads a row: its icon, a picture (its initials until it loads, or when it does not), or a thumbnail. */
-function RowLead({ item }: { item: UIItem }) {
-  const [failed, setFailed] = useState(false);
+/** What leads a row: its icon (UI version 6: in its color), a picture (its initials until it loads, or when it does not), or a thumbnail. */
+function RowLead({ item, onImageFailed }: { item: UIItem; onImageFailed?: () => void }) {
+  // UI version 6: an https url, or the hub's path for the extension's own picture (ref)
+  const thumb = useImage(item.thumbnail, onImageFailed);
+  const avatar = useImage(item.avatar, onImageFailed);
   if (item.thumbnail) {
-    const url = imageURL(item.thumbnail.url);
     const wide = item.thumbnail.aspect === "wide";
     return (
       <span className={cx("flex shrink-0 items-center justify-center overflow-hidden rounded-[8px] bg-inset shadow-hairline", wide ? "h-9 w-16" : "size-10")}>
-        {url && !failed ? <img src={url} alt="" referrerPolicy="no-referrer" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" /> : <Icon name="image" size={14} className="text-ink-3" />}
+        {thumb.url ? <img src={thumb.url} alt="" referrerPolicy="no-referrer" loading="lazy" onError={thumb.onError} className="size-full object-cover" /> : <Icon name="image" size={14} className="text-ink-3" />}
       </span>
     );
   }
   if (item.avatar) {
-    const url = imageURL(item.avatar.url);
     return (
       <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent-tint text-[12px] font-medium text-accent-ink">
-        {url && !failed ? <img src={url} alt="" referrerPolicy="no-referrer" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" /> : initials(item.avatar.text, item.title)}
+        {avatar.url ? <img src={avatar.url} alt="" referrerPolicy="no-referrer" loading="lazy" onError={avatar.onError} className="size-full object-cover" /> : initials(item.avatar.text, item.title)}
       </span>
     );
   }
-  const icon = rowIcon(item.icon);
-  if (!icon) return null;
+  const glyph = glyphOf(item.icon, ROW_ICON);
+  if (!glyph) return null;
+  const colored = !!colorOf(item.icon_color);
   return (
-    <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-inset text-ink-2 shadow-hairline">
-      <Icon name={ROW_ICON[icon]} size={14} />
+    <span
+      className={cx("flex size-7 shrink-0 items-center justify-center rounded-[8px]", colored ? "" : "bg-inset text-ink-2 shadow-hairline")}
+      style={colored ? { background: hueTint(item.icon_color), color: hue(item.icon_color) } : undefined}
+    >
+      <Icon name={glyph} size={14} />
     </span>
   );
+}
+
+/**
+ * A row: what leads it, its title and subtitle, its value (UI version 6: with a spark), its badge; pressing it does its
+ * action. UI version 6: a switch or a stepper at its end (a slider on a line under it), and its extra actions in a
+ * menu (right click, a long press, the … button). The control and the … sit beside the row's button, never in it.
+ */
+function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; busy: string; onPress: ViewHandlers["onPress"]; pressable: (a: UIAction) => boolean; chosen?: string; h: V6Handlers }) {
+  const menu = useRowMenu(it.actions, ROW_ICON, onPress, !busy);
+  const c = it.control;
+  const slider = c?.kind === "slider";
+  const body = (
+    <>
+      <RowLead item={it} onImageFailed={h.onImageFailed} />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13px] text-ink">{it.title}</div>
+        {/* read, not cut at one line: two lines at most, as iOS draws it (#13605); the row's button never wraps */}
+        {it.subtitle && <div className="mt-0.5 line-clamp-2 text-submeta break-words whitespace-normal text-ink-3">{it.subtitle}</div>}
+      </div>
+      {it.spark && <Sparkline spark={it.spark} />}
+      {it.value && !slider && <span className="min-w-0 max-w-[45%] truncate text-[12.5px] text-ink-2 tabular-nums"><Rolling value={it.value} /></span>}
+      {/* a slider's row says the value it is at, as the thumb moves */}
+      {slider && <span className="shrink-0 truncate text-[12.5px] text-ink-2 tabular-nums">{sliderText(c, h)}</span>}
+      {it.badge?.text && <Badge badge={it.badge} />}
+      {it.action && (busy === it.action.id ? <Spinner /> : <Icon name={chosen === it.action.id ? "check" : "chevronRight"} size={12} stroke={2} className={cx("shrink-0", chosen === it.action.id ? "text-accent" : "text-ink-3")} />)}
+    </>
+  );
+  const line = it.action ? (
+    <button
+      type="button"
+      disabled={!!busy || !pressable(it.action)}
+      aria-pressed={chosen ? chosen === it.action.id : undefined}
+      onClick={() => onPress(it.action!)}
+      className={cx("flex min-w-0 flex-1 w-full items-center gap-3 py-2.5 pl-4 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}
+    >
+      {body}
+    </button>
+  ) : (
+    <div className={cx("flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-4 whitespace-nowrap", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}>{body}</div>
+  );
+  if (!c && !menu.button) return line;
+  return (
+    <div {...menu.props} className="group/row">
+      <div className="flex items-center">
+        {line}
+        {c && !slider && (
+          <span className={cx("flex shrink-0 items-center", menu.button ? "pr-1" : "pr-4")}>
+            <TrailingControl control={c} label={it.title || c.name} h={h} />
+          </span>
+        )}
+        {menu.button && <span className="flex shrink-0 items-center pr-3">{menu.button}</span>}
+      </div>
+      {slider && <SliderLine control={c} label={it.title || c.name} h={h} />}
+      {menu.menu}
+    </div>
+  );
+}
+
+/** A slider row's value as shown (the user's while it is on its way). */
+function sliderText(c: NonNullable<UIItem["control"]>, h: V6Handlers): string {
+  const v = Number(h.controls?.[c.name] ?? c.value ?? c.min ?? 0);
+  return c.display && v === c.value ? c.display : `${v}${c.unit ? ` ${c.unit}` : ""}`;
 }
 
 // markdown: only the safe part — headings, paragraphs, lists, emphasis, code, quotes and https links. No HTML, no
@@ -646,6 +787,7 @@ function RowLead({ item }: { item: UIItem }) {
 const MD_ALLOWED = ["p", "h1", "h2", "h3", "ul", "ol", "li", "strong", "em", "del", "code", "pre", "blockquote", "a", "br", "hr", "table", "thead", "tbody", "tr", "th", "td", "input"];
 
 export function ViewMarkdown({ text, compact }: { text: string; compact?: boolean }) {
+  const manager = useLinkManager();
   return (
     <div className={cx("prose-j prose-sm px-4 py-2.5 select-text", compact && "prose-compact")}>
       <ReactMarkdown
@@ -667,7 +809,7 @@ export function ViewMarkdown({ text, compact }: { text: string; compact?: boolea
                 onClick={(e) => {
                   if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
                   e.preventDefault();
-                  openLink(href);
+                  openLink(href, undefined, manager);
                 }}
               >
                 {children}
@@ -721,11 +863,13 @@ function Table({ item, compact }: { item: UIItem; compact?: boolean }) {
 
 /** empty: nothing here yet, in the web's empty-state look, with a button to do something about it. */
 function Empty({ item, compact, busy, onPress }: { item: UIItem; compact?: boolean; busy: string; onPress: ViewHandlers["onPress"] }) {
-  const icon = rowIcon(item.icon);
+  const glyph = glyphOf(item.icon, ROW_ICON);
+  // UI version 6: the icon in its color
+  const tinted = colorOf(item.icon_color) ? { background: hueTint(item.icon_color), color: hue(item.icon_color) } : undefined;
   return (
     <div className={cx("flex flex-col items-center gap-2 px-6 text-center", compact ? "py-4" : "py-8")}>
-      <span className="flex size-9 items-center justify-center rounded-[10px] bg-inset text-ink-3 shadow-hairline">
-        <Icon name={icon ? ROW_ICON[icon] : "extension"} size={16} />
+      <span className={cx("flex size-9 items-center justify-center rounded-[10px]", tinted ? "" : "bg-inset text-ink-3 shadow-hairline")} style={tinted}>
+        <Icon name={glyph ?? "extension"} size={16} />
       </span>
       <p className="text-[13px] font-medium text-ink">{item.title}</p>
       {item.detail && <p className="max-w-[420px] text-[12px] leading-relaxed break-words text-ink-3">{item.detail}</p>}

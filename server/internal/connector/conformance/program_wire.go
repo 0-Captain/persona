@@ -38,7 +38,7 @@ var snakeKey = lazyre.New(`^[a-z][a-z0-9_]*$`)
 
 // opaqueKeys are keys whose value the protocol does not describe: a tool's JSON schema (its own keywords), the blocks
 // of a migrated connector's items, and a manifest's descriptions by kind.
-var opaqueKeys = []string{"input_schema", "lark", "doc", "moment", "kind_descriptions"}
+var opaqueKeys = []string{"input_schema", "args", "lark", "doc", "moment", "kind_descriptions"}
 
 // decodeStrict decodes one JSON value into out, refusing a field out does not have and anything after the value.
 func decodeStrict(raw json.RawMessage, out any) error {
@@ -196,6 +196,15 @@ func checkDescribe(name string, raw json.RawMessage) error {
 	}
 	if res.Action.Visible == "" {
 		is.add("no action.visible (the card cannot say who will see it)")
+	}
+	if res.AutoConfirm != nil {
+		tok := res.AutoConfirm.Token
+		if strings.TrimSpace(tok) == "" || strings.TrimSpace(tok) != tok || len(tok) > connector.AutoConfirmTokenMaxLen {
+			is.add("auto_confirm.token must be a non-empty trimmed string of at most %d bytes", connector.AutoConfirmTokenMaxLen)
+		}
+		if res.AutoConfirm.ExpiresAt.IsZero() {
+			is.add("auto_confirm.expires_at is required")
+		}
 	}
 	return is.err()
 }

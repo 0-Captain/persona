@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -84,6 +83,11 @@ func Check(t testing.TB, manifest []byte, run Run, config ...json.RawMessage) wi
 	h := newHub(run)
 	h.manifest = &m // what it declares is granted here
 	go h.serve(ctx)
+	defer func() {
+		for _, p := range h.takeProblems() {
+			t.Errorf("%s", p)
+		}
+	}()
 
 	if err := h.call(ctx, wire.MethodPing, struct{}{}, nil); code(err) != wire.ErrorCodeNotInitialized {
 		t.Fatalf("ping before initialize: want %s, got %v", wire.ErrorCodeNotInitialized, err)
@@ -174,6 +178,27 @@ func Check(t testing.TB, manifest []byte, run Run, config ...json.RawMessage) wi
 			if err := CheckView(raw, size != wire.SizeFull); err != nil {
 				t.Fatalf("ui %s (%s): %v", u.ID, size, err)
 			}
+			if u.Placement == wire.PlacementWidget {
+				continue
+			}
+			var v wire.View
+			_ = json.Unmarshal(raw, &v)
+			checkImages(ctx, t, h, u.ID, u.Placement, &v)
+			// drawn for an app of the version before, it is still a view: the extension does not count on every app
+			// drawing the newest version
+			older := params
+			older.UIVersion = uiVersion - 1
+			var oldRaw json.RawMessage
+			err = h.call(ctx, "ui.render", older, &oldRaw)
+			switch c := code(err); {
+			case c == wire.ErrorCodeUnknownMethod || c == wire.ErrorCodeNoContribution:
+				t.Fatalf("ui %s: ui.render for UI version %d answered %v", u.ID, older.UIVersion, err)
+			case err != nil:
+				continue
+			}
+			if err := CheckView(oldRaw, size != wire.SizeFull); err != nil {
+				t.Fatalf("ui %s drawn for UI version %d: %v", u.ID, older.UIVersion, err)
+			}
 		}
 	}
 
@@ -209,8 +234,40 @@ func Check(t testing.TB, manifest []byte, run Run, config ...json.RawMessage) wi
 		case <-time.After(5 * time.Second):
 			t.Fatal("still running 5 seconds after the hub closed its stdin")
 		}
+		select {
+		case <-h.closed:
+		case <-time.After(time.Second):
+		}
+	}
+	for _, p := range h.takeProblems() {
+		t.Errorf("%s", p)
 	}
 	return res
+}
+
+// imageRefsChecked is how many of a view's refs are asked for.
+const imageRefsChecked = 20
+
+// checkImages asks ui.image for each picture v drew by ref (UI version 6) and holds the answer to what the hub's image
+// proxy takes (wire.CheckImage). An error in words is allowed (a camera the test cannot reach), not knowing the
+// method or the contribution is not.
+func checkImages(ctx context.Context, t testing.TB, h *hub, ui, placement string, v *wire.View) {
+	for k, ref := range wire.ImageRefs(v) {
+		if k == imageRefsChecked {
+			return
+		}
+		var img wire.UIImage
+		err := h.call(ctx, "ui.image", wire.UIImageParams{Contribution: ui, Ref: ref, Width: 640, Placement: placement}, &img)
+		switch c := code(err); {
+		case c == wire.ErrorCodeUnknownMethod || c == wire.ErrorCodeNoContribution:
+			t.Fatalf("ui %s: it draws ref %q, and ui.image answered %v", ui, ref, err)
+		case err != nil:
+			continue
+		}
+		if _, err := wire.CheckImage(&img); err != nil {
+			t.Fatalf("ui %s: ref %q: %v", ui, ref, err)
+		}
+	}
 }
 
 // uiVersion is the UI version the views are checked for: the newest these wire types know.
@@ -223,9 +280,12 @@ var uiVersion = func() int {
 }()
 
 // CheckView checks a View the way the apps will read it: against the schema (wire.ValidateJSON: only known fields
-// and components, the tones, the limits of each), https links, at most 300 components and 16 KB of state, and for
-// a card (compact: an overview card, a widget, a shortcut's result) at most 2 sections and 12 components and no
-// fields. The hub holds a widget to less still (FitWidget): `personad extension test` checks that.
+// and components, the tones, the limits of each), https links, a graph's structure (wire.CheckGraph), a scene's
+// (wire.CheckScene) and at most one scene, at most 300 components (a tile, a graph node or a scene's pin one each) and
+// 16 KB of state, and for a card (compact: an overview card, a widget, a shortcut's result) at most 2 sections and 12
+// components and no fields, a graph or a scene there being one of the 12 (the app draws it as a still preview, not a
+// row per node or pin). The hub holds a widget to less still (FitWidget):
+// `personad extension test` checks that.
 func CheckView(raw json.RawMessage, compact bool) error {
 	if err := wire.ValidateJSON("View", raw); err != nil {
 		return err
@@ -237,13 +297,39 @@ func CheckView(raw json.RawMessage, compact bool) error {
 	if len(v.State) > 16<<10 {
 		return errors.New("state is over 16 KB")
 	}
-	n := 0
+	n, card, scenes := 0, 0, 0
 	for si, s := range v.Sections {
 		for ii, c := range s.Items {
-			n++
+			// a grid's or a carousel's tiles, a graph's nodes, a scene's pins and a map's markers are components of the page each
+			n += max(1, len(c.Tiles)+len(c.Nodes)+len(c.Pins)+len(c.Markers))
+			if c.Type == wire.ComponentGraph || c.Type == wire.ComponentScene || c.Type == wire.ComponentMap {
+				card++ // a card draws a graph, scene or map as one still preview
+			} else {
+				card += max(1, len(c.Tiles))
+			}
 			at := fmt.Sprintf("sections[%d].items[%d] (%s)", si, ii, c.Type)
-			if c.Type == wire.ComponentLink && !strings.HasPrefix(c.URL, "https://") {
-				return fmt.Errorf("%s: links are https", at)
+			if c.Type == wire.ComponentLink {
+				if err := wire.CheckHTTPS(c.URL, "link"); err != nil {
+					return fmt.Errorf("%s: %w", at, err)
+				}
+			}
+			if c.Type == wire.ComponentGraph {
+				if err := wire.CheckGraph(&c); err != nil {
+					return fmt.Errorf("%s: %w", at, err)
+				}
+			}
+			if c.Type == wire.ComponentScene {
+				if scenes++; scenes > 1 {
+					return fmt.Errorf("%s: a view has at most one scene", at)
+				}
+				if err := wire.CheckScene(&c); err != nil {
+					return fmt.Errorf("%s: %w", at, err)
+				}
+			}
+			if c.Type == wire.ComponentMap {
+				if err := wire.CheckMap(&c); err != nil {
+					return fmt.Errorf("%s: %w", at, err)
+				}
 			}
 			if compact && c.Type == wire.ComponentField {
 				return fmt.Errorf("%s: a card has no fields (open a page for them)", at)
@@ -256,8 +342,8 @@ func CheckView(raw json.RawMessage, compact bool) error {
 	switch {
 	case n > 300:
 		return fmt.Errorf("%d components: 300 at most", n)
-	case compact && (len(v.Sections) > 2 || n > 12):
-		return fmt.Errorf("a card has at most 2 sections and 12 components, not %d and %d", len(v.Sections), n)
+	case compact && (len(v.Sections) > 2 || card > 12):
+		return fmt.Errorf("a card has at most 2 sections and 12 components, not %d and %d", len(v.Sections), card)
 	}
 	return nil
 }
@@ -320,6 +406,12 @@ func snakeKeys(t testing.TB, at string, raw json.RawMessage, depth int) {
 		for k, v := range obj {
 			if !snake.MatchString(k) {
 				t.Fatalf("%s: key %q is not snake_case", at, k)
+			}
+			// These two catalog payloads belong to the upstream tool. Keep
+			// checking their surrounding protocol fields, including these keys.
+			if at == "connector.catalog.list.sources.tools" && k == "input_schema" ||
+				at == "connector.catalog.list.sources.recipes" && k == "args" {
+				continue
 			}
 			snakeKeys(t, at+"."+k, v, depth+1)
 		}

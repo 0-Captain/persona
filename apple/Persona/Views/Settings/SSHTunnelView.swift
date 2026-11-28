@@ -1,14 +1,15 @@
 import PersonaSSH
 import SwiftUI
+import PersonaWire
 
-/// Settings › hub › SSH Tunnel (docs/operations/network.md「经 SSH 隧道连 hub」): one paired hub's tunnel, with what it is doing now.
+/// Settings › hub › SSH Tunnel (docs/operations/network.md「Connecting to hub through SSH」): one paired hub's tunnel, with what it is doing now.
 struct HubSSHTunnelPage: View {
     @Environment(AppModel.self) private var model
     let hubID: String
 
     var body: some View {
         if let hub = model.registry.hubs.first(where: { $0.id == hubID }) {
-            SSHTunnelForm(saved: hub.ssh, onSave: { model.setSSH($0, hub: hubID) }) {
+            SSHTunnelForm(saved: hub.ssh, onSave: { model.setSSH($0, hub: hubID) }, carrier: model.inAppCarrier(for: hub)) {
                 if hub.ssh?.isUsable == true { status(hub) }
             }
             .detailTitle(String(localized: "SSH Tunnel"))
@@ -48,6 +49,8 @@ struct SSHTunnelForm<Status: View>: View {
     var onSave: (SSHRoute?) -> Void
     /// The pairing page goes back to pairing once it is saved.
     var dismissOnSave = false
+    /// The in-app route that can dial the SSH server (`SSHRoute.viaInAppTunnel`); nil: the switch is not shown.
+    var carrier: InAppTunnelRoute?
     @ViewBuilder var status: () -> Status
 
     // Empty port and target fields mean their defaults (shown as the prompt).
@@ -57,6 +60,7 @@ struct SSHTunnelForm<Status: View>: View {
     @State private var targetHost = ""
     @State private var targetPort = ""
     @State private var always = false
+    @State private var viaInApp = false
     /// The server's key as confirmed (from what is saved, or just now).
     @State private var pinned: (fingerprint: String, algorithm: String)?
     @State private var loaded = false
@@ -68,7 +72,7 @@ struct SSHTunnelForm<Status: View>: View {
     @State private var keyProblem: String?
     /// The fields as the form opened: in its Mac sheet Cancel asks first once they differ.
     @State private var opened: [String]?
-    private var fields: [String] { [host, port, user, targetHost, targetPort, always ? "1" : "0"] }
+    private var fields: [String] { [host, port, user, targetHost, targetPort, always ? "1" : "0", viaInApp ? "1" : "0"] }
 
     private enum Confirm: Identifiable {
         case unknown(fingerprint: String, algorithm: String)
@@ -93,6 +97,16 @@ struct SSHTunnelForm<Status: View>: View {
                 SettingsHeading(String(localized: "SSH Server"))
             } footer: {
                 Text("An SSH server this device can reach and that can reach the hub. For bastion hosts like Warpgate, write the username as user:target.")
+            }
+            if let carrier {
+                Section {
+                    Toggle(isOn: $viaInApp) {
+                        Text("Connect Through \(carrier.title)").lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .accessibilityIdentifier("ssh.viaInAppTunnel")
+                } footer: {
+                    Text("Reaches the SSH server through the in-app tunnel instead of this device's own network. It isn't a system VPN, so a VPN on this device (such as Tailscale) keeps working. The server's fingerprint is still checked.")
+                }
             }
             Section {
                 field(String(localized: "Address"), $targetHost, prompt: SSHRoute.defaultTargetHost, id: "ssh.targetHost")
@@ -124,11 +138,7 @@ struct SSHTunnelForm<Status: View>: View {
                 Toggle(isOn: $always) { Text("Always Use SSH").lineLimit(1) }
                     .accessibilityIdentifier("ssh.always")
             } footer: {
-                #if os(macOS)
-                Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel retries automatically after it disconnects.")
-                #else
                 Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
-                #endif
             }
             if let problem {
                 Section {
@@ -140,9 +150,6 @@ struct SSHTunnelForm<Status: View>: View {
                     .accessibilityIdentifier("ssh.problem")
                 }
             }
-            #if os(macOS)
-            macActions
-            #else
             Section {
                 Button { Task { await testAndSave() } } label: {
                     HStack(spacing: Theme.Space.s) {
@@ -168,13 +175,8 @@ struct SSHTunnelForm<Status: View>: View {
                     .bareListRow()
                 }
             }
-            #endif
         }
         .themedPage()
-        #if os(macOS)
-        .modifier(MacFormChrome(inSheet: dismissOnSave, unsaved: opened.map { $0 != fields } ?? false,
-                                cancel: { dismiss() }, save: saveButton))
-        #endif
         .onAppear(perform: load)
         .onChange(of: host) { _, _ in serverChanged() }
         .onChange(of: port) { _, _ in serverChanged() }
@@ -195,7 +197,7 @@ struct SSHTunnelForm<Status: View>: View {
                 Text("Pinned: \(expected)\\nNow: \(actual)\\n\\nThe server may have been reinstalled or changed its key, or someone may be in the middle. Trust it only after confirming the server changed its key.")
             }
         }
-        .confirmationDialog("Delete SSH Tunnel?", isPresented: $removing, titleVisibility: .visible) {
+        .accessibleConfirmationDialog("Delete SSH Tunnel?", isPresented: $removing, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { onSave(nil); dismiss() }
         } message: {
             Text("From then on, the app connects to the hub directly only. You'll need to remove the authorized_keys line on the server yourself.")
@@ -221,19 +223,6 @@ struct SSHTunnelForm<Status: View>: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("ssh.publicKey")
-                #if os(macOS)
-                // Standard push buttons side by side, as a Mac form has them, not two tinted rows (#1170).
-                HStack(spacing: Theme.Space.s) {
-                    Spacer(minLength: 0)
-                    Button { copy(line) } label: { Label("Copy Public Key", systemImage: Theme.Icon.sshKey).lineLimit(1) }
-                        .accessibilityIdentifier("ssh.copyKey")
-                    Button { copy(authorizedKeysLine(key)) } label: {
-                        Label("Copy authorized_keys Line", systemImage: Theme.Icon.copy).lineLimit(1)
-                    }
-                    .accessibilityIdentifier("ssh.copyAuthorizedKeys")
-                }
-                .buttonStyle(.bordered)
-                #else
                 Button { copy(line) } label: {
                     SettingsRow(title: String(localized: "Copy Public Key"), symbol: Theme.Icon.sshKey, tint: Theme.accent)
                 }
@@ -246,7 +235,6 @@ struct SSHTunnelForm<Status: View>: View {
                 .modifier(SettingsButtonLook())
                 .accessibilityIdentifier("ssh.copyAuthorizedKeys")
                 .bareListRow()
-                #endif
             } else if let keyProblem {
                 Text(keyProblem).font(Theme.Font.secondary).foregroundStyle(Theme.danger)
             }
@@ -261,41 +249,6 @@ struct SSHTunnelForm<Status: View>: View {
         key.authorizedKeysLine(targetHost: targetHostValue, targetPort: Int(targetPort) ?? SSHRoute.defaultTargetPort, comment: SSHKeys.comment)
     }
 
-    #if os(macOS)
-    // MARK: Mac buttons
-
-    /// Test Connection and Save as a Mac button: the sheet's default button in its bar, or a standard one at the page's end.
-    private var saveButton: some View {
-        Button { Task { await testAndSave() } } label: {
-            HStack(spacing: Theme.Space.s) {
-                if checking { ProgressView().controlSize(.small) }
-                Text(checking ? String(localized: "Testing…") : String(localized: "Test Connection and Save")).lineLimit(1)
-            }
-        }
-        .disabled(checking || draft == nil)
-        .accessibilityIdentifier("ssh.save")
-    }
-
-    /// The page's own buttons at the end of the form (in a sheet, saving is in its bar): standard ones at the trailing
-    /// edge, not full-width tinted capsules (#1170).
-    @ViewBuilder private var macActions: some View {
-        if saved != nil || !dismissOnSave {
-        Section {
-            HStack(spacing: Theme.Space.s) {
-                if saved != nil {
-                    Button(role: .destructive) { removing = true } label: { Text("Delete SSH Tunnel…").lineLimit(1) }
-                        .buttonStyle(.bordered)
-                }
-                Spacer(minLength: 0)
-                if !dismissOnSave { saveButton.buttonStyle(.borderedProminent) }
-            }
-        } footer: {
-            Text("Signs in to the SSH server with the settings above and opens one forward to the tunnel target.")
-        }
-        }
-    }
-    #endif
-
     private func copy(_ s: String) {
         UIPasteboard.general.string = s
         Haptics.tap()
@@ -306,11 +259,6 @@ struct SSHTunnelForm<Status: View>: View {
 
     @ViewBuilder
     private func field(_ title: String, _ text: Binding<String>, prompt: String, digits: Bool = false, id: String) -> some View {
-        #if os(macOS)
-        TextField(title, text: text, prompt: Text(verbatim: prompt))
-            .autocorrectionDisabled()
-            .accessibilityIdentifier(id)
-        #else
         LabeledContent {
             TextField(title, text: text, prompt: Text(verbatim: prompt))
                 .multilineTextAlignment(.trailing)
@@ -321,7 +269,6 @@ struct SSHTunnelForm<Status: View>: View {
         } label: {
             Text(title).lineLimit(1)
         }
-        #endif
     }
 
     private var targetHostValue: String {
@@ -343,7 +290,7 @@ struct SSHTunnelForm<Status: View>: View {
         guard !h.isEmpty, !u.isEmpty, let p = Self.portValue(port, default: 22),
               let tp = Self.portValue(targetPort, default: SSHRoute.defaultTargetPort) else { return nil }
         return SSHRoute(host: h, port: p, user: u, targetHost: targetHostValue, targetPort: tp, hostKey: pinned?.fingerprint,
-                        hostKeyAlgorithm: pinned?.algorithm, always: always)
+                        hostKeyAlgorithm: pinned?.algorithm, always: always, viaInAppTunnel: carrier != nil && viaInApp)
     }
 
     private func load() {
@@ -360,6 +307,7 @@ struct SSHTunnelForm<Status: View>: View {
         targetHost = saved.targetHost == SSHRoute.defaultTargetHost ? "" : saved.targetHost
         targetPort = saved.targetPort == SSHRoute.defaultTargetPort ? "" : String(saved.targetPort)
         always = saved.always
+        viaInApp = saved.viaInAppTunnel
         if let fp = saved.hostKey { pinned = (fp, saved.hostKeyAlgorithm ?? "") }
     }
 
@@ -390,7 +338,7 @@ struct SSHTunnelForm<Status: View>: View {
         problem = nil
         defer { checking = false }
         do {
-            let seen = try await SSHTunnels.shared.verify(route)
+            let seen = try await SSHTunnels.shared.verify(route, carrier: carrier)
             route.hostKey = seen.fingerprint
             route.hostKeyAlgorithm = seen.algorithm
             pinned = seen
@@ -413,6 +361,10 @@ struct SSHTunnelForm<Status: View>: View {
     /// What went wrong and what to do about it.
     static func advice(_ error: Error, _ route: SSHRoute) -> String {
         guard let e = error as? SSHTunnelError else { return error.localizedDescription }
+        if route.viaInAppTunnel, Self.notReached(e) {
+            // Through the in-app tunnel, a server the tunnel's network can't reach shows up as a dropped handshake.
+            return String(localized: "Couldn't reach \(route.host):\(String(route.port)) through the in-app tunnel (\(e.localizedDescription)). Check that the tunnel is signed in and that this server can be reached from the tunnel's network.")
+        }
         let target = route.targetHost.contains(":") ? "[\(route.targetHost)]:\(route.targetPort)" : "\(route.targetHost):\(route.targetPort)"
         return switch e {
         case .notAuthorized:
@@ -427,6 +379,13 @@ struct SSHTunnelForm<Status: View>: View {
             e.localizedDescription
         }
     }
+
+    private static func notReached(_ e: SSHTunnelError) -> Bool {
+        switch e {
+        case .unreachable, .handshake, .timedOut: true
+        default: false
+        }
+    }
 }
 
 extension SSHTunnelForm where Status == EmptyView {
@@ -434,27 +393,3 @@ extension SSHTunnelForm where Status == EmptyView {
         self.init(saved: saved, onSave: onSave, dismissOnSave: dismissOnSave, status: { EmptyView() })
     }
 }
-
-#if os(macOS)
-/// The SSH form's frame on the Mac: a sheet's size and bar (Cancel, and saving as the default button), or the page's
-/// grouped form in the detail column.
-private struct MacFormChrome<Save: View>: ViewModifier {
-    var inSheet: Bool
-    var unsaved: Bool
-    var cancel: () -> Void
-    var save: Save
-
-    func body(content: Content) -> some View {
-        if inSheet {
-            content
-                .macSheet()
-                .sheetCancel(unsaved: unsaved, cancel: cancel)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { save }
-                }
-        } else {
-            content.formStyle(.grouped)
-        }
-    }
-}
-#endif

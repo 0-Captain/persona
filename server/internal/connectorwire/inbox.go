@@ -42,12 +42,19 @@ type InboxThing struct {
 	At   time.Time `json:"at,omitempty"`
 	Last string    `json:"last,omitempty"`
 	URL  string    `json:"url,omitempty"` // the thread on the web, opened in the app
+	// ThreadState is the observed lifecycle of a GitHub pull request: open, closed or merged.
+	ThreadState string `json:"thread_state,omitempty"`
 	// OpenURL is a link the system opens instead (sms:…: "Reply in Messages"), kept apart from URL.
 	OpenURL string `json:"open_url,omitempty"`
 	// ReplyTo says where a reply goes and who sees it ("Comment on example-org/example-repo#12 (anyone who can see the repo)");
 	// CanReply: Reply works for this thread.
 	ReplyTo  string `json:"reply_to,omitempty"`
 	CanReply bool   `json:"can_reply,omitempty"`
+	// Avatar is the thread's picture (docs/protocol/protocol.md "Avatars"): one of the connector's own media refs
+	// (Threads.Media; the ref its ThreadChat.Avatar has) or an https address the hub fetches, either always naming the
+	// same bytes. The other person of a private chat, a group's own; the Inbox row draws it, the initial without one.
+	// At most 2048 bytes (extwire.AvatarValueMost); a longer one, or an http:// address, is none.
+	Avatar string `json:"avatar,omitempty"`
 	// Tier is the tier the connector's rules decide (action, fyi, noise): the item gets it without a model. "" leaves it
 	// to the model (a human's ordinary comment). Why says which rule, for people ("Rule: a human @-mentions you").
 	Tier Tier   `json:"tier,omitempty"`
@@ -67,7 +74,7 @@ type InboxThing struct {
 	// taking over one of the hub's own (MigratableConnectors) sends it, and only for it does the hub read it.
 	Extra *ThingExtra `json:"extra,omitempty"`
 	// Group makes the thing a batch of a conversation's new messages to relate to its events (a connector that
-	// declares CapGroup, docs/assistant/inbox.md "Event synthesis"): the hub never makes it an item. Thread, Context (the new messages'
+	// declares CapGroup, docs/assistant/inbox.md "Event grouping"): the hub never makes it an item. Thread, Context (the new messages'
 	// text), Rules and Last go with it.
 	Group *ThingGroup `json:"group,omitempty"`
 	// ID and Meta are an event's (Grouper.GroupAppend's answer): the item's id, and what the connector keeps about the
@@ -77,10 +84,29 @@ type InboxThing struct {
 	// Parent is what the thing grew out of, when the connector knows (a reply to a todo's card, a thread an agent
 	// opened): the item keeps it, unless the user set another. Optional; the hub only keeps and lists it.
 	Parent *ThingParent `json:"parent,omitempty"`
+	// OwnerPromise is an observation from the built-in Lark CLI pilot. The
+	// assistant consumes it before admitting an ordinary Inbox item.
+	OwnerPromise *OwnerPromise `json:"owner_promise,omitempty"`
 }
 
-// ThingParent is a thing's parent: kind "inbox" (an item's id), "todo" (a todo's id) or "session"
-// ("<machine>/<session>").
+// OwnerPromise carries the exact source of a hand-typed follow-up. Request
+// identifies the preceding request when the connector could verify it.
+type OwnerPromise struct {
+	ChatID    LarkChatID    `json:"chat_id"`
+	TopicID   LarkTopicID   `json:"topic_id"`
+	RequestID LarkMessageID `json:"request_id,omitempty"`
+	Model     bool          `json:"model,omitempty"`
+}
+
+type LarkChatID string
+type LarkTopicID string
+type LarkMessageID string
+
+// OwnerPromiseKind identifies the pilot's private Inbox reminder.
+const OwnerPromiseKind = "owner_promise"
+
+// ThingParent is a thing's parent: kind "inbox" (an item's id), "todo" (a todo's id), "session" (a coding Agent's
+// "<machine>/<session>") or "agent" (a personal Agent's "<source>:<sessionKey>").
 type ThingParent struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -192,7 +218,18 @@ const (
 	TagChat   = "chat"
 	TagSender = "sender"
 	TagBranch = "branch"
+	// TagExternalObject is a canonical source object URL when the row opens a related view instead.
+	TagExternalObject = "external_object"
 )
+
+// MentionUserID is a person's user ID on the connector's own service, as verified for a real @ mention.
+type MentionUserID string
+
+// InboxMention binds an exact @name in InboxReply.Text to a verified external user ID.
+type InboxMention struct {
+	ID   MentionUserID `json:"id"`
+	Name string        `json:"name"`
+}
 
 // InboxReply is a reply to one of a connector's inbox items.
 type InboxReply struct {
@@ -200,6 +237,8 @@ type InboxReply struct {
 	ItemID string `json:"item_id,omitempty"` // the hub's inbox item
 	Last   string `json:"last,omitempty"`    // the newest move the item holds (InboxThing.Last): what the reply answers
 	Text   string `json:"text,omitempty"`
+	// Mentions lists explicit @name bindings (verified user ID + exact display name) for connectors that support real @ mentions.
+	Mentions []InboxMention `json:"mentions,omitempty"`
 	// ClientID is the app's id for the send: a retry with the same one goes out once (empty: the connector derives one).
 	ClientID string `json:"client_id,omitempty"`
 	// Changes move a document row's status first (a document item's "Change status", the AI twin's proposal); Text may then be empty.

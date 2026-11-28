@@ -12,7 +12,9 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
@@ -20,6 +22,8 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import persona.android.di.ConnectionRuntime
 import persona.android.di.WiredPairingService
 import persona.core.contracts.api.*
+import persona.core.designsystem.RetainedTextDensity
+import persona.core.designsystem.currentTextDensities
 import persona.core.hub.HubPairingClient
 import persona.core.hub.LocalAddressPolicy
 import kotlinx.coroutines.*
@@ -45,7 +49,9 @@ class LocalNetworkPermission @Inject constructor(private val application: Applic
     internal fun granted() = !needsLocalNetworkPermission(Build.VERSION.SDK_INT, application.applicationInfo.targetSdkVersion) ||
         application.checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
-    internal suspend fun missingFor(pairing: PairingRequest): Boolean {
+    internal suspend fun missingFor(pairing: PairingRequest): Boolean = missingForAddresses(HubPairingClient.addresses(pairing))
+
+    private suspend fun missingForAddresses(addresses: List<String>): Boolean {
         if (granted()) return false
         return withContext(Dispatchers.IO) {
             val manager = application.getSystemService(ConnectivityManager::class.java)
@@ -53,7 +59,7 @@ class LocalNetworkPermission @Inject constructor(private val application: Applic
             // granted() is always true below 37; the SDK check spells out IpPrefix(InetAddress, Int), public from 33.
             val prefixes = if (Build.VERSION.SDK_INT < 33) emptyList()
                 else properties?.linkAddresses.orEmpty().map { IpPrefix(it.address, it.prefixLength) }
-            HubPairingClient.addresses(pairing).any { endpoint ->
+            addresses.any { endpoint ->
                 val host = endpoint.toHttpUrl().host
                 host.endsWith(".local", ignoreCase = true) || runCatching { InetAddress.getAllByName(host).toList() }
                     .getOrDefault(emptyList()).any { address ->
@@ -63,8 +69,12 @@ class LocalNetworkPermission @Inject constructor(private val application: Applic
         }
     }
 
-    internal suspend fun ensureAllowed(pairing: PairingRequest) = lock.withLock {
-        if (!missingFor(pairing)) return@withLock
+    internal suspend fun ensureAllowed(pairing: PairingRequest) = ensure { missingFor(pairing) }
+
+    internal suspend fun ensureAllowedAddress(address: String) = ensure { missingForAddresses(listOf(address)) }
+
+    private suspend fun ensure(missing: suspend () -> Boolean) = lock.withLock {
+        if (!missing()) return@withLock
         val reply = CompletableDeferred<Boolean>()
         request.value = reply
         try {
@@ -75,10 +85,11 @@ class LocalNetworkPermission @Inject constructor(private val application: Applic
 
 @Singleton
 class PlatformPairing @Inject constructor(
-    application: Application,
+    private val application: Application,
     private val delegate: WiredPairingService,
     private val runtime: ConnectionRuntime,
     private val permission: LocalNetworkPermission,
+    private val passwordBrowser: PasswordBrowserLogin,
 ) : PairingService by delegate {
     private val preferences = application.getSharedPreferences("platform-entry", 0)
     internal fun readinessPending(): Boolean = runtime.activeCredentials()?.deviceToken?.let {
@@ -88,6 +99,10 @@ class PlatformPairing @Inject constructor(
         runtime.activeCredentials()?.deviceToken?.let { preferences.edit().remove(readinessKey(it)).apply() }
     }
     override suspend fun pair(request: PairingRequest) = pair(request) { }
+    override suspend fun passwordLogin(address: String, progress: (PairingProgress) -> Unit) {
+        permission.ensureAllowedAddress(normalizedPasswordAddress(application, address).toString())
+        pair(passwordBrowser.login(address), progress)
+    }
     override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) {
         val parsed = request.parsedPairingLink() ?: request
         permission.ensureAllowed(parsed)
@@ -106,6 +121,10 @@ class PlatformPairing @Inject constructor(
         private val none = kotlinx.coroutines.flow.MutableStateFlow(false)
         // The pairing page warns that a new pairing replaces the current one while paired; adding replaces nothing.
         override val isPaired: kotlinx.coroutines.flow.StateFlow<Boolean> = none
+        override suspend fun passwordLogin(address: String, progress: (PairingProgress) -> Unit) {
+            permission.ensureAllowedAddress(normalizedPasswordAddress(application, address).toString())
+            pair(passwordBrowser.login(address), progress)
+        }
         override suspend fun pair(request: PairingRequest) = pair(request) { }
         override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) {
             val parsed = request.parsedPairingLink() ?: request
@@ -143,22 +162,34 @@ internal fun LocalNetworkPermissionDialog(permission: LocalNetworkPermission, co
             if (!granted) dismissed = true
         }
     }
+    val densities = currentTextDensities()
     if (pending != null || state == ConnectionState.NeedsLocalNetworkPermission && !permission.granted() && !dismissed) AlertDialog(
         onDismissRequest = { pending?.complete(false); dismissed = true },
-        title = { Text(stringResource(R.string.app_local_network_title)) },
-        text = { Text(stringResource(if (permission.requestedBefore) R.string.app_local_network_denied
-            else R.string.app_local_network_ask)) },
-        confirmButton = { TextButton(onClick = {
-            if (permission.requestedBefore) {
-                try {
-                    openedSettings = true
-                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-                } catch (_: Exception) { openedSettings = false; pending?.complete(false) }
-            } else {
-                permission.recordRequest()
-                launcher.launch(LOCAL_NETWORK)
+        title = { RetainedTextDensity(densities) { Text(stringResource(R.string.app_local_network_title)) } },
+        text = {
+            RetainedTextDensity(densities) {
+                Text(stringResource(if (permission.requestedBefore) R.string.app_local_network_denied else R.string.app_local_network_ask))
             }
-        }) { Text(stringResource(if (permission.requestedBefore) R.string.app_local_network_open_settings else R.string.app_local_network_allow), maxLines = 1) } },
-        dismissButton = { TextButton(onClick = { pending?.complete(false); dismissed = true }) { Text(stringResource(R.string.app_local_network_not_now), maxLines = 1) } },
+        },
+        confirmButton = {
+            RetainedTextDensity(densities) {
+                TextButton(onClick = {
+                    if (permission.requestedBefore) {
+                        try {
+                            openedSettings = true
+                            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                        } catch (_: Exception) { openedSettings = false; pending?.complete(false) }
+                    } else {
+                        permission.recordRequest()
+                        launcher.launch(LOCAL_NETWORK)
+                    }
+                }) { Text(stringResource(if (permission.requestedBefore) R.string.app_local_network_open_settings else R.string.app_local_network_allow), maxLines = 1) }
+            }
+        },
+        dismissButton = {
+            RetainedTextDensity(densities) {
+                TextButton(onClick = { pending?.complete(false); dismissed = true }) { Text(stringResource(R.string.app_local_network_not_now), maxLines = 1) }
+            }
+        },
     )
 }

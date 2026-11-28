@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.imageLoader
@@ -39,21 +40,7 @@ import java.net.URLDecoder
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
-
-/** Moments share links (`…/client/moments/detail?postId=…`). */
-object LarkMoments {
-    fun postId(link: String?): String? {
-        link ?: return null
-        val uri = runCatching { URI(link.trim()) }.getOrNull() ?: return null
-        val path = uri.path ?: return null
-        if (!path.endsWith("/client/moments/detail") && !path.endsWith("/moments/detail")) return null
-        val id = (uri.rawQuery ?: return null).split('&').firstNotNullOfOrNull { kv ->
-            val i = kv.indexOf('=')
-            if (i > 0 && kv.substring(0, i) == "postId") runCatching { URLDecoder.decode(kv.substring(i + 1), "UTF-8") }.getOrNull() else null
-        } ?: return null
-        return id.takeIf { it.isNotEmpty() && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' } }
-    }
-}
+import persona.core.inbox.*
 
 /** A post's or comment's time in the language the app is in: "Nov 5, 2:30 PM" in English, the same in each language's own form. */
 internal fun formatMomentTime(ms: Double?, locale: Locale, zone: ZoneId = ZoneId.systemDefault()): String = runCatching {
@@ -77,7 +64,7 @@ internal fun LarkMomentsCard(
     val card = preview?.card
     JCard(modifier.fillMaxWidth().clickable(onClick = onClick), padding = Tokens.Space.m) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            Icon(PhIcons.ChatsCircle.regular, contentDescription = stringResource(R.string.inbox_moments), tint = PersonaTheme.palette.accent, modifier = Modifier.size(Tokens.Space.xl))
+            Icon(PhIcons.ChatsCircle.regular, contentDescription = stringResource(R.string.inbox_moments), tint = PersonaTheme.palette.accent, modifier = Modifier.size(Tokens.Size.iconXS))
             Text(preview?.title ?: stringResource(R.string.inbox_moments_post), style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink)
         }
         card?.author?.let { author ->
@@ -226,6 +213,7 @@ fun LarkMomentsScreen(
             item("post-card") {
                 MomentsPostCard(
                     post = p,
+                    manager = record?.manager,
                     onOpenImage = { images, index -> viewerImage = images to index }
                 )
             }
@@ -268,20 +256,21 @@ fun LarkMomentsScreen(
     }
 }
 
-/** Bottom sheet for a Moments post opened from a share link inside a conversation. */
+/** Bottom sheet for a Moments post opened from a share link inside a conversation; read through [manager] (null: none named). */
 @Composable
 internal fun LarkMomentsSheet(
     postId: String,
     link: String?,
     repository: InboxRepository,
+    manager: String? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val res = LocalResources.current
-    var post by remember(postId) { mutableStateOf<LarkMomentsPost?>(null) }
-    var comments by remember(postId) { mutableStateOf<List<LarkMomentsComment>>(emptyList()) }
-    var loading by remember(postId) { mutableStateOf(true) }
-    var error by remember(postId) { mutableStateOf<String?>(null) }
+    var post by remember(postId, manager) { mutableStateOf<LarkMomentsPost?>(null) }
+    var comments by remember(postId, manager) { mutableStateOf<List<LarkMomentsComment>>(emptyList()) }
+    var loading by remember(postId, manager) { mutableStateOf(true) }
+    var error by remember(postId, manager) { mutableStateOf<String?>(null) }
     var viewerImage by remember { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -290,15 +279,15 @@ internal fun LarkMomentsSheet(
             loading = true
             error = null
             try {
-                post = repository.momentsPost(postId)
-                comments = repository.momentsComments(postId)
+                post = repository.momentsPost(postId, manager)
+                comments = repository.momentsComments(postId, manager)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: res.getString(R.string.inbox_load_failed) }
             finally { loading = false }
         }
     }
 
-    LaunchedEffect(postId) { reload() }
+    LaunchedEffect(postId, manager) { reload() }
 
     val feishuUrl = link ?: "https://applink.feishu.cn/client/moments/detail?postId=$postId"
 
@@ -334,7 +323,7 @@ internal fun LarkMomentsSheet(
                 verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)
             ) {
                 item("post") {
-                    MomentsPostCard(post = p, onOpenImage = { images, idx -> viewerImage = images to idx })
+                    MomentsPostCard(post = p, manager = manager, onOpenImage = { images, idx -> viewerImage = images to idx })
                 }
                 item("comments-header") {
                     JSectionHeader(title = (p.commentCount ?: comments.size).let { pluralStringResource(R.plurals.inbox_moments_comments, it, it) })
@@ -359,6 +348,8 @@ internal fun LarkMomentsSheet(
 @Composable
 private fun MomentsPostCard(
     post: LarkMomentsPost,
+    /** The manager the post is read through (null: none named); its pictures are read as its too. */
+    manager: String?,
     onOpenImage: (List<ViewerImage>, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -382,6 +373,7 @@ private fun MomentsPostCard(
         }
 
         val images = post.images.orEmpty().filter { !it.url.isNullOrBlank() }
+            .map { it.copy(url = LarkMoments.imageUrl(it.url.orEmpty(), manager)) }
         if (images.isNotEmpty()) {
             MomentsImagesLayout(images, onOpenImage)
         }
@@ -413,7 +405,7 @@ private fun MomentsCommentRow(
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
         ) {
-            JAvatar(comment.userName.orEmpty(), size = Tokens.Space.xxxl)
+            JAvatar(comment.userName.orEmpty(), size = Tokens.Space.xxl)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(comment.userName.orEmpty(), style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink)
@@ -433,12 +425,15 @@ private fun MomentsCommentRow(
     }
 }
 
+/** A post's pictures; each says a tap opens it full screen, like a chat picture (`LarkPart.Image`, #4172). */
 @Composable
-private fun MomentsImagesLayout(
+internal fun MomentsImagesLayout(
     images: List<LarkMomentsImage>,
     onOpenImage: (List<ViewerImage>, Int) -> Unit,
 ) {
     val context = LocalContext.current
+    val imageLabel = stringResource(R.string.inbox_image)
+    val viewLabel = stringResource(R.string.inbox_lark_view_image)
     val viewerImages = images.mapIndexed { idx, img ->
         ViewerImage(
             key = img.url ?: "$idx",
@@ -464,12 +459,12 @@ private fun MomentsImagesLayout(
         val shape = RoundedCornerShape(Tokens.Space.s)
         AsyncImage(
             model = img.url,
-            contentDescription = stringResource(R.string.inbox_image),
+            contentDescription = imageLabel,
             modifier = Modifier
                 .fillMaxWidth(0.7f)
                 .aspectRatio(1.2f)
                 .clip(shape)
-                .clickable { onOpenImage(viewerImages, 0) }
+                .clickable(role = Role.Image, onClickLabel = viewLabel) { onOpenImage(viewerImages, 0) }
         )
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
@@ -477,15 +472,15 @@ private fun MomentsImagesLayout(
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                     row.forEachIndexed { colIndex, img ->
                         val index = rowIndex * 3 + colIndex
-                        val shape = RoundedCornerShape(ContentTokens.tightGap)
+                        val shape = RoundedCornerShape(Tokens.Space.sm)
                         AsyncImage(
                             model = img.url,
-                            contentDescription = stringResource(R.string.inbox_image),
+                            contentDescription = imageLabel,
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f)
                                 .clip(shape)
-                                .clickable { onOpenImage(viewerImages, index) }
+                                .clickable(role = Role.Image, onClickLabel = viewLabel) { onOpenImage(viewerImages, index) }
                         )
                     }
                     repeat(3 - row.size) {
@@ -508,32 +503,33 @@ private fun reactionLabel(type: String): String = when (type.uppercase()) {
 
 /**
  * A Moments share link opened in a conversation's link card (iOS LarkMomentsPostView in LinkSheet, web MomentsPanel):
- * the post and its comments, text selectable for [picks]; a read that fails offers "Retry" and the web page.
+ * the post and its comments, text selectable for [picks], read through the conversation's [manager] (null: none named);
+ * a read that fails offers "Retry" and the web page.
  */
 @Composable
 fun LarkMomentsLink(postId: String, url: String, modifier: Modifier = Modifier, picks: LarkLinkPicks? = null, refresh: Int = 0,
-    webpageContent: @Composable () -> Unit) {
-    LarkMomentsLinkContent(injectedInboxRepository(), postId, url, modifier, picks, refresh, webpageContent)
+    manager: String? = null, webpageContent: @Composable () -> Unit) {
+    LarkMomentsLinkContent(LocalInboxRepository.current ?: injectedInboxRepository(), postId, url, modifier, picks, refresh, manager, webpageContent)
 }
 
 @Composable
 internal fun LarkMomentsLinkContent(repository: InboxRepository, postId: String, url: String, modifier: Modifier = Modifier,
-    picks: LarkLinkPicks? = null, refresh: Int = 0, webpageContent: @Composable () -> Unit) {
+    picks: LarkLinkPicks? = null, refresh: Int = 0, manager: String? = null, webpageContent: @Composable () -> Unit) {
     val context = LocalContext.current
     val res = LocalResources.current
-    var post by remember(postId) { mutableStateOf<LarkMomentsPost?>(null) }
-    var comments by remember(postId) { mutableStateOf<List<LarkMomentsComment>>(emptyList()) }
-    var loading by remember(postId) { mutableStateOf(true) }
-    var error by remember(postId) { mutableStateOf<String?>(null) }
+    var post by remember(postId, manager) { mutableStateOf<LarkMomentsPost?>(null) }
+    var comments by remember(postId, manager) { mutableStateOf<List<LarkMomentsComment>>(emptyList()) }
+    var loading by remember(postId, manager) { mutableStateOf(true) }
+    var error by remember(postId, manager) { mutableStateOf<String?>(null) }
     var webpage by remember(postId) { mutableStateOf(false) }
     var round by remember(postId) { mutableIntStateOf(0) }
     var viewerImage by remember { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
-    LaunchedEffect(postId, round, refresh) {
+    LaunchedEffect(postId, manager, round, refresh) {
         loading = true
         error = null
         try {
-            post = repository.momentsPost(postId)
-            comments = try { repository.momentsComments(postId) } catch (e: CancellationException) { throw e } catch (_: Exception) { comments }
+            post = repository.momentsPost(postId, manager)
+            comments = try { repository.momentsComments(postId, manager) } catch (e: CancellationException) { throw e } catch (_: Exception) { comments }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.message?.takeIf { it.isNotBlank() } ?: res.getString(R.string.inbox_load_failed_retry) }
         finally { loading = false }
@@ -565,7 +561,7 @@ internal fun LarkMomentsLinkContent(repository: InboxRepository, postId: String,
                 }
                 if (loading && loaded == null) item("loading") { JLoading(text = stringResource(R.string.inbox_moments_loading)) }
                 if (loaded != null) {
-                    item("post") { MomentsPostCard(post = loaded, onOpenImage = { images, index -> viewerImage = images to index }) }
+                    item("post") { MomentsPostCard(post = loaded, manager = manager, onOpenImage = { images, index -> viewerImage = images to index }) }
                     item("comments-header") {
                         JSectionHeader(title = (loaded.commentCount ?: comments.size).let { pluralStringResource(R.plurals.inbox_moments_comments, it, it) })
                     }

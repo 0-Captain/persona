@@ -34,6 +34,10 @@ type AssistantViewRow struct {
 // CreateAssistantView atomically stores a card and its original position in the conversation feed.
 // A conversation-scoped lock makes the limit hold across concurrent requests and hub processes.
 func (d *DB) CreateAssistantView(ctx context.Context, v AssistantViewRow, feed FeedRow) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return createAssistantViewTx(ctx, tx, v, feed) })
+}
+
+func createAssistantViewTx(ctx context.Context, tx pgx.Tx, v AssistantViewRow, feed FeedRow) error {
 	if err := checkAssistantViewRow(v); err != nil {
 		return err
 	}
@@ -41,11 +45,6 @@ func (d *DB) CreateAssistantView(ctx context.Context, v AssistantViewRow, feed F
 		feed.Kind != "view" || feed.Ref != v.ID || !feed.At.Equal(v.CreatedAt) {
 		return errors.New("a new assistant view needs version 1 and a matching view feed item")
 	}
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "assistant_views:"+v.Conversation); err != nil {
 		return err
 	}
@@ -68,7 +67,7 @@ func (d *DB) CreateAssistantView(ctx context.Context, v AssistantViewRow, feed F
 		VALUES ($1, $2, $3, $4, $5, $6)`, feed.ID, feed.Conversation, feed.At, feed.Kind, feed.Ref, []byte(body)); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func checkAssistantViewRow(v AssistantViewRow) error {
@@ -125,6 +124,61 @@ func (d *DB) AssistantViews(ctx context.Context, conversation string) ([]Assista
 	return out, rows.Err()
 }
 
+// AssistantViewKey names one stored state of a card without its contents.
+type AssistantViewKey struct {
+	ID      string
+	Version int64
+	// Xmin is the transaction that wrote this row version. Any rewrite of the row changes it, including one that keeps
+	// Version (a migration, a manual repair), so a cached copy is checked against both.
+	Xmin uint32
+}
+
+// AssistantViewKeyed is a card together with the key of the row version it was read from.
+type AssistantViewKeyed struct {
+	AssistantViewRow
+	Xmin uint32
+}
+
+// AssistantViewKeys lists the conversation's cards without reading view, so Postgres never detoasts their contents.
+func (d *DB) AssistantViewKeys(ctx context.Context, conversation string) ([]AssistantViewKey, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, version, xmin FROM assistant_views WHERE conversation = $1`, conversation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AssistantViewKey{}
+	for rows.Next() {
+		var k AssistantViewKey
+		if err := rows.Scan(&k.ID, &k.Version, &k.Xmin); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// AssistantViewsByID reads the named cards of one conversation; an id of another conversation reads nothing.
+// Ids that no longer exist are left out.
+func (d *DB) AssistantViewsByID(ctx context.Context, conversation string, ids []string) ([]AssistantViewKeyed, error) {
+	out := []AssistantViewKeyed{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT `+assistantViewColumns+`, xmin FROM assistant_views WHERE conversation = $1 AND id = ANY($2)`, conversation, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v AssistantViewKeyed
+		if err := rows.Scan(&v.ID, &v.Conversation, &v.MachineID, &v.View, &v.Version, &v.CreatedAt, &v.UpdatedAt, &v.Xmin); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // UpdateAssistantView changes only the contents and version, never its owner or feed position.
 // expected is required: callers can retry after reading the winner instead of overwriting an unseen update.
 func (d *DB) UpdateAssistantView(ctx context.Context, conversation, id string, expected int64, view json.RawMessage, at time.Time) (*AssistantViewRow, error) {
@@ -137,12 +191,25 @@ func (d *DB) UpdateAssistantView(ctx context.Context, conversation, id string, e
 	if expected < 1 || expected >= 9007199254740991 || at.IsZero() {
 		return nil, errors.New("assistant view update needs a safe positive version and a timestamp")
 	}
-	v, err := scanAssistantView(d.pool.QueryRow(ctx, `UPDATE assistant_views SET view = $4, version = version + 1, updated_at = $5
+	var result *AssistantViewRow
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		var err error
+		result, err = updateAssistantViewTx(ctx, tx, conversation, id, expected, view, at)
+		return err
+	})
+	return result, err
+}
+
+func updateAssistantViewTx(ctx context.Context, tx pgx.Tx, conversation, id string, expected int64, view json.RawMessage, at time.Time) (*AssistantViewRow, error) {
+	if err := checkAssistantViewJSON(view); err != nil {
+		return nil, err
+	}
+	v, err := scanAssistantView(tx.QueryRow(ctx, `UPDATE assistant_views SET view = $4, version = version + 1, updated_at = $5
 		WHERE conversation = $1 AND id = $2 AND version = $3 RETURNING `+assistantViewColumns, conversation, id, expected, []byte(view), at))
 	if !errors.Is(err, ErrAssistantViewNotFound) {
 		return v, err
 	}
-	if _, err := d.AssistantView(ctx, conversation, id); err != nil {
+	if _, err := scanAssistantView(tx.QueryRow(ctx, `SELECT `+assistantViewColumns+` FROM assistant_views WHERE conversation=$1 AND id=$2`, conversation, id)); err != nil {
 		return nil, err
 	}
 	return nil, ErrAssistantViewVersion
