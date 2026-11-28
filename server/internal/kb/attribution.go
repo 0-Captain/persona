@@ -55,6 +55,8 @@ type ExtensionWrite struct {
 type ExtensionResult struct {
 	ID     string
 	Before map[string]json.RawMessage
+	// Ignored: the fields the update carried that its kind does not use, not applied (fields.go).
+	Ignored []IgnoredField
 }
 
 // UpdateFields are the update fields an update touches, as named in locked_fields (and "pinned").
@@ -95,7 +97,7 @@ func (r fieldRef) key(target fieldRef) string {
 
 // heldBy is who holds field of an entity's tagging: "" when nobody (the pipeline may write it).
 func heldBy(t *Tagging, field string) string {
-	locked := t.fieldLocked(field)
+	locked := taggingFieldLocked(t, field)
 	if field == "pinned" {
 		locked = t.Pinned != ""
 	}
@@ -111,7 +113,7 @@ func heldBy(t *Tagging, field string) string {
 // tagging reads an entity's tagging; nil when it does not exist.
 func (s *Store) tagging(kind, id string) (*Tagging, error) {
 	var t Tagging
-	exists, err := readJSON(s.entityPath(kind, id), &t)
+	exists, err := s.readEntityJSON(kind, id, &t)
 	if err != nil || !exists {
 		return nil, err
 	}
@@ -238,7 +240,7 @@ func (e *Engine) before(kind, id string, fields []string) (map[string]json.RawMe
 		return out, nil
 	}
 	current := map[string]json.RawMessage{}
-	if _, err := readJSON(e.Store.entityPath(kind, id), &current); err != nil {
+	if _, err := e.Store.readEntityJSON(kind, id, &current); err != nil {
 		return nil, err
 	}
 	for _, f := range fields {
@@ -272,9 +274,27 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 		}
 	}
 	by := ExtensionWriter(w.Extension)
+	ignored := Unsupported(kind, u)
+	u = stripUnsupported(kind, u) // what the kind does not use is neither applied nor held (ExtensionResult.Ignored)
+	if err := checkProfile(u.Profile); err != nil {
+		return ExtensionResult{Ignored: ignored}, err
+	}
+	profile := u.Profile // the extension's own profile: nobody else's to conflict with (profile.go)
+	u.Profile = nil
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
+	if kind == KindProject {
+		if err := e.projectSourceUpdate(id, &UserUpdate{Update: u}); err != nil {
+			return ExtensionResult{}, err
+		}
+		u = e.projectUpdate(u)
+	}
 	target := fieldRef{kind: kind, id: e.resolve(kind, id)}
+	if target.id != "" {
+		var removed []IgnoredField
+		u, removed = e.withoutRemoved(kind, target.id, u) // links the user removed are theirs to make again
+		ignored = append(ignored, removed...)
+	}
 	var refs []fieldRef
 	if u.MergeInto != "" {
 		// Folding a project away rewrites all of it: nothing on it may be held by someone else.
@@ -304,14 +324,24 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 	if u.Source == "" && u.Log != "" {
 		u.Source = w.Extension
 	}
-	out, err := e.apply(kind, id, u)
+	out, err := e.apply(kind, id, UserUpdate{Update: u}, extensionEdit(u), by)
 	if err != nil || u.MergeInto != "" {
-		return ExtensionResult{ID: out, Before: before}, err
+		return ExtensionResult{ID: out, Before: before, Ignored: ignored}, err
 	}
 	if err := e.claim(kind, out, u, by, w.Evidence, w.Unlock, legacy); err != nil {
-		return ExtensionResult{ID: out, Before: before}, err
+		return ExtensionResult{ID: out, Before: before, Ignored: ignored}, err
 	}
-	return ExtensionResult{ID: out, Before: before}, nil
+	if profile != nil {
+		old, err := e.putProfile(out, by, profile)
+		before["profile"] = json.RawMessage("null")
+		if old != nil {
+			before["profile"], _ = json.Marshal(old)
+		}
+		if err != nil {
+			return ExtensionResult{ID: out, Before: before, Ignored: ignored}, err
+		}
+	}
+	return ExtensionResult{ID: out, Before: before, Ignored: ignored}, nil
 }
 
 // claim records who holds the locked fields an applied update wrote: by "" (the user) drops provenance from them;
@@ -392,6 +422,13 @@ func (e *Engine) claim(kind, id string, u Update, by string, evidence []Evidence
 // editTagging changes the tagging fields of an entity's metadata in place (other fields as they are on disk); it
 // writes and notifies only when edit says it changed something and the file differs.
 func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool) (err error) {
+	if kind == KindRecording {
+		s.recFilesMu.Lock()
+		if err := s.recoverRecordingLocked(id); err != nil {
+			s.recFilesMu.Unlock()
+			return err
+		}
+	}
 	s.metaMu.Lock()
 	if kind == KindChat {
 		s.mu.Lock()
@@ -402,6 +439,9 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool) (err erro
 			s.mu.Unlock()
 		}
 		s.metaMu.Unlock()
+		if kind == KindRecording {
+			s.recFilesMu.Unlock()
+		}
 		if err == nil && changed {
 			s.notify(kind, id, "metadata")
 		}
@@ -439,6 +479,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool) (err erro
 	set("pinned", t.Pinned, t.Pinned == "")
 	set("locked_fields", t.LockedFields, len(t.LockedFields) == 0)
 	set("provenance", t.Provenance, len(t.Provenance) == 0)
+	set("excluded", t.Excluded, len(t.Excluded) == 0)
 	before, _ := json.Marshal(current)
 	after, _ := json.Marshal(next)
 	changed = !bytes.Equal(before, after)

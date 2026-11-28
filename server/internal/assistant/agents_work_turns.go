@@ -2,11 +2,16 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,8 +20,8 @@ import (
 // retireTodoWork withdraws the manager's pending follow-ups for the agents of a todo that just ended (completed or a
 // failed start): the scheduled wake — one postponed while the machine was offline included — and the open work card
 // are cleared, so neither can wake the finished agent nor let a card answer back into the finished turn. The turn's
-// own work state is kept, as workStarted keeps it: with no wake and no card the tick never acts on the entry, and
-// triage never redoes a turn it already triaged.
+// own work state is kept, as workStartedObserved keeps it: with no wake and no card the tick never acts on the entry,
+// and triage never redoes a turn it already triaged.
 func (s *Service) retireTodoWork(keys ...[2]string) {
 	now := time.Now().UTC()
 	for _, k := range keys {
@@ -44,6 +49,40 @@ func (s *Service) retireTodoWork(keys ...[2]string) {
 	}
 }
 
+// retireDetachedRetry takes down a model retry or a legacy retry decision. The caller holds the todo write lock,
+// so the last open link cannot be replaced between the ownership check and retirement.
+func (s *Service) retireDetachedRetry(k [2]string, now time.Time) (*db.SessionWork, string) {
+	s.work.mu.Lock()
+	defer s.work.mu.Unlock()
+	s.work.init()
+	retired := db.SessionWork{MachineID: k[0], SessionID: k[1]}
+	var hiddenCard string
+	if current := s.work.entries[k]; current != nil {
+		retired = *current
+		switch {
+		case current.Work.On == proto.WaitTransient,
+			current.Work.On == proto.WaitUser && current.Retries > 0 && current.Work.ResetsAt == nil:
+			if _, out := s.work.cards[current.InteractionID]; !out {
+				hiddenCard = current.InteractionID // the snapshot ends visible cards; end a still-hidden card in its history
+			}
+			delete(s.work.cards, current.InteractionID)
+			delete(s.work.gone, current.InteractionID)
+			retired.Work = proto.WorkState{TurnAt: current.TurnAt}
+			retired.WakeAt, retired.InteractionID, retired.Retries = nil, "", 0
+		case current.WakeAt != nil || current.InteractionID != "" || current.Work.RetiredAt != nil:
+			return nil, ""
+		}
+	}
+	if s.work.triaging[k] {
+		s.work.generation[k]++
+	}
+	retired.Work.RetiredAt, retired.Work.RetiredTurnAt = &now, nil
+	retired.UpdatedAt = now
+	saved := retired
+	s.work.entries[k] = &saved
+	return &retired, hiddenCard
+}
+
 // bindRetiredTurn attaches the node's own stopped-turn timestamp to a durable
 // retirement. If it cannot be read, the marker stays until a new TurnStarted.
 func (s *Service) bindRetiredTurn(k [2]string, retiredAt time.Time) {
@@ -67,10 +106,16 @@ func (s *Service) bindRetiredTurn(k [2]string, retiredAt time.Time) {
 	s.saveWork(saved)
 }
 
-// workStarted: a session began working (again). Whatever the manager was going to do for its last turn is off; a card
-// for it is withdrawn. How long the turn waited is recorded.
-func (s *Service) workStarted(ctx context.Context, machine, sid string, now time.Time) {
+// workStartedObserved: a session began working (again). Whatever the manager was going to do for its last turn is
+// off; a card for it is withdrawn. How long the turn waited is recorded.
+//
+// A first or reconnected working list observes a running turn; it does not
+// prove that the turn started while this manager was connected.
+func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, now time.Time, newTurn bool) {
 	k := [2]string{machine, sid}
+	if newTurn {
+		s.clearToolLoop(k, loopTurnChanged)
+	}
 	s.work.mu.Lock()
 	s.work.init()
 	s.work.started[k] = now
@@ -79,13 +124,13 @@ func (s *Service) workStarted(ctx context.Context, machine, sid string, now time
 		s.work.generation[k]++
 	}
 	e, ok := s.work.entries[k]
-	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt == nil {
+	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt == nil || e.Work.RetiredAt != nil && !newTurn {
 		s.work.mu.Unlock()
 		return
 	}
-	e.Work.RetiredAt, e.Work.RetiredTurnAt = nil, nil // a later turn can work on a reopened task
+	e.Work.RetiredAt, e.Work.RetiredTurnAt = nil, nil // a confirmed new turn can work again
 	by := "user"
-	if now.Sub(s.work.sent[k]) < 2*time.Minute {
+	if now.Sub(s.work.sent[k]) < workSentWindow {
 		by = "hub"
 	}
 	if by == "user" {
@@ -93,6 +138,8 @@ func (s *Service) workStarted(ctx context.Context, machine, sid string, now time
 	}
 	card := e.InteractionID
 	prev := *e
+	would, managed := s.work.would[k], now.Sub(s.work.told[k]) < workSentWindow
+	delete(s.work.would, k)
 	if card != "" {
 		delete(s.work.cards, card)
 	}
@@ -105,13 +152,61 @@ func (s *Service) workStarted(ctx context.Context, machine, sid string, now time
 		s.workEvent(machine, sid, "withdrawn", map[string]any{"by": by})
 	}
 	if prev.Work.Phase != "" {
-		s.workEvent(machine, sid, "resumed", map[string]any{"after": now.Sub(prev.TurnAt).Seconds(), "phase": prev.Work.Phase,
-			"on": prev.Work.On, "by": by})
+		detail := map[string]any{"after": now.Sub(prev.TurnAt).Seconds(), "phase": prev.Work.Phase, "on": prev.Work.On, "by": by}
+		if by == "user" && !managed && would != "" && s.startedByHand(ctx, machine, sid) {
+			detail["hand"] = would
+		}
+		s.workEvent(machine, sid, "resumed", detail)
 	}
 	s.saveWork(saved)
 	if changed {
 		s.publishSoon()
 	}
+}
+
+// workSentWindow is how long after the manager sent a session something a turn it starts is the manager's doing.
+const workSentWindow = 2 * time.Minute
+
+// The triage actions a resumed event's `hand` names (workWould): the switch that alone would have gone on with the stop.
+const (
+	handDecide       = "decide"
+	handAutoContinue = "auto_continue"
+	handWake         = "wake"
+)
+
+// workTold notes that this manager sent machine's session sid a message now.
+func (s *Service) workTold(machine, sid string) {
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.told[[2]string{machine, sid}] = time.Now()
+	s.work.mu.Unlock()
+}
+
+// workWould notes, for the session's stop the triage just acted on, the action that was left undone only because its
+// switch is off ("" clears it): what a resumed event's `hand` says when the session then goes on without Persona.
+func (s *Service) workWould(k [2]string, action string) {
+	s.work.mu.Lock()
+	s.work.init()
+	if action == "" {
+		delete(s.work.would, k)
+	} else {
+		s.work.would[k] = action
+	}
+	s.work.mu.Unlock()
+}
+
+// startedByHand: nothing says the turn machine's session sid just started was the agent's own doing (a background
+// task reporting back, a /loop). With no message of this manager's before it (workStartedObserved), that leaves a
+// message from outside Persona: the owner's, in an app or typed into the agent's terminal. A session that cannot be
+// read is not counted.
+func (s *Service) startedByHand(ctx context.Context, machine, sid string) bool {
+	sess, ok := s.nodeSession(machine, sid) // as the node listed it; asked only when this manager holds no list
+	if !ok {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		sess, ok = s.session(ctx, machine, sid)
+	}
+	return ok && !sess.WokeByTask && sess.Loop == nil
 }
 
 // workSeen: the user looked at a session. The first look after a turn ended is how long it waited for them.
@@ -158,12 +253,12 @@ func (s *Service) workSeen(machine, sid string, at time.Time) {
 // workTurnEnded: a session on machine stopped. Once it stays stopped a moment, its turn is triaged; agents waiting
 // for this one are woken.
 func (s *Service) workTurnEnded(ctx context.Context, machine, sid string) {
-	if !s.workOn(ctx) || !s.loadWork(ctx) {
+	if !s.workActive(ctx) || !s.loadWork(ctx) {
 		return
 	}
 	s.wakeWaitersOn(machine, sid)
-	time.Sleep(settleOf(s.triageCfg(ctx)))
-	s.workTurnSettled(ctx, machine, sid)
+	// On a timer: a goroutine asleep through the window would hold a stack per pending turn end (#2472).
+	s.afterTurnCompletion(settleOf(s.triageCfg(ctx)), func() { s.workTurnSettled(ctx, machine, sid) })
 }
 
 // workTurnSettled checks the turn after the settle window.
@@ -178,24 +273,39 @@ func (s *Service) workTurnSettled(ctx context.Context, machine, sid string) {
 
 // triageTurn works out where c stands after its turn and acts on it. Once per turn.
 func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c proto.Session) {
-	if c.Assistant || c.Status == proto.StatusOffline || c.Status == proto.StatusWorking || c.Starting {
+	quotaWait := s.protectedQuotaWait(ctx, machine, c)
+	if c.HiddenByDirectory() || c.Assistant && !turnErrorTransient(c) && !quotaWait || c.Status == proto.StatusOffline || c.Status == proto.StatusWorking || c.Starting {
 		return
+	}
+	if s.isReviewer(machine, c.SessionID) {
+		return // a review's reviewer: its turn is the review's (supervise_autoreview.go), never the user's to decide
+	}
+	if s.meetingTurnNow(machine, c.SessionID) {
+		return // a meeting's batch started it: a side exchange, no work state (meeting_turns.go)
 	}
 	k := [2]string{machine, c.SessionID}
 	s.work.mu.Lock()
 	s.work.init()
 	prev, had := s.work.entries[k]
-	if had && prev.Work.RetiredAt != nil && (prev.Work.RetiredTurnAt == nil || sameTurn(c, *prev.Work.RetiredTurnAt) || !c.UpdatedAt.After(*prev.Work.RetiredTurnAt)) {
+	if had && workRetiredForTurn(prev.Work, c.UpdatedAt) {
 		s.work.mu.Unlock()
-		return // the todo ended before this turn settled, or its identity is unknown
+		return // this turn was retired, or the retired turn's identity is unknown
 	}
 	if s.work.triaging[k] {
 		s.work.mu.Unlock()
 		return
 	}
-	s.work.tried[k] = triedTurn{c.UpdatedAt, time.Now()}
+	tried := triedTurn{turn: c.UpdatedAt, at: time.Now()}
+	if was, ok := s.work.tried[k]; ok && sameTurn(c, was.turn) {
+		tried.read = was.read // the turn as an attempt before read it: not read again (triageRead)
+	}
+	s.work.tried[k] = tried
 	if had && sameTurn(c, prev.TurnAt) && (prev.Work.Phase != "" || prev.Work.By != "") {
+		retired, recovered := retiredRetry(c, *prev)
 		s.work.mu.Unlock()
+		if recovered {
+			s.putWork(ctx, retired)
+		}
 		return
 	}
 	s.work.triaging[k] = true
@@ -209,6 +319,12 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		s.work.mu.Lock()
 		delete(s.work.triaging, k)
 		delete(s.work.generation, k)
+		// A turn with its work state is not tried again: what was read of it goes (kept for the retries, triageRead).
+		if e, ok := s.work.entries[k]; ok && sameTurn(c, e.TurnAt) && s.work.tried[k].read != nil {
+			t := s.work.tried[k]
+			t.read = nil
+			s.work.tried[k] = t
+		}
 		s.work.mu.Unlock()
 	}()
 
@@ -217,6 +333,38 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	w, by, skip := triageRules(c, s.location(ctx), s.lang(ctx))
 	if skip {
 		return // the agent asks itself (or its terminal does): the list shows that
+	}
+	if !s.workOn(ctx) && (w == nil || w.On != proto.WaitTransient && !(quotaWait && w.On == proto.WaitExternal)) {
+		// The triage is off and only transient errors are continued (transient_retry): no model call, nothing else
+		// decided. A turn that ended otherwise ends the run of transient errors: the next one counts from 1 again.
+		if had && last.Retries > 0 {
+			last.Retries = 0
+			s.putWork(ctx, last)
+		}
+		return
+	}
+	if c.Assistant && (w == nil || w.On != proto.WaitTransient && !(quotaWait && w.On == proto.WaitExternal)) {
+		return // Assistant participates only in mechanical model recovery and quota waits.
+	}
+	personWait := false // its closeout says it stopped on a person, background work or not
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return
+	}
+	task, _ := s.openTodoOfAgent(machine, c.SessionID)
+	runtimeWork := false
+	if task.hasTaskRuntime() && (w == nil || backgroundRule(c) && task.WaitState != nil) {
+		w, by, runtimeWork = taskRuntimeWork(task, s.lang(ctx)), "rule", true
+		personWait = w.Phase == proto.WorkBlocked
+	} else if w != nil && backgroundRule(c) {
+		// A closeout that names a person takes precedence over background work and /loop (#14899). Read it with
+		// triage enabled. triageTurnModel reuses the read so the task can settle on the reported wait.
+		_, reply := s.triageRead(ctx, machine, c)
+		if reply == "" {
+			reply = turnReplyText(c.LastText, false) // as triageTurnModel reads it
+		}
+		if co, _, ok := closeout.Parse(reply); ok && closeoutWaitsOnPerson(co) {
+			w, by, personWait = nil, "", true
+		}
 	}
 	if w == nil {
 		mctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -229,6 +377,9 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			return
 		}
 		by = "model"
+		if w.By != "" {
+			by = w.By // decided from the agent's closeout, without the model
+		}
 	}
 	s.applyApproval(k, w, same)
 	w.TurnAt, w.At, w.By = c.UpdatedAt, time.Now().UTC(), by
@@ -237,10 +388,37 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if now, ok := s.session(ctx, machine, c.SessionID); ok && !sameTurn(now, e.TurnAt) {
 		return // it went on while the model read it: the next end decides
 	}
-	s.actOn(ctx, v, machine, c, &e)
+	closed, err := s.completedTodo(ctx, machine, c.SessionID)
+	if err != nil {
+		s.logf("triage %s/%s: cannot read todos: %v", machine, short(c.SessionID), err)
+		s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": "todo state unavailable"})
+		return // leave the turn retryable when its task state is unknown
+	}
+	if !closed && !runtimeWork {
+		s.actOn(ctx, v, machine, c, &e)
+	}
+	if runtimeWork {
+		s.workWould(k, "")
+	}
+	// Validate the stored conclusion even when no action was possible, e.g.
+	// when the only source for a Codex App thread was read-only history.
+	clearUnsupportedUserWait(&e.Work, s.lang(ctx))
+	// The turn after a status question is its answer (agents_closeout_ask.go): never asked again, whatever it says.
+	answersAsk := had && last.Work.CloseoutAsk == closeoutAskSent && !sameTurn(c, last.TurnAt)
+	switch {
+	case answersAsk && continues(e.Work):
+		// Cut off before it answered: the turn that goes on from here is the answer.
+		e.Work.CloseoutAsk, answersAsk = closeoutAskSent, false
+	case !answersAsk && !closed && !task.hasTaskRuntime():
+		s.planCloseoutAsk(ctx, machine, c, &e)
+	}
+	if runtimeWork && !closed && c.ReadOnlyReason == "" && s.triageSwitches(ctx).Wake && e.Wakes < maxWakes(s.triageCfg(ctx)) {
+		now := time.Now()
+		startRuntimeCIWatch(task, &e, now, now.Add(wakeAfter(0, e.Wakes)).UTC())
+	}
 	if e.WakeAt != nil && e.Work.On == proto.WaitExternal && e.Work.ResetsAt == nil {
-		if ciWaitIntent(&e.Work) {
-			ask, reply := s.lastTurnOf(ctx, machine, c.SessionID)
+		if !task.hasTaskRuntime() && ciWaitIntent(&e.Work) {
+			ask, reply, _ := s.lastTurnOf(ctx, machine, c.SessionID)
 			startCIWatch(c, &e, time.Now(), ask, reply)
 		}
 		if e.Work.CI != nil {
@@ -269,10 +447,38 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	} else {
 		s.putWork(ctx, e)
 	}
-	s.logf("triage %s/%s: %s%s (%s %.1fs): %s", machine, short(c.SessionID), w.Phase, orEmpty("/", e.Work.On), by,
+	if personWait && backgroundRunning(c) {
+		// Its turn end was put off for the background work (taskAgentSettled): settle it now that its state says why
+		// it stopped, so its task gets its receipt, judgment and supervision signal.
+		go s.taskTurnSettled(context.WithoutCancel(ctx), machine, c.SessionID)
+	}
+	if e.Work.Phase == proto.WorkDone {
+		s.work.mu.Lock()
+		var items []proto.Item
+		if t, ok := s.work.tried[k]; ok && sameTurn(c, t.turn) && t.read != nil {
+			items = t.read.items
+		}
+		s.work.mu.Unlock()
+		s.goRecordWorkerDone(ctx, e, items)
+	}
+	s.logf("triage %s/%s: %s%s (%s %.1fs): %s", machine, short(c.SessionID), e.Work.Phase, orEmpty("/", e.Work.On), by,
 		time.Since(start).Seconds(), e.Work.Line)
-	s.workEvent(machine, c.SessionID, "triaged", map[string]any{"phase": w.Phase, "on": e.Work.On, "by": by,
+	s.workEvent(machine, c.SessionID, "triaged", map[string]any{"phase": e.Work.Phase, "on": e.Work.On, "by": by,
 		"line": e.Work.Line, "ms": time.Since(start).Milliseconds()})
+	if answersAsk {
+		s.workEvent(machine, c.SessionID, closeoutAskOutcome(e.Work), map[string]any{"phase": e.Work.Phase})
+	}
+}
+
+func unsupportedUserWait(w *proto.WorkState) bool {
+	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == "model" && len(w.Questions) == 0 && w.Link == nil
+}
+
+func clearUnsupportedUserWait(w *proto.WorkState, lang i18n.Lang) {
+	if unsupportedUserWait(w) {
+		*w = proto.WorkState{TurnAt: w.TurnAt, At: w.At, By: w.By, Artifacts: w.Artifacts, Closeout: w.Closeout}
+		unfinished(w, lang)
+	}
 }
 
 // carryCounts: the same wait goes on (the manager woke or continued it, it still waits), so e's counts are last's
@@ -327,11 +533,30 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 		return nil, "", true
 	}
 	if e := c.TurnError; e != "" {
+		if proto.UnrecoverableTurnErrorCode(e) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
+			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
+				Line: workT(l, "conversation_invalid")}, "rule", false
+		}
+		if proto.SilentTurnKind(c.TurnErrorKind) {
+			// The hub's word on a task Agent's turn with no output (silent_turns.go): no model error to ask the user about
+			// and none to continue by itself. Its task's receipt has the "Continue"; a turn Persona's Stop ended stays stopped.
+			return nil, "", true
+		}
+		if sessionTurnErrorCode(c) == proto.TurnErrorModelFallbackUnavailable {
+			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
+				Line: i18n.T(l, "assistant-readiness.model_fallback_unavailable_title"),
+				Questions: []proto.Question{{Question: i18n.T(l, "assistant-readiness.model_fallback_unavailable_detail"), Header: workT(l, "header_model"),
+					Options: []proto.QuestionOption{{Label: answerLabel(l, answerSkip)}}}}}, "rule", false
+		}
 		if c.TurnErrorKind == proto.TurnErrorUsageLimit {
 			return limitWork(c, time.Now(), loc, l), "rule", false
 		}
 		if turnErrorTransient(c) {
-			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: workT(l, "transient_retrying"),
+			line := workT(l, "transient_retrying")
+			if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
+				line = clip(oneLine(workT(l, "upstream_unavailable_retrying", i18n.Args{"error": e})), 120)
+			}
+			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: line,
 				Wait: clip(oneLine(e), 200)}, "rule", false
 		}
 		return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: clip(oneLine(workT(l, "model_error", i18n.Args{"error": e})), 60),
@@ -391,6 +616,12 @@ func limitClock(reset, now time.Time, loc *time.Location) string {
 	return r.Format("01-02 15:04")
 }
 
+// backgroundRule: triageRules' state for c, when it gave one, is its background work's or its /loop's: no turn error
+// came before those (triageRules).
+func backgroundRule(c proto.Session) bool {
+	return c.TurnError == "" && (runningInBackground(c) > 0 || c.Loop != nil)
+}
+
 func runningInBackground(c proto.Session) int {
 	n := len(c.Background)
 	for _, a := range c.Subagents {
@@ -404,42 +635,67 @@ func runningInBackground(c proto.Session) int {
 // turnErrorTransient: c's turn error is worth a "Continue". The agent's record says so when it gives a kind (Codex's error
 // kinds, #2185); otherwise the text does. A usage limit never is: a "Continue" before its reset is refused at once.
 func turnErrorTransient(c proto.Session) bool {
+	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
+		return false
+	}
+	if code := sessionTurnErrorCode(c); code == proto.TurnErrorModelFallbackUnavailable || code == proto.TurnErrorImagesTooLarge {
+		return false
+	}
 	switch c.TurnErrorKind {
 	case proto.TurnErrorTransient:
-		return true
-	case proto.TurnErrorUser, proto.TurnErrorUsageLimit:
+		// Structured classification cannot override explicit permanent evidence.
+		return !modelretry.Permanent(c.TurnError)
+	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped:
 		return false
 	}
 	return transientError(c.TurnError)
 }
 
 // transientError: a model API error worth a "Continue" (the service failed for a moment), not one the user must fix
-// (sign-in, key, the model picked).
+// (sign-in, key, the model picked, a request the service refuses as it is, a context too long, an interrupt). What the
+// user must fix wins when the text says both.
 func transientError(text string) bool {
+	if proto.UnrecoverableTurnErrorCode(text) != "" {
+		return false
+	}
 	t := strings.ToLower(text)
-	for _, w := range []string{"failed to authenticate", "oauth token has expired", "invalid api key", "not logged in", "issue with the selected model",
-		" 401", " 403", "permission_error", "authentication_error", "credit balance", "billing",
-		"ssl certificate", "self-signed certificate", "certificate verif"} {
+	if userErrorStatus.MatchString(t) {
+		return false
+	}
+	for _, w := range userErrorWords {
 		if strings.Contains(t, w) {
 			return false
 		}
 	}
-	for _, w := range []string{"overloaded", " 500", " 502", " 503", " 504", " 529", " 429", "rate limit", "rate_limit",
-		"connection", "timed out", "timeout", "socket hang up", "econnreset", "fetch failed", "no eligible upstream",
-		"internal server error", "service unavailable", "bad gateway", "network", "api_error", "upstream",
-		"can't reach the api server", "temporarily unavailable", "no response from api", "unable to connect to api",
-		"enotfound", "eai_again", "failedtoopensocket"} {
-		if strings.Contains(t, w) {
-			return true
-		}
-	}
-	return false
+	return modelretry.Temporary(text)
 }
+
+// rateLimitError: a transient error that is a rate limit (429): its "Continue" waits longer (retryBackoff).
+func rateLimitError(text string) bool {
+	t := strings.ToLower(text)
+	return rateLimitStatus.MatchString(t) || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
+		strings.Contains(t, "too many requests")
+}
+
+var (
+	// userErrorStatus: HTTP statuses a "Continue" cannot fix: a bad request (400), sign-in or permission (401, 403),
+	// a request too large (413).
+	userErrorStatus = lazyre.New(`\b(400|401|403|413)\b`)
+	rateLimitStatus = lazyre.New(`\b429\b`)
+	// userErrorWords: the auth and image-limit words shared with the node's failed-turn check
+	// (assistantwire.AuthErrorWords, #4669; assistantwire.ImageLimitErrorWords, #13045), then a request the service
+	// refuses as it is, a context too long, an interrupt.
+	userErrorWords = append(append(slices.Clone(assistantwire.AuthErrorWords), assistantwire.ImageLimitErrorWords...),
+		"invalid_request_error", "invalid request", "prompt is too long", "context length", "context window", "context_length_exceeded",
+		"maximum context", "too many tokens",
+		"interrupted by user", "request was aborted", "aborted by user", "user aborted")
+)
 
 // riskyWords mark a next step the manager must not set off itself (docs/assistant/agent-work.md "Safety boundary"): it is only ever a
 // card.
 var riskyWords = []string{"push", "deploy", "部署", "发布", "上线", "merge", "合并", "合入", "发消息", "回复", "评论", "testflight",
-	"release", "推送", "推到", "comment", "发版", "提审", "send"}
+	"release", "推送", "推到", "comment", "发版", "提审", "send",
+	"发送", "删除", "delete", "购买", "付费", "续费", "充值", "生产", "production"} // i18n-ignore: matched against what the agent said
 
 func risky(texts ...string) bool {
 	for _, t := range texts {

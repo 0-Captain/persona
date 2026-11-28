@@ -38,6 +38,10 @@ func newPublisher(t *testing.T, version string, build int64) *fakePublisher {
 	return newPublisherWith(t, version, build, func(*update.Manifest) {})
 }
 
+func testFeedPath() string {
+	return "/dl/" + update.FeedName(update.ThisEdition)
+}
+
 // newPublisherWith is newPublisher with the manifest changed first (its commit and ancestors).
 func newPublisherWith(t *testing.T, version string, build int64, edit func(*update.Manifest)) *fakePublisher {
 	t.Helper()
@@ -49,15 +53,23 @@ func newPublisherWith(t *testing.T, version string, build int64, edit func(*upda
 		Files: map[string]update.File{runtime.GOOS + "-" + runtime.GOARCH: {Name: name, Size: int64(len(gz)),
 			SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}}}
 	edit(&m)
+	// The fixture is a release of the binary under test: a core-only hub reads and accepts only the core feed.
+	m.Edition = update.ThisEdition.Marker()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+	file := m.Files[plat]
+	if update.ThisEdition.Marker() != "" {
+		file.Served = update.ThisEdition.Served(file.Name)
+	}
+	m.Files[plat] = file
 	data, _ := json.Marshal(m)
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p.asked != nil {
 			p.asked(r.URL.Path)
 		}
 		switch r.URL.Path {
-		case "/dl/latest.json":
+		case testFeedPath():
 			w.Write(data)
-		case "/dl/" + name:
+		case "/dl/" + file.Remote():
 			if p.corrupt {
 				w.Write(bytes.Repeat([]byte{0}, len(gz)))
 				return
@@ -119,10 +131,68 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// waitForUpdate is waitFor for an update in progress: when it runs out it says where the update stood and where its
+// goroutines were, so a run that stalls on a loaded machine shows what it waited on.
+func waitForUpdate(t *testing.T, u *updater, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-time.After(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	v := u.view()
+	t.Fatalf("timed out waiting for %s: update %q %q %q\n%s", what, v.State, v.Progress, v.Error, updateStacks())
+}
+
+// updateStacks are the stacks of the goroutines in an update (the hub's updater, internal/update).
+func updateStacks() string {
+	buf := make([]byte, 1<<22)
+	buf = buf[:runtime.Stack(buf, true)]
+	var out []string
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "hub.(*updater)") || strings.Contains(g, "/internal/update.") {
+			out = append(out, g)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
 func setSessions(m *Machine, ss ...proto.Session) {
 	m.mu.Lock()
 	m.sessions = ss
 	m.mu.Unlock()
+}
+
+func TestUpdateViewReleaseTimestamp(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		released time.Time
+		wantJSON string
+	}{
+		{name: "omitted"},
+		{name: "published", released: time.Date(2026, 11, 20, 15, 4, 5, 0, time.UTC), wantJSON: `"2026-11-20T15:04:05Z"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.upd.release = &update.Published{Manifest: &update.Manifest{Version: "v1.0.0", Build: 202611201504, Released: tc.released}}
+			data, err := json.Marshal(h.upd.view())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var status struct {
+				Latest map[string]json.RawMessage `json:"latest"`
+			}
+			if err := json.Unmarshal(data, &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.Latest == nil {
+				t.Fatal("latest release missing from update status")
+			}
+			if got := string(status.Latest["released"]); got != tc.wantJSON {
+				t.Errorf("latest.released = %q, want %q", got, tc.wantJSON)
+			}
+		})
+	}
 }
 
 // Nothing restarts while a conversation is working or waiting for the user; once all is idle the new binary is in
@@ -191,6 +261,138 @@ func TestUpdateBadDownloadChangesNothing(t *testing.T) {
 	}
 }
 
+// An update that fails once its files are downloaded (here the new binary says another version than the release's)
+// leaves none of them in update/<build>/: not the hub's binary, its .gz or the node binaries staged beside it.
+func TestUpdateFailureLeavesNoDownload(t *testing.T) {
+	p := newPublisherWith(t, "v2-202611021700", 202611021700, func(m *update.Manifest) {
+		m.Version = "v2-202611021700-other" // the binary says v2-202611021700: not the release's
+	})
+	h, _, target, execs := updatingHub(t, p, "release")
+	h.cfg.AutoUpdateNodes = true // the node binaries are staged before the check
+	ctx := context.Background()
+	if _, err := h.upd.check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.upd.begin(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the failure", func() bool { return h.upd.view().State == "failed" })
+	if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" || len(execs()) != 0 {
+		t.Fatal("a binary that is not the release's was installed")
+	}
+	if !strings.Contains(h.upd.view().Error, "v2-202611021700-other") {
+		t.Fatalf("failed for another reason: %q", h.upd.view().Error)
+	}
+	if left, err := os.ReadDir(filepath.Join(h.upd.dir, "202611021700")); !os.IsNotExist(err) {
+		t.Fatalf("the failed update's downloads stayed: %v (%v)", left, err)
+	}
+}
+
+// The new version's downloads go once nothing reads them any more: after it is confirmed (the node binaries are in
+// NodeBinaryDir by then), and after it goes back.
+func TestUpdateConfirmRemovesStagedDownload(t *testing.T) {
+	for _, back := range []bool{false, true} {
+		t.Run(map[bool]string{false: "confirmed", true: "rolled back"}[back], func(t *testing.T) {
+			nodes := t.TempDir()
+			t.Setenv("PERSONA_NODE_BINARIES", nodes)
+			p := newPublisher(t, "v2-202611021700", 202611021700)
+			h, m, target, execs := updatingHub(t, p, "release")
+			h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
+			h.version = h.build.Version
+			h.cfg.AutoUpdateNodes = true
+			if back {
+				m.mu.Lock()
+				m.online = false // it does not come back: the update goes back
+				m.mu.Unlock()
+			}
+			os.WriteFile(target+".prev", []byte("#!/bin/sh\necho old\n"), 0o755)
+			os.WriteFile(target, p.script, 0o755)
+			staged := filepath.Join(h.upd.dir, "202611021700")
+			for name, body := range map[string]string{
+				"personad-" + runtime.GOOS + "-" + runtime.GOARCH:                     string(p.script),
+				"personad-" + runtime.GOOS + "-" + runtime.GOARCH + ".gz":             "the download",
+				"nodes/personad-darwin-arm64":                                         "node for macs",
+				"nodes/personad-darwin-arm64.gz":                                      "its download",
+				"programs/persona-examplechat-" + runtime.GOOS + "-" + runtime.GOARCH: "a program",
+			} {
+				path := filepath.Join(staged, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending := update.Pending{FromVersion: "v1-202611021500", FromBuild: 202611021500, ToVersion: "v2-202611021700",
+				ToBuild: 202611021700, Target: target, Prev: target + ".prev", Online: []string{"box"}, Started: time.Now(),
+				Nodes: filepath.Join(staged, "nodes")}
+			if err := update.Save(update.PendingPath(h.upd.dir), pending); err != nil {
+				t.Fatal(err)
+			}
+			h.upd.confirm(context.Background(), pending)
+			if back {
+				if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" || len(execs()) != 1 {
+					t.Fatal("did not go back to the old binary")
+				}
+			} else {
+				if !h.upd.view().Confirmed {
+					t.Fatal("not confirmed")
+				}
+				if b, _ := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64")); string(b) != "node for macs" {
+					t.Fatalf("node binary %q", b)
+				}
+			}
+			if left, err := os.ReadDir(staged); !os.IsNotExist(err) {
+				t.Fatalf("the update's downloads stayed: %v (%v)", left, err)
+			}
+		})
+	}
+}
+
+// A start removes the downloads of every update but the one this process is confirming: an older update's (one
+// that went back through the watchdog or the edge, which run the old build) and anything an older build left.
+// The markers, the logs and what is not an update's download stay.
+func TestUpdateStartPrunesOldDownloads(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, target, _ := updatingHub(t, p, "release")
+	h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
+	h.version = h.build.Version
+	m.mu.Lock()
+	m.online = false // the update stays being confirmed while the test looks
+	m.mu.Unlock()
+	h.upd.confirmIn = time.Hour
+	dir := h.upd.dir
+	older, current, other := filepath.Join(dir, "202611011200"), filepath.Join(dir, "202611021700"), filepath.Join(dir, "notes")
+	for _, d := range []string{filepath.Join(older, "nodes"), filepath.Join(current, "nodes"), other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "personad-darwin-arm64"), []byte("a binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "watch.log"), []byte("log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pending := update.Pending{FromBuild: 202611021500, ToBuild: 202611021700, Target: target, Prev: target + ".prev",
+		Online: []string{"box"}, Nodes: filepath.Join(current, "nodes")}
+	if err := update.Save(update.PendingPath(dir), pending); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.upd.start(ctx)
+	if _, err := os.Stat(older); !os.IsNotExist(err) {
+		t.Fatalf("an older update's downloads stayed: %v", err)
+	}
+	for _, keep := range []string{filepath.Join(current, "nodes", "personad-darwin-arm64"), filepath.Join(other, "personad-darwin-arm64"),
+		filepath.Join(dir, "watch.log"), update.PendingPath(dir)} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("%s went: %v", keep, err)
+		}
+	}
+}
+
 // The new version confirms once the machines are back; when one does not come back it goes back to the old binary,
 // which records it, and that build is not installed automatically again.
 func TestUpdateConfirmOrRollBack(t *testing.T) {
@@ -206,7 +408,7 @@ func TestUpdateConfirmOrRollBack(t *testing.T) {
 	update.Save(update.PendingPath(h.upd.dir), pending)
 	var told []string
 	h.upd.notify = func(title, body string) { told = append(told, title) }
-	h.upd.boot()
+	bootUpdater(t, h.upd)
 	if h.upd.view().Confirmed {
 		t.Fatal("confirmed before checking")
 	}
@@ -254,13 +456,72 @@ func TestUpdateConfirmOrRollBack(t *testing.T) {
 	}
 }
 
+// A confirm that finds the marker claimed by the watchdog (update.Watch reached its deadline first) leaves the update
+// to it: nothing is recorded as updated and nobody is told, so the rollback the old version records stands alone.
+func TestUpdateConfirmLeavesAClaimedUpdateToTheWatchdog(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, _, target, _ := updatingHub(t, p, "release")
+	h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
+	told := 0
+	h.upd.notify = func(string, string) { told++ }
+	h.upd.edgeConfirmed = func() { told++ }
+	pending := update.Pending{FromBuild: 202611021500, ToBuild: 202611021700, Target: target, Prev: target + ".prev", Online: []string{"box"}, Auto: true}
+	update.Save(update.PendingPath(h.upd.dir), pending)
+	bootUpdater(t, h.upd)
+	os.Rename(update.PendingPath(h.upd.dir), update.PendingPath(h.upd.dir)+".watch") // the watchdog's claim
+	h.upd.confirm(context.Background(), pending)
+	if h.upd.view().Confirmed || len(h.upd.settings.History) != 0 || told != 0 {
+		t.Fatalf("confirmed an update the watchdog is undoing: history %+v, told %d", h.upd.settings.History, told)
+	}
+}
+
+// A watchdog that died while it held the claim (power loss, or a stop of the hub's unit, whose cgroup it shares)
+// leaves pending.json.watch: the next start takes it as the marker. The new build counts its start and confirms; the
+// old build records the rollback, so the build is marked bad.
+func TestUpdateBootTakesBackAWatchdogsClaim(t *testing.T) {
+	pending := update.Pending{FromVersion: "v1-202611021500", FromBuild: 202611021500, ToVersion: "v2-202611021700", ToBuild: 202611021700, Online: []string{"box"}}
+	t.Run("new build", func(t *testing.T) {
+		p := newPublisher(t, "v2-202611021700", 202611021700)
+		h, _, target, execs := updatingHub(t, p, "release")
+		h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
+		pending.Target, pending.Prev = target, target+".prev"
+		update.Save(update.PendingPath(h.upd.dir)+".watch", pending)
+		if !bootUpdater(t, h.upd) || len(execs()) != 0 {
+			t.Fatalf("the new build has no update to confirm (execd %v)", execs())
+		}
+		var back update.Pending
+		if ok, _ := update.Load(update.PendingPath(h.upd.dir), &back); !ok || back.Starts != 1 {
+			t.Fatalf("the start is not counted: %v %+v", ok, back)
+		}
+		if _, err := os.Stat(update.PendingPath(h.upd.dir) + ".watch"); !os.IsNotExist(err) {
+			t.Fatal("the claim stayed")
+		}
+	})
+	t.Run("old build", func(t *testing.T) {
+		p := newPublisher(t, "v2-202611021700", 202611021700)
+		h, _, target, _ := updatingHub(t, p, "release")
+		pending.Target, pending.Prev = target, target+".prev"
+		update.Save(update.PendingPath(h.upd.dir)+".watch", pending)
+		if bootUpdater(t, h.upd) {
+			t.Fatal("the old build thinks it has an update to confirm")
+		}
+		var rb update.RolledBack
+		if ok, _ := update.Load(update.RolledBackPath(h.upd.dir), &rb); !ok || rb.ToBuild != 202611021700 {
+			t.Fatal("the rollback is not written down")
+		}
+		if left, _ := filepath.Glob(update.PendingPath(h.upd.dir) + "*"); len(left) != 0 {
+			t.Fatalf("left %v behind", left)
+		}
+	})
+}
+
 // A build deployed straight from master during an update's checks clears the marker without calling it a failure.
 func TestUpdateDirectDeployIsNotARollback(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, _, target, execs := updatingHub(t, p, "release")
 	h.build = update.Make("deployed-202611021800", "release", "202611021800", p.srv.URL+"/dl")
 	update.Save(update.PendingPath(h.upd.dir), update.Pending{FromBuild: 202611021500, ToBuild: 202611021700, Target: target, Prev: target + ".prev"})
-	h.upd.boot()
+	bootUpdater(t, h.upd)
 	if _, err := os.Stat(update.RolledBackPath(h.upd.dir)); !os.IsNotExist(err) {
 		t.Fatal("a direct deploy was recorded as a rollback (its release would be marked bad)")
 	}
@@ -277,11 +538,11 @@ func TestUpdateStartsCountedOnce(t *testing.T) {
 	os.WriteFile(target+".prev", []byte("old"), 0o755)
 	update.Save(update.PendingPath(h.upd.dir), update.Pending{ToBuild: 202611021700, Target: target, Prev: target + ".prev"})
 	for i := 1; i <= updateMaxStarts; i++ {
-		if !h.upd.boot() || len(execs()) != 0 {
+		if !bootUpdater(t, h.upd) || len(execs()) != 0 {
 			t.Fatalf("start %d went back already", i)
 		}
 	}
-	h.upd.boot()
+	bootUpdater(t, h.upd)
 	if len(execs()) != 1 {
 		t.Fatal("start 4 did not go back")
 	}
@@ -294,7 +555,7 @@ func TestUpdateCrashLoopGoesBack(t *testing.T) {
 	h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
 	os.WriteFile(target+".prev", []byte("old"), 0o755)
 	update.Save(update.PendingPath(h.upd.dir), update.Pending{ToBuild: 202611021700, Target: target, Prev: target + ".prev", Starts: updateMaxStarts})
-	h.upd.boot()
+	bootUpdater(t, h.upd)
 	if b, _ := os.ReadFile(target); string(b) != "old" || len(execs()) != 1 {
 		t.Fatal("a crash loop did not go back")
 	}
@@ -319,7 +580,7 @@ func TestUpdateUnsavedStartCountGoesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(h.upd.dir, 0o700) })
-	h.upd.boot()
+	bootUpdater(t, h.upd)
 	if b, _ := os.ReadFile(target); string(b) != "old" || len(execs()) != 1 {
 		t.Fatalf("an unsaved start count kept the new version (execd %v)", execs())
 	}
@@ -512,8 +773,8 @@ func TestUpdateNodesBinariesInPlace(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(nodes, "personad-darwin-arm64.gz")); !os.IsNotExist(err) {
 		t.Fatal("the download itself went in with the binaries")
 	}
-	if _, err := os.Stat(filepath.Join(nodes, "personad-darwin-arm64.version")); !os.IsNotExist(err) {
-		t.Fatal("the old build's version file stayed beside the release's")
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64.version")); err != nil || string(b) != "v2\n" {
+		t.Fatalf("package version = %q, %v", b, err)
 	}
 	_ = local // the manager decides what to redeploy (internal/devices TestUpdateNodesSkipsTheHubsOwn)
 }
@@ -532,10 +793,24 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 			body := gz(script)
 			sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
 			name := "personad-" + plat + ".gz"
-			m.Files[plat] = update.File{Name: name, Size: int64(len(body)),
+			f := update.File{Name: name, Size: int64(len(body)),
 				SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
-			served["/dl/"+name] = body
+			if update.ThisEdition.Marker() != "" {
+				f.Served = update.ThisEdition.Served(name)
+			}
+			m.Files[plat] = f
+			served["/dl/"+f.Remote()] = body
 		}
+		// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
+		body := gz(script)
+		sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
+		f := update.File{Name: "personad-windows-amd64.exe.gz", Size: int64(len(body)),
+			SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
+		if update.ThisEdition.Marker() != "" {
+			f.Served = update.ThisEdition.Served(f.Name)
+		}
+		m.Files["windows-amd64"] = f
+		served["/dl/"+f.Remote()] = body
 	})
 	p.extra = served
 	var mu sync.Mutex
@@ -577,7 +852,8 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	}
 	mu.Unlock()
 	for _, plat := range want {
-		if path := "/dl/personad-" + plat + ".gz"; counts[path] != 1 {
+		path := "/dl/" + update.ThisEdition.Served("personad-"+plat+".gz")
+		if counts[path] != 1 {
 			t.Fatalf("%s was fetched %d times, want 1 (all fetches: %v)", path, counts[path], counts)
 		}
 	}
@@ -588,12 +864,21 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	} else if !bytes.Equal(b, p.script) {
 		t.Fatalf("the node binary for %s is not the hub's binary: %d bytes, gzip %v", own, len(b), len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b)
 	}
+	if _, err := os.Stat(filepath.Join(staged, "personad-windows-amd64.exe")); err != nil {
+		t.Fatalf("the release's Windows node build was not downloaded: %v", err)
+	}
 	// What the new hub does with them: "Redeploy" takes them from NodeBinaryDir (internal/devices nodeBinary).
+	if err := os.WriteFile(filepath.Join(nodes, "personad-windows-amd64.exe"), []byte("the old Windows build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	h.upd.updateNodes(context.Background(), staged, "")
 	for _, plat := range want {
 		if _, err := os.Stat(filepath.Join(nodes, "personad-"+plat)); err != nil {
 			t.Fatalf("no node binary for %s in NodeBinaryDir: %v", plat, err)
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-windows-amd64.exe")); err != nil || !bytes.Equal(b, script) {
+		t.Fatalf("the Windows node build was not replaced: %q %v", b, err)
 	}
 }
 
@@ -658,16 +943,19 @@ func TestUpdateDockerSaysNewImage(t *testing.T) {
 	}
 }
 
-// A release with a program the hub runs beside it (personad-wechat): the program is checked and put next to the
+// A release with a program the hub runs beside it (persona-examplechat): the program is checked and put next to the
 // hub's binary with it, and going back takes it away again (it was new here).
 func TestUpdateSwapsPrograms(t *testing.T) {
+	programs := update.ProgramNames
+	update.ProgramNames = append(append([]string(nil), programs...), "persona-examplechat")
+	t.Cleanup(func() { update.ProgramNames = programs })
 	plat := runtime.GOOS + "-" + runtime.GOARCH
 	prog := []byte("#!/bin/sh\necho v2-202611021700\necho 'channel release, build 202611021700'\n")
 	pgz := gz(prog)
 	outer, inner := sha256.Sum256(pgz), sha256.Sum256(prog)
-	pf := update.File{Name: "personad-wechat-" + plat + ".gz", Size: int64(len(pgz)), SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}
+	pf := update.File{Name: "persona-examplechat-" + plat + ".gz", Size: int64(len(pgz)), SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}
 	p := newPublisherWith(t, "v2-202611021700", 202611021700, func(m *update.Manifest) {
-		m.Programs = map[string]map[string]update.File{"personad-wechat": {plat: pf}}
+		m.Programs = map[string]map[string]update.File{"persona-examplechat": {plat: pf}}
 	})
 	p.extra = map[string][]byte{"/dl/" + pf.Name: pgz}
 	h, _, target, execs := updatingHub(t, p, "release")
@@ -679,7 +967,7 @@ func TestUpdateSwapsPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the restart", func() bool { return len(execs()) == 1 })
-	placed := filepath.Join(filepath.Dir(target), "personad-wechat")
+	placed := filepath.Join(filepath.Dir(target), "persona-examplechat")
 	if b, _ := os.ReadFile(placed); !bytes.Equal(b, prog) {
 		t.Fatal("the program is not next to the hub's binary")
 	}
@@ -698,13 +986,16 @@ func TestUpdateSwapsPrograms(t *testing.T) {
 
 // A program's download that is not the release's build stops the update before anything is swapped.
 func TestUpdateRefusesAWrongProgram(t *testing.T) {
+	programs := update.ProgramNames
+	update.ProgramNames = append(append([]string(nil), programs...), "persona-examplechat")
+	t.Cleanup(func() { update.ProgramNames = programs })
 	plat := runtime.GOOS + "-" + runtime.GOARCH
 	prog := []byte("#!/bin/sh\necho v1-old\necho 'channel release, build 1'\n") // says another build
 	pgz := gz(prog)
 	outer, inner := sha256.Sum256(pgz), sha256.Sum256(prog)
-	pf := update.File{Name: "personad-wechat-" + plat + ".gz", Size: int64(len(pgz)), SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}
+	pf := update.File{Name: "persona-examplechat-" + plat + ".gz", Size: int64(len(pgz)), SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}
 	p := newPublisherWith(t, "v2-202611021700", 202611021700, func(m *update.Manifest) {
-		m.Programs = map[string]map[string]update.File{"personad-wechat": {plat: pf}}
+		m.Programs = map[string]map[string]update.File{"persona-examplechat": {plat: pf}}
 	})
 	p.extra = map[string][]byte{"/dl/" + pf.Name: pgz}
 	h, _, target, execs := updatingHub(t, p, "release")
@@ -720,7 +1011,7 @@ func TestUpdateRefusesAWrongProgram(t *testing.T) {
 	if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
 		t.Fatal("the hub's binary was swapped")
 	}
-	if !strings.Contains(h.upd.view().Error, "personad-wechat") {
+	if !strings.Contains(h.upd.view().Error, "persona-examplechat") {
 		t.Fatalf("error %q", h.upd.view().Error)
 	}
 }

@@ -8,15 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // delegationMachineTrust gives s devices with machine at trust. The environment's todo link started a token send to
-// the machine, which reads s.devs (#6545): the devices are swapped only once that send is done.
+// the machine, which reads s.devs (#6545), and its first publish started the backfill's read of the to-dos, whose own
+// publish reads them too (#16344): the devices are swapped only once both are done.
 func delegationMachineTrust(t *testing.T, s *Service, machine, trust string) {
 	t.Helper()
 	tokenSendDone(t, s, machine)
+	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
 	d := newFleetDevs()
 	d.add(machine, "Computer").trust = trust
 	s.devs = d
@@ -116,6 +119,10 @@ func TestInboxAgentMachineTrust(t *testing.T) {
 				}
 				delegationMachineTrust(t, h.Service, machine, trust)
 				it := actionItem("event", time.Now())
+				it.Agent = &InboxAgent{State: AgentRunning, ProcessingTurn: "machine-trust"}
+				h.inbox.mu.Lock()
+				h.inbox.items[it.ID] = it
+				h.inbox.mu.Unlock()
 				mid, sid, err := h.startInboxAgent(context.Background(), cfg, it, "Handle this message")
 				if trust == "work" {
 					if (!errors.Is(err, errWorkAssistant) && !errors.Is(err, errNoInboxMachine)) || !definiteStartError(err) || h.f.made != 0 || len(h.f.prepared) != 0 {
@@ -133,13 +140,16 @@ func TestInboxAgentMachineTrust(t *testing.T) {
 
 func TestInboxDoesNotResumeOnWorkMachine(t *testing.T) {
 	h := agentHub(t)
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	ctx := context.Background()
 	delegationMachineTrust(t, h.Service, "work", "work")
 	it := actionItem("event", time.Now())
 	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "work", SessionID: "twin-session"}
+	h.inbox.mu.Lock()
 	h.inbox.items[it.ID] = it
+	h.inbox.mu.Unlock()
 	h.inbox.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: "Private update"}, true, time.Now())
-	h.originSet(ctx, "work", "twin-session", OriginInbox, it.ID)
+	h.originSet(ctx, "work", "twin-session", OriginInbox, it.ID, "")
 	if _, found := h.conversationsByEvent(ctx)[it.ID]; found {
 		t.Fatal("work conversation eligible for adoption")
 	}
@@ -151,8 +161,10 @@ func TestInboxDoesNotResumeOnWorkMachine(t *testing.T) {
 		t.Fatalf("failure = %q", it.Handling.Error)
 	}
 	// A running twin with no pending notes must also leave the active queue.
+	h.inbox.mu.Lock()
 	it.Agent.State, it.Agent.Pending = AgentRunning, nil
 	it.Handling.State = HandlingLooking
+	h.inbox.mu.Unlock()
 	h.sweepInboxAgents(ctx, InboxAgentConfig{Enabled: true}, time.Now())
 	if it.Handling.State != HandlingFailed {
 		t.Fatalf("still active: %+v", it.Handling)

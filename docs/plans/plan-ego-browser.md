@@ -65,9 +65,11 @@ Tools for the **assistant** (via the hub); descriptions live in `prompts/mcp/bro
 - `browser_run {machine, script, timeout_ms?}`: run a piece of ego JS on that Mac.
   - The node wraps the script before handing it to `ego-browser nodejs` (via stdin):
     - first `taskSpace("persona-<first 8 chars of the chat id>")`, so the same chat always lands in the same task space and refs stay valid across calls;
+    - downloads on the initial tab and tabs opened with `task.newPage()` go to Persona's browser downloads directory (`~/.persona/browser-downloads`);
     - then the user's script, and finally a JSON result;
     - on a throw, the output so far is returned together with the error, so nothing is lost to ego's "throw and lose the output" behavior.
 - `browser_look {machine, page?, full?}`: snapshot text of the current tab, plus a screenshot (`page.screenshot` writes a temp file, the node reads it back and converts to JPEG). Images are handled as with Cua: passed to the model as an image block, and the App draws it in the tool details.
+- `browser_fetch_download {machine, filename}`: retrieve a completed download by its exact filename. Persona returns its path or copies the file to the connected personal computer running the conversation.
 - **Write operations** (`browser_run`): allowed by default; the hub log only records the script's byte count and duration. With the plugin's "confirm on the phone before acting" on, an approval card pops up first.
 - **Cookies are not exposed as a tool**: the model never sees raw cookies and cannot import or export them.
 
@@ -110,7 +112,7 @@ Cookies are login credentials: having them means being logged in. Every step bel
 - **Who can import**: only the user's own full-permission devices (not read-only devices), through an explicit action in the App or on the web. The assistant, Agents, and plugin processes cannot start it; the hub exposes no interface for it to the model.
 - **Viewing and revoking**:
   - the machine page's "Browser logins" lists domains with cookies in ego (count, latest expiry, **no values**), aggregated by the node with `Network.getAllCookies`;
-  - each domain can be "cleared" (`Network.deleteCookies`), or everything at once;
+  - each domain can be "cleared" (`Network.deleteCookies`), several in one call (`?site=a&site=b`), or everything at once (`?all=1`); with more than three sites the page folds them behind one summary row that opens the whole list with search, order and multi-select (#5821, `docs/design/DESIGN_SYSTEM.md` ("Long lists on a detail page"));
   - both clearing and importing go into the audit log (who, which machine, which domains, how many).
 - **One shared profile**: ego's cookies are shared across the whole profile, so imported logins are also used when the user browses in ego themselves. For the alternative see item 3 of "To decide".
 
@@ -159,6 +161,7 @@ The user decided: go step by step, periodic screenshots first, cookies go into t
   - the task space is closed at the end of the test.
   - Opening the page takes about 0.3 s, snapshot plus screenshot about 0.1 s.
 - **Gotcha**: if the script's printed output contains even one NUL character, ego drops that call's entire output. The result line now uses a visible marker, `@@persona-browser@@`.
+- **Protocol compatibility (#1224)**: ordinary `browser_look` uses `page.snapshot({scope: "only_within_viewport"})`; `full: true` uses `full_page`. A returned result object with a nonempty `error` becomes a failed tool call even when the node RPC succeeded, while retaining its metadata and screenshot. Both changes require deploying the node to the Mac running ego and the hub respectively. The extension page's **Set Up** opens the existing per-Mac installation and first-run guide; it does not install anything by itself.
 
 ## Steps
 

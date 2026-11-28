@@ -1,7 +1,7 @@
 // Package host is what the node needs from a terminal host — where the terminals run (herdr, later Orca): its panes,
 // reading their screens, typing into them, opening and closing them. What runs inside a pane (Claude Code, Codex,
 // a compatible CLI) is the agent; telling agents apart, finding their sessions and judging their state stay in the node, on top
-// of any host (docs/plans/plan-orca-support.md).
+// of any host (docs/integrations/engines.md "The host layer").
 //
 // A host implements Host; everything else is an optional capability the node finds with a type assertion.
 package host
@@ -23,11 +23,20 @@ const (
 	HerdrCore = "herdr-core"
 	// Botmux is botmux, the Feishu topic ↔ AI CLI bridge: a pane is a botmux session, its id the session id.
 	Botmux = "botmux"
+	// Tern is Tern, Stencil's multiplexing terminal: a pane is a Tern block, its id the block's number (what Tern puts in
+	// the block's processes as TERN_PANE).
+	Tern = "tern"
+	// Rex is Rex, a multiplexing terminal: a pane is a terminal block, its id the block's full ID ("block:<uuid>", what
+	// Rex puts in the block's processes as REX_BLOCK).
+	Rex = "rex"
+	// Tmux is a tmux server the user opened: a pane is tmux's own id ("%11"), read and typed into through the tmux
+	// command. No space, slot or agent comes from it: a session running there is listed by claudebg.go (#2562).
+	Tmux = "tmux"
 )
 
 // Kinds are the host kinds a stored pane may be prefixed with; the list is fixed, not what a machine registers, so
 // a stored pane means the same everywhere.
-var Kinds = []string{Herdr, Orca, HerdrCore, Botmux}
+var Kinds = []string{Herdr, Orca, HerdrCore, Botmux, Tern, Rex, Tmux}
 
 // Host is what every terminal host provides. Pane ids in what it returns (Agent.PaneID, Created.Pane) are PaneRefs
 // of its own kind; the PaneRefs it is given are always of its kind.
@@ -57,7 +66,8 @@ type Host interface {
 	// PaneProcesses are the pids of a pane's foreground processes, claude first.
 	PaneProcesses(ctx context.Context, pane PaneRef) ([]int, error)
 	// PaneEnv is the environment variable that names the pane in the processes running in it ("HERDR_PANE_ID"): its
-	// value is the host's pane id (PaneRef.ID).
+	// value is the host's pane id (PaneRef.ID) — for classic herdr, in its own server; a named session's panes are
+	// qualified with the session the process's HERDR_SESSION names (herdr.PaneOf, node envPane) first.
 	PaneEnv() string
 }
 
@@ -75,6 +85,25 @@ type Watcher interface {
 // check: a draft and Claude's grey placeholder look the same without colors). A host without it keeps colors.
 type PlainScreen interface {
 	PlainScreen() bool
+}
+
+// Scrollbacker is a host whose "recent" read is the screen alone but which keeps a pane's earlier output apart from it
+// (Orca: terminal.read's output tail, and its log by cursor beyond that). The node pages what a client shows above
+// the screen from it (session.screen.before, session.screen "recent"); the node's own checks of a pane keep reading
+// its screen, which is what the pane shows.
+type Scrollbacker interface {
+	// Scrollback is up to lines (0: all it has) of the pane's output, oldest first, ending with what the program writes
+	// now; rows it redrew in place appear as they ended. None when nothing is above the screen (a program on the
+	// alternate screen). dropped: the pane wrote output older than the first line that is not available: the host let
+	// it go, or keeps it only in a form that does not line up with these lines.
+	Scrollback(ctx context.Context, pane PaneRef, lines int) (output []string, dropped bool, err error)
+}
+
+// QuickScreen is a host whose screen read is cheap enough to repeat several times a second while someone watches a
+// pane it cannot stream (Orca: one request on its local socket, answered from its own terminal emulator).
+// ScreenRefresh is the shortest gap a client should leave between reads then; a host without it is read once a second.
+type QuickScreen interface {
+	ScreenRefresh() time.Duration
 }
 
 // ScreenDriver is a host that may not drive its panes' terminals at all: when CanDriveScreen is false, Read, SendText
@@ -115,6 +144,15 @@ type Launcher interface {
 	Run(ctx context.Context, pane PaneRef, command string) error
 	// NameAgent names the agent running in a pane (shown by the host).
 	NameAgent(ctx context.Context, pane PaneRef, name string) error
+}
+
+// EnvLauncher is a Launcher that can start the new pane's shell with extra environment ("KEY=VALUE"): herdr's
+// workspace.create / tab.create env, the Herdr App's terminal.run env. The node opens an Agent's terminal this way so
+// the shell's own startup files can tell it from one the user opened (PERSONA_AGENT, #10111) and skip the questions
+// that would stop the start (#10365).
+type EnvLauncher interface {
+	CreateSpaceEnv(ctx context.Context, cwd, label string, env []string) (*Created, error)
+	CreateSlotEnv(ctx context.Context, space, cwd, label string, env []string) (*Created, error)
 }
 
 // Organizer renames and closes.
@@ -201,7 +239,7 @@ type FocusState struct {
 }
 
 // Focuser moves and reports the focus a host shares among its clients (herdr: pane.focus, and the focus events with
-// the snapshot's focused_* ids). The web's full herdr view follows it and moves it (docs/integrations/terminal.md "Focus sync").
+// the snapshot's focused_* ids). The web's full herdr view follows it and moves it (docs/integrations/terminal.md "Focus synchronization").
 type Focuser interface {
 	// Focused is what the host shows now; Pane is empty when the host does not say.
 	Focused(ctx context.Context) (FocusState, error)
@@ -243,6 +281,13 @@ type MouseEvent struct {
 // Mouser is a Control that takes mouse events beyond Click (herdr: terminal.mouse; docs/integrations/terminal.md "Mouse").
 type Mouser interface {
 	Mouse(MouseEvent) error
+}
+
+// Releaser is a Control that can end at a size: the pane resized to cols × rows, then given back (herdr: CloseAt). herdr
+// lays a released pane out at its own client's size only while one is attached, so the node gives back the size the
+// pane had before it took it (docs/integrations/terminal.md section 11).
+type Releaser interface {
+	CloseAt(cols, rows int)
 }
 
 // Redrawer is a Control that can be asked for a whole frame of the screen as it is, the programs seeing no change
@@ -298,11 +343,14 @@ type ReadOpts struct {
 	ANSI bool
 }
 
-// AgentSession is what an agent integration in the host reported about the pane's session (Kind "id": Value is the
-// session id; Kind "path": Value is the session's file, as herdr's pi integration reports it).
+// AgentSession is what an agent integration in the host reported about the pane's session. Source identifies the
+// reporting integration and Agent names the agent. Kind "id" carries the session ID in Value. Kind "path" carries
+// the session's file, as herdr's pi integration reports it.
 type AgentSession struct {
-	Kind  string
-	Value string
+	Source string
+	Agent  string
+	Kind   string
+	Value  string
 }
 
 // Agent is one pane as the node sees it: where it is, and the agent running in it with its state and session when the
@@ -314,11 +362,18 @@ type Agent struct {
 	// Name is the agent's name in the host (NameAgent).
 	Name string
 	// AgentStatus is the host's state for the agent (proto.Status*), "" when it has none.
-	AgentStatus   string
-	Cwd           string
-	ForegroundCwd string
-	// PaneID is the pane as a PaneRef string (String): a herdr pane id as is.
+	AgentStatus    string
+	Cwd            string
+	ForegroundCwd  string
+	ForegroundPID  int
+	ForegroundArgv []string
+	// PaneID is the pane as a PaneRef string (String): a herdr pane id as is ("@<session>:<id>" for a named herdr
+	// session's, herdr.QualifyID).
 	PaneID string
+	// ParentPaneID is the pane that started this one as a PaneRef string (String), "" when the host says it belongs to
+	// none. A host that knows its panes' parent (herdr-core's terminal.parent) reports it: the node draws the session
+	// under its parent's while both are listed (linkHerdrChildren).
+	ParentPaneID string
 	// TabID, WorkspaceID: the host's slot and space ids.
 	TabID       string
 	WorkspaceID string
@@ -390,6 +445,14 @@ type Space struct {
 	Branch string
 	// ParentID is the space this one is nested under in the host (Orca: a child worktree's parent); empty at the top.
 	ParentID string
+	// DisplayName is the host's user-visible title; Label retains its existing session/pin identity.
+	DisplayName string
+	// Project placement is separate from workspace lineage: several roots can share one project.
+	ProjectID, ProjectName, ProjectPath string
+	IsMain                              *bool
+	Unread                              *bool
+	SidebarStatus, WorkspaceKind        string
+	Head                                string
 }
 
 // Slot holds panes inside a space (herdr: a tab).
@@ -418,6 +481,8 @@ type Created struct {
 	SpaceID string // set by CreateSpace
 	SlotID  string
 	Pane    PaneRef
+	// Shell is the shell actually opened by the host, when reported by its launch API.
+	Shell string
 	// Path and Branch: the checkout CreateWorktree made, when the host chose them rather than taking the asked ones
 	// (Orca puts it under its own workspace directory); empty when they are the asked ones.
 	Path, Branch string

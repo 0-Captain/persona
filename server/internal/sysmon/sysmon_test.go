@@ -3,6 +3,7 @@ package sysmon
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,6 +39,38 @@ func TestProcStatCPU(t *testing.T) {
 	}
 	if v := cpuPercent(all1, all0); v != nil {
 		t.Fatalf("counter went back but got %v", *v)
+	}
+}
+
+// Busy is total - idle - iowait and iowait may decrease (proc(5)), so busy can grow by more than total: that is a
+// counter going backwards (no reading), not a CPU above 100%.
+func TestCPUPercentCounterBackwards(t *testing.T) {
+	_, cores0, _ := parseProcStat([]byte("cpu  200 0 100 600 100 0 0 0\ncpu0 100 0 50 300 50 0 0 0\ncpu1 100 0 50 300 50 0 0 0\n"))
+	_, cores1, _ := parseProcStat([]byte("cpu  300 0 110 630 50 0 0 0\ncpu0 120 0 60 320 50 0 0 0\ncpu1 180 0 50 310 0 0 0 0\n"))
+	if len(cores0) != 2 || len(cores1) != 2 {
+		t.Fatalf("cores %d %d", len(cores0), len(cores1))
+	}
+	show := func(v *float64) string {
+		if v == nil {
+			return "nil"
+		}
+		return fmt.Sprint(*v)
+	}
+	for _, tc := range []struct {
+		name      string
+		prev, cur cpuTimes
+		want      *float64
+	}{
+		{"idle and iowait went back", jiffies(strings.Fields("10 0 10 50 30 0 0 0")), jiffies(strings.Fields("40 0 20 60 0 0 0 0")), nil},
+		{"one core's iowait went back", cores0[1], cores1[1], nil},
+		{"the other core", cores0[0], cores1[0], ptr(60)},
+		{"normal delta", cpuTimes{busy: 10, total: 100}, cpuTimes{busy: 35, total: 200}, ptr(25)},
+		{"fully busy", cpuTimes{busy: 10, total: 100}, cpuTimes{busy: 110, total: 200}, ptr(100)},
+		{"fully idle", cpuTimes{busy: 10, total: 100}, cpuTimes{busy: 10, total: 200}, ptr(0)},
+	} {
+		if got := cpuPercent(tc.prev, tc.cur); show(got) != show(tc.want) {
+			t.Errorf("%s: cpuPercent(%+v, %+v) = %s, want %s", tc.name, tc.prev, tc.cur, show(got), show(tc.want))
+		}
 	}
 }
 
@@ -137,6 +170,21 @@ func TestHardwareNames(t *testing.T) {
 	if m := profilerModel(fixture(t, "system_profiler")); m != "Mac Studio" {
 		t.Fatalf("model = %q", m)
 	}
+	// The IORegistry's name, as system_profiler's Model Name has it (#6028).
+	if m := ioregModel(fixture(t, "ioreg_product")); m != "Mac Studio" {
+		t.Fatalf("ioreg model = %q", m)
+	}
+	for _, c := range [][2]string{
+		{`  "product-name" = <"MacBook Air (13-inch, M2, 2022)">`, "MacBook Air"},
+		{`  "product-name" = <"Mac mini">`, "Mac mini"},
+		{`  "product-name" = <4d6163>`, ""}, // data that is not a string
+		{`  "product-description" = <"Mac Studio (2022)">`, ""},
+		{"", ""},
+	} {
+		if got := ioregModel([]byte(c[0])); got != c[1] {
+			t.Errorf("ioreg %q = %q, want %q", c[0], got, c[1])
+		}
+	}
 }
 
 func TestVMStat(t *testing.T) {
@@ -162,6 +210,12 @@ func TestVMStat(t *testing.T) {
 	}
 	if n, ok := abbreviated("12456M"); !ok || n != 12456<<20 {
 		t.Fatalf("abbreviated = %d", n)
+	}
+	// A header cut off after "page size of " is not a header (it used to index an empty field list and panic).
+	for _, line := range []string{"Mach Virtual Memory Statistics: (page size of ", "page size of    "} {
+		if n, ok := parseVMStatHeader(line); ok || n != 0 {
+			t.Fatalf("parseVMStatHeader(%q) = %d, %v", line, n, ok)
+		}
 	}
 }
 
@@ -311,5 +365,118 @@ func TestLoadAverage(t *testing.T) {
 		if v != 0 {
 			t.Fatalf("LoadAverage = %v on %s, want 0", v, runtime.GOOS)
 		}
+	}
+}
+
+func TestParsePowerSupplies(t *testing.T) {
+	// Desktop or AC-only: no Battery entry -> nil, nil.
+	if pct, chg := parsePowerSupplies([]powerSupply{{Type: "Mains", Status: "1"}}); pct != nil || chg != nil {
+		t.Fatalf("mains only = (%v, %v)", pct, chg)
+	}
+	// Peripheral battery (scope=Device) must be ignored.
+	if pct, chg := parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Scope: "Device", Present: "1", Capacity: "55", Status: "Discharging"},
+	}); pct != nil || chg != nil {
+		t.Fatalf("peripheral battery = (%v, %v)", pct, chg)
+	}
+	// Absent battery (present=0) must be ignored.
+	if pct, chg := parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Present: "0", Capacity: "0", Status: "Unknown"},
+	}); pct != nil || chg != nil {
+		t.Fatalf("absent battery = (%v, %v)", pct, chg)
+	}
+	// Laptop battery with capacity.
+	pct, chg := parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Scope: "System", Present: "1", Capacity: "82", Status: "Discharging"},
+		{Type: "Battery", Scope: "Device", Present: "1", Capacity: "15", Status: "Discharging"},
+	})
+	if pct == nil || *pct != 82 || chg == nil || *chg {
+		t.Fatalf("laptop = (%v, %v)", pct, chg)
+	}
+	// Energy fallback and Charging status.
+	pct, chg = parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Present: "1", EnergyNow: "25000000", EnergyFull: "50000000", Status: "Charging"},
+	})
+	if pct == nil || *pct != 50 || chg == nil || !*chg {
+		t.Fatalf("energy fallback = (%v, %v)", pct, chg)
+	}
+	// Charge fallback and Full status.
+	pct, chg = parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Present: "1", ChargeNow: "4000", ChargeFull: "4000", Status: "Full"},
+	})
+	if pct == nil || *pct != 100 || chg == nil || *chg {
+		t.Fatalf("charge fallback = (%v, %v)", pct, chg)
+	}
+}
+
+func TestParseTermuxBatteryStatus(t *testing.T) {
+	if pct, chg := parseTermuxBatteryStatus([]byte(`{"percentage":76,"status":"CHARGING"}`)); pct == nil || *pct != 76 || chg == nil || !*chg {
+		t.Fatalf("charging = (%v, %v)", pct, chg)
+	}
+	if pct, chg := parseTermuxBatteryStatus([]byte(`{"percentage":0,"status":"DISCHARGING"}`)); pct == nil || *pct != 0 || chg == nil || *chg {
+		t.Fatalf("zero pct = (%v, %v)", pct, chg)
+	}
+	if pct, _ := parseTermuxBatteryStatus([]byte(`{"status":"UNKNOWN"}`)); pct != nil {
+		t.Fatalf("missing pct = %v", *pct)
+	}
+	if pct, _ := parseTermuxBatteryStatus([]byte(`not json`)); pct != nil {
+		t.Fatalf("invalid json = %v", *pct)
+	}
+}
+
+func TestParsePmsetBatt(t *testing.T) {
+	// Mac mini / Mac Studio: no InternalBattery.
+	if pct, chg := parsePmsetBatt([]byte("Now drawing from 'AC Power'\n")); pct != nil || chg != nil {
+		t.Fatalf("desktop = (%v, %v)", pct, chg)
+	}
+	// MacBook discharging.
+	macBookDischarging := "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=12345)\t84%; discharging; 5:12 remaining present: true\n"
+	if pct, chg := parsePmsetBatt([]byte(macBookDischarging)); pct == nil || *pct != 84 || chg == nil || *chg {
+		t.Fatalf("discharging = (%v, %v)", pct, chg)
+	}
+	// MacBook charging.
+	macBookCharging := "Now drawing from 'AC Power'\n -InternalBattery-0 (id=12345)\t92%; charging; 0:25 remaining present: true\n"
+	if pct, chg := parsePmsetBatt([]byte(macBookCharging)); pct == nil || *pct != 92 || chg == nil || !*chg {
+		t.Fatalf("charging = (%v, %v)", pct, chg)
+	}
+	// MacBook charged.
+	macBookCharged := "Now drawing from 'AC Power'\n -InternalBattery-0 (id=12345)\t100%; charged; 0:00 remaining present: true\n"
+	if pct, chg := parsePmsetBatt([]byte(macBookCharged)); pct == nil || *pct != 100 || chg == nil || *chg {
+		t.Fatalf("charged = (%v, %v)", pct, chg)
+	}
+}
+
+func TestSelectTempC(t *testing.T) {
+	// Invalid/virtual/RF probes only -> nil.
+	if got := selectTempC([]thermalReading{
+		{Name: "pa", MilliC: 48283},
+		{Name: "pa1", MilliC: 48698},
+		{Name: "sdr0-pa", MilliC: 45000},
+		{Name: "bcl-warn", MilliC: -273000},
+		{Name: "ibat0", MilliC: 50000},
+		{Name: "vbat", MilliC: 42000},
+		{Name: "cpu-0-0", MilliC: 0},
+		{Name: "cpu-0-1", MilliC: -273000},
+		{Name: "cpu-0-2", MilliC: 130000},
+	}); got != nil {
+		t.Fatalf("invalid probes = %v", *got)
+	}
+	// Prefers CPU/SoC/Package over aoss/acpitz.
+	got := selectTempC([]thermalReading{
+		{Name: "pa", MilliC: 90000},
+		{Name: "aoss-0", MilliC: 56300},
+		{Name: "cpuss-0", MilliC: 59400},
+		{Name: "cpu-1-7", MilliC: 62100},
+	})
+	if got == nil || *got != 62.1 {
+		t.Fatalf("cpu temp = %v, want 62.1", got)
+	}
+	// x86_pkg_temp / Package id 0 must not be excluded by "pa*" rule.
+	got = selectTempC([]thermalReading{
+		{Name: "coretemp", Label: "Package id 0", MilliC: 54500},
+		{Name: "acpitz", MilliC: 40000},
+	})
+	if got == nil || *got != 54.5 {
+		t.Fatalf("package temp = %v, want 54.5", got)
 	}
 }

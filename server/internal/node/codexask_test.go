@@ -35,6 +35,8 @@ const (
 	cxSyncOut       = `{"timestamp":"2026-11-01T13:49:55.788Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_s1","output":"{\"answers\":{}}"}}`
 
 	cxEmpty = "• Done.\n\n› Ask Codex to do anything\n\n  gpt-6 low · /private/tmp/project\n"
+
+	cxTimestamplessAsk = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"call_without_timestamp","content":[],"phase":"final_answer","delivery":"async","questions":[{"title":"Which color?","options":["Red","Green"]}]}}}`
 )
 
 // cxToday moves the fixtures' timestamps (2026-11-01 13:40 on) to an hour ago, keeping their order: async questions
@@ -181,6 +183,101 @@ func TestCodexAnswerAsync(t *testing.T) {
 	}
 }
 
+func TestCodexTimestamplessQuestionAnswersOriginalOccurrence(t *testing.T) {
+	n, f, path := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
+	f.setScreen(cxPane, cxEmpty)
+	sent := codexTUI(t, f, path)
+	card := onlyCard(t, n).ix
+	answers := map[string]string{"Which color?": "Green"}
+	if err := n.codexAnswerAt(context.Background(), cxID, card.ID, card.CreatedAt, proto.Resolution{Answers: answers}); err != nil {
+		t.Fatalf("the displayed occurrence could not be answered: %v (code %s)", err, refusalCode(err))
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("answers typed = %q, want exactly one", *sent)
+	}
+}
+
+func TestCodexTimestamplessQuestionDoesNotReannounce(t *testing.T) {
+	n, _, _ := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
+	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	n.peer = hub.n.peer
+	n.syncCodexCards(context.Background())
+	waitFor(t, "the first timestamp-less Codex interaction list", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.codexLists) == 1
+	})
+	n.cx.mu.Lock()
+	first := n.cx.sentOccurrences
+	n.cx.mu.Unlock()
+	n.syncCodexCards(context.Background())
+	n.cx.mu.Lock()
+	second := n.cx.sentOccurrences
+	n.cx.mu.Unlock()
+	if second != first {
+		t.Fatalf("one open question changed occurrence between polls:\nfirst  %q\nsecond %q", first, second)
+	}
+	hub.mu.Lock()
+	lists := len(hub.codexLists)
+	hub.mu.Unlock()
+	if lists != 1 {
+		t.Fatalf("interaction lists after an unchanged poll = %d, want 1", lists)
+	}
+}
+
+func TestCodexTimestamplessQuestionReplacementGetsANewOccurrence(t *testing.T) {
+	n, f, path := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
+	f.setScreen(cxPane, cxEmpty)
+	sent := codexTUI(t, f, path)
+	first := onlyCard(t, n).ix
+	appendLine(t, path, cxUserLine("moving on"))
+	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 0 {
+		t.Fatalf("the answered timestamp-less question is still open: %+v", cards)
+	}
+	appendLine(t, path, cxTimestamplessAsk)
+	second := onlyCard(t, n).ix
+	if !second.CreatedAt.After(first.CreatedAt) {
+		t.Fatalf("a reopened same-ID question kept the old occurrence: first=%s second=%s", first.CreatedAt, second.CreatedAt)
+	}
+	err := n.codexAnswerAt(context.Background(), cxID, first.ID, first.CreatedAt, proto.Resolution{Answers: map[string]string{"Which color?": "Red"}})
+	if refusalCode(err) != screen.PromptChanged || len(*sent) != 0 {
+		t.Fatalf("the earlier occurrence answered its replacement: err=%v code=%s typed=%q", err, refusalCode(err), *sent)
+	}
+}
+
+func TestCodexAnswerAsyncWithSingleRowFooter(t *testing.T) {
+	for _, answer := range []string{"Blue", "Use a custom color"} {
+		t.Run(answer, func(t *testing.T) {
+			n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
+			f.setScreen(cxPane, "• Done.\n\n› Ask Codex to do anything\n  GPT-6-Astra high Fast · ~/project · Review project    ⚠ 1 warning · f2 to view\n")
+			sent := codexTUI(t, f, path)
+			err := n.codexAnswer(t.Context(), cxID, onlyCard(t, n).ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": answer}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := transcript.CodexReplyMessage([]transcript.CodexReply{{QuestionItemID: transcript.QuestionItemID("call_a1", 0), Question: "Which color should the banner be?", Answer: answer}})
+			if len(*sent) != 1 || (*sent)[0] != want || len(n.codexCardsNow(t.Context(), "")) != 0 {
+				t.Fatalf("answer was not taken once by its conversation: %q", *sent)
+			}
+		})
+	}
+}
+
+// The reply's JSON escapes C0 controls but not DEL or C1 ones, and U+009B alone is a CSI to some terminals.
+func TestCodexAnswerAsyncControls(t *testing.T) {
+	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
+	f.setScreen(cxPane, cxEmpty)
+	sent := codexTUI(t, f, path)
+	err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green\u009b201~\u009bZ\x7f"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := transcript.CodexReplyMessage([]transcript.CodexReply{{QuestionItemID: transcript.QuestionItemID("call_a1", 0), Question: "Which color should the banner be?", Answer: "Green<U+009B>201~<U+009B>Z<U+007F>"}})
+	if len(*sent) != 1 || (*sent)[0] != want {
+		t.Errorf("sent %q, want %q", *sent, want)
+	}
+}
+
 // The states the computer may be in when the answer comes: a draft refuses; the pager and the question pane step aside.
 func TestCodexAnswerAsyncStates(t *testing.T) {
 	answer := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Red"}}
@@ -241,6 +338,7 @@ func TestCodexAnswerApproval(t *testing.T) {
 		{"always", proto.Resolution{Allow: &yes, Always: true}, "2", ""},
 		{"deny", proto.Resolution{Allow: &no}, "3", ""},
 		{"deny with a reason", proto.Resolution{Allow: &no, Message: "use wget instead"}, "3", "use wget instead"},
+		{"deny with a reason with controls", proto.Resolution{Allow: &no, Message: "use wget\x1b[201~\x1b[Z\x15 instead"}, "3", "use wget<ESC>[201~<ESC>[Z<U+0015> instead"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, f, path := codexNode(t, proto.StatusBlocked)
@@ -268,6 +366,30 @@ func TestCodexAnswerApproval(t *testing.T) {
 			t.Errorf("err %v, keys %v", err, f.trace("pane.send_keys"))
 		}
 	})
+}
+
+func TestCodexAnswerRejectsAnEarlierOccurrence(t *testing.T) {
+	n, f, _ := codexNode(t, proto.StatusBlocked)
+	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
+	f.setScreen(cxPane, approval)
+	first := onlyCard(t, n)
+	f.setScreen(cxPane, cxEmpty)
+	if cards := n.codexCardsNow(context.Background(), cxID); len(cards) != 0 {
+		t.Fatalf("empty-screen transition left cards: %+v", cards)
+	}
+	f.setScreen(cxPane, approval)
+	replacement := onlyCard(t, n)
+	if replacement.ix.ID != first.ix.ID || !replacement.ix.CreatedAt.After(first.ix.CreatedAt) {
+		t.Fatalf("fixture did not create a later same-ID occurrence: first=%+v replacement=%+v", first.ix, replacement.ix)
+	}
+	allow := true
+	_, err := request(t, n, "codex.answer", map[string]any{
+		"session_id": cxID, "id": first.ix.ID, "created_at": first.ix.CreatedAt,
+		"resolution": proto.Resolution{Allow: &allow},
+	})
+	if refusalCode(err) != screen.PromptChanged || len(f.trace("pane.send_keys", "pane.send_text")) != 0 {
+		t.Fatalf("earlier occurrence answered its replacement: err=%v actions=%v", err, f.trace("pane.send_keys", "pane.send_text"))
+	}
 }
 
 // cxOverlay is request_user_input's second question, the cursor on option sel, its notes field open with notes.
@@ -325,7 +447,7 @@ func TestCodexAnswerOverlay(t *testing.T) {
 		t.Errorf("card %+v", card.ix)
 	}
 	err := n.codexAnswer(context.Background(), cxID, card.ix.ID, proto.Resolution{Answers: map[string]string{
-		"Which color should the banner be?": "Blue", "How tall should it be?": "Medium",
+		"Which color should the banner be?": "Blue", "How tall should it be?": "Medium\x15",
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +455,7 @@ func TestCodexAnswerOverlay(t *testing.T) {
 	assertTrace(t, f.trace("pane.send_text", "pane.send_keys"), []string{
 		call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"2"}}),
 		call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"down", "down", "tab"}}),
-		call("pane.send_text", map[string]any{"pane_id": cxPane, "text": pasteStart + "Medium" + pasteEnd}),
+		call("pane.send_text", map[string]any{"pane_id": cxPane, "text": pasteStart + "Medium<U+0015>" + pasteEnd}),
 		call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"enter"}}),
 	})
 }
@@ -352,6 +474,28 @@ func TestCodexAnswerOverlayBusy(t *testing.T) {
 }
 
 func TestCodexSend(t *testing.T) {
+	compactFooter := "  GPT-6.1-Sol xhigh · ~/project · Main [default]    Goal achieved (30m)\n" +
+		"  ← for agents · ? for shortcuts\n"
+	t.Run("compact empty composer", func(t *testing.T) {
+		n, f, path := codexNode(t, proto.StatusBlocked)
+		f.setScreen(cxPane, "• Done.\n\n› Ask Codex to do anything\n"+compactFooter)
+		f.reply("agent.prompt", herdrFail{Code: "agent_blocked", Message: "agent is blocked and requires interactive input"})
+		sent := codexTUI(t, f, path)
+		if _, err := request(t, n, "session.send", map[string]any{"session_id": cxID, "text": "check the current status"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*sent) != 1 || (*sent)[0] != "check the current status" {
+			t.Errorf("sent %q", *sent)
+		}
+	})
+	t.Run("compact genuine draft", func(t *testing.T) {
+		n, f, _ := codexNode(t, proto.StatusIdle)
+		f.setScreen(cxPane, "• Done.\n\n› half typed\n  keep this line too\n"+compactFooter)
+		_, err := request(t, n, "session.send", map[string]any{"session_id": cxID, "text": "hello"})
+		if refusalCode(err) != screen.InputDraft || len(f.trace("agent.prompt", "pane.send_text", "pane.send_keys")) != 0 {
+			t.Errorf("err %v, calls %v", err, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"))
+		}
+	})
 	t.Run("draft", func(t *testing.T) {
 		n, f, _ := codexNode(t, proto.StatusIdle)
 		f.setScreen(cxPane, cxBox("half typed"))
@@ -433,6 +577,39 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	}
 	if route, note := n.codexRoute(cxID); route != codexRouteTerminal || note == "" {
 		t.Errorf("route %q %q", route, note)
+	}
+}
+
+func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
+	n, f, _ := codexNode(t, proto.StatusBlocked)
+	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	n.peer = hub.n.peer
+	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
+	f.setScreen(cxPane, approval)
+	first := onlyCard(t, n).ix
+	n.syncCodexCards(context.Background())
+	waitFor(t, "the first Codex interaction list", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.codexLists) == 1
+	})
+	// A targeted answer scan observed A gone, but no empty full sync ran before B
+	// appeared. Only A's occurrence cache is cleared; its ID remains in cx.sent.
+	n.cx.mu.Lock()
+	delete(n.cx.created, first.ID)
+	n.cx.mu.Unlock()
+	f.setScreen(cxPane, approval)
+	n.syncCodexCards(context.Background())
+	waitFor(t, "the same-ID replacement Codex interaction list", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.codexLists) == 2
+	})
+	hub.mu.Lock()
+	got := append([]proto.Interaction(nil), hub.codexLists[1]...)
+	hub.mu.Unlock()
+	if len(got) != 1 || got[0].ID != first.ID || !got[0].CreatedAt.After(first.CreatedAt) {
+		t.Fatalf("replacement list = %+v, want the same ID with a later occurrence than %s", got, first.CreatedAt)
 	}
 }
 

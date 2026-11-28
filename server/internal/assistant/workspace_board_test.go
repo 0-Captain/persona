@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ type memoryBoardStore struct {
 }
 
 func newMemoryBoardStore() *memoryBoardStore {
-	return &memoryBoardStore{state: workspaceboard.Default(), snapshots: map[string]db.WorkspaceSnapshotRow{}}
+	return &memoryBoardStore{Store: &memStore{}, state: workspaceboard.Default(), snapshots: map[string]db.WorkspaceSnapshotRow{}}
 }
 func (s *memoryBoardStore) WorkspaceBoard(context.Context) (workspaceboard.State, error) {
 	s.mu.Lock()
@@ -75,6 +76,8 @@ type boardDevs struct {
 type boardDev struct {
 	id       string
 	online   bool
+	home     string
+	homeReal string
 	sessions []proto.Session
 	fn       func(ctx context.Context, method string, raw json.RawMessage) (any, error)
 }
@@ -108,15 +111,23 @@ func (d *boardDevs) List() []devices.Summary {
 	out := []devices.Summary{}
 	for _, id := range d.order {
 		if m := d.machines[id]; m != nil {
-			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online})
+			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online, Home: m.home, HomeReal: m.homeReal})
 		}
 	}
 	return out
 }
+func (d *boardDevs) Summary(id string) (devices.Summary, bool) {
+	return summaryIn(d.List(), d.Canonical(id))
+}
 func (d *boardDevs) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
+func (d *boardDevs) ConnectedAt(string) time.Time { return time.Time{} }
 
+func (d *boardDevs) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
+	list, ok := d.Sessions(id)
+	return append(dst, list...), ok
+}
 func (d *boardDevs) Sessions(id string) ([]proto.Session, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -225,9 +236,6 @@ func directoryNode(_ context.Context, method string, raw json.RawMessage) (any, 
 		return nil, errors.New("unexpected operation: " + method)
 	}
 }
-
-// roleAnswer is an answer-only device (a watch): it may read the board, not change it.
-const roleAnswer = "answer"
 
 func TestWorkspaceBoardMetadataNeverExecutesSession(t *testing.T) {
 	store := newMemoryBoardStore()
@@ -489,6 +497,123 @@ func TestWorkspaceBoardLateMachineAlias(t *testing.T) {
 	}
 }
 
+func TestWorkspacesFailedSourcesKeepQualifiedAliasSnapshot(t *testing.T) {
+	store := newMemoryBoardStore()
+	main, unread := true, false
+	cached := []proto.Workspace{
+		{ID: "retained", Source: "orca", SourceID: "retained", Title: "Retained", Cwd: "/work/retained/.",
+			ParentSourceID: "root", ProjectID: "project", ProjectName: "Project", ProjectPath: "/work/project",
+			IsMain: &main, Unread: &unread, SidebarStatus: "working", WorkspaceKind: "worktree", Head: "example", Index: 3,
+			Branch: "topic", Online: true, Available: true, LastSeen: "2026-01-01T00:00:00Z"},
+		{ID: "current", Source: "orca", SourceID: "current", Title: "Old title", Cwd: "/work/current"},
+		{ID: "legacy", MachineID: "alias", Title: "Legacy", Cwd: "/work/legacy/.", LastSeen: "2026-01-01T00:00:00Z"},
+		{ID: "removed", Source: "herdr", SourceID: "removed", Title: "Removed", Cwd: "/work/removed"},
+	}
+	cached[0] = qualifyWorkspace("alias", cached[0])
+	cached[1] = qualifyWorkspace("alias", cached[1])
+	raw, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The latest alias catalog wins even when an older canonical snapshot was listed first.
+	store.snapshots["canonical"] = db.WorkspaceSnapshotRow{MachineID: "canonical", Data: json.RawMessage(`[]`), UpdatedAt: time.Unix(1, 0)}
+	store.snapshots["alias"] = db.WorkspaceSnapshotRow{MachineID: "alias", Data: raw, UpdatedAt: time.Unix(2, 0)}
+	d := newBoardDevs()
+	d.absorbed["alias"] = "canonical"
+	current := proto.Workspace{ID: "current", Source: "orca", SourceID: "current", Title: "Current", Cwd: "/work/current", Available: true}
+	d.add("canonical", func(context.Context, string, json.RawMessage) (any, error) {
+		return proto.WorkspacesResponse{Workspaces: []proto.Workspace{current}, Errors: []proto.WorkspaceSourceError{
+			{Source: "orca", Error: "catalog unavailable"}, {Source: "workspace", Error: "catalog unavailable"},
+		}}, nil
+	})
+	s, _ := newBoardService(t, store, d)
+	read := func(t *testing.T, service *Service, expectedErrors int) map[string]proto.Workspace {
+		t.Helper()
+		w := boardCall(service, "GET", "/api/v1/workspaces", "", roleFull)
+		var response struct {
+			Workspaces []proto.Workspace         `json:"workspaces"`
+			Errors     []workspaceDiscoveryError `json:"errors"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != 200 {
+			t.Fatalf("workspace catalog: HTTP %d, error %v, body %s", w.Code, err, w.Body)
+		}
+		if len(response.Workspaces) != 3 || len(response.Errors) != expectedErrors {
+			t.Fatalf("workspace catalog lost cached rows or errors: %s", w.Body)
+		}
+		for _, failure := range response.Errors {
+			if failure.MachineID != "canonical" {
+				t.Fatalf("failure retained an alias: %+v", failure)
+			}
+		}
+		out := map[string]proto.Workspace{}
+		for _, item := range response.Workspaces {
+			out[item.ID] = item
+		}
+		return out
+	}
+	got := read(t, s, 2)
+	want := map[string]proto.Workspace{}
+	for _, item := range []proto.Workspace{current, cached[0], cached[2]} {
+		item = qualifyWorkspace("canonical", item)
+		item.Online = true
+		if item.SourceID == "current" {
+			item.LastSeen = got[item.ID].LastSeen
+			if _, err := time.Parse(time.RFC3339Nano, item.LastSeen); err != nil {
+				t.Fatal("current workspace lost its discovery time")
+			}
+		} else {
+			item.Available = false
+		}
+		want[item.ID] = item
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("qualified failed-source catalog: got %+v, want %+v", got, want)
+	}
+	// Qualification must precede duplicate checks, not just final response encoding: the stored catalog has no
+	// second copy of the current row, preserves Orca metadata and drops the successful source's deleted space.
+	var persisted []proto.Workspace
+	if err := json.Unmarshal(store.snapshots["canonical"].Data, &persisted); err != nil || len(persisted) != len(want) {
+		t.Fatalf("persisted catalog has duplicate or missing rows: %+v, error %v", persisted, err)
+	}
+	for _, item := range persisted {
+		if !reflect.DeepEqual(item, want[item.ID]) {
+			t.Fatalf("persisted workspace differs: %+v", item)
+		}
+	}
+	if string(store.snapshots["alias"].Data) != string(raw) {
+		t.Fatal("projecting an alias changed its durable snapshot")
+	}
+	saved := string(store.snapshots["canonical"].Data)
+	for _, c := range []struct {
+		name   string
+		online bool
+		errors int
+	}{{"offline restart", false, 0}, {"failed catalog restart", true, 1}} {
+		t.Run(c.name, func(t *testing.T) {
+			rd := newBoardDevs()
+			rd.absorbed["alias"] = "canonical"
+			if c.online {
+				rd.add("canonical", func(context.Context, string, json.RawMessage) (any, error) {
+					return nil, errors.New("catalog unavailable")
+				})
+			} else {
+				rd.add("canonical", nil)
+			}
+			restarted, _ := newBoardService(t, store, rd)
+			got := read(t, restarted, c.errors)
+			for id, item := range want {
+				item.Online, item.Available = c.online, false
+				if !reflect.DeepEqual(got[id], item) {
+					t.Fatalf("restart changed cached metadata or identity: got %+v, want %+v", got[id], item)
+				}
+			}
+			if string(store.snapshots["canonical"].Data) != saved {
+				t.Fatal("an unavailable node rewrote its last successful snapshot")
+			}
+		})
+	}
+}
+
 func TestWorkspacesUseVerifiedSessionDirectory(t *testing.T) {
 	d := newBoardDevs()
 	s, _ := newBoardService(t, newMemoryBoardStore(), d)
@@ -514,5 +639,132 @@ func TestWorkspaceBoardSettingsBodyLimit(t *testing.T) {
 	w := boardCall(s, "PUT", "/api/v1/workspace-board/settings", body, roleFull)
 	if w.Code != 413 || !strings.Contains(w.Body.String(), proto.CodeTooLarge) {
 		t.Fatalf("oversized settings body: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestPaseoWorkspacePinsSurviveSnapshotsAndClearOnRefresh(t *testing.T) {
+	store := newMemoryBoardStore()
+	d := newBoardDevs()
+	pin := "2026-11-16T13:00:00Z"
+	d.add("laptop", func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method != "workspaces.list" {
+			return nil, errors.New("unexpected workspace mutation")
+		}
+		return proto.WorkspacesResponse{Workspaces: []proto.Workspace{
+			{ID: "pinned", Source: "paseo", SourceID: "pinned", ProjectID: "project", Cwd: "/w/app", PinnedAt: pin, Available: true},
+			{ID: "sibling", Source: "paseo", SourceID: "sibling", ProjectID: "project", Cwd: "/w/app", Available: true},
+		}}, nil
+	})
+	s, _ := newBoardService(t, store, d)
+	read := func(service *Service) []proto.Workspace {
+		t.Helper()
+		w := boardCall(service, "GET", "/api/v1/workspaces", "", roleFull)
+		var result proto.WorkspacesResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Workspaces) != 2 {
+			t.Fatalf("workspace catalog: %d %s", w.Code, w.Body)
+		}
+		return result.Workspaces
+	}
+	assertPin := func(rows []proto.Workspace, expected string) {
+		t.Helper()
+		for _, w := range rows {
+			want := ""
+			if w.SourceID == "pinned" {
+				want = expected
+			}
+			if w.PinnedAt != want || w.MachineID != "laptop" || w.Source != "paseo" {
+				t.Fatalf("native pin lost or assigned to its sibling: %+v", w)
+			}
+		}
+	}
+	assertPin(read(s), pin)
+	d.setOnline("laptop", false)
+	restarted, _ := newBoardService(t, store, d)
+	assertPin(read(restarted), pin)
+	pin = ""
+	d.setOnline("laptop", true)
+	assertPin(read(restarted), "")
+	d.setOnline("laptop", false)
+	assertPin(read(restarted), "")
+}
+
+func TestWorkspacesHiddenByDirectoryFlagPreservesBoardCardsAndAvoidsStaleSnapshots(t *testing.T) {
+	store := newMemoryBoardStore()
+	d := newBoardDevs()
+	dev := d.add("laptop", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case "workspaces.list":
+			return proto.WorkspacesResponse{Workspaces: []proto.Workspace{
+				{ID: "hidden-hide", Source: "codex_app", SourceID: "p-hide", Title: "Hidden", Cwd: "/work/secret/app", Available: true},
+				{ID: "hidden-home", Source: "claude_desktop", SourceID: "p-home", Title: "HomeSecret", Cwd: "/data/home/u/.private/proj", Available: true},
+				{ID: "hidden-block", Source: "herdr", SourceID: "w-block", Title: "Blocked", Cwd: "/work/blocked/job", Available: true},
+				{ID: "visible", Source: "herdr", SourceID: "w-visible", Title: "Visible", Cwd: "/work/visible", Available: true},
+				{ID: "disabled", Source: "herdr", SourceID: "w-disabled", Title: "Disabled", Cwd: "/work/disabled", Available: true},
+				{ID: "spoofed", Source: "herdr", SourceID: "w-spoofed", Title: "Spoofed", Cwd: "/work/open", Available: true, HiddenByDirectory: true},
+			}}, nil
+		case "workspace.resolve":
+			return proto.Workspace{ID: "/work/secret/app", Source: "directory", SourceID: "/work/secret/app", Title: "Hidden", Cwd: "/work/secret/app", Available: true}, nil
+		case "fs.stat":
+			return map[string]any{"stats": []map[string]string{{"path": "/work/secret/app", "kind": "dir"}}}, nil
+		default:
+			return nil, errors.New("unexpected method: " + method)
+		}
+	})
+	dev.home, dev.homeReal = "/home/u", "/data/home/u"
+	s, _ := newBoardService(t, store, d)
+	dirs := &memAgentDirs{rules: map[string][]proto.HiddenAgentDir{}}
+	s.agentDirs = dirs
+	dirs.set(t, "laptop",
+		proto.HiddenAgentDir{Pattern: "/work/secret", Enabled: true, Action: proto.AgentDirHide},
+		proto.HiddenAgentDir{Pattern: "~/.private", Enabled: true, Action: proto.AgentDirHide},
+		proto.HiddenAgentDir{Pattern: "/work/blocked/*", Enabled: true, Action: proto.AgentDirBlock},
+		proto.HiddenAgentDir{Pattern: "/work/disabled", Enabled: false, Action: proto.AgentDirHide},
+	)
+	// Explicit Workspace Board card bound to a hidden folder still binds and reports availability.
+	st := boardState(t, boardCall(s, "POST", "/api/v1/workspace-board", `{"revision":0,"action":"add_card","machine_id":"laptop","cwd":"/work/secret/app","column_id":"todo"}`, roleFull))
+	if len(st.Cards) != 1 || st.Cards[0].Cwd != "/work/secret/app" {
+		t.Fatalf("board card binding broke: %+v", st)
+	}
+	readFlags := func() map[string]proto.Workspace {
+		t.Helper()
+		w := boardCall(s, "GET", "/api/v1/workspaces", "", roleFull)
+		if w.Code != 200 {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+		}
+		var resp proto.WorkspacesResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		bySourceID := map[string]proto.Workspace{}
+		for _, item := range resp.Workspaces {
+			bySourceID[item.SourceID] = item
+		}
+		return bySourceID
+	}
+	got := readFlags()
+	if !got["p-hide"].HiddenByDirectory || !got["p-hide"].Available {
+		t.Fatalf("hide rule should tag workspace without dropping board availability: %+v", got["p-hide"])
+	}
+	if !got["p-home"].HiddenByDirectory {
+		t.Fatalf("~ rule through symlinked homeReal should tag workspace: %+v", got["p-home"])
+	}
+	if !got["w-block"].HiddenByDirectory {
+		t.Fatalf("block rule should also tag workspace: %+v", got["w-block"])
+	}
+	for _, id := range []string{"w-visible", "w-disabled", "w-spoofed"} {
+		if got[id].HiddenByDirectory {
+			t.Fatalf("%s must not be marked hidden: %+v", id, got[id])
+		}
+	}
+	// Stored snapshots must not bake in hidden_by_directory.
+	if strings.Contains(string(store.snapshots["laptop"].Data), `"hidden_by_directory":true`) {
+		t.Fatalf("snapshot persisted hidden_by_directory: %s", store.snapshots["laptop"].Data)
+	}
+	// Turning the rule off clears the flag immediately, even while the machine is offline.
+	d.setOnline("laptop", false)
+	dirs.set(t, "laptop", proto.HiddenAgentDir{Pattern: "/work/secret", Enabled: false, Action: proto.AgentDirHide})
+	got = readFlags()
+	if got["p-hide"].HiddenByDirectory || got["p-home"].HiddenByDirectory || got["w-block"].HiddenByDirectory {
+		t.Fatalf("disabling/removing rules left stale hidden flags while offline: %+v", got)
 	}
 }

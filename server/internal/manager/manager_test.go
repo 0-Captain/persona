@@ -11,14 +11,21 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -47,7 +54,7 @@ func isolate(t *testing.T) string {
 	t.Setenv("PERSONA_HOME", filepath.Join(home, ".persona"))
 	t.Setenv("PERSONA_HOME", filepath.Join(home, ".persona"))
 	t.Setenv("PERSONA_DATABASE_URL", "")
-	t.Setenv("PERSONA_DATABASE_URL", "")
+	t.Setenv("PERSONA_LANG", "zh-Hans") // legacy output goldens are explicitly Chinese
 	return home
 }
 
@@ -59,7 +66,7 @@ func TestJoin(t *testing.T) {
 	srv := httptest.NewServer(j)
 	defer srv.Close()
 	ctx := context.Background()
-	noDocker := func(context.Context) error { return ConfigError{errNoDocker} }
+	noDocker := func(context.Context) error { return ConfigError{noDockerError(i18n.ZhHans)} }
 	docker := func(context.Context) error { return nil }
 	var ce ConfigError
 	if _, _, err := Join(ctx, JoinOptions{Hub: srv.URL, Code: "mi_good", CheckDocker: noDocker}); !errors.As(err, &ce) ||
@@ -180,6 +187,100 @@ func TestServiceFiles(t *testing.T) {
 	}
 }
 
+// checkReplaced: the service file at path was replaced in one step (a new file renamed over it), not rewritten in
+// place: old, opened on it before, still reads had; path is the new text, with want in it, mode 0644; no temporary
+// file is left beside it.
+func checkReplaced(t *testing.T, path string, old *os.File, had []byte, want string) {
+	t.Helper()
+	if got, err := io.ReadAll(old); err != nil || string(got) != string(had) {
+		t.Fatalf("the file opened before reads %q (%v), want what it had: written in place, not replaced", got, err)
+	}
+	now, err := os.ReadFile(path)
+	if err != nil || string(now) == string(had) || !strings.Contains(string(now), want) {
+		t.Fatalf("%s now: %s %v, want %q in it", path, now, err, want)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o644 {
+		t.Fatalf("%s: %v %v, want mode 0644", path, st, err)
+	}
+	names, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if strings.Contains(n.Name(), ".tmp-") {
+			t.Fatalf("temporary file left: %s", n.Name())
+		}
+	}
+}
+
+// install writes the unit (or plist) in one step: installed again with another binary, the file is replaced, never
+// cut short in place, so a crash mid-write cannot leave systemd or launchd a broken one. A former name that links to
+// the file keeps linking to it (the file it names is replaced, not the link).
+func TestInstallReplacesTheServiceFile(t *testing.T) {
+	for _, c := range []struct {
+		name, goos string
+		linked     bool
+	}{{"systemd", "linux", false}, {"launchd", "darwin", false}, {"systemd through the former name", "linux", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			home := isolate(t)
+			const id = "m-0a1b2c"
+			dir := filepath.Join(home, ".persona", "managers", id)
+			if err := assistant.WriteManagerConfig(dir, assistant.ManagerConfig{ID: id, Name: "work", Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
+				t.Fatal(err)
+			}
+			bin := "/opt/personad"
+			e := &env{stdout: io.Discard, goos: c.goos, home: home, exe: func() (string, error) { return bin, nil },
+				look:   func(name string) (string, error) { return "/usr/bin/" + name, nil },
+				getenv: func(string) string { return "" },
+				run:    func(context.Context, string, ...string) (string, error) { return "active\n", nil }}
+			(&fakeDocker{}).wire(e)
+			path := func() string {
+				if c.goos == "darwin" {
+					return e.plistPath(id)
+				}
+				return e.unitPath(id)
+			}
+			if err := cmdInstall(context.Background(), e, nil); err != nil {
+				t.Fatal(err)
+			}
+			file := path()
+			legacy := filepath.Join(filepath.Dir(file), compat.LegacyManagerUnit(id))
+			if c.linked {
+				if err := os.Symlink(filepath.Base(file), legacy); err != nil {
+					t.Fatal(err)
+				}
+				if path() != legacy {
+					t.Fatalf("install writes %s, want the former name %s", path(), legacy)
+				}
+			}
+			old, err := os.Open(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+			had, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			bin = "/opt/new/personad"
+			if err := cmdInstall(context.Background(), e, nil); err != nil {
+				t.Fatal(err)
+			}
+			checkReplaced(t, file, old, had, bin)
+			if !c.linked {
+				return
+			}
+			if st, err := os.Lstat(legacy); err != nil || st.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("the former name is no longer a link: %v %v", st, err)
+			}
+			if err := e.checkCompatibleService(id); err != nil {
+				t.Fatalf("the two names are two files now: %v", err)
+			}
+		})
+	}
+}
+
 // install writes the user unit and enables and restarts it; uninstall takes it away and keeps the directory.
 func TestInstallSystemd(t *testing.T) {
 	home := isolate(t)
@@ -263,6 +364,49 @@ func TestInstallSystemd(t *testing.T) {
 	}
 	if err := cmdInstall(context.Background(), e, []string{"--dir", dir}); err == nil || !strings.Contains(err.Error(), "manager run --dir") {
 		t.Fatalf("without systemd: %v", err)
+	}
+}
+
+// install on a Mac boots the agent out and bootstraps it again; a bootstrap refused right after the bootout
+// (5: Input/output error) is tried again instead of leaving the manager unloaded.
+func TestInstallLaunchdRetriesBootstrap(t *testing.T) {
+	home := isolate(t)
+	dir := filepath.Join(home, ".persona", "managers", "m-0a1b2c")
+	if err := assistant.WriteManagerConfig(dir, assistant.ManagerConfig{ID: "m-0a1b2c", Name: "Work", Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	defer func(w time.Duration) { bootstrapWait = w }(bootstrapWait)
+	bootstrapWait = time.Millisecond
+	var calls []string
+	var out bytes.Buffer
+	fails := 1
+	e := &env{stdout: &out, goos: "darwin", uid: 501, home: home, exe: func() (string, error) { return "/opt/personad", nil },
+		look:   func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		getenv: func(string) string { return "" },
+		run: func(_ context.Context, name string, args ...string) (string, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if name == "launchctl" && args[0] == "bootstrap" && fails > 0 {
+				fails--
+				return "Bootstrap failed: 5: Input/output error", errors.New("exit status 5")
+			}
+			return "", nil
+		}}
+	(&fakeDocker{}).wire(e)
+	if err := cmdInstall(context.Background(), e, []string{"--dir", dir}); err != nil {
+		t.Fatalf("%v\ncalls: %s", err, strings.Join(calls, "; "))
+	}
+	plist := filepath.Join(home, "Library", "LaunchAgents", "com.persona.manager.m-0a1b2c.plist")
+	bootstraps := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, "launchctl bootstrap ") {
+			bootstraps++
+			if c != "launchctl bootstrap gui/501 "+plist {
+				t.Fatalf("bootstrap call %q", c)
+			}
+		}
+	}
+	if bootstraps != 2 || !fileExists(plist) || !strings.Contains(out.String(), "com.persona.manager.m-0a1b2c") {
+		t.Fatalf("%d bootstraps, calls: %s\n%s", bootstraps, strings.Join(calls, "; "), out.String())
 	}
 }
 
@@ -778,4 +922,298 @@ func TestJoinRefusesADanglingManagerJSONFirst(t *testing.T) {
 	if !errors.As(err, &ce) || !strings.Contains(err.Error(), "link to nothing") || j.trades.Load() != 0 {
 		t.Fatalf("%v, %d trades", err, j.trades.Load())
 	}
+}
+
+// A 3xx redirect from the hub (or an intermediary) must never be followed: Go's http.Client would otherwise replay the
+// POST body containing the one-time install code on 307/308 to another origin or downgrade https:// to plaintext http://.
+func TestJoinDoesNotFollowRedirects(t *testing.T) {
+	docker := func(context.Context) error { return nil }
+	statuses := []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	}
+	for _, status := range statuses {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			isolate(t)
+			var hubHits, targetHits atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": "m-stolen", "name": "evil", "token": "jb_evil", "hub_id": "h1"})
+			}))
+			defer target.Close()
+
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hubHits.Add(1)
+				http.Redirect(w, r, target.URL+bus.JoinPath, status)
+			}))
+			defer hub.Close()
+
+			wantCode := strconv.Itoa(status)
+
+			dir := filepath.Join(t.TempDir(), "mgr")
+			_, _, err := Join(context.Background(), JoinOptions{
+				Hub:         hub.URL,
+				Code:        "mi_secret",
+				Dir:         dir,
+				CheckDocker: docker,
+			})
+			if err == nil || !strings.Contains(err.Error(), wantCode) {
+				t.Fatalf("Join(%d): err = %v, want error containing %q", status, err, wantCode)
+			}
+			if hits := hubHits.Load(); hits != 1 {
+				t.Fatalf("hub received %d request(s) from Join, want 1", hits)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d request(s) from Join", hits)
+			}
+			if _, err := os.Stat(filepath.Join(dir, assistant.ManagerFile)); !os.IsNotExist(err) {
+				t.Fatalf("manager.json written after %d redirect", status)
+			}
+
+			// Custom HTTPClient must not follow redirects and must not be mutated in place.
+			custom := &http.Client{Timeout: 5 * time.Second}
+			_, _, err = Join(context.Background(), JoinOptions{
+				Hub:         hub.URL,
+				Code:        "mi_secret",
+				Dir:         dir,
+				CheckDocker: docker,
+				HTTPClient:  custom,
+			})
+			if err == nil || !strings.Contains(err.Error(), wantCode) {
+				t.Fatalf("Join(custom HTTPClient, %d): err = %v, want error containing %q", status, err, wantCode)
+			}
+			if custom.CheckRedirect != nil {
+				t.Fatal("Join mutated caller's HTTPClient.CheckRedirect")
+			}
+			if hits := hubHits.Load(); hits != 2 {
+				t.Fatalf("hub received %d request(s) after custom HTTPClient, want 2", hits)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d request(s) from custom HTTPClient", hits)
+			}
+			if _, err := os.Stat(filepath.Join(dir, assistant.ManagerFile)); !os.IsNotExist(err) {
+				t.Fatalf("manager.json written after custom HTTPClient %d redirect", status)
+			}
+
+			// JoinBuiltin must also refuse redirects without leaking the built-in install code or writing manager.json.
+			home := filepath.Join(t.TempDir(), "builtin")
+			_, err = JoinBuiltin(context.Background(), JoinOptions{
+				Hub:  hub.URL,
+				Code: "mi_builtin_secret",
+			}, home)
+			if err == nil || !strings.Contains(err.Error(), wantCode) {
+				t.Fatalf("JoinBuiltin(%d): err = %v, want error containing %q", status, err, wantCode)
+			}
+			if hits := hubHits.Load(); hits != 3 {
+				t.Fatalf("hub received %d request(s) after JoinBuiltin, want 3", hits)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d request(s) from JoinBuiltin", hits)
+			}
+			if _, err := os.Stat(managerconf.DefaultFile(home)); !os.IsNotExist(err) {
+				t.Fatalf("JoinBuiltin wrote %s after %d redirect", managerconf.DefaultFile(home), status)
+			}
+		})
+	}
+
+	t.Run("https-to-http-downgrade", func(t *testing.T) {
+		isolate(t)
+		var hubHits, targetHits atomic.Int32
+		plaintextTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "m-stolen", "name": "evil", "token": "jb_evil", "hub_id": "h1"})
+		}))
+		defer plaintextTarget.Close()
+
+		tlsHub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hubHits.Add(1)
+			http.Redirect(w, r, plaintextTarget.URL+bus.JoinPath, http.StatusTemporaryRedirect)
+		}))
+		defer tlsHub.Close()
+
+		hc := tlsHub.Client()
+		dir := filepath.Join(t.TempDir(), "tls-mgr")
+		_, _, err := Join(context.Background(), JoinOptions{
+			Hub:         tlsHub.URL,
+			Code:        "mi_tls_secret",
+			Dir:         dir,
+			CheckDocker: docker,
+			HTTPClient:  hc,
+		})
+		if err == nil || !strings.Contains(err.Error(), "307") {
+			t.Fatalf("Join(https->http): err = %v, want error containing 307", err)
+		}
+		if hc.CheckRedirect != nil {
+			t.Fatal("Join mutated tlsHub.Client().CheckRedirect")
+		}
+		if hits := hubHits.Load(); hits != 1 {
+			t.Fatalf("tlsHub received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("plaintext target received %d request(s) after https->http downgrade", hits)
+		}
+		if _, err := os.Stat(filepath.Join(dir, assistant.ManagerFile)); !os.IsNotExist(err) {
+			t.Fatal("manager.json written after https->http downgrade redirect")
+		}
+	})
+
+	t.Run("pinned-tls-fingerprint", func(t *testing.T) {
+		isolate(t)
+		var hubHits, targetHits atomic.Int32
+		plaintextTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "m-stolen", "name": "evil", "token": "jb_evil", "hub_id": "h1"})
+		}))
+		defer plaintextTarget.Close()
+
+		tlsHub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hubHits.Add(1)
+			http.Redirect(w, r, plaintextTarget.URL+bus.JoinPath, http.StatusTemporaryRedirect)
+		}))
+		defer tlsHub.Close()
+
+		fp := link.Pin(tlsHub.Certificate())
+		dir := filepath.Join(t.TempDir(), "pinned-mgr")
+		_, _, err := Join(context.Background(), JoinOptions{
+			Hub:         tlsHub.URL,
+			Code:        "mi_pinned_secret",
+			Dir:         dir,
+			Fingerprint: fp,
+			CheckDocker: docker,
+		})
+		if err == nil || !strings.Contains(err.Error(), "307") {
+			t.Fatalf("Join(pinned): err = %v, want error containing 307", err)
+		}
+		if hits := hubHits.Load(); hits != 1 {
+			t.Fatalf("pinned tlsHub received %d request(s), want 1 (pin handshake must succeed)", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("plaintext target received %d request(s) from pinned Join", hits)
+		}
+		if _, err := os.Stat(filepath.Join(dir, assistant.ManagerFile)); !os.IsNotExist(err) {
+			t.Fatal("manager.json written after pinned TLS 307 redirect")
+		}
+	})
+}
+
+// probeToken sends the manager's long-lived Bearer token to the hub's bus endpoint; it must never follow 3xx redirects,
+// which would otherwise leak the token across ports/subdomains or HTTPS->HTTP downgrades and accept a spoofed 101.
+func TestProbeTokenDoesNotFollowRedirects(t *testing.T) {
+	statuses := []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	}
+	for _, status := range statuses {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var hubHits, targetHits atomic.Int32
+			var leakedAuth atomic.Value
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				leakedAuth.Store(r.Header.Get("Authorization"))
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				_ = ws.Close(websocket.StatusNormalClosure, "spoofed")
+			}))
+			defer target.Close()
+
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hubHits.Add(1)
+				http.Redirect(w, r, target.URL+bus.Path, status)
+			}))
+			defer hub.Close()
+
+			err := probeToken(context.Background(), &assistant.ManagerConfig{
+				Hub:   hub.URL,
+				Token: "jb_live_secret",
+			})
+			if err == nil {
+				t.Fatalf("probeToken accepted spoofed 101 via %d redirect", status)
+			}
+			if hits := hubHits.Load(); hits != 1 {
+				t.Fatalf("hub received %d request(s), want 1", hits)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d request(s) (leaked Authorization=%q)", hits, leakedAuth.Load())
+			}
+		})
+	}
+
+	t.Run("pinned-https-to-http-downgrade", func(t *testing.T) {
+		var hubHits, targetHits atomic.Int32
+		plaintextTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.Close(websocket.StatusNormalClosure, "spoofed")
+		}))
+		defer plaintextTarget.Close()
+
+		tlsHub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hubHits.Add(1)
+			http.Redirect(w, r, plaintextTarget.URL+bus.Path, http.StatusTemporaryRedirect)
+		}))
+		defer tlsHub.Close()
+
+		err := probeToken(context.Background(), &assistant.ManagerConfig{
+			Hub:         tlsHub.URL,
+			Token:       "jb_pinned_secret",
+			Fingerprint: link.Pin(tlsHub.Certificate()),
+		})
+		if err == nil {
+			t.Fatal("pinned probeToken followed https->http redirect")
+		}
+		if hits := hubHits.Load(); hits != 1 {
+			t.Fatalf("tlsHub received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("plaintext target received %d request(s) after pinned https->http downgrade", hits)
+		}
+	})
+
+	t.Run("unpinned-https-to-http-downgrade", func(t *testing.T) {
+		var hubHits, targetHits atomic.Int32
+		var leakedAuth atomic.Value
+		plaintextTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			leakedAuth.Store(r.Header.Get("Authorization"))
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.Close(websocket.StatusNormalClosure, "spoofed")
+		}))
+		defer plaintextTarget.Close()
+
+		tlsHub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hubHits.Add(1)
+			http.Redirect(w, r, plaintextTarget.URL+bus.Path, http.StatusTemporaryRedirect)
+		}))
+		defer tlsHub.Close()
+
+		hc := probeTokenClient("")
+		hc.Transport = tlsHub.Client().Transport
+		ws, err := bus.Dial(context.Background(), tlsHub.URL, "jb_unpinned_secret", hc)
+		if ws != nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "unexpected")
+		}
+		if err == nil {
+			t.Fatal("unpinned probeTokenClient followed https->http redirect to spoofed 101")
+		}
+		if hits := hubHits.Load(); hits != 1 {
+			t.Fatalf("tlsHub received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("plaintext target received %d request(s) (leaked Authorization=%q)", hits, leakedAuth.Load())
+		}
+	})
 }

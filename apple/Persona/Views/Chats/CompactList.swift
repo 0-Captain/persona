@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Compact List's one scale (docs/apple/ios.md「Agents 列表」): every row in it — an agent, "N more idle", Collapse, a quiet space —
+/// Compact List's one scale (docs/apple/ios.md「Information architecture」): every row in it — an agent, "N more idle", Collapse, a quiet space —
 /// is one line of the same height with its mark (state dot, fold chevron, space icon) in one column, so the titles
 /// start at one edge; three levels of type: section titles, row titles, meta. All Dynamic Type levels, so the three
 /// text sizes (Small / Standard / Large) keep the ratios; read each time, since the Mac's move with `Theme.Font.scale`. The cards (Cards) do not use it.
@@ -95,7 +95,7 @@ struct CompactQuietSpaceRow: View {
                 .foregroundStyle(.secondary)
                 .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
-                Text(group.name).font(CompactList.title).lineLimit(1).layoutPriority(1)
+                group.headingText(CompactList.title).lineLimit(1).layoutPriority(1)
                 Text([showMachine ? machine?.name : nil, count].compactMap { $0 }.joined(separator: " · "))
                     .font(CompactList.meta).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -106,7 +106,7 @@ struct CompactQuietSpaceRow: View {
         }
         .contentShape(.rect)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([group.name, expanded ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"), showMachine ? machine?.name ?? "" : "",
+        .accessibilityLabel([group.headingLabel, expanded ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"), showMachine ? machine?.name ?? "" : "",
                              count, at].filter { !$0.isEmpty }.joined(separator: String(localized: ", ", comment: "Separator between parts of an accessibility label")))
         .accessibilityAddTraits(.isButton)
     }
@@ -120,19 +120,27 @@ struct CompactQuietSpaceRow: View {
 struct CompactInteractionRow: View {
     var interaction: Interaction
     var machine: String?
+    /// Its session's other cards (`AgentsNeedsYou`): one line per session, "+N" for the rest, which its chat answers.
+    var more = 0
+    /// Optional promoted herdr tab name override when `use_herdr_tab_name` is on (#13899).
+    var sessionTitleOverride: String? = nil
 
     var body: some View {
         HStack(spacing: CompactList.gap) {
-            ThemedIcon(interaction.kind.symbol)
+            ThemedIcon(interaction.symbol)
                 .font(CompactList.metaStrong)
                 .foregroundStyle(StatusPalette.needsYou.dot)
                 .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
                 Text(interaction.title).font(CompactList.titleUnread).lineLimit(1).fixedSize()
-                Text(interaction.placeLine(machine: machine))
+                Text(interaction.placeLine(machine: machine, sessionTitleOverride: sessionTitleOverride))
                     .font(CompactList.meta).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: Theme.Space.xs)
+            if more > 0 {
+                Text(verbatim: "+\(more)").font(CompactList.metaStrong.monospacedDigit())
+                    .foregroundStyle(StatusPalette.needsYou.text).lineLimit(1).fixedSize()
+            }
             VisibleTimelineView(interval: 30) { now in
                 Text(Fmt.relative(interaction.createdAt, now: now)).font(CompactList.meta.monospacedDigit())
                     .foregroundStyle(.secondary).lineLimit(1)

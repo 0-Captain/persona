@@ -57,6 +57,10 @@ func TestTaskReceiptReview(t *testing.T) {
 			session := proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 				Status: proto.StatusDone, State: proto.StateUnread, LastText: "Work checked.", UpdatedAt: time.Now()}
 			wantState, wantJudgments := "done", 1
+			if c.verdict == "" {
+				fastJudgeRetry(t)
+				wantJudgments = 2 // a failed judgment is asked once more (#3111)
+			}
 			if c.interrupted || c.silent {
 				wantState, wantJudgments = "interrupted", 0
 				if c.interrupted {
@@ -106,7 +110,11 @@ func TestTaskReceiptReview(t *testing.T) {
 				t.Fatal(err)
 			}
 			if c.wantReview {
-				if body.Review == nil || body.Review.State != "awaiting" || body.Review.Criteria != len(c.criteria) {
+				wantReviewState := "checking"
+				if c.state == reviewPending {
+					wantReviewState = "awaiting"
+				}
+				if body.Review == nil || body.Review.State != wantReviewState || body.Review.Criteria != len(c.criteria) {
 					t.Fatalf("review = %+v, body = %s", body.Review, last.Body)
 				}
 				var review map[string]json.RawMessage
@@ -129,9 +137,11 @@ func TestTaskReceiptReview(t *testing.T) {
 // receiptHooks run around the fake's session.items reads (counted from when they are set) and on receipt broadcasts.
 // They live on the fake, not on a hub swapped in, because the service's goroutines read s.hub at any time.
 type receiptHooks struct {
-	before  func(read int)
-	after   func(read int)
-	receipt func(FeedItem)
+	before     func(read int)
+	beforeCall func(DeviceCall) // only a test that must distinguish the node from the main conversation's relay reads
+	after      func(read int)
+	afterCall  func(DeviceCall)
+	receipt    func(FeedItem)
 }
 
 func (f *fakeHub) hookReads(h receiptHooks) {
@@ -194,7 +204,7 @@ func TestTaskReceiptReviewOmittedForFailedStart(t *testing.T) {
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"Tests pass"}, 0)
 	f.failStart = errors.New("launcher unavailable")
-	s.startPlanTask("", "conv1", 0, PlanTask{TodoID: todo.ID, Title: todo.Title, Prompt: todo.Notes, Machine: "box", Cwd: "/code/app"}, false)
+	s.startPlanTask("", "conv1", 0, PlanTask{TodoID: todo.ID, Title: todo.Title, Prompt: todo.Notes, Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}, false)
 	items, _, err := s.feed(ctx, "conv1", time.Time{})
 	if err != nil {
 		t.Fatal(err)

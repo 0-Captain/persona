@@ -38,8 +38,14 @@ enum ReadinessRoute: Identifiable, Hashable {
         case "add_computer": return model.canAddComputer ? .addComputer : .machines
         case "confirm_computer": return model.pendingToConfirm().map { model.canConfirmComputer($0.group) } == true ? .confirmComputer : .machines
         case "wake_computer", "install_claude", "login_claude": return .help(action, machine: machine)
-        case "connect_model": return .providerWizard
+        case "connect_model":
+            let launcher = launcher?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let launcher, !launcher.isEmpty { return .provider(launcher) }
+            return .providerWizard
         case "edit_provider": return .provider(launcher)
+        case "pick_model":
+            // Pages without the conversation's own picker use Model Settings, never the add-provider wizard.
+            return .provider(nil)
         case "enable_tls", "open_admin":
             return model.config.map { .link($0.url.appending(path: "admin")) }
         default: return nil
@@ -55,6 +61,7 @@ enum ReadinessRoute: Identifiable, Hashable {
         case "install_claude": String(localized: "How to install [Readiness Views 0aa867]")
         case "login_claude": String(localized: "How to sign in")
         case "connect_model": String(localized: "Connect a model")
+        case "pick_model": String(localized: "Fix it")
         case "edit_provider": String(localized: "Change key")
         case "test_assistant": String(localized: "Try a message")
         case "enable_tls", "open_admin": String(localized: "Open admin page")
@@ -63,8 +70,11 @@ enum ReadinessRoute: Identifiable, Hashable {
     }
 
     /// What the send button says while the main conversation cannot answer (4.4).
-    static func sendTitle(_ step: AssistantReadiness.Step) -> String {
-        guard step.id == "computer" else { return String(localized: "Connect a model first") }
+    static func sendTitle(_ step: AssistantReadiness.Step, action: String? = nil) -> String {
+        guard step.id == "computer" else {
+            if step.code == "model_route", let action, let title = title(action) { return title }
+            return String(localized: "Connect a model first")
+        }
         switch step.code {
         case "node_unreachable": return String(localized: "Wake the computer first")
         case "machine_pending": return String(localized: "Confirm the computer first")
@@ -112,7 +122,9 @@ struct ReadinessSheets: ViewModifier {
             NavigationStack {
                 MachinesView()
                     .navigationDestination(for: MachineDetailRoute.self) { MachineDetailView(ref: $0.ref) }
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { DoneButton { route = nil } } }
+                    .navigationDestination(for: MachineUsageMapRoute.self) { UsageMapView(route: $0) }
+                    .navigationDestination(for: TerminalsRoute.self) { TerminalsView(only: $0.machine) }
+                    .toolbar { SheetClose { route = nil } }
             }
         case .providerWizard:
             ProviderWizard(start: .pick) { model.readinessChanged() }
@@ -121,19 +133,11 @@ struct ReadinessSheets: ViewModifier {
                 Group {
                     if let name, !name.isEmpty { ModelLauncherDetailView(name: name) } else { ModelLaunchersView() }
                 }
-                .toolbar { ToolbarItem(placement: .cancellationAction) { DoneButton { route = nil } } }
+                .toolbar { SheetClose { route = nil } }
             }
         case .link, .addComputer, .confirmComputer:
             EmptyView()
         }
-    }
-}
-
-/// Done on a sheet's own stack.
-private struct DoneButton: View {
-    var action: () -> Void
-    var body: some View {
-        Button(action: action) { Text("Done [Extension System Presentation c0b3fb]").lineLimit(1) }
     }
 }
 
@@ -145,15 +149,28 @@ extension View {
 /// the readiness says is missing, else Try a Message's result. Nothing on a hub without readiness and nothing when all is well.
 struct ReadinessHomeCard: View {
     @Environment(AppModel.self) private var model
+    var key: SessionKey? = nil
+    /// The conversation's own picker when this card lives in its chat; elsewhere Model Settings is the fallback.
+    var pickModel: (() -> Void)? = nil
     @Binding var route: ReadinessRoute?
 
     private var store: AssistantReadinessModel { model.readiness }
 
+    nonisolated static func scopedDetail(_ step: AssistantReadiness.Step, activeLauncher: String?) -> String? {
+        guard step.code == "rate_limited", let affected = step.launcher, let activeLauncher,
+              !affected.isEmpty, !activeLauncher.isEmpty, affected != activeLauncher else { return step.detail }
+        let scope = String(localized: "This warning is for the default model connection. This conversation uses another model connection.")
+        if let detail = step.detail, !detail.isEmpty { return detail + "\n" + scope }
+        return scope
+    }
+
     var body: some View {
         if let f = store.failure {
             CodedFailureCard(failure: f, route: $route)
-        } else if let step = store.current?.cardStep {
+        } else if let step = store.homeCardStep {
             stepCard(step)
+        } else if let probeError = store.probeError {
+            ReadinessCard(title: String(localized: "Tried a message, it didn't work"), detail: probeError, tone: .danger)
         } else if let probe = store.probe {
             ReadinessCard(title: probe.ok == true ? String(localized: "Tried it: it answers") : String(localized: "Tried a message, it didn't work"),
                           detail: probe.ok == true ? probe.answer : probe.error, tone: probe.ok == true ? .caution : .danger)
@@ -161,16 +178,21 @@ struct ReadinessHomeCard: View {
     }
 
     private func stepCard(_ step: AssistantReadiness.Step) -> some View {
-        let primary = step.action?.id
-        let alt = step.altActions?.first?.id
-        return ReadinessCard(title: step.title ?? String(localized: "One more step"),
-                             detail: step.detail,
-                             tone: step.state == "problem" ? .danger : .caution,
+        let actions = store.actions(step, currentPick: model.assistantMain.flatMap { model.session($0) }?.modelPick)
+        let primary = actions.first
+        let alt = actions.dropFirst().first
+        let trying = primary == "test_assistant" || alt == "test_assistant"
+        let failed = trying ? store.probeError : nil
+        let activeLauncher = key.map { AssistantCopyText.launcher($0, in: model) }
+        return ReadinessCard(title: failed == nil ? step.title ?? String(localized: "One more step") : String(localized: "Tried a message, it didn't work"),
+                             detail: failed ?? Self.scopedDetail(step, activeLauncher: activeLauncher),
+                             tone: failed != nil || step.state == "problem" ? .danger : .caution,
                              actionTitle: primary.flatMap(ReadinessRoute.title),
                              action: primary.flatMap { a in ReadinessRoute.title(a).map { _ in { run(a, launcher: step.launcher, machine: machineName(step)) } } },
                              altTitle: alt.flatMap(ReadinessRoute.title),
                              alt: alt.flatMap { a in ReadinessRoute.title(a).map { _ in { run(a, launcher: step.launcher, machine: machineName(step)) } } },
-                             busy: store.probing)
+                             busy: store.probing,
+                             dismiss: step.code == "rate_limited" ? { withAnimation(Theme.Motion.state) { store.dismissHomeCard() } } : nil)
     }
 
     private func machineName(_ step: AssistantReadiness.Step) -> String? {
@@ -180,7 +202,11 @@ struct ReadinessHomeCard: View {
 
     private func run(_ action: String, launcher: String?, machine: String?) {
         if action == "test_assistant" {
-            Task { await store.refresh(api: model.api, probe: true) }
+            Task { await store.refresh(api: model.api, probe: true, modelPick: model.assistantMain.flatMap { model.session($0) }?.modelPick) }
+            return
+        }
+        if action == "pick_model", let pickModel {
+            pickModel()
             return
         }
         route = ReadinessRoute.route(for: action, launcher: launcher, machine: machine, model: model)
@@ -209,7 +235,7 @@ struct CodedFailureCard: View {
 
     private func run(_ action: String) {
         if action == "test_assistant" {
-            Task { await model.readiness.refresh(api: model.api, probe: true) }
+            Task { await model.readiness.refresh(api: model.api, probe: true, modelPick: model.assistantMain.flatMap { model.session($0) }?.modelPick) }
             return
         }
         route = ReadinessRoute.route(for: action, launcher: failure.launcher, machine: failure.machine, model: model)
@@ -241,7 +267,7 @@ struct ReadinessHelpView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar { ToolbarItem(placement: .confirmationAction) { Button { dismiss() } label: { Text("OK [Recordings Section de32e2]").lineLimit(1) } } }
+        .toolbar { SheetClose { dismiss() } }
     }
 
     private var title: String {
@@ -265,8 +291,8 @@ struct ReadinessHelpView: View {
             para(String(localized: "Come back here once it's installed; this updates shortly after."), secondary: true)
             useKey
         case "login_claude":
-            para(String(localized: "On \(name), open Terminal, type this word, press Return, and sign in once in the browser as it asks:"))
-            CommandLine(text: "claude")
+            para(String(localized: "Persona runs the Claude Code CLI on \(name), and the Claude desktop app's sign-in doesn't count for it. Open Terminal there, run this command and sign in once in the browser:"))
+            CommandLine(text: "claude auth login")
             para(String(localized: "Once signed in, come back here and send a message to try it."), secondary: true)
             useKey
         case "how_to_connect_model":
@@ -334,12 +360,14 @@ private struct CommandLine: View {
 extension AppModel {
     /// The send button of a new main conversation while it cannot answer (nil: send as before): it goes where the
     /// missing step's button goes.
-    func readinessGate(route: Binding<ReadinessRoute?>) -> SendGate? {
+    func readinessGate(route: Binding<ReadinessRoute?>, pickModel: (() -> Void)? = nil) -> SendGate? {
         guard let step = readiness.blocking else { return nil }
-        return SendGate(title: ReadinessRoute.sendTitle(step)) { [self] in
-            let action = step.action?.id ?? ""
+        let action = readiness.actions(step, currentPick: assistantMain.flatMap { session($0) }?.modelPick).first ?? ""
+        return SendGate(title: ReadinessRoute.sendTitle(step, action: action)) { [self] in
             if action == "test_assistant" {
-                Task { await readiness.refresh(api: api, probe: true) }
+                Task { await readiness.refresh(api: api, probe: true, modelPick: assistantMain.flatMap { session($0) }?.modelPick) }
+            } else if action == "pick_model", let pickModel {
+                pickModel()
             } else {
                 route.wrappedValue = ReadinessRoute.route(for: action, launcher: step.launcher, machine: readiness.current?.machine?.name, model: self)
                     ?? .help("what_can_you_do", machine: nil)
@@ -353,22 +381,86 @@ extension AppModel {
     /// Asks for the readiness on a hub that has it (a visit, the machines changing).
     func refreshReadiness(force: Bool = true) async {
         guard hubFeatures.contains(AssistantReadiness.feature) else { return }
-        await readiness.refresh(api: api, force: force)
+        await readiness.refresh(api: api, force: force, modelPick: assistantMain.flatMap { session($0) }?.modelPick)
     }
 }
 
-/// Asks for the readiness while the page is in front (`.tabActiveTask`) and when the machines change.
+/// Asks for the readiness while the page is in front (`.tabActiveTask`) and when the machines change; while a step can
+/// finish on another computer it keeps asking (`ReadinessPoller`).
 struct ReadinessRefresh: ViewModifier {
     @Environment(AppModel.self) private var model
     func body(content: Content) -> some View {
         content
             // Once as it appears (not a poll: a window drawn in the background, the Mac's, is never 'in front'),
-            // then again whenever the page comes to the front.
+            // then again whenever the page comes to the front. On iOS and visionOS that includes the scene becoming
+            // active again: `.tabActiveTask` waits for an active scene, so coming back to the app asks once more.
             .task { await model.refreshReadiness(force: false) }
             .tabActiveTask { await model.refreshReadiness() }
             .onChange(of: model.readinessMachinesKey) { Task { await model.refreshReadiness() } }
             // Right after pairing the hub's features come in after this page asked (and found none).
             .onChange(of: model.hubFeatures.contains(AssistantReadiness.feature)) { Task { await model.refreshReadiness() } }
+            // A view of its own, so the page is not drawn again each time the readiness or the app's state changes.
+            .background { ReadinessPoller() }
+    }
+}
+
+/// When to ask the hub again without being asked (#1893): installing Claude Code, signing in to it or waking a computer
+/// happen on that computer, and nothing in this app changes to say so. While one of those steps is still open, and
+/// only while its page is in front and the app active, ask at growing intervals; a different set of open steps starts
+/// again from the shortest. Trying a message is not polled: only the user's own try (which asks itself) moves it.
+nonisolated enum ReadinessPoll {
+    static let first: Duration = .seconds(5)
+    /// The hub keeps a negative Claude Code answer for a minute (`readinessClaudeRetry`): two asks in that minute at most.
+    static let longest: Duration = .seconds(30)
+
+    /// What the open steps are (id, state, code), or nil when nothing can finish by itself elsewhere.
+    static func key(_ r: AssistantReadiness?) -> String? {
+        guard let r else { return nil }
+        let open = r.steps.filter { s in
+            if s.state == "checking" { return true }
+            guard AssistantReadiness.blocking.contains(s.id) else { return false }
+            return !["ok", "skipped", "unknown"].contains(s.state) // todo, problem, and a state this app does not know
+        }
+        guard !open.isEmpty else { return nil }
+        return open.map { "\($0.id):\($0.state):\($0.code ?? "")" }.joined(separator: ",")
+    }
+
+    /// Whether to poll: something is open, the page is in front, the scene active (iPhone) and the app frontmost (Mac).
+    static func runs(key: String?, tabActive: Bool, sceneActive: Bool, appActive: Bool) -> Bool {
+        key != nil && tabActive && sceneActive && appActive
+    }
+
+    /// The wait before the next ask, after `asked` asks with the same open steps: 5 s, 10 s, 20 s, then every 30 s.
+    static func delay(after asked: Int) -> Duration {
+        let seconds = 5 * (1 << min(max(asked, 0), 3))
+        return min(.seconds(seconds), longest)
+    }
+}
+
+/// `ReadinessPoll` on a page that shows the readiness, and on the Mac a fresh ask whenever the app comes back to the
+/// front (switching to Terminal to install Claude Code and back never changes this window's scene phase).
+private struct ReadinessPoller: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.tabIsActive) private var tabActive
+    @Environment(\.scenePhase) private var phase
+    private let appActive = true
+
+    var body: some View {
+        let key = ReadinessPoll.key(model.readiness.current)
+        let runs = ReadinessPoll.runs(key: key, tabActive: tabActive, sceneActive: VisibleScenePolicy.permits(phase), appActive: appActive)
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: runs ? key : nil) {
+                guard runs else { return }
+                var asked = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: ReadinessPoll.delay(after: asked))
+                    guard !Task.isCancelled else { return }
+                    asked += 1
+                    await model.refreshReadiness(force: false)
+                }
+            }
     }
 }
 

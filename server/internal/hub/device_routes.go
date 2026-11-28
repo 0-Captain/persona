@@ -9,6 +9,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// pushRegistrationRequired: a device's prefs or Live Activity write names a push registration the hub retired; the
+// app registers again (POST /api/v1/devices) before it retries.
+const pushRegistrationRequired = "push_registration_required"
+
 // deviceRoutes are a device's own: its registration for pushes, its sessions, and which pushes it wants.
 func (h *Hub) deviceRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/devices", func(w http.ResponseWriter, r *http.Request) {
@@ -22,7 +26,11 @@ func (h *Hub) deviceRoutes(api *http.ServeMux) {
 		d.Locale = string(i18n.Resolve(d.Locale)) // its pushes' language; "" (an older app) is the user's
 		d.CredentialID = principalOf(r.Context()).ID
 		d.Credential = d.CredentialID
-		if err := h.push.register(d); err != nil {
+		if err := h.push.registerContext(r.Context(), d); err != nil {
+			if errors.Is(err, errCredentialRevoked) {
+				writeErr(w, http.StatusUnauthorized, err)
+				return
+			}
 			if errors.Is(err, db.ErrPushRegistrationConflict) {
 				writeErr(w, http.StatusConflict, i18n.Err("http-status.conflict"))
 				return
@@ -34,6 +42,9 @@ func (h *Hub) deviceRoutes(api *http.ServeMux) {
 		if route, ok := h.push.routeOfID(d.DeviceID); ok {
 			resp["push"] = route // the app's Settings › Notifications says which way, or why none (#5998)
 		}
+		if route, ok := h.push.callRouteOfID(d.DeviceID); ok {
+			resp["call"] = route // whether urgent calls can ring it (urgent_call.go), for Settings › Urgent calls
+		}
 		writeJSON(w, resp)
 	})
 	api.HandleFunc("GET /api/v1/devices/{id}/sessions", h.serveDeviceSessions)
@@ -42,25 +53,38 @@ func (h *Hub) deviceRoutes(api *http.ServeMux) {
 		writeJSON(w, h.prefsView(h.push.prefs(r.PathValue("id"))))
 	})
 	api.HandleFunc("PUT /api/v1/devices/{id}/prefs", func(w http.ResponseWriter, r *http.Request) {
-		prefs := h.push.prefs(r.PathValue("id"))
-		before := prefs
-		if prefs.Look != nil {
-			look := *prefs.Look
-			before.Look = &look // decoding a partial look mutates the existing pointer
-		}
-		if err := decodeJSONBody(w, r, &prefs, 16<<10); err != nil {
+		// The body is read before the settings are, so a slow upload holds no other change of them.
+		var body json.RawMessage
+		if err := decodeJSONBody(w, r, &body, 16<<10); err != nil {
 			writeBodyErr(w, err, err)
 			return
 		}
-		if err := prefs.Quiet.validate(); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+		var bad error // the body's: 400; any other error is the store's
+		before, prefs, err := h.push.editPrefs(r.PathValue("id"), principalOf(r.Context()).ID, func(prefs *NotifyPrefs) error {
+			if bad = json.Unmarshal(body, prefs); bad == nil {
+				bad = prefs.Quiet.validate()
+			}
+			if bad != nil {
+				return bad
+			}
+			// only the roster's managers: a removed one's id would hold one of the 64 places for good (notify.go)
+			prefs.MutedManagers = h.rosterManagers(r.Context(), prefs.MutedManagers)
+			return nil
+		})
+		if bad != nil {
+			writeErr(w, http.StatusBadRequest, bad)
 			return
 		}
-		// only the roster's managers: a removed one's id would hold one of the 64 places for good (notify.go)
-		prefs.MutedManagers = h.rosterManagers(r.Context(), prefs.MutedManagers)
-		raw, _ := json.Marshal(prefs)
-		prefs = devicePrefs(raw) // normalizes an unknown "done"
-		if err := h.push.setPrefsBy(r.PathValue("id"), principalOf(r.Context()).ID, prefs); err != nil {
+		if errors.Is(err, errCredentialRevoked) {
+			writeErr(w, http.StatusUnauthorized, err)
+			return
+		}
+		if errors.Is(err, db.ErrPushRegistrationConflict) {
+			// The registration this id names was retired (its credential revoked, inactive): the app registers again.
+			writeErrCode(w, http.StatusConflict, pushRegistrationRequired, i18n.Err("push.registration_required"))
+			return
+		}
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}

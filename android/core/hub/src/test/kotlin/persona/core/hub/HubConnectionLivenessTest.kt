@@ -76,12 +76,52 @@ class HubConnectionLivenessTest {
         }
     }
 
+    @Test fun backgroundWakePingsImmediatelyAndKeepsAnAnsweredSocket() = runBlocking {
+        Fixture(appPing = true).use { fixture ->
+            val socket = fixture.start()
+            fixture.connection.setForeground(false)
+            fixture.scheduler.runCurrent()
+            socket.receive("""{"type":"client_hello_ack","heartbeat":{"interval":240,"pong_timeout":15}}""")
+            fixture.scheduler.runCurrent()
+            fixture.advance(60_000)
+            fixture.connection.onWake()
+            fixture.scheduler.runCurrent()
+            assertFalse(socket.cancelled)
+            val ping = socket.sent.last()
+            assertEquals("ping", (ping["type"]?.jsonPrimitive?.content).zhAny())
+            socket.receive(buildJsonObject { put("type", "pong"); put("id", ping.getValue("id")) }.toString())
+            fixture.advance(5_000)
+            assertFalse(socket.cancelled)
+            assertEquals(ConnectionState.Online, fixture.connection.state.value)
+        }
+    }
+
+    @Test fun backgroundWakeReconnectsAfterTheExistingPongTimeout() = runBlocking {
+        Fixture(appPing = true).use { fixture ->
+            val socket = fixture.start()
+            fixture.connection.setForeground(false)
+            fixture.scheduler.runCurrent()
+            socket.receive("""{"type":"client_hello_ack","heartbeat":{"interval":240,"pong_timeout":15}}""")
+            fixture.scheduler.runCurrent()
+            fixture.advance(60_000)
+            fixture.connection.onWake()
+            fixture.scheduler.runCurrent()
+            assertEquals("ping", (socket.sent.last()["type"]?.jsonPrimitive?.content).zhAny())
+            fixture.advance(14_999)
+            assertFalse(socket.cancelled)
+            fixture.advance(1)
+            assertTrue(socket.cancelled)
+            assertEquals(ConnectionState.Connecting, fixture.connection.state.value)
+        }
+    }
+
     @Test fun backgroundUsesAcknowledgedHeartbeatAndRestartsNegotiationOnForeground() = runBlocking {
         Fixture(appPing = true).use { fixture ->
             val socket = fixture.start()
             val hello = socket.sent.first { it["type"]?.jsonPrimitive?.content == "client_hello" }
             assertEquals("test-device", (hello["device_id"]?.jsonPrimitive?.content).zhAny())
             assertEquals(JsonPrimitive(7), hello["build"])
+            assertTrue("approval_mirrors" in hello["features"]!!.jsonArray.map { it.jsonPrimitive.content })
             assertEquals("Android", (hello["os"]?.jsonObject?.get("name")?.jsonPrimitive?.content).zhAny())
             fixture.connection.setForeground(false)
             fixture.scheduler.runCurrent()
@@ -204,6 +244,35 @@ class HubConnectionLivenessTest {
         }
     }
 
+    @Test fun reconnectAndCloseReleaseLockBeforeCancellingWebSocket() = runBlocking {
+        Fixture().use { fixture ->
+            val first = fixture.start()
+            first.onCancel = {
+                // Acquiring connection.lock from another thread inside cancel() deadlocks if lock is still held.
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val probe = Thread {
+                    try { fixture.connection.updateTunnels(emptyList()) } finally { latch.countDown() }
+                }
+                probe.start()
+                assertTrue("reconnect() held lock across socket.cancel()", latch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            fixture.connection.reconnect()
+            assertTrue(first.cancelled)
+
+            val second = fixture.awaitSocket(2)
+            second.onCancel = {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val probe = Thread {
+                    try { fixture.connection.updateTunnels(emptyList()) } finally { latch.countDown() }
+                }
+                probe.start()
+                assertTrue("close() held lock across socket.cancel()", latch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            fixture.connection.close()
+            assertTrue(second.cancelled)
+        }
+    }
+
     private class Fixture(private val appPing: Boolean = false, policy: HeartbeatPolicy = HeartbeatPolicy()) : AutoCloseable {
         val scheduler = TestCoroutineScheduler()
         private val sockets = mutableListOf<FakeSocket>()
@@ -257,12 +326,13 @@ class HubConnectionLivenessTest {
     private class FakeSocket(private val request: Request, private val listener: WebSocketListener) : WebSocket {
         val sent = mutableListOf<JsonObject>()
         var cancelled = false
+        var onCancel: (() -> Unit)? = null
         fun receive(text: String) = listener.onMessage(this, text)
         override fun request() = request
         override fun queueSize() = 0L
         override fun send(text: String): Boolean { sent += JsonCodec.parseToJsonElement(text).jsonObject; return true }
         override fun send(bytes: ByteString) = true
         override fun close(code: Int, reason: String?) = true
-        override fun cancel() { cancelled = true }
+        override fun cancel() { cancelled = true; onCancel?.invoke() }
     }
 }

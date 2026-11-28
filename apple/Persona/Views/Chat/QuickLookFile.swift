@@ -2,11 +2,8 @@ import CryptoKit
 import ImageIO
 import QuickLook
 import SwiftUI
-#if os(macOS)
-import Quartz
-#endif
 
-/// Files the file viewer hands to the system's QuickLook (docs/apple/ios.md「文件查看器」): Office and iWork documents and
+/// Files the file viewer hands to the system's QuickLook (docs/apple/ios.md「File viewer」): Office and iWork documents and
 /// RTF, which no viewer of ours draws. Feishu attachments open the same way (`LarkAttachmentView`).
 nonisolated enum QuickLookFileType {
     static let extensions: Set<String> = ["docx", "doc", "xlsx", "xls", "pptx", "ppt", "pages", "numbers", "key", "rtf"]
@@ -28,13 +25,19 @@ nonisolated enum QuickLookFileType {
 enum MachineFileDownload {
     static func fetch(_ ref: FileRef, file: FileContent, api: APIClient, prefix: String,
                       progress: @escaping @MainActor @Sendable (Int64, Int64) -> Void) async throws -> URL {
+        try await fetch(ref, path: file.path, name: file.name, api: api, prefix: prefix, progress: progress)
+    }
+
+    /// The file at path on ref's machine, saved under name (the viewer's Download, before the file's details are here).
+    static func fetch(_ ref: FileRef, path: String, name: String, api: APIClient, prefix: String,
+                      progress: @escaping @MainActor @Sendable (Int64, Int64) -> Void) async throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
-        let url = directory.appendingPathComponent((file.name as NSString).lastPathComponent)
+        let url = directory.appendingPathComponent((name as NSString).lastPathComponent)
         var kept = false
         defer { if !kept { try? FileManager.default.removeItem(at: directory) } }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try await api.download("/api/v1/machines/\(ref.machineID)/file/download",
-                               query: ["path": file.path, "cwd": ref.cwd ?? ""], to: url) { received, total in
+                               query: ["path": path, "cwd": ref.cwd ?? ""], to: url) { received, total in
             Task { @MainActor in progress(received, total) }
         }
         try Task.checkCancellation()
@@ -125,7 +128,6 @@ struct QuickLookFileView: View {
     }
 }
 
-#if os(iOS) || os(visionOS)
 /// QuickLook's preview of one local file, embedded (no bars of its own: the page's toolbar has the menu).
 struct QuickLookView: UIViewControllerRepresentable {
     var url: URL
@@ -151,32 +153,13 @@ struct QuickLookView: UIViewControllerRepresentable {
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem { url as NSURL }
     }
 }
-#else
-/// QuickLook's preview of one local file, embedded (the Mac's `QLPreviewView`).
-struct QuickLookView: NSViewRepresentable {
-    var url: URL
-
-    func makeNSView(context: Context) -> QLPreviewView {
-        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-        view.autostarts = true
-        view.previewItem = url as NSURL
-        return view
-    }
-
-    func updateNSView(_ view: QLPreviewView, context: Context) {
-        if (view.previewItem as? NSURL) as URL? != url { view.previewItem = url as NSURL }
-    }
-
-    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) { view.close() }
-}
-#endif
 
 /// Thumbnails for the file list (the Files tab) and the chat's file cards, drawn by the machine (`GET …/file/thumb`, hub
-/// feature `file_thumb`, docs/protocol/protocol.md「文件预览」), three at a time, kept in memory and on disk:
-/// - with the file's size and modified time (a listing): by what the file is, so a changed file is asked again and an
-///   unchanged one never is;
-/// - with only its path (a card in a conversation; size 0, no time): by the path, with the node's ETag beside it, asked
-///   once per launch with `If-None-Match`: a file made again at the same path gets its new picture.
+/// feature `file_thumb`, docs/protocol/protocol.md「File preview」), three at a time, kept in memory and on disk:
+/// - with the file's size and modified time (a listing): by what the file is, so a changed file is asked again;
+/// - with only its path (a card in a conversation; size 0, no time): by the path.
+/// Every disk copy is checked once per launch with its opaque ETag: a node upgrade can change the picture without
+/// changing the source file, including when this app upgraded before the node did.
 /// A file the machine cannot draw (`no_thumbnail`), or a hub without the feature, keeps its symbol.
 @MainActor
 final class FileThumbnails {
@@ -189,7 +172,7 @@ final class FileThumbnails {
 
     private let images = NSCache<NSString, UIImage>()
     private var failed = Set<String>()
-    /// Path-only keys asked this launch (304 or a new picture).
+    /// Keys asked this launch (304 or a new picture).
     private var checked = Set<String>()
     private var running = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
@@ -219,8 +202,7 @@ final class FileThumbnails {
     /// The thumbnail of a listed file, `side` points on its long edge; nil when there is none (and not asked again).
     func thumbnail(_ ref: FileRef, size: Int64, modified: Date?, side: CGFloat, scale: CGFloat, api: APIClient) async -> UIImage? {
         let key = Self.key(group: ref.group, machine: ref.machineID, path: ref.path, size: size, modified: modified)
-        let pathOnly = size == 0 && modified == nil
-        let settled = !pathOnly || checked.contains(key)
+        let settled = checked.contains(key)
         if settled, let image = images.object(forKey: key as NSString) { return image }
         guard !failed.contains(key) else { return nil }
         let file = dir.appending(path: key), tagFile = dir.appending(path: key + ".etag")
@@ -243,7 +225,7 @@ final class FileThumbnails {
             if !Task.isCancelled { failed.insert(key) } // no_thumbnail, an old node: the symbol for this session
             return disk.0
         }
-        if pathOnly { checked.insert(key) }
+        checked.insert(key)
         guard let data = answer.data else { return disk.0 } // 304: the one on disk is current
         guard let image = await Task.detached(priority: .utility, operation: { Self.decode(data, document: document) }).value else {
             failed.insert(key)
@@ -287,11 +269,7 @@ final class FileThumbnails {
         guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         if document, let light = lightness(cg), light < 0.35 { return nil }
-        #if os(iOS) || os(visionOS)
         return UIImage(cgImage: cg)
-        #else
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        #endif
     }
 
     /// How light a picture is on the whole, 0 (black) to 1 (white): drawn into 8 × 8 gray pixels over white.

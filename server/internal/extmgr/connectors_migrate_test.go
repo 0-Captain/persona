@@ -7,7 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
-// pluginLark stands in for a plugin's connector "lark": an inbox that records replies.
+// extensionLark stands in for a plugin's connector "lark": an inbox that records replies.
 type extensionLark struct {
 	things []connector.InboxThing
 	got    []connector.InboxReply
@@ -56,6 +56,7 @@ func TestExtensionTakesOverLark(t *testing.T) {
 // hub's own is kept aside (it still checks the computers' gh logins for Settings › Connectors › GitHub) and comes back
 // after.
 func TestExtensionTakesOverGitHub(t *testing.T) {
+	needsGitHubModule(t)
 	h := newTestManager(t)
 	h.connectors = connector.NewRegistry(nil)
 	h.registerConnectors()

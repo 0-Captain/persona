@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,16 @@ func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 // and wipes every table so each test starts clean.
 func open(t testing.TB) *DB {
 	t.Helper()
+	d := connectTestDB(t)
+	if err := d.TruncateForTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// connectTestDB opens another pool on the fixture and preserves its rows.
+func connectTestDB(t testing.TB) *DB {
+	t.Helper()
 	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
@@ -35,12 +47,53 @@ func open(t testing.TB) *DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
-	// Union of the integration branch's list and master's TruncateForTest: TruncateForTest alone
-	// does not clear lock_tests, client_ops, pair_tokens or device_sessions.
-	if _, err := d.pool.Exec(context.Background(), `TRUNCATE push_device_retirements, lock_tests, client_ops, devices, device_tokens, pair_tokens, device_sessions, live_activities, phone_tools, node_sessions, mail_accounts, interactions, settings, inbox_items, kb_entities, connector_secrets, machine_systems, machine_metrics, machine_usage, sent_messages, todos, todo_agents, assistant_always, sent_as_user CASCADE`); err != nil {
+	return d
+}
+
+// templates are the databases migratedDatabase copies: one per sets, migrated once per test binary.
+var templates = struct {
+	sync.Mutex
+	dbs map[Sets]string
+}{dbs: map[Sets]string{}}
+
+// migratedDatabase is a new database next to the test one with sets' migrations applied, dropped afterwards: a copy
+// of a template this binary migrated once (dbtest.Template), equal to a fresh migration but for the applied_at of its
+// schema_migrations rows. A test of a database at an older state starts from freshDatabase instead.
+func migratedDatabase(t *testing.T, sets Sets) string {
+	t.Helper()
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	templates.Lock()
+	tpl, ok := templates.dbs[sets]
+	if !ok {
+		url, err := dbtest.Template(ctx, base)
+		if err != nil {
+			templates.Unlock()
+			t.Fatal(err)
+		}
+		d, err := Open(ctx, url, sets)
+		if err != nil {
+			templates.Unlock()
+			t.Fatal(err)
+		}
+		d.Close()
+		tpl = DatabaseName(url)
+		templates.dbs[sets] = tpl
+	}
+	templates.Unlock()
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	name := "persona_split_t_" + hex.EncodeToString(b)
+	url, err := dbtest.Clone(ctx, base, tpl, name)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return d
+	t.Cleanup(func() { dropDatabase(base, name) })
+	return url
 }
 
 func TestLiveActivityStartBudget(t *testing.T) {
@@ -142,6 +195,206 @@ func TestLiveActivityStartBudget(t *testing.T) {
 		t.Fatalf("budget FK cleanup: n=%d err=%v", n, err)
 	}
 	t.Log("two independent pools: 20 concurrent attempts, one claim; renewal retained budget; failed save rolled back")
+}
+
+// The hold on the next push-start after one the phone has not answered (#7641): counted from the claim, seen by the
+// other blue-green process, and back to the cooldown when lifted.
+func TestLiveActivityStartHold(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
+	const cooldown, maxAge = 10 * time.Minute, 8 * time.Hour
+	if err := d.UpsertDevice(ctx, Device{DeviceID: "phone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveLiveActivity(ctx, LiveActivity{DeviceID: "phone", PushToStartToken: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	// hold is HoldLiveActivityStart for the start claimed at asOf, and says whether the deadline moved.
+	hold := func(pool *DB, device string, asOf time.Time, d time.Duration) bool {
+		t.Helper()
+		changed, err := pool.HoldLiveActivityStart(ctx, device, asOf, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	// Nothing claimed yet: nothing to hold, and no row appears.
+	if hold(d, "phone", at, maxAge) {
+		t.Fatal("a hold without a claim changed something")
+	}
+	if _, claimed, err := d.ClaimLiveActivityStart(ctx, "phone", "start", at, cooldown, maxAge); err != nil || !claimed {
+		t.Fatalf("first claim: %v %v", claimed, err)
+	}
+	if !hold(d, "phone", at, maxAge) {
+		t.Fatal("the hold of the claimed start was not applied")
+	}
+	if hold(other, "phone", at, maxAge) {
+		t.Fatal("the same hold again reported a change")
+	}
+	due, claimed, err := other.ClaimLiveActivityStart(ctx, "phone", "start", at.Add(cooldown), cooldown, maxAge)
+	if err != nil || claimed || !due.Equal(at.Add(maxAge)) {
+		t.Fatalf("held start claimed by the other pool: due=%s claimed=%v err=%v", due, claimed, err)
+	}
+	due, claimed, err = other.ClaimLiveActivityStart(ctx, "phone", "start", at.Add(maxAge-time.Microsecond), cooldown, maxAge)
+	if err != nil || claimed || !due.Equal(at.Add(maxAge)) {
+		t.Fatalf("held start claimed before the hold ended: due=%s claimed=%v err=%v", due, claimed, err)
+	}
+	// The phone answered a minute after the start: the cooldown from that claim again, which has passed.
+	if !hold(other, "phone", at.Add(time.Minute), cooldown) {
+		t.Fatal("the phone's answer did not lift the hold")
+	}
+	second := at.Add(cooldown)
+	if _, claimed, err = d.ClaimLiveActivityStart(ctx, "phone", "start", second, cooldown, maxAge); err != nil || !claimed {
+		t.Fatalf("claim after the hold was lifted: %v %v", claimed, err)
+	}
+	// Held again and never answered: the hold ends by itself, counted from the second claim.
+	if !hold(d, "phone", second, maxAge) {
+		t.Fatal("the hold of the second start was not applied")
+	}
+	if _, claimed, err = d.ClaimLiveActivityStart(ctx, "phone", "start", second.Add(maxAge), cooldown, maxAge); err != nil || !claimed {
+		t.Fatalf("claim when the hold ended: %v %v", claimed, err)
+	}
+	if hold(d, "missing", second, maxAge) {
+		t.Fatal("a hold for an unknown device changed something")
+	}
+}
+
+// A hold, a refusal or an answer is about the start it followed, named by the time that start was claimed at (#7641
+// review): arriving after the device's next start was claimed, it leaves that start's deadline as it is. Before the
+// fix the late lift of start A put start B back on the cooldown (a second card beside B's), and A's late hold kept a
+// refused B back for fleetMaxAge.
+func TestLiveActivityStartHoldLeavesNewerClaim(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
+	const cooldown, maxAge = 10 * time.Minute, 8 * time.Hour
+	if err := d.UpsertDevice(ctx, Device{DeviceID: "phone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveLiveActivity(ctx, LiveActivity{DeviceID: "phone", PushToStartToken: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	// Two pools: the two blue-green processes, as in TestLiveActivityStartBudget.
+	other, err := Open(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	deadline := func() (claimedAt, next time.Time) {
+		t.Helper()
+		if err := d.pool.QueryRow(ctx, `SELECT claimed_at, next_start_at FROM live_activity_start_budget WHERE device_id = 'phone'`).Scan(&claimedAt, &next); err != nil {
+			t.Fatal(err)
+		}
+		return claimedAt, next
+	}
+	// late sends what start A's flush, its refusal and an answer from before B still had on their way.
+	a, answered := at.Add(123456*time.Nanosecond), at.Add(time.Minute) // A's claim keeps microseconds: 123 of them
+	late := func(pool *DB, what string, wantNext time.Time) {
+		t.Helper()
+		for _, w := range []struct {
+			name string
+			asOf time.Time
+			hold time.Duration
+		}{
+			{"A's hold", a, maxAge},
+			{"A's lift", a, cooldown},
+			{"an answer from before B", answered, cooldown},
+			{"an answer a microsecond before B", a.Truncate(time.Microsecond).Add(cooldown - time.Microsecond), cooldown},
+		} {
+			changed, err := pool.HoldLiveActivityStart(ctx, "phone", w.asOf, w.hold)
+			if err != nil || changed {
+				t.Fatalf("%s: %s arriving late: changed=%v err=%v, want no change", what, w.name, changed, err)
+			}
+			if _, next := deadline(); !next.Equal(wantNext) {
+				t.Fatalf("%s: %s arriving late moved B's next start to %s, want %s", what, w.name, next, wantNext)
+			}
+		}
+	}
+
+	// Start A: claimed, held, then lifted by the phone's answer.
+	if _, claimed, err := d.ClaimLiveActivityStart(ctx, "phone", "start", a, cooldown, maxAge); err != nil || !claimed {
+		t.Fatalf("claim A: %v %v", claimed, err)
+	}
+	if changed, err := d.HoldLiveActivityStart(ctx, "phone", a, maxAge); err != nil || !changed {
+		t.Fatalf("A's own hold: changed=%v err=%v", changed, err)
+	}
+	if changed, err := d.HoldLiveActivityStart(ctx, "phone", answered, cooldown); err != nil || !changed {
+		t.Fatalf("the answer to A: changed=%v err=%v", changed, err)
+	}
+	// Start B, claimed by the other process as soon as A's cooldown is over, so the two claims are as close as two can
+	// be. A claim at the time of the last one is refused whatever the deadline says: claimed_at names one claim.
+	b := a.Truncate(time.Microsecond).Add(cooldown)
+	if _, claimed, err := other.ClaimLiveActivityStart(ctx, "phone", "start", b, cooldown, maxAge); err != nil || !claimed {
+		t.Fatalf("claim B: %v %v", claimed, err)
+	}
+	if claimedAt, _ := deadline(); !claimedAt.Equal(b) {
+		t.Fatalf("B claimed at %s, want %s", claimedAt, b)
+	}
+	if changed, err := other.HoldLiveActivityStart(ctx, "phone", b, 0); err != nil || !changed {
+		t.Fatalf("B's deadline set to its claim: changed=%v err=%v", changed, err)
+	}
+	if due, claimed, err := d.ClaimLiveActivityStart(ctx, "phone", "start", b, cooldown, maxAge); err != nil || claimed {
+		t.Fatalf("a second claim at B's own time: due=%s claimed=%v err=%v", due, claimed, err)
+	}
+	if changed, err := other.HoldLiveActivityStart(ctx, "phone", b, cooldown); err != nil || !changed {
+		t.Fatalf("B's cooldown put back: changed=%v err=%v", changed, err)
+	}
+
+	// B is on its cooldown (its hold has not been written yet): A's late hold must not keep it back for maxAge.
+	late(d, "B on its cooldown", b.Add(cooldown))
+	// B is held: A's late lift must not put it back on the cooldown.
+	if changed, err := other.HoldLiveActivityStart(ctx, "phone", b, maxAge); err != nil || !changed {
+		t.Fatalf("B's own hold: changed=%v err=%v", changed, err)
+	}
+	late(other, "B held", b.Add(maxAge))
+
+	// The same from both processes at once, with B's own refusal and B's own hold among them: whatever the order, only
+	// B's writes land, and the last of them decides.
+	if changed, err := d.HoldLiveActivityStart(ctx, "phone", b, cooldown); err != nil || !changed {
+		t.Fatalf("B's refusal: changed=%v err=%v", changed, err)
+	}
+	var wg sync.WaitGroup
+	for i := range 40 {
+		pool := d
+		if i%2 == 1 {
+			pool = other
+		}
+		asOf, dur := a, maxAge
+		switch i % 4 {
+		case 1:
+			dur = cooldown
+		case 2:
+			asOf, dur = answered, cooldown
+		case 3:
+			asOf = b.Add(-time.Microsecond)
+		}
+		wg.Go(func() {
+			if changed, err := pool.HoldLiveActivityStart(ctx, "phone", asOf, dur); err != nil || changed {
+				t.Errorf("a late write as of %s for %s: changed=%v err=%v, want no change", asOf, dur, changed, err)
+			}
+		})
+	}
+	wg.Go(func() {
+		if changed, err := other.HoldLiveActivityStart(ctx, "phone", b, maxAge); err != nil || !changed {
+			t.Errorf("B's own hold among the late writes: changed=%v err=%v", changed, err)
+		}
+	})
+	wg.Wait()
+	if claimedAt, next := deadline(); !claimedAt.Equal(b) || !next.Equal(b.Add(maxAge)) {
+		t.Fatalf("after 40 late writes from two pools: claimed_at=%s next_start_at=%s, want %s and %s", claimedAt, next, b, b.Add(maxAge))
+	}
+	// B's own answer still lifts it.
+	if changed, err := d.HoldLiveActivityStart(ctx, "phone", b.Add(time.Second), cooldown); err != nil || !changed {
+		t.Fatalf("the answer to B: changed=%v err=%v", changed, err)
+	}
+	if _, next := deadline(); !next.Equal(b.Add(cooldown)) {
+		t.Fatalf("after B's answer: next_start_at=%s, want %s", next, b.Add(cooldown))
+	}
+	t.Log("claim A, claim B, then A's hold, A's lift and an older answer late (alone and 40 at once from two pools): B's deadline never moved")
 }
 
 func TestLiveActivityStartParentLockOrder(t *testing.T) {
@@ -348,11 +601,13 @@ func TestDevices(t *testing.T) {
 	if err := d.UpsertDevice(ctx, Device{DeviceID: "a", Name: "iPhone", APNSToken: "t1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.UpsertDevice(ctx, Device{DeviceID: "a", Name: "iPhone", APNSToken: "t2", PushKey: "pk", RelayURL: "https://relay.example/relay", RelayGrant: "g", Credential: "dev_1", RelayError: "403 topic not served", Features: []string{"withdraw"}}); err != nil {
+	if err := d.UpsertDevice(ctx, Device{DeviceID: "a", Name: "iPhone", APNSToken: "t2", PushKey: "pk", RelayURL: "https://relay.example/relay", RelayGrant: "g", Credential: "dev_1", RelayError: "403 topic not served", Features: []string{"withdraw"},
+		VoIPToken: "v1", VoIPGrant: "vg", VoIPError: "none yet"}); err != nil {
 		t.Fatal(err)
 	}
 	list, err := d.Devices(ctx)
-	if err != nil || len(list) != 1 || list[0].APNSToken != "t2" || list[0].PushKey != "pk" || list[0].RelayURL != "https://relay.example/relay" || list[0].RelayGrant != "g" || list[0].Credential != "dev_1" || list[0].RelayError != "403 topic not served" || !slices.Equal(list[0].Features, []string{"withdraw"}) {
+	if err != nil || len(list) != 1 || list[0].APNSToken != "t2" || list[0].PushKey != "pk" || list[0].RelayURL != "https://relay.example/relay" || list[0].RelayGrant != "g" || list[0].Credential != "dev_1" || list[0].RelayError != "403 topic not served" || !slices.Equal(list[0].Features, []string{"withdraw"}) ||
+		list[0].VoIPToken != "v1" || list[0].VoIPGrant != "vg" || list[0].VoIPError != "none yet" {
 		t.Fatalf("devices = %+v, %v", list, err)
 	}
 	if err := d.DeleteDevice(ctx, "a"); err != nil {
@@ -569,6 +824,56 @@ func TestNodeSessions(t *testing.T) {
 	}
 }
 
+func TestNodeSessionOrcaTerminalRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	state := NodeSession{Pane: "orca:tab:leaf", Launcher: "claude", Cwd: "/project",
+		OrcaTerminal: json.RawMessage(`{"pane":"orca:tab:leaf","incarnation":"original"}`)}
+	if err := d.PutNodeSession(ctx, "server", "s1", state); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.NodeSessions(ctx, "server")
+	var owner map[string]string
+	if err != nil || json.Unmarshal(got["s1"].OrcaTerminal, &owner) != nil || owner["incarnation"] != "original" {
+		t.Fatalf("reloaded Orca ownership = %v, %v", owner, err)
+	}
+	state.Pane, state.OrcaTerminal = "orca:other:leaf", nil
+	if err := d.PutNodeSession(ctx, "server", "s1", state); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.NodeSessions(ctx, "server")
+	if err != nil || got["s1"].Pane != state.Pane || got["s1"].OrcaTerminal != nil {
+		t.Fatalf("stale ownership survived rebinding: %+v, %v", got["s1"], err)
+	}
+}
+
+// Origin is authorization state needed by node-owned recovery before the manager can re-attest a continuation.
+// Keep it in the existing node_model JSON through a real write/read cycle; no schema migration is involved.
+func TestNodeSessionOriginRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if err := d.PutNodeSession(ctx, "server", "inbox-recovery", NodeSession{Launcher: "claude", Cwd: "/x", Origin: "inbox", OriginKnown: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "server", "ordinary", NodeSession{Launcher: "claude", Cwd: "/x", OriginKnown: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "server", "legacy", NodeSession{Launcher: "claude", Cwd: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.NodeSessions(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["inbox-recovery"].Origin != "inbox" || !got["inbox-recovery"].OriginKnown {
+		t.Fatalf("reloaded Inbox origin decision=%+v, want known inbox", got["inbox-recovery"])
+	}
+	if got["ordinary"].Origin != "" || !got["ordinary"].OriginKnown {
+		t.Fatalf("reloaded ordinary origin decision=%+v, want explicitly known", got["ordinary"])
+	}
+	if got["legacy"].OriginKnown {
+		t.Fatal("pre-upgrade record without an origin decision became known")
+	}
+}
+
 // state.load reaches node_sessions through node_sessions_started, so it reads only the 60-day window instead of every
 // session the machine ever had, both planned for its machine and as the generic plan a cached statement may switch to.
 func TestNodeSessionsStartedIndexed(t *testing.T) {
@@ -602,6 +907,29 @@ func TestNodeSessionsStartedIndexed(t *testing.T) {
 		if plan := strings.Join(lines, "\n"); !strings.Contains(plan, "node_sessions_started") || strings.Contains(plan, "node_sessions_pkey") {
 			t.Fatalf("%s: NodeSessions does not use node_sessions_started:\n%s", mode, plan)
 		}
+	}
+}
+
+// A guest conversation keeps its tools and kind across a node's restart (state.put, then state.load): a meeting's
+// room resumed after it still runs as a room.
+func TestNodeSessionsGuest(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	room := NodeSession{Launcher: "claude", Cwd: "/home/me/.persona/guest-meeting/r1", Guest: []string{"meeting_lines", "meeting_earlier"}, GuestKind: "meeting"}
+	if err := d.PutNodeSession(ctx, "server", "room", room); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "server", "plain", NodeSession{Launcher: "claude", Cwd: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.NodeSessions(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := got["room"]; !slices.Equal(r.Guest, room.Guest) || r.GuestKind != "meeting" {
+		t.Fatalf("room = %+v", r)
+	}
+	if p := got["plain"]; p.Guest != nil || p.GuestKind != "" {
+		t.Fatalf("plain = %+v", p)
 	}
 }
 
@@ -687,6 +1015,126 @@ func TestMailAccountsReplace(t *testing.T) {
 	}
 }
 
+// An ask_user that let go of its turn (assistant/ask_release.go, #7392) is marked resumable while it is pending: a
+// restart then keeps it, as it keeps one asked with wait false. One that ended or never was is not marked.
+func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Now()
+	for _, id := range []string{"ixheld", "ixended", "ixkept"} {
+		if err := d.InsertInteraction(ctx, proto.Interaction{ID: id, MachineID: "server", SessionID: "s", Kind: proto.IxQuestion,
+			ToolName: "ask_user", CreatedAt: at, ExpiresAt: at.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.FinishInteraction(ctx, "ixended", "resolved", &proto.Resolution{Answers: map[string]string{"q": "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"ixheld": true, "ixended": false, "nope": false} {
+		if ok, err := d.MarkInteractionResumable(ctx, id); err != nil || ok != want {
+			t.Fatalf("mark %s: %v, %v; want %v", id, ok, err, want)
+		}
+	}
+	kept, cancelled, err := d.ExpireStaleInteractions(ctx)
+	if err != nil || len(kept) != 1 || kept[0].ID != "ixheld" || !kept[0].Resumable || kept[0].ToolName != "ask_user" ||
+		len(kept[0].Questions) != 0 {
+		t.Fatalf("kept %+v, %v", kept, err)
+	}
+	if len(cancelled) != 1 || cancelled[0].ID != "ixkept" || !cancelled[0].CreatedAt.Equal(at) {
+		t.Fatalf("cancelled %v: only the one never marked, with its occurrence", cancelled)
+	}
+}
+
+func TestInsertResolvedInteraction(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	allow := true
+	ix := proto.Interaction{ID: "resolved-direct", MachineID: "server", SessionID: "s", Kind: proto.IxPermission,
+		ToolName: "persona_settings", CreatedAt: time.Now().UTC(),
+		ToolInput: json.RawMessage(`{"actor":"assistant","operation":"persona_settings.set","outcome":"attempted","before":null}`)}
+	res := &proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant, Reason: "exactly reversible"}
+	historyOutcome := func(id string) string {
+		t.Helper()
+		rec, err := d.InteractionRecord(ctx, id)
+		if err != nil || rec == nil {
+			t.Fatalf("history record %s = %+v, %v", id, rec, err)
+		}
+		var input struct {
+			Outcome string `json:"outcome"`
+		}
+		if err := json.Unmarshal(rec.Interaction.ToolInput, &input); err != nil {
+			t.Fatal(err)
+		}
+		return input.Outcome
+	}
+	if err := d.InsertResolvedInteraction(WithEndedBy(ctx, EndedByAssistant), ix, res); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := d.Interactions(ctx, "server", "s", 10)
+	if err != nil || len(recs) != 1 || recs[0].Status != "resolved" || recs[0].ResolvedAt == nil || recs[0].Resolution == nil ||
+		recs[0].Resolution.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("resolved history = %+v, %v", recs, err)
+	}
+	var endedBy string
+	if err := d.pool.QueryRow(ctx, `SELECT ended_by FROM interactions WHERE id = $1`, ix.ID).Scan(&endedBy); err != nil || endedBy != EndedByAssistant {
+		t.Fatalf("directly resolved history ended_by = %q, %v; want %q", endedBy, err, EndedByAssistant)
+	}
+	if got := historyOutcome(ix.ID); got != "attempted" {
+		t.Fatalf("initial history outcome = %q, want attempted", got)
+	}
+	var pending int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM interactions WHERE id = $1 AND status = 'pending'`, ix.ID).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("pending rows = %d, %v", pending, err)
+	}
+	markedAt := time.Now().UTC().Add(time.Second)
+	if err := d.MarkResolvedInteractionOutcome(ctx, ix.ID, ix.CreatedAt, "saved", markedAt); err != nil {
+		t.Fatal(err)
+	}
+	if got := historyOutcome(ix.ID); got != "saved" {
+		t.Fatalf("saved history outcome = %q", got)
+	}
+	var authorized int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM interactions WHERE id = $1 AND auto_authorized_at = $2`, ix.ID, markedAt).Scan(&authorized); err != nil || authorized != 1 {
+		t.Fatalf("saved automatic-authorization timestamp rows = %d, %v", authorized, err)
+	}
+	if err := d.InsertResolvedInteraction(ctx, ix, res); err == nil {
+		t.Fatal("duplicate resolved interaction was silently accepted")
+	}
+
+	failed := ix
+	failed.ID, failed.CreatedAt = "resolved-not-saved", ix.CreatedAt.Add(time.Second)
+	if err := d.InsertResolvedInteraction(ctx, failed, res); err != nil {
+		t.Fatal(err)
+	}
+	if got := historyOutcome(failed.ID); got != "attempted" {
+		t.Fatalf("failed operation's initial outcome = %q, want attempted", got)
+	}
+	if err := d.MarkResolvedInteractionOutcome(ctx, failed.ID, failed.CreatedAt, "not_saved", markedAt.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := historyOutcome(failed.ID); got != "not_saved" {
+		t.Fatalf("failed operation's history outcome = %q", got)
+	}
+	var uncounted int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM interactions WHERE id = $1 AND auto_authorized_at IS NULL`, failed.ID).Scan(&uncounted); err != nil || uncounted != 1 {
+		t.Fatalf("failed operation acquired an automatic-authorization timestamp: rows = %d, %v", uncounted, err)
+	}
+	counts, err := d.ConfirmationCounts(ctx, markedAt.Add(-time.Minute), markedAt.Add(time.Minute))
+	if err != nil || len(counts) != 1 || counts[0].AutoAuthorized != 1 || counts[0].UserNotified != 0 || counts[0].Kind != proto.IxPermission {
+		t.Fatalf("automatic-authorization counts = %+v, %v", counts, err)
+	}
+	if err := d.MarkResolvedInteractionOutcome(ctx, failed.ID, failed.CreatedAt, "unknown", markedAt); err == nil {
+		t.Fatal("unknown outcome was accepted")
+	}
+	if err := d.MarkResolvedInteractionOutcome(ctx, failed.ID, failed.CreatedAt.Add(-time.Second), "saved", markedAt); err == nil {
+		t.Fatal("outcome update with the wrong creation time was accepted")
+	}
+	if err := d.MarkResolvedInteractionOutcome(ctx, "missing", failed.CreatedAt, "saved", markedAt); err == nil {
+		t.Fatal("outcome update for a missing history row was accepted")
+	}
+	if got := historyOutcome(failed.ID); got != "not_saved" {
+		t.Fatalf("rejected outcome updates changed history to %q", got)
+	}
+}
+
 func TestInteractions(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	ix := proto.Interaction{ID: "ix1", MachineID: "server", SessionID: "s", Kind: proto.IxQuestion, CreatedAt: time.Now()}
@@ -709,9 +1157,15 @@ func TestInteractions(t *testing.T) {
 		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, InteractionID: "work_1"}}); err != nil {
 		t.Fatal(err)
 	}
-	kept, err := d.ExpireStaleInteractions(ctx)
+	kept, cancelled, err := d.ExpireStaleInteractions(ctx)
 	if err != nil || len(kept) != 1 || kept[0].ID != "ix3" || !kept[0].Resumable {
 		t.Fatalf("kept %+v, %v", kept, err)
+	}
+	// The ones it cancelled come back with their occurrence: a delayed withdrawal
+	// cannot end a later interaction that reused the same ID.
+	slices.SortFunc(cancelled, func(a, b proto.Interaction) int { return strings.Compare(a.ID, b.ID) })
+	if !slices.EqualFunc(cancelled, []proto.Interaction{{ID: "ix2"}, {ID: "ix4"}}, func(a, b proto.Interaction) bool { return a.ID == b.ID }) {
+		t.Fatalf("cancelled %v", cancelled)
 	}
 	recs, err := d.Interactions(ctx, "server", "s", 10)
 	if err != nil || len(recs) != 5 {
@@ -743,6 +1197,56 @@ func TestInteractions(t *testing.T) {
 	}
 }
 
+func TestLoopInteractionRestart(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	for _, id := range []string{"tool_loop_kept", "tool_loop_orphan", "tool_loop_expiring"} {
+		if err := d.InsertInteraction(ctx, proto.Interaction{ID: id, MachineID: "box", SessionID: "session", Kind: proto.IxQuestion, CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.PutSetting(ctx, "agents.tool_loops", []any{map[string]any{"card": map[string]any{"id": "tool_loop_kept"}}, map[string]any{"expired_id": "tool_loop_expiring"}, map[string]any{"silenced": true}}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		var value any
+		_, _ = d.TakeSetting(ctx, "agents.tool_loops", &value)
+	}()
+	if _, _, err := d.ExpireStaleInteractions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"tool_loop_kept": "pending", "tool_loop_expiring": "pending", "tool_loop_orphan": "cancelled"} {
+		if status, _, err := d.InteractionOutcome(ctx, id); err != nil || status != want {
+			t.Fatalf("%s status = %s, %v; want %s", id, status, err, want)
+		}
+	}
+	if err := d.FinishInteraction(ctx, "tool_loop_expiring", "expired", nil); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, err := d.InteractionOutcome(ctx, "tool_loop_expiring"); err != nil || status != "expired" {
+		t.Fatalf("restored expiry status = %s, %v", status, err)
+	}
+}
+
+func TestExpireStaleInteractionsCannotCancelAnInsertAfterSnapshot(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	current := proto.Interaction{ID: "ix_current_process_during_expiry", MachineID: "m1", SessionID: "s1",
+		Kind: proto.IxPermission, Resumable: true, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
+	var insertErr error
+	_, _, err := d.expireStaleInteractions(ctx, func() {
+		insertErr = d.InsertInteraction(ctx, current)
+	})
+	if insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, err := d.InteractionOutcome(ctx, current.ID)
+	if err != nil || status != "pending" {
+		t.Fatalf("startup expiry cancelled a card inserted after its snapshot: status %q, %v", status, err)
+	}
+}
+
 // The startup lookup of pending interactions can use the partial index instead of scanning every past interaction.
 func TestPendingInteractionsIndexed(t *testing.T) {
 	d, ctx := open(t), context.Background()
@@ -759,7 +1263,7 @@ func TestPendingInteractionsIndexed(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{resumablePendingSQL, nil},
+		{startupPendingSQL, nil},
 		{cancelPendingSQL, []any{[]string{}}},
 	} {
 		q := c.sql
@@ -777,8 +1281,307 @@ func TestPendingInteractionsIndexed(t *testing.T) {
 	}
 }
 
+func TestInsertInteractionRestoresOnlyStartupCancelledOccurrence(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	ix := proto.Interaction{ID: "ix_startup_cancelled_relist", MachineID: "m1", SessionID: "s1",
+		Kind: proto.IxPermission, CreatedAt: time.Unix(1100, 0).UTC()}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(ctx, ix.ID, "cancelled", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	status, _, err := d.InteractionOutcome(ctx, ix.ID)
+	if err != nil || status != "pending" {
+		t.Fatalf("same-occurrence startup relist = status %q, %v; want pending", status, err)
+	}
+	deny := false
+	if err := d.FinishInteraction(ctx, ix.ID, "resolved", &proto.Resolution{Allow: &deny}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	status, _, err = d.InteractionOutcome(ctx, ix.ID)
+	if err != nil || status != "resolved" {
+		t.Fatalf("an owner-resolved occurrence reopened: status %q, %v", status, err)
+	}
+}
+
+func TestFinishInteractionOccurrenceRestoresMissingRowAndIsIdempotent(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Unix(1100, 0).UTC()
+	ix := proto.Interaction{ID: "ix_finish_missing", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: at}
+	res := &proto.Resolution{Dismiss: true}
+	matched, terminal, err := d.FinishInteractionOccurrence(WithEndedBy(ctx, EndedByDevice), ix, "resolved", res)
+	if err != nil || !matched || !terminal {
+		t.Fatalf("missing occurrence finish = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	rec, err := d.InteractionRecord(ctx, ix.ID)
+	if err != nil || rec == nil || rec.Status != "resolved" || rec.Resolution == nil || !rec.Resolution.Dismiss ||
+		!rec.Interaction.CreatedAt.Equal(at) {
+		t.Fatalf("restored terminal occurrence = %+v, %v", rec, err)
+	}
+	var endedBy string
+	if err := d.pool.QueryRow(ctx, `SELECT ended_by FROM interactions WHERE id = $1`, ix.ID).Scan(&endedBy); err != nil {
+		t.Fatal(err)
+	}
+	if endedBy != EndedByDevice {
+		t.Fatalf("occurrence finish recorded ended_by %q, want %q", endedBy, EndedByDevice)
+	}
+	matched, terminal, err = d.FinishInteractionOccurrence(ctx, ix, "resolved", res)
+	if err != nil || !matched || !terminal {
+		t.Fatalf("idempotent occurrence finish = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	matched, terminal, err = d.FinishInteractionOccurrence(ctx, ix, "dismissed", res)
+	if err == nil || matched || !terminal {
+		t.Fatalf("conflicting terminal finish = matched %v terminal %v, %v; want a conflict", matched, terminal, err)
+	}
+	rec, _ = d.InteractionRecord(ctx, ix.ID)
+	if rec == nil || rec.Status != "resolved" {
+		t.Fatalf("conflicting finish changed the original outcome: %+v", rec)
+	}
+}
+
+func TestFinishInteractionOccurrenceFinalizesDetachableTombstone(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	ix := proto.Interaction{ID: "ix_finish_detachable_tombstone", MachineID: "m1", SessionID: "s1",
+		Kind: proto.IxPermission, Detachable: true, CreatedAt: time.Unix(1150, 0).UTC()}
+	matched, terminal, err := d.FinishInteractionOccurrence(ctx, ix, "resolved", &proto.Resolution{Dismiss: true})
+	if err != nil || !matched || !terminal {
+		t.Fatalf("detachable tombstone = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	rec, err := d.InteractionRecord(ctx, ix.ID)
+	if err != nil || rec == nil || rec.Status != "resolved" {
+		t.Fatalf("detachable tombstone remained actionable: %+v, %v", rec, err)
+	}
+}
+
+func TestFinishInteractionOccurrenceAcceptsJSONBRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	ix := proto.Interaction{ID: "ix_finish_jsonb_order", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission,
+		Detachable: true, ToolName: "Bash", ExecutionCwd: "/tmp/one",
+		ToolInput: json.RawMessage(`{"z":1,"command":"pwd","x":{"z":2,"a":3}}`), CreatedAt: time.Unix(1175, 0).UTC()}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	before, err := d.InteractionRecord(ctx, ix.ID)
+	if err != nil || before == nil {
+		t.Fatalf("read JSONB fixture: %+v, %v", before, err)
+	}
+	if string(before.Interaction.ToolInput) == string(ix.ToolInput) {
+		t.Fatalf("JSONB did not reorder this regression fixture: %s", before.Interaction.ToolInput)
+	}
+	matched, terminal, err := d.FinishInteractionOccurrence(ctx, ix, "resolved", nil)
+	if err != nil || !matched || !terminal {
+		t.Fatalf("original call versus JSONB row = matched %v terminal %v, %v", matched, terminal, err)
+	}
+}
+
+func TestSameJSONDocumentAcceptsJSONBNumericNormalization(t *testing.T) {
+	for _, tc := range []struct{ before, after string }{
+		{`{"x":1e2}`, `{"x":100}`},
+		{`{"x":1.00}`, `{"x":1}`},
+		{`{"x":[-0.0,0.01]}`, `{"x":[0,1e-2]}`},
+	} {
+		if !sameJSONDocument(json.RawMessage(tc.before), json.RawMessage(tc.after)) {
+			t.Errorf("JSONB-equivalent numbers did not match: %s versus %s", tc.before, tc.after)
+		}
+	}
+	if sameJSONDocument(json.RawMessage(`{"x":100}`), json.RawMessage(`{"x":101}`)) {
+		t.Fatal("different numeric values matched")
+	}
+}
+
+func TestFinishInteractionOccurrencePreservesANewerOccurrence(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Unix(1200, 0).UTC()
+	first := proto.Interaction{ID: "ix_finish_reused", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: at}
+	if err := d.InsertInteraction(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(WithEndedBy(ctx, EndedByDevice), first.ID, "resolved", nil); err != nil {
+		t.Fatal(err)
+	}
+	later := first
+	later.CreatedAt = at.Add(time.Second)
+	if err := d.InsertInteraction(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	var replacementEndedBy string
+	if err := d.pool.QueryRow(ctx, `SELECT ended_by FROM interactions WHERE id = $1`, first.ID).Scan(&replacementEndedBy); err != nil {
+		t.Fatal(err)
+	}
+	if replacementEndedBy != "" {
+		t.Fatalf("pending replacement retained earlier ended_by %q", replacementEndedBy)
+	}
+	matched, terminal, err := d.FinishInteractionOccurrence(ctx, first, "dismissed", nil)
+	if err != nil || matched || terminal {
+		t.Fatalf("old finish against a pending newer occurrence = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	rec, _ := d.InteractionRecord(ctx, later.ID)
+	if rec == nil || rec.Status != "pending" || !rec.Interaction.CreatedAt.Equal(later.CreatedAt) {
+		t.Fatalf("old finish changed the newer pending occurrence: %+v", rec)
+	}
+	if err := d.FinishInteraction(ctx, later.ID, "resolved", nil); err != nil {
+		t.Fatal(err)
+	}
+	matched, terminal, err = d.FinishInteractionOccurrence(ctx, first, "dismissed", nil)
+	if err != nil || matched || !terminal {
+		t.Fatalf("old finish against a terminal newer occurrence = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	rec, _ = d.InteractionRecord(ctx, later.ID)
+	if rec == nil || rec.Status != "resolved" || !rec.Interaction.CreatedAt.Equal(later.CreatedAt) {
+		t.Fatalf("old finish changed the newer terminal occurrence: %+v", rec)
+	}
+}
+
+func TestFinishInteractionOccurrenceMatchesDetachableCallBytes(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Unix(1300, 0).UTC()
+	original := proto.Interaction{ID: "ix_finish_detachable", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission,
+		Detachable: true, ToolName: "Bash", ExecutionCwd: "/tmp/one", ToolInput: json.RawMessage(`{"command":"first"}`), CreatedAt: at}
+	different := original
+	different.ToolInput = json.RawMessage(`{"command":"second"}`)
+	if err := d.InsertInteraction(ctx, different); err != nil {
+		t.Fatal(err)
+	}
+	matched, terminal, err := d.FinishInteractionOccurrence(ctx, original, "dismissed", nil)
+	if err != nil || matched || terminal {
+		t.Fatalf("different detachable call = matched %v terminal %v, %v", matched, terminal, err)
+	}
+	rec, _ := d.InteractionRecord(ctx, original.ID)
+	var input struct {
+		Command string `json:"command"`
+	}
+	if rec != nil {
+		_ = json.Unmarshal(rec.Interaction.ToolInput, &input)
+	}
+	if rec == nil || rec.Status != "pending" || input.Command != "second" {
+		t.Fatalf("different call was finalized: %+v", rec)
+	}
+	matched, terminal, err = d.FinishInteractionOccurrence(ctx, different, "resolved", nil)
+	if err != nil || !matched || !terminal {
+		t.Fatalf("exact detachable call = matched %v terminal %v, %v", matched, terminal, err)
+	}
+}
+
+func TestInteractionOccurrencesKeepSubMicrosecondIdentity(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	base := time.Unix(1350, 0).UTC()
+	firstAt := base.Add(100 * time.Nanosecond)
+	laterAt := base.Add(200 * time.Nanosecond)
+
+	t.Run("later insert replaces a terminal row in the same database microsecond", func(t *testing.T) {
+		first := proto.Interaction{ID: "ix_submicro_insert", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: firstAt}
+		if err := d.InsertInteraction(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.FinishInteraction(ctx, first.ID, "resolved", nil); err != nil {
+			t.Fatal(err)
+		}
+		later := first
+		later.CreatedAt = laterAt
+		later.MirrorMain = true
+		if err := d.InsertInteraction(ctx, later); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := d.InteractionRecord(ctx, later.ID)
+		if err != nil || rec == nil || rec.Status != "pending" || !rec.Interaction.CreatedAt.Equal(laterAt) || !rec.Interaction.MirrorMain {
+			t.Fatalf("same-microsecond later occurrence = %+v, %v; want the pending occurrence at %s", rec, err, laterAt)
+		}
+	})
+
+	t.Run("delayed finish cannot end a newer row in the same database microsecond", func(t *testing.T) {
+		first := proto.Interaction{ID: "ix_submicro_finish", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: firstAt}
+		later := first
+		later.CreatedAt = laterAt
+		if err := d.InsertInteraction(ctx, later); err != nil {
+			t.Fatal(err)
+		}
+		matched, terminal, err := d.FinishInteractionOccurrence(ctx, first, "dismissed", nil)
+		if err != nil || matched || terminal {
+			t.Fatalf("old finish against same-microsecond newer occurrence = matched %v terminal %v, %v", matched, terminal, err)
+		}
+		rec, err := d.InteractionRecord(ctx, later.ID)
+		if err != nil || rec == nil || rec.Status != "pending" || !rec.Interaction.CreatedAt.Equal(laterAt) {
+			t.Fatalf("old finish changed the same-microsecond newer occurrence: %+v, %v", rec, err)
+		}
+	})
+}
+
+func TestInteractionLaterOccurrenceReplacesTerminalRow(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Unix(1000, 0).UTC()
+	first := proto.Interaction{ID: "ix_reused", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: at}
+	if err := d.InsertInteraction(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(ctx, first.ID, "resolved", &proto.Resolution{Dismiss: false}); err != nil {
+		t.Fatal(err)
+	}
+	later := first
+	later.CreatedAt = at.Add(time.Second)
+	later.MirrorMain = true
+	if err := d.InsertInteraction(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := d.InteractionRecord(ctx, later.ID)
+	if err != nil || rec == nil || rec.Status != "pending" || rec.Resolution != nil ||
+		!rec.Interaction.CreatedAt.Equal(later.CreatedAt) || !rec.Interaction.MirrorMain {
+		t.Fatalf("later occurrence = %+v, %v", rec, err)
+	}
+	if err := d.InsertInteraction(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = d.InteractionRecord(ctx, later.ID)
+	if rec == nil || !rec.Interaction.CreatedAt.Equal(later.CreatedAt) {
+		t.Fatalf("older occurrence replaced the latest row: %+v", rec)
+	}
+}
+
 // Each combination of filters returns the same rows the single OR statement did: newest first, limited, and a
 // session alone matches that session id on every machine.
+// LateAnswer records answers given after a card expired: one question at a time, added up, the status kept; a card
+// that did not expire is never written over, nor is the expiry's own dismissal kept beside an answer.
+func TestLateAnswer(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Now().UTC()
+	for _, id := range []string{"ix_expired", "ix_pending"} {
+		if err := d.InsertInteraction(ctx, proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.FinishInteraction(ctx, "ix_expired", "expired", &proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []map[string]string{{"Q1": "A"}, {"Q2": "B"}} {
+		if ok, err := d.LateAnswer(ctx, "ix_expired", a, "", ""); err != nil || !ok {
+			t.Fatalf("late answer %v: %v %v", a, ok, err)
+		}
+	}
+	status, res, err := d.InteractionOutcome(ctx, "ix_expired")
+	if err != nil || status != "expired" || res == nil || !res.Late || res.Dismiss || res.Reason != "" || res.AnsweredBy != "" ||
+		res.Answers["Q1"] != "A" || res.Answers["Q2"] != "B" {
+		t.Fatalf("expired card: %s %+v %v", status, res, err)
+	}
+	if ok, err := d.LateAnswer(ctx, "ix_expired", map[string]string{"Q1": "C"}, proto.AnsweredByDefault, "deadline"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, res, _ := d.InteractionOutcome(ctx, "ix_expired"); res.AnsweredBy != proto.AnsweredByDefault || res.Reason != "deadline" || res.Answers["Q1"] != "C" || res.Answers["Q2"] != "B" {
+		t.Fatalf("default: %+v", res)
+	}
+	if ok, err := d.LateAnswer(ctx, "ix_pending", map[string]string{"Q1": "A"}, "", ""); err != nil || ok {
+		t.Fatalf("pending card written: %v %v", ok, err)
+	}
+	if status, res, _ := d.InteractionOutcome(ctx, "ix_pending"); status != "pending" || res != nil {
+		t.Fatalf("pending card: %s %+v", status, res)
+	}
+}
+
 func TestInteractionsFilters(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	base := time.Now().Add(-time.Hour).UTC()
@@ -816,6 +1619,66 @@ func TestInteractionsFilters(t *testing.T) {
 			if strings.Join(got, ",") != strings.Join(want, ",") {
 				t.Fatalf("Interactions(%q, %q, %d) = %v, want %v", c.machine, c.session, c.limit, got, want)
 			}
+		}
+	}
+}
+
+// InteractionsPage pages the history back by time: since, kind and a cursor of (created_at, id), so rows of the same
+// time are neither skipped nor read twice across pages, and a full page names the next one's cursor.
+func TestInteractionsPage(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	for i := range 9 {
+		kind := proto.IxQuestion
+		if i == 4 {
+			kind = proto.IxPermission
+		}
+		at := base.Add(time.Duration(i/3) * time.Minute) // three rows each minute
+		if err := d.InsertInteraction(ctx, proto.Interaction{ID: fmt.Sprintf("ix%d", i), MachineID: "m1", SessionID: "s1",
+			Kind: kind, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pages []string
+	q := InteractionQuery{Kind: proto.IxQuestion, Since: base, Limit: 3}
+	for range 10 {
+		page, err := d.InteractionsPage(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, r := range page.Records {
+			ids = append(ids, r.Interaction.ID)
+		}
+		pages = append(pages, strings.Join(ids, ","))
+		if page.NextBefore == nil {
+			break
+		}
+		q.Before, q.BeforeID = *page.NextBefore, page.NextBeforeID
+	}
+	if got := strings.Join(pages, " | "); got != "ix8,ix7,ix6 | ix5,ix3,ix2 | ix1,ix0" {
+		t.Fatalf("pages %q", got)
+	}
+	// since leaves the older rows out; before without an id is strictly before; no filter is every row.
+	for _, c := range []struct {
+		q    InteractionQuery
+		want string
+	}{
+		{InteractionQuery{Since: base.Add(2 * time.Minute)}, "ix8,ix7,ix6"},
+		{InteractionQuery{Before: base.Add(time.Minute), Machine: "m1", Session: "s1"}, "ix2,ix1,ix0"},
+		{InteractionQuery{Kind: proto.IxPermission}, "ix4"},
+		{InteractionQuery{Session: "nope", Since: base}, ""},
+	} {
+		page, err := d.InteractionsPage(ctx, c.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, r := range page.Records {
+			ids = append(ids, r.Interaction.ID)
+		}
+		if got := strings.Join(ids, ","); got != c.want || page.NextBefore != nil {
+			t.Errorf("%+v: %s (next %v), want %s", c.q, got, page.NextBefore, c.want)
 		}
 	}
 }
@@ -996,12 +1859,12 @@ func TestInboxItems(t *testing.T) {
 	if err := d.PutInboxItem(ctx, "old", []byte(`{"id":"old"}`), old, &old); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := d.InboxItems(ctx, now.Add(-8*24*time.Hour))
+	rows, err := inboxData(d, now.Add(-8*24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 {
-		t.Fatalf("rows = %d, want the old done item gone", len(rows))
+		t.Fatalf("rows = %d, want the old done item left out", len(rows))
 	}
 	var it struct {
 		Count int `json:"count"`
@@ -1010,11 +1873,11 @@ func TestInboxItems(t *testing.T) {
 		t.Fatalf("row = %s", rows[0])
 	}
 	// Deleted for good: a source taken back.
-	_ = d.PutInboxItem(ctx, "imessage:1", []byte(`{"id":"imessage:1"}`), now, nil)
-	if err := d.DeleteInboxItems(ctx, []string{"imessage:1"}); err != nil {
-		t.Fatal(err)
+	_ = d.PutInboxItem(ctx, "imessage:1", []byte(`{"id":"imessage:1","source":"imessage"}`), now, nil)
+	if gone, err := d.DeleteInboxSource(ctx, "imessage", nil); err != nil || len(gone) != 1 || gone[0] != "imessage:1" {
+		t.Fatalf("delete the source: %v %v", gone, err)
 	}
-	if rows, _ := d.InboxItems(ctx, now.Add(-8*24*time.Hour)); len(rows) != 1 {
+	if rows, _ := inboxData(d, now.Add(-8*24*time.Hour)); len(rows) != 1 {
 		t.Fatalf("rows after delete = %d", len(rows))
 	}
 }
@@ -1372,6 +2235,23 @@ func TestSentEcho(t *testing.T) {
 	}
 }
 
+func TestA2AEchoRestoresWithoutAppSend(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	id := proto.A2ADeliveryPrefix + "task-1"
+	receipt := func(line string) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"session_id":"child","client_msg_id":%q,"line":%q,"source":{"kind":"conversation","conversation_id":"parent"}}`, id, line))
+	}
+	for _, entry := range []json.RawMessage{receipt(""), receipt("first"), receipt("")} {
+		if err := d.RecordEcho(ctx, id, "box", entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, err := d.Echoes(ctx, "box")
+	if err != nil || len(restored) != 1 || !strings.Contains(string(restored[0]), `"line": "first"`) || !strings.Contains(string(restored[0]), `"conversation_id": "parent"`) {
+		t.Fatalf("restored A2A receipts: %s %v", restored, err)
+	}
+}
+
 // A connector's secret: stored sealed by the hub, replaced, read back, deleted; another connector has none.
 func TestConnectorSecrets(t *testing.T) {
 	d, ctx := open(t), context.Background()
@@ -1394,5 +2274,45 @@ func TestConnectorSecrets(t *testing.T) {
 	}
 	if _, ok, _ := d.ConnectorSecret(ctx, "example"); ok {
 		t.Fatal("still there after delete")
+	}
+}
+
+// A partially created Codex App conversation keeps requested settings through the manager's typed state.put/load
+// boundary until the desktop confirms them; successful setup then clears that intent durably.
+func TestNodeSessionsDesktopPendingSettingsRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	want := NodeSession{Launcher: "codex-app", Cwd: "/work/project", Model: "confirmed-model",
+		DesktopPendingModel: "requested-model", DesktopPendingEffort: "high",
+		ModelSource: json.RawMessage(`{"kind":"desktop","model":"confirmed-model"}`)}
+	if err := d.PutNodeSession(ctx, "server", "desktop-pending", want); err != nil {
+		t.Fatal(err)
+	}
+	load := func() NodeSession {
+		t.Helper()
+		rows, err := d.NodeSessions(ctx, "server")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := rows["desktop-pending"]
+		if !ok {
+			t.Fatal("desktop session was not restored")
+		}
+		var source struct{ Kind, Model string }
+		if err := json.Unmarshal(got.ModelSource, &source); err != nil || source.Kind != "desktop" || source.Model != want.Model {
+			t.Fatalf("model source was not preserved with pending settings: %s (%v)", got.ModelSource, err)
+		}
+		return got
+	}
+	got := load()
+	if got.Launcher != want.Launcher || got.Cwd != want.Cwd || got.Model != want.Model ||
+		got.DesktopPendingModel != want.DesktopPendingModel || got.DesktopPendingEffort != want.DesktopPendingEffort {
+		t.Fatalf("pending settings round trip = %+v", got)
+	}
+	got.DesktopPendingModel, got.DesktopPendingEffort = "", ""
+	if err := d.PutNodeSession(ctx, "server", "desktop-pending", got); err != nil {
+		t.Fatal(err)
+	}
+	if cleared := load(); cleared.DesktopPendingModel != "" || cleared.DesktopPendingEffort != "" || cleared.Model != want.Model {
+		t.Fatalf("confirmed setup did not clear pending settings: %+v", cleared)
 	}
 }

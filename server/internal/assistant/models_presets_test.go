@@ -70,8 +70,20 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		if p.Extension != "" {
 			t.Errorf("%s: plugin is set when served, not in the file", p.ID)
 		}
-		if p.Name == "" || p.Kind != "launcher" || p.API != "messages" {
-			t.Errorf("%s: name, kind launcher, api messages: %+v", p.ID, p)
+		if p.Name == "" {
+			t.Errorf("%s: no name", p.ID)
+		}
+		switch p.Kind {
+		case "launcher": // Claude Code runs on it: an Anthropic-compatible endpoint, with a small model
+			if p.API != "messages" || p.SmallModel == "" {
+				t.Errorf("%s: a launcher is on Messages with a small model: %+v", p.ID, p)
+			}
+		case "api": // the manager calls it directly (a vendor without a Messages endpoint): Bearer, no small model
+			if p.API != "responses" || p.Auth != "bearer" || p.SmallModel != "" {
+				t.Errorf("%s: a direct API is on Responses, Bearer, without a small model: %+v", p.ID, p)
+			}
+		default:
+			t.Errorf("%s: kind %q", p.ID, p.Kind)
 		}
 		if err := checkGateway(p.BaseURL); err != nil || !strings.HasPrefix(p.BaseURL, "https://") || strings.HasSuffix(p.BaseURL, "/") {
 			t.Errorf("%s: base_url %q is an https root without a trailing slash (%v)", p.ID, p.BaseURL, err)
@@ -79,10 +91,13 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		if p.Auth != "api_key" && p.Auth != "bearer" {
 			t.Errorf("%s: auth %q", p.ID, p.Auth)
 		}
-		if p.Model == "" || p.SmallModel == "" || len(p.Models) == 0 {
-			t.Errorf("%s: model, small model and the model list", p.ID)
+		if p.Model == "" || len(p.Models) == 0 {
+			t.Errorf("%s: model and the model list", p.ID)
 		}
 		for _, m := range []string{p.Model, p.SmallModel} {
+			if m == "" {
+				continue
+			}
 			if !slices.ContainsFunc(p.Models, func(x extension.ProviderModel) bool { return x.ID == m }) {
 				t.Errorf("%s: %s is not in its model list", p.ID, m)
 			}
@@ -119,6 +134,37 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		if err := in.check(); err != nil {
 			t.Errorf("%s: %v", p.ID, err)
 		}
+	}
+}
+
+func TestOpenAIPresetSavesAndProbesResponses(t *testing.T) {
+	s, _, _ := modelService(t)
+	code, out := postLauncher(t, s, "en", `{"preset":"builtin/openai","api_key":"sk-test"}`)
+	if code != http.StatusOK {
+		t.Fatalf("save: %d %s", code, out)
+	}
+	var saved LauncherView
+	if err := json.Unmarshal(out["launcher"], &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Name != "openai" || saved.DisplayName != "OpenAI (official)" || saved.Kind != "api" || saved.API != "responses" ||
+		saved.BaseURL != "https://api.openai.com/v1" || saved.Model != "gpt-5.4" || !saved.HasKey || saved.SmallModel != "" {
+		t.Fatalf("official direct API preset: %+v", saved)
+	}
+	var path, auth string
+	var payload map[string]any
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	}))
+	defer gw.Close()
+	// Override only the endpoint to keep this test local; protocol, key and model still come from the preset.
+	result := s.providerTest(context.Background(), probeInput{Preset: "builtin/openai", APIKey: fakeKey, BaseURL: gw.URL + "/v1"})
+	if result["ok"] != true || path != "/v1/responses" || auth != "Bearer "+fakeKey || payload["model"] != "gpt-5.4" || payload["stream"] != true || payload["store"] != false {
+		t.Fatalf("Responses probe: result=%v path=%s body=%v", result, path, payload)
 	}
 }
 
@@ -169,6 +215,7 @@ func TestLauncherNameFor(t *testing.T) {
 		{"builtin/deepseek", "deepseek", 1},
 		{"builtin/kimi-intl", "kimi-intl", 1},
 		{"team/My Gateway", "my-gateway", 1},
+		{"team/My -- Gateway", "my-gateway", 1}, // a run of others is one -
 		{"team/9router", "p-9router", 1},
 		{"team/智谱", "provider", 1},
 		{"team/test", "test-2", 2}, // reserved: a /api/v1/launchers/<word> route
@@ -212,12 +259,9 @@ func TestAddFromABuiltinPresetWithOnlyTheKey(t *testing.T) {
 	if v.Name != "glm-2" || v.DisplayName != "智谱（工作）" {
 		t.Fatalf("a second one: %+v", v)
 	}
-	// Without a preset the display name can be Chinese too, the name still has to be given.
+	// Without a preset the display name can be Chinese too (an empty name there: TestAddWithoutAPresetGetsAName).
 	if code, out := postLauncher(t, s, "zh-Hans", `{"name":"mine","display_name":"我的模型","base_url":"https://gw.example.com","model":"m"}`); code != 200 {
 		t.Fatalf("%d %s", code, out)
-	}
-	if code, _ := postLauncher(t, s, "zh-Hans", `{"name":"","display_name":"我的模型","base_url":"https://gw.example.com","model":"m"}`); code != 400 {
-		t.Fatalf("no preset, no name: %d", code)
 	}
 	if code, _ := postLauncher(t, s, "zh-Hans", `{"preset":"builtin/glm","display_name":"a\nb"}`); code != 400 {
 		t.Fatalf("a display name with a line break: %d", code)
@@ -225,6 +269,47 @@ func TestAddFromABuiltinPresetWithOnlyTheKey(t *testing.T) {
 	providers := s.modelProviders(context.Background())
 	if i := slices.IndexFunc(providers, func(p ModelProvider) bool { return p.ID == "launcher.glm" }); i < 0 || providers[i].Name != "智谱 GLM" {
 		t.Fatalf("模型配置 shows the display name: %+v", providers)
+	}
+}
+
+// A built-in direct API (a vendor without a Messages endpoint, such as Grok) is added with only the key as a provider
+// the manager calls itself, without a small model, and its key test speaks the preset's protocol.
+func TestAddFromABuiltinDirectAPIPreset(t *testing.T) {
+	var path string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	}))
+	defer gw.Close()
+	tested := 0
+	for _, b := range builtinPresets() {
+		p := b.LauncherPreset
+		if p.Kind != "api" {
+			continue
+		}
+		tested++
+		s, _, _ := modelService(t)
+		code, out := postLauncher(t, s, "en", `{"preset":"`+p.ID+`","name":"","display_name":"","api_key":"key-test"}`)
+		if code != 200 {
+			t.Fatalf("%s: %d %s", p.ID, code, out)
+		}
+		var v LauncherView
+		if err := json.Unmarshal(out["launcher"], &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Name != presetSlug(p.ID) || !v.HasKey || v.Kind != "api" || v.API != p.API || v.BaseURL != p.BaseURL ||
+			v.Model != presetModel(p) || v.SmallModel != "" {
+			t.Fatalf("%s: filled in from the preset: %+v", p.ID, v)
+		}
+		path = ""
+		res := probeResult(t, s, "/api/v1/launchers/test", `{"preset":"`+p.ID+`","base_url":"`+gw.URL+`","api_key":"`+fakeKey+`"}`)
+		if res["ok"] != true || res["model"] != presetModel(p) || path != "/v1/"+p.API {
+			t.Fatalf("%s: the key test on its protocol: %v (%s)", p.ID, res, path)
+		}
+	}
+	if tested == 0 {
+		t.Fatal("no built-in direct API to test (Grok was one)")
 	}
 }
 
@@ -283,6 +368,44 @@ func TestBuiltinPresetsMatchLaunchersOnlyByID(t *testing.T) {
 	plugin := append(slices.Clone(builtin), LauncherPreset{ID: "team/gw", Extension: "team", Kind: "launcher", BaseURL: "https://gw.example.com/"})
 	if pr, ok := presetFor(plugin, "", "https://GW.example.com"); !ok || pr.ID != "team/gw" {
 		t.Fatalf("plugin preset by address: %+v %v", pr, ok)
+	}
+}
+
+func TestManagedCodexPresetModels(t *testing.T) {
+	s, f, _ := modelService(t)
+	const name, gateway = "codex-relay", "https://gw.example.com"
+	f.presets = []LauncherPreset{{
+		ID: "team/gw", Extension: "team", Kind: "launcher", BaseURL: gateway,
+		Models: []extension.ProviderModel{{ID: "claude-preset-model"}},
+	}}
+	putLaunchers(t, s, storedLauncher{
+		Preset: "team/gw", DisplayName: "Relay",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: name, Agent: "codex", BaseURL: gateway,
+			Models: []proto.ProviderModel{
+				{ID: "cli-model"},
+				{ID: "hub-model", Name: "Hub model", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+			},
+		},
+	})
+	f.agentModels = map[string][]proto.AgentModel{name: {{ID: "cli-model", Name: "CLI model"}}}
+
+	res, err := s.askLauncherModels(t.Context(), "server", name, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range res.Models {
+		ids = append(ids, m.ID)
+	}
+	if res.Agent != "codex" || !slices.Equal(ids, []string{"cli-model", "hub-model"}) {
+		t.Fatalf("%s models = %v, want the CLI and Hub models in order", res.Agent, ids)
+	}
+	if m := res.Models[0]; m.Name != "CLI model" {
+		t.Fatalf("CLI model metadata = %+v", m)
+	}
+	if m := res.Models[1]; m.Name != "Hub model" || m.Description != "Relay" || m.DefaultEffort != "high" || !slices.Equal(m.Efforts, []string{"low", "high"}) {
+		t.Fatalf("Hub model metadata = %+v", m)
 	}
 }
 
@@ -345,6 +468,25 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 		t.Fatalf("Agents' choice kept: %+v", b)
 	}
 
+	// A direct API on Responses cannot run the main chat or Agents: both stay where they were (an older client may
+	// still ask).
+	s, f, _ = modelService(t)
+	f.presets = []LauncherPreset{{ID: "team/responses", Extension: "team", Name: "Responses", Kind: "api", API: "responses",
+		BaseURL: "https://api.example.com", Model: "r-large"}}
+	code, out = postLauncher(t, s, "zh-Hans", `{"preset":"team/responses","api_key":"sk-test","assign":["assistant","agent.new"]}`)
+	if code != 200 {
+		t.Fatalf("%d %s", code, out)
+	}
+	assigned, kept = keptOf(t, out)
+	if len(assigned) != 0 || !slices.Equal(kept, []keptPurpose{{"assistant", keptIncompatible}, {"agent.new", keptIncompatible}}) {
+		t.Fatalf("a direct API is not assigned: %v %v", assigned, kept)
+	}
+	for _, id := range []string{"assistant", "agent.new"} {
+		if b, _ := s.resolveModel(ctx, id); b.Provider == "launcher.responses" {
+			t.Fatalf("%s moved to a direct API: %+v", id, b)
+		}
+	}
+
 	// The main chat's launcher chosen in Settings › Assistant (or hub.json) is a choice too.
 	s, f, _ = modelService(t)
 	f.hello.Assistant.Launcher = "work"
@@ -371,20 +513,21 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 
 func TestProviderTestWithAPresetUsesItsDefaultModel(t *testing.T) {
 	s, f, _ := modelService(t)
-	var model, auth string
+	var model, key, auth string
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Model string `json:"model"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		model, auth = body.Model, r.Header.Get("Authorization")
+		model, key, auth = body.Model, r.Header.Get("x-api-key"), r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{"type":"message","content":[]}`))
 	}))
 	defer gw.Close()
 	f.presets = []LauncherPreset{{ID: "team/gw", Extension: "team", Name: "GW", Kind: "launcher", BaseURL: gw.URL,
 		Models: []extension.ProviderModel{{ID: "gw-large"}, {ID: "gw-small"}}}}
 	out := probeResult(t, s, "/api/v1/launchers/test", `{"preset":"team/gw","api_key":"`+fakeKey+`"}`)
-	if out["ok"] != true || out["model"] != "gw-large" || model != "gw-large" || auth != "Bearer "+fakeKey {
+	// The preset names no auth, so a provider saved from it launches with x-api-key, and the probe sends that alone.
+	if out["ok"] != true || out["model"] != "gw-large" || model != "gw-large" || key != fakeKey || auth != "" {
 		t.Fatalf("the preset's address and default model: %v (sent %q)", out, model)
 	}
 	out = probeResult(t, s, "/api/v1/launchers/test", `{"preset":"team/gw","api_key":"`+fakeKey+`","model":"gw-small"}`)

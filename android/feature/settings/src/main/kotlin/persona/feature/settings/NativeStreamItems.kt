@@ -11,7 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -19,6 +21,7 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.api.ExtensionTile
 import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.api.ExtensionViewItem
 import persona.core.contracts.stream.NativeStreamState
@@ -37,9 +40,10 @@ internal fun NativeStreamItem(item: ExtensionViewItem, display: ExtensionViewSta
                               press: NativePress, edit: (String, String) -> Unit): Boolean {
     val node = state.tree?.nodes?.get(item.key) ?: return false
     when (item.type) {
-        "row" -> NativeRow(node, item, state, local, modifier, press, edit)
+        "row" -> NativeRow(node, item, state, local, modifier, handle, press, edit)
         "image" -> NativeImage(node, local, modifier)
         "grid", "carousel" -> NativeTiles(node, state, local, modifier, press, edit)
+        "map" -> ExtensionMap(item, display, handle(item.key.orEmpty()), modifier)
         "field" -> if (item.kind in setOf("text", "number", "multiline") || item.detail != null) {
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 if (item.kind in setOf("text", "number", "multiline")) JTextField(display.values[item.name].orEmpty(),
@@ -60,13 +64,13 @@ private fun ExtensionViewHandle.withoutNative() = ExtensionViewHandle(press, edi
 
 @Composable
 private fun NativeRow(node: JsonObject, item: ExtensionViewItem, state: NativeStreamState, local: NativeExtensionLocal,
-                      modifier: Modifier, press: NativePress, edit: (String, String) -> Unit) {
+                      modifier: Modifier, handle: (String) -> ExtensionViewHandle, press: NativePress, edit: (String, String) -> Unit) {
     val key = node.getValue("key").jsonPrimitive.content
     val control = node["control"] as? JsonObject
     Column(modifier.fillMaxWidth()) {
         NativeActionContainer(node, local, press) {
             JRow(item.title.orEmpty(), subtitle = item.subtitle, value = item.value,
-                leadingIcon = item.icon?.let(ExtensionIcons::of), leading = rowLeading(item),
+                leadingIcon = item.icon?.let(ExtensionIcons::of), leading = rowLeading(item, handle(key)),
                 trailing = {
                     item.badge?.let { JTag(it.text, ExtensionViewText.tone(it.tone)) }
                     if (control?.text("kind") == "switch") NativeControl(key, item.title.orEmpty(), control, state, local, press, edit)
@@ -196,10 +200,13 @@ private fun NativeImage(node: JsonObject, local: NativeExtensionLocal, modifier:
     }
     var zoom by local.slot(key, "zoom") { false }
     var loaded by remember(src) { mutableStateOf(false) }
+    // A tap says it opens the picture full screen, like ExtensionImage in the v6 view (#4176).
+    val open = stringResource(R.string.settings_ext_open_image)
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         // Accessible fallback remains visible on loading/failure; URLs are HTTPS without hub/device credentials.
         Box(Modifier.fillMaxWidth().aspectRatio(aspect).background(PersonaTheme.palette.sunken)
-            .then(if (node["no_zoom"] != JsonPrimitive(true)) Modifier.clickable { zoom = true } else Modifier), contentAlignment = Alignment.Center) {
+            .then(if (node["no_zoom"] != JsonPrimitive(true)) Modifier.clickable(role = Role.Image, onClickLabel = open) { zoom = true } else Modifier),
+            contentAlignment = Alignment.Center) {
             if (!loaded) Text(alt, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3)
             AsyncImage(src.text("url"), alt, Modifier.fillMaxSize(), contentScale = if (node.text("fit") == "fit") ContentScale.Fit else ContentScale.Crop,
                 onSuccess = { loaded = true }, onError = { loaded = false })
@@ -246,8 +253,49 @@ private fun NativeTile(tile: JsonObject, state: NativeStreamState, local: Native
                        press: NativePress, edit: (String, String) -> Unit) {
     val key = tile.getValue("key").jsonPrimitive.content
     val item = ExtensionViewItem(type = "row", key = key, title = tile.text("title"))
+    val gaugeTile = remember(tile) {
+        if (tile["gauge"] is JsonObject) JsonCodec.decodeFromJsonElement(ExtensionTile.serializer(), tile) else null
+    }
+    val gauge = gaugeTile?.gauge
+    if (gaugeTile != null && gauge != null) {
+        val control = tile["control"] as? JsonObject
+        val switchOn = control?.text("kind") == "switch" && nativeControlValue(control, state.drafts[key]?.value) == "true"
+        val active = tile["active"] == JsonPrimitive(true) || switchOn
+        val primary = tile["action"] as? JsonObject
+        val canToggle = control?.text("kind") == "switch" && control["disabled"] != JsonPrimitive(true) &&
+            state.phase == persona.core.contracts.stream.NativeStreamPhase.Ready
+        val click = when {
+            primary != null -> ({ press(key, item, primary.action(), emptyMap(), "press") })
+            control != null && canToggle -> ({
+                val next = (!switchOn).toString()
+                val action = control.getValue("action").jsonObject.action()
+                if (action.confirm.isNullOrBlank()) edit(key, next)
+                press(key, item, action, mapOf(control.text("name").orEmpty() to next), "change")
+            })
+            else -> null
+        }
+        val hasTrailing = control != null || (tile["actions"] as? JsonArray)?.isNotEmpty() == true
+        NativeActionContainer(tile, local, press, modifier) {
+            JTile(gaugeTile.title, Modifier.fillMaxWidth(), subtitle = gaugeTile.subtitle, value = gaugeTile.value,
+                gauge = { ExtensionGaugeRing(gaugeTile, compact = false, modifier = Modifier.testTag("native-gauge-$key")) },
+                gaugePercent = gaugePercent(gauge.ratio).toFloat(),
+                accessibilityLabel = gaugeReadout(gaugeTile),
+                hue = ExtensionViewText.hue(gaugeTile.color), active = active,
+                badge = gaugeTile.badge?.takeIf { it.text.isNotBlank() }?.let { badge -> { ExtensionBadge(badge) } },
+                trailing = if (hasTrailing) ({
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        control?.let { NativeControl(key, item.title.orEmpty(), it, state, local, press, edit) }
+                        NativeMenu(tile, local, press)
+                    }
+                }) else null,
+                state = if (active) stringResource(R.string.settings_ext_tile_on) else null,
+                onClick = click)
+        }
+        return
+    }
     NativeActionContainer(tile, local, press, modifier) {
-        JCard(Modifier.fillMaxWidth(), onClick = (tile["action"] as? JsonObject)?.let { action -> { press(key, item, action.action(), emptyMap(), "press") } }) {
+        JCard(Modifier.fillMaxWidth(),
+            onClick = (tile["action"] as? JsonObject)?.let { action -> { press(key, item, action.action(), emptyMap(), "press") } }) {
             Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 tile.text("icon")?.let { JIcon(ExtensionIcons.of(it), null, tint = if (tile["active"] == JsonPrimitive(true)) PersonaTheme.palette.accent else PersonaTheme.palette.ink3) }
                 (tile["image"] as? JsonObject)?.let { src -> AsyncImage(src.text("url"), item.title,

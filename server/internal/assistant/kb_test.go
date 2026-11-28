@@ -28,6 +28,7 @@ type kbStore struct {
 	mu      sync.Mutex
 	rows    map[string]string // "kind/id" → name
 	down    bool
+	reads   int // Setting calls
 	deleted []string
 }
 
@@ -36,6 +37,7 @@ func newKBStore() *kbStore { return &kbStore{memStore: &memStore{}, rows: map[st
 func (k *kbStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	k.mu.Lock()
 	down := k.down
+	k.reads++
 	k.mu.Unlock()
 	if down {
 		return false, errors.New("database down")
@@ -72,7 +74,7 @@ func kbServiceOn(t *testing.T, f *fakeHub, st Store, dir string, logf func(strin
 	}
 	f.mu.Unlock()
 	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &KBOptions{Dir: dir}})
-	t.Cleanup(s.kbClose)
+	t.Cleanup(s.kbEnd)
 	return s
 }
 
@@ -118,7 +120,7 @@ func TestKBAnswersTheHub(t *testing.T) {
 	_ = e.Store.PutChat(&kb.Chat{ID: "example-c1", Source: "example", Name: "示例群"})
 	_ = e.Store.PutPerson(&kb.Person{ID: "example-p1", Source: "example", Name: "示例用户"})
 	st.rows["chats/example-c1"], st.rows["people/example-p1"] = "示例群", "示例用户"
-	if got := fmt.Sprint(ask(assistantwire.MethodKBForget, map[string]any{"source": "example"})); got != "map[chats:1 people:1]" {
+	if got := fmt.Sprint(ask(assistantwire.MethodKBForget, map[string]any{"source": "example"})); got != "map[chats:1 items:0 people:1 posts:0]" {
 		t.Fatalf("forget: %s", got)
 	}
 	if _, ok := e.Store.Chat("example-c1"); ok {
@@ -282,6 +284,32 @@ func TestKBZoneAtStart(t *testing.T) {
 	}
 }
 
+// Once the service ends (BusHub.Serve), its knowledge base stays closed (#5510): a debounced timer that fires late
+// finds it not open, puts nothing back into the data directory and leaves its lock to the manager taking over. Closed
+// only while not connected, it opens again when it is next needed.
+func TestKBEndIsFinal(t *testing.T) {
+	f, st, dir := newFakeHub(), newKBStore(), t.TempDir()
+	s := kbServiceOn(t, f, st, dir, nil)
+	kbEng(t, s)
+	s.kbClose()
+	kbEng(t, s)
+	s.kbEnd()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.kbGet(context.Background()); !errors.Is(err, errKBNotOpen) {
+		t.Fatalf("opened after the end: %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the data directory came back after the end: %v", err)
+	}
+	next := kbServiceOn(t, f, st, dir, nil)
+	kbEng(t, next)
+	if _, err := s.kbGet(context.Background()); !errors.Is(err, errKBNotOpen) {
+		t.Fatalf("the ended one opened beside the next: %v", err)
+	}
+}
+
 // zoneTestTurn hands s an agent's finished turn in the project directory of TestKBZoneAtStart.
 func zoneTestTurn(s *Service, session string) (bool, error) {
 	raw, _ := json.Marshal(assistantwire.KBAgentTurn{MachineID: "server", SessionID: session, Cwd: "/code/persona", Title: "修排序", Line: "改好了"})
@@ -360,11 +388,12 @@ func TestKBKeptAsTheHubSays(t *testing.T) {
 	if e2 := kbEng(t, s); e2.TextDays != 90 || e2.Store != e.Store {
 		t.Fatalf("after the hub's change %+v", e2)
 	}
-	// Attachment days per source: the engine goes by them, and a change opens it again.
+	// Attachment days per source: the engine goes by them (never past the text retention: no line, no attachment),
+	// and a change opens it again.
 	f.mu.Lock()
 	f.hello.KB = &KBSettings{TextDays: 90, AttachmentDaysBySource: map[string]int{"chat": 3650}}
 	f.mu.Unlock()
-	if e3 := kbEng(t, s); e3.AttachmentDaysFor("chat") != 3650 || e3.AttachmentDaysFor("other") != 30 || e3.Store != e.Store {
+	if e3 := kbEng(t, s); e3.AttachmentDaysBySource["chat"] != 3650 || e3.AttachmentDaysFor("chat") != 90 || e3.AttachmentDaysFor("other") != 30 || e3.Store != e.Store {
 		t.Fatalf("attachment days by source %+v", e3)
 	}
 	if !sameKBSettings(KBSettings{}, KBSettings{AttachmentDaysBySource: map[string]int{}}) ||

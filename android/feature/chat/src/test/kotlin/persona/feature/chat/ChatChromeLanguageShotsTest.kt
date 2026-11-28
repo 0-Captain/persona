@@ -73,6 +73,75 @@ class ChatChromeLanguageShotsTest {
     @Config(sdk = [35], qualifiers = "ja-w400dp-h900dp-xhdpi")
     @Test fun japanese() = shots("ja", more = "その他の操作", mode = "モード", allow = "許可")
 
+    @Config(sdk = [35], qualifiers = "zh-w400dp-h900dp-xhdpi")
+    @Test fun assistantChatTitlesAndMessagesDoNotBecomeRosterIdentity() {
+        val only = persona.core.contracts.api.HubManager("assistant", "Personal assistant name", online = true)
+        var roster by mutableStateOf<persona.core.contracts.api.ManagerRoster?>(null)
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        val conversation = session.copy(title = "Plan a sample trip", assistant = true, manager = "assistant", status = "idle")
+        val answer = Item("answer", role = "assistant", kind = "text", text = "The sample itinerary is ready.")
+        rule.setContent {
+            PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                val scope = rememberCoroutineScope()
+                val resources = androidx.compose.ui.platform.LocalResources.current
+                val chrome = remember { ChatChromeState(resources, null, scope, {}, {}) }
+                androidx.compose.runtime.CompositionLocalProvider(LocalManagerRoster provides roster) {
+                    Column(Modifier.testTag("identity-chat").width(400.dp).height(860.dp).background(PersonaTheme.palette.background)) {
+                        ChatHeader(conversation, machine, listOf(conversation), chrome, null, false,
+                            onBack = {}, onOpenSession = {}, onConnectionDetails = {}, onOverlay = {})
+                        Box(Modifier.padding(Tokens.Space.l)) { MessageContent(answer, user = false, boxed = true) }
+                    }
+                }
+            }
+        }
+        for (s in AppStyle.entries) for (d in listOf(false, true)) {
+            rule.runOnIdle { style = s; dark = d; roster = null }
+            rule.mainClock.autoAdvance = false
+            repeat(4) { rule.mainClock.advanceTimeByFrame() }
+            rule.mainClock.autoAdvance = true
+            // Finish the style/theme recomposition before establishing this appearance's baseline. Waiting for
+            // idleness alone does not guarantee that this appearance's pixels were submitted.
+            rule.waitForIdle()
+            val before = rule.onNodeWithTag("identity-chat").captureToImage().asAndroidBitmap()
+            for ((case, installed) in listOf("single" to listOf(only),
+                "multiple" to listOf(only, persona.core.contracts.api.HubManager("work", "Other assistant", online = false)))) {
+                rule.runOnIdle { roster = persona.core.contracts.api.ManagerRoster(installed, "assistant") }
+                rule.mainClock.autoAdvance = false
+                repeat(4) { rule.mainClock.advanceTimeByFrame() }
+                rule.mainClock.autoAdvance = true
+                rule.onNodeWithText("Plan a sample trip").assertExists()
+                rule.onNodeWithText("The sample itinerary is ready.").assertExists()
+                rule.onNodeWithText("Personal assistant name").assertDoesNotExist()
+                rule.onNodeWithText("Other assistant").assertDoesNotExist()
+                val rendered = rule.onNodeWithTag("identity-chat").captureToImage().asAndroidBitmap()
+                if (!before.sameAs(rendered)) {
+                    var first = -1
+                    var last = -1
+                    var differences = 0
+                    for (y in 0 until before.height) for (x in 0 until before.width) {
+                        if (before.getPixel(x, y) != rendered.getPixel(x, y)) {
+                            differences++
+                            val point = y * before.width + x
+                            if (first < 0) first = point
+                            last = point
+                        }
+                    }
+                    val message = "roster-pixel-diff style=${s.key} dark=$d case=$case differences=$differences " +
+                        "first=${first % before.width},${first / before.width} last=${last % before.width},${last / before.width}"
+                    println(message)
+                    val diagnostic = File("/tmp/persona-roster-diff").apply { mkdirs() }
+                    before.compress(Bitmap.CompressFormat.PNG, 100, File(diagnostic, "before-$case-${s.key}-$d.png").outputStream())
+                    rendered.compress(Bitmap.CompressFormat.PNG, 100, File(diagnostic, "after-$case-${s.key}-$d.png").outputStream())
+                    assertTrue(message, before.sameAs(rendered))
+                }
+                File(out(), "identity-$case-${s.key}-${if (d) "dark" else "light"}.png").outputStream().use {
+                    assertTrue(rendered.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            }
+        }
+    }
+
     private enum class Scene { Header, HeaderMenu, Composer, Permission, Plan, Question, Modes, ApiError, MessageMenu }
 
     private val machine = Machine(id = "box", name = "workstation", online = true)
@@ -118,7 +187,7 @@ class ChatChromeLanguageShotsTest {
                             Scene.Modes -> ChatModeBar(session, chrome, online = true, onPickModel = {})
                             Scene.ApiError -> ApiErrorLine(error)
                             Scene.MessageMenu -> MessageMenuSheet(menu, writes = true, onQuote = {}, onEdit = {}, onContext = {},
-                                onHandToPersona = {}, onNotice = {})
+                                onForward = {}, onNotice = {})
                             null -> Unit
                         }
                     }

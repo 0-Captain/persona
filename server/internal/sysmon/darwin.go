@@ -3,7 +3,6 @@
 package sysmon
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -20,8 +19,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ReadSystem: sw_vers and system_profiler run once (about half a second together), the rest is sysctl.
+// ReadSystem: sw_vers and sysctl, plus the model name, which is looked up once per process (macModel).
 func ReadSystem(ctx context.Context) proto.System {
+	return readSystem(ctx, macModel)
+}
+
+func readSystem(ctx context.Context, models *modelLookup) proto.System {
 	s := proto.System{OS: "darwin", Distro: "macos", Name: "macOS", Arch: runtime.GOARCH, Cores: runtime.NumCPU()}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -36,9 +39,7 @@ func ReadSystem(ctx context.Context) proto.System {
 	if rel, err := unix.Sysctl("kern.osrelease"); err == nil {
 		s.Kernel = "Darwin " + rel
 	}
-	if out, err := exec.CommandContext(ctx, "system_profiler", "SPHardwareDataType").Output(); err == nil {
-		s.Model = profilerModel(out)
-	}
+	s.Model = models.get(ctx)
 	if s.Model == "" {
 		s.Model, _ = unix.Sysctl("hw.model") // "Mac13,2"
 	}
@@ -52,6 +53,110 @@ func ReadSystem(ctx context.Context) proto.System {
 	return s
 }
 
+// macModel is this process's model name lookup: a resident node makes a new Node, and so reads the system again, for
+// every hub connection (#6028), and the hub's handshake waits for that read (node.info).
+var macModel = newModelLookup(runCommand)
+
+func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+const (
+	// modelWait is how long after a lookup starts ReadSystem waits for the model name; after it, the identifier
+	// stands in.
+	modelWait = time.Second
+	// modelRetry is how long after a lookup ended without a name the next read may start another: a system_profiler
+	// that failed or was cut off once (a machine still busy after login) is asked again on a later connection, but
+	// a Mac where it always fails runs it at most once per modelRetry, not on every connection.
+	modelRetry = 5 * time.Minute
+	// ioregTimeout and profilerTimeout bound the two commands. system_profiler can sit for over 10 s on its
+	// Activation Lock check (#6028), past the 10 s that once cut it off just before it answered.
+	ioregTimeout    = 5 * time.Second
+	profilerTimeout = time.Minute
+)
+
+// modelLookup finds the Mac's model name ("MacBook Pro", "Mac Studio") in the background, so no caller waits on
+// system_profiler past modelWait from the start of a lookup. A name, once found, is kept for the process; a lookup
+// that ends without one is tried again by a read modelRetry after it ended. Concurrent reads share the lookup in
+// flight.
+type modelLookup struct {
+	run func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+	mu   sync.Mutex
+	name string        // the name found; set once, never cleared
+	cur  *modelAttempt // the lookup in flight, or the last one, which ended without a name
+}
+
+// modelAttempt is one run of find.
+type modelAttempt struct {
+	until time.Time     // its start + modelWait
+	done  chan struct{} // closed when find returned
+	ended time.Time     // set under modelLookup.mu before done closes; zero while it runs
+}
+
+func newModelLookup(run func(ctx context.Context, name string, args ...string) ([]byte, error)) *modelLookup {
+	return &modelLookup{run: run}
+}
+
+// get returns the name once it is known. Otherwise it starts a lookup when none ran yet, or when the last one ended
+// without a name modelRetry ago or more, and waits for the current lookup until modelWait has passed since that
+// lookup started (or ctx ends); it then returns "", as it does when there is no name.
+func (l *modelLookup) get(ctx context.Context) string {
+	l.mu.Lock()
+	if l.name != "" {
+		defer l.mu.Unlock()
+		return l.name
+	}
+	a := l.cur
+	if a == nil || (!a.ended.IsZero() && time.Since(a.ended) >= modelRetry) {
+		a = &modelAttempt{until: time.Now().Add(modelWait), done: make(chan struct{})}
+		l.cur = a
+		go l.lookup(a)
+	}
+	l.mu.Unlock()
+
+	t := time.NewTimer(time.Until(a.until))
+	defer t.Stop()
+	select {
+	case <-a.done:
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.name
+}
+
+func (l *modelLookup) lookup(a *modelAttempt) {
+	name := l.find()
+	l.mu.Lock()
+	if name != "" {
+		l.name = name
+	}
+	a.ended = time.Now()
+	l.mu.Unlock()
+	close(a.done)
+}
+
+// find asks the IORegistry first: on Apple silicon its product entry has the name (about 20 ms). Intel Macs have no
+// such entry; system_profiler, which can take seconds, is left for them.
+func (l *modelLookup) find() string {
+	ctx, cancel := context.WithTimeout(context.Background(), ioregTimeout)
+	out, err := l.run(ctx, "ioreg", "-p", "IODeviceTree", "-rd1", "-n", "product")
+	cancel()
+	if err == nil {
+		if m := ioregModel(out); m != "" {
+			return m
+		}
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), profilerTimeout)
+	defer cancel()
+	if out, err := l.run(ctx, "system_profiler", "SPHardwareDataType"); err == nil {
+		return profilerModel(out)
+	}
+	return ""
+}
+
 // darwinCollector keeps `iostat -n 0 -w 10` (CPU) and `vm_stat 10` (memory) running and takes their latest rows:
 // macOS has no /proc, and without cgo the Mach calls Activity Monitor uses are out of reach. Two idle processes
 // that print a line every 10 s cost less than starting them for every sample. Load, swap, network and disk are
@@ -59,25 +164,32 @@ func ReadSystem(ctx context.Context) proto.System {
 type darwinCollector struct {
 	cancel context.CancelFunc
 
-	mu   sync.Mutex
-	busy *float64
-	vm   *vmStat
-	page uint64
-	net  netCounters
+	mu           sync.Mutex
+	busy         *float64
+	vm           *vmStat
+	page         uint64
+	net          netCounters
+	battAt       time.Time
+	battPct      *float64
+	battCharging *bool
 }
 
 func NewCollector(ctx context.Context) Collector {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &darwinCollector{cancel: cancel}
 	every := fmt.Sprint(int(proto.MetricEvery / time.Second))
-	go c.follow(ctx, func(line string) {
+	go follow(ctx, time.Minute, isIostatRow, func(line string) {
 		if busy, _, ok := parseIostatRow(line); ok {
 			c.mu.Lock()
 			c.busy = &busy
 			c.mu.Unlock()
 		}
+	}, func() {
+		c.mu.Lock()
+		c.busy = nil
+		c.mu.Unlock()
 	}, "iostat", "-n", "0", "-w", every)
-	go c.follow(ctx, func(line string) {
+	go follow(ctx, time.Minute, nil, func(line string) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if page, ok := parseVMStatHeader(line); ok {
@@ -85,41 +197,22 @@ func NewCollector(ctx context.Context) Collector {
 		} else if v, ok := parseVMStatRow(line); ok {
 			c.vm = &v
 		}
+	}, func() {
+		// The page size stays: it cannot change while the machine runs.
+		c.mu.Lock()
+		c.vm = nil
+		c.mu.Unlock()
 	}, "vm_stat", every)
 	return c
 }
 
 func (c *darwinCollector) Close() { c.cancel() }
 
-// follow runs a periodic command for as long as ctx lives, restarting it if it exits.
-func (c *darwinCollector) follow(ctx context.Context, line func(string), name string, args ...string) {
-	first := true
-	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, name, args...)
-		out, err := cmd.StdoutPipe()
-		if err == nil && cmd.Start() == nil {
-			sc := bufio.NewScanner(out)
-			skipped := false
-			for sc.Scan() {
-				// iostat's first row is the average since boot, not the last 10 s.
-				if name == "iostat" && !skipped {
-					if _, _, ok := parseIostatRow(sc.Text()); ok {
-						skipped = true
-						continue
-					}
-				}
-				line(sc.Text())
-			}
-			_ = cmd.Wait()
-		}
-		if !first {
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Minute):
-			}
-		}
-		first = false
-	}
+// isIostatRow tells follow which line is iostat's first row, dropped because it is the average since boot, not the
+// last 10 s.
+func isIostatRow(line string) bool {
+	_, _, ok := parseIostatRow(line)
+	return ok
 }
 
 func (c *darwinCollector) Sample(now time.Time) proto.MetricSample {
@@ -160,12 +253,46 @@ func (c *darwinCollector) Sample(now time.Time) proto.MetricSample {
 		s.NetRx, s.NetTx = netRates(c.net, cur)
 		c.net = cur
 	}
-	var st syscall.Statfs_t
-	// "/" is the sealed system snapshot (a few GB); what fills up is the data volume.
-	if syscall.Statfs("/System/Volumes/Data", &st) == nil || syscall.Statfs("/", &st) == nil {
-		s.DiskUsed, s.DiskTotal = diskUsage(st.Blocks, st.Bfree, st.Bavail, uint64(st.Bsize))
+	if v := Volumes(); len(v) > 0 {
+		s.DiskUsed, s.DiskTotal = v[0].Used, v[0].Total
 	}
+	s.BatteryPercent, s.BatteryCharging = c.readBattery(now)
 	return s
+}
+
+func (c *darwinCollector) readBattery(now time.Time) (*float64, *bool) {
+	c.mu.Lock()
+	due := c.battAt.IsZero() || now.Sub(c.battAt) >= listEvery || now.Before(c.battAt)
+	pct, chg := c.battPct, c.battCharging
+	c.mu.Unlock()
+	if !due {
+		return pct, chg
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	out, err := exec.CommandContext(ctx, "pmset", "-g", "batt").Output()
+	cancel()
+	if err == nil {
+		pct, chg = parsePmsetBatt(out)
+	} else {
+		pct, chg = nil, nil
+	}
+	c.mu.Lock()
+	c.battAt, c.battPct, c.battCharging = now, pct, chg
+	c.mu.Unlock()
+	return pct, chg
+}
+
+// Volumes is the data volume ("/" is the sealed system snapshot, a few GB; what fills up is the data volume), or "/"
+// when there is none.
+func Volumes() []proto.DiskVolume {
+	for _, m := range []string{"/System/Volumes/Data", "/"} {
+		var st syscall.Statfs_t
+		if syscall.Statfs(m, &st) == nil {
+			used, total := diskUsage(st.Blocks, st.Bfree, st.Bavail, uint64(st.Bsize))
+			return []proto.DiskVolume{{Mount: m, Used: used, Total: total}}
+		}
+	}
+	return nil
 }
 
 // ifStats is one RTM_IFINFO2 message of the route socket's interface list.

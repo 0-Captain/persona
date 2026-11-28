@@ -111,6 +111,19 @@ func (c *signInConnector) Logout(ctx context.Context) error {
 	return c.secrets.Delete(ctx)
 }
 
+// requireSealedSession rejects the actual plaintext, not arbitrary short substrings: sealed base64 can legitimately
+// contain fragments such as "555" (and the existing Load below proves the exact round trip).
+func requireSealedSession(t *testing.T, sealed string) {
+	t.Helper()
+	if sealed == "" || strings.Contains(sealed, "session for +1 555 0100") {
+		t.Fatalf("the stored session is not sealed: %q", sealed)
+	}
+}
+
+func TestSealedSessionCheckAllowsCiphertextFragments(t *testing.T) {
+	requireSealedSession(t, "VycAbX555V1wQRDrN4Vabg0mj7ovCk9Su9cJHnnlCaPgMArKHzp47hbXSnBHHN/iJ/mU")
+}
+
 // Signing in goes a step at a time through the hub: each answer is the next Prompt, a wrong code asks again with
 // a reason; the session ends up sealed in the hub's store, and signing out removes it.
 func TestConnectorLoginSteps(t *testing.T) {
@@ -149,9 +162,7 @@ func TestConnectorLoginSteps(t *testing.T) {
 		t.Fatalf("signed in %v", out)
 	}
 	sealed := st.secrets["example"]
-	if sealed == "" || strings.Contains(sealed, "session") || strings.Contains(sealed, "555") {
-		t.Fatalf("the stored session is not sealed: %q", sealed)
-	}
+	requireSealedSession(t, sealed)
 	if got, _ := h.secretsFor("example").Load(context.Background()); string(got) != "session for +1 555 0100" {
 		t.Fatalf("load %q", got)
 	}
@@ -236,7 +247,7 @@ func TestConnectorThatStartsOff(t *testing.T) {
 	}
 }
 
-// "Delete saved data": the connector is switched off (and stays off), its chats, people and inbox items go, the rest
+// "Delete saved data": the connector is switched off (and stays off), its knowledge content and inbox items go; the rest
 // stays.
 func TestConnectorDataDelete(t *testing.T) {
 	h := newTestManager(t)
@@ -246,14 +257,14 @@ func TestConnectorDataDelete(t *testing.T) {
 	_ = h.addConnector(&exampleConnector{})
 	mux := h.routes()
 	// The knowledge base and the inbox are the assistant's (in this process): the manager asks it to delete the
-	// source's chats and people (kb.forget) and its inbox items (inbox.forget), which it does (tested there).
+	// source's knowledge content (kb.forget) and its inbox items (inbox.forget), which it does (tested there).
 	a := forgettingAssistant(h)
 
 	if code, _ := call(t, mux, "DELETE", "/api/v1/connectors/nope/data", h.cfg.Token, ""); code != 404 {
 		t.Fatalf("an unknown connector: %d", code)
 	}
 	code, out := call(t, mux, "DELETE", "/api/v1/connectors/example/data", h.cfg.Token, "")
-	if code != 200 || out["chats"] != 1.0 || out["people"] != 1.0 || out["inbox"] != 1.0 {
+	if code != 200 || out["chats"] != 1.0 || out["people"] != 1.0 || out["posts"] != 2.0 || out["items"] != 3.0 || out["inbox"] != 1.0 {
 		t.Fatalf("delete: %d %v", code, out)
 	}
 	if h.connectors.Enabled("example") || !strings.Contains(st.settings[connectorSettingsKey], `"example":false`) {
@@ -278,11 +289,12 @@ func TestConnectorDataDelete(t *testing.T) {
 	}
 }
 
-// forgettingAssistant is a fake assistant whose knowledge base and inbox each had one of what a source is asked to
-// forget.
+// forgettingAssistant is a fake assistant reporting deletion counts for each type of saved content.
 func forgettingAssistant(h *Manager) *fakeAssistant {
 	a := withAssistant(h)
-	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) { return map[string]any{"chats": 1, "people": 1}, nil })
+	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) {
+		return assistantwire.KBForgotten{Chats: 1, People: 1, Posts: 2, Items: 3}, nil
+	})
 	a.on(assistantwire.MethodInboxForget, func(json.RawMessage) (any, error) { return map[string]any{"deleted": 1}, nil })
 	return a
 }
@@ -357,5 +369,25 @@ func TestWithQROnlyForQRSteps(t *testing.T) {
 	}
 	if err := withQR(&connector.Prompt{Kind: connector.PromptQRCode}); err == nil {
 		t.Fatal("a QR step without a URL")
+	}
+}
+
+// A device-code step gets a QR code only when its link already carries the code (Lark's, #5818): scanning it then
+// needs nothing typed. GitHub's page asks for the code, so its step stays a code to type.
+func TestWithQRForDeviceCodeOnlyWhenTheLinkCarriesIt(t *testing.T) {
+	lark := connector.Prompt{Step: "device", Kind: connector.PromptDeviceCode, URL: "https://accounts.example.com/oauth/v1/device/verify?flow_id=f1&user_code=ABCD-EFGH", UserCode: "ABCD-EFGH"}
+	if err := withQR(&lark); err != nil || lark.QR == nil || lark.QR.Size == 0 {
+		t.Fatalf("a link carrying its code: %v %+v", err, lark.QR)
+	}
+	for name, p := range map[string]connector.Prompt{
+		"page asks for the code": {Kind: connector.PromptDeviceCode, URL: "https://github.com/login/device", UserCode: "ABCD-EFGH"},
+		"another code":           {Kind: connector.PromptDeviceCode, URL: "https://accounts.example.com/verify?user_code=OTHER", UserCode: "ABCD-EFGH"},
+		"not https":              {Kind: connector.PromptDeviceCode, URL: "http://accounts.example.com/verify?user_code=ABCD-EFGH", UserCode: "ABCD-EFGH"},
+		"no code":                {Kind: connector.PromptDeviceCode, URL: "https://accounts.example.com/verify?user_code="},
+	} {
+		p.QR = &connector.QRCode{Size: 1, Rows: []string{"1"}}
+		if err := withQR(&p); err != nil || p.QR != nil {
+			t.Fatalf("%s: %v %+v", name, err, p.QR)
+		}
 	}
 }

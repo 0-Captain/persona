@@ -7,7 +7,8 @@ Demo mode (docs/apple/ios.md) lets someone without a hub, App Review included, w
 own requests from this file (apple/Persona/App/DemoHub.swift) and never connects anywhere. Everything here is made up,
 like the mock hub's: no real names, hosts or messages (scripts/privacy_check.py scans the file, check_bundle_privacy.py
 the built app). Times are stored relative to when this ran ("@rel:<seconds>", "@unix:<seconds>") and the app puts
-them next to its own clock, so the demo always looks current. Machine metrics are drawn by the app itself.
+them next to its own clock, so the demo always looks current; a to-do's due moment keeps its clock time ("@day:<days>@<HH:MM>")
+and its due day is so many days away ("@date:<days>"). Machine metrics are drawn by the app itself.
 """
 import json
 import os
@@ -17,12 +18,18 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.environ.get("PERSONA_DEMO_OUTPUT", os.path.join(HERE, "..", "..", "apple", "Persona", "Resources", "Demo.json"))
 
-os.environ.update(MOCK_TASKS="1", MOCK_RICH="1")
+# The bundled demo has no strength pages, so its Health Items catalog omits strength.
+os.environ.update(MOCK_TASKS="1", MOCK_RICH="1", MOCK_HEALTH_STRENGTH="off")
 sys.path.insert(0, HERE)
 import mock_hub as m  # noqa: E402
+import mail_mock  # noqa: E402  the mail domain mock_hub loaded (scripts/mock/mock_domains.py)
+import health_intake_ui  # noqa: E402
+import health_intake_mock  # noqa: E402
 
 ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
+DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
 T0 = m.NOW.timestamp()
+TODAY = m.NOW.astimezone().date()
 
 
 def relative(v, key=None):
@@ -31,6 +38,12 @@ def relative(v, key=None):
         return {k: relative(x, k) for k, x in v.items()}
     if isinstance(v, list):
         return [relative(x) for x in v]
+    if key == "due_at" and isinstance(v, str) and ISO.match(v):
+        # A to-do due at a clock time (#2029's calendar): that time of day, so many days from the day the demo opens.
+        t = m.datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone()
+        return "@day:%d@%02d:%02d" % ((t.date() - TODAY).days, t.hour, t.minute)
+    if key == "due_date" and isinstance(v, str) and DAY.match(v):
+        return "@date:%d" % (m.datetime.fromisoformat(v).date() - TODAY).days
     if isinstance(v, str) and ISO.match(v):
         return "@rel:%d" % round(m.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp() - T0)
     if key == "boot_time" and isinstance(v, int):
@@ -48,7 +61,7 @@ EXTRA = [
     ("server", "infra", 2, "给 API 加限流", "working", "working", 3, "按 token 做令牌桶限流，正在补压测。"),
     ("macbook", "weather", 1, "整理小组件的截图素材", "idle", "idle", 900, "六张截图都按 App Store 的尺寸导出了。"),
 ]
-# The compact list needs every density on screen (docs/apple/ios.md "Agents list"): a space with many finished-unread agents, spaces
+# The compact list needs every density on screen (docs/apple/ios.md "Information architecture"): a space with many finished-unread agents, spaces
 # where every agent is idle ("Idle spaces"), and a machine where nothing runs at all (the Mac mini, filtered to it).
 EXTRA += [("studio", "ios-app", 5, t, "done", "unread", mins, last) for t, mins, last in [
     ("App Store 截图换成新版界面", 4, "六种尺寸的截图都换好了，深浅色各一套。"),
@@ -176,6 +189,10 @@ MINI["engines"] = [{"id": "herdr", "name": "herdr", "available": False},
                    {"id": "herdr-both", "name": "herdr + Herdr App", "available": False},
                    {"id": "orca", "name": "Orca", "available": True}]
 
+health_items = health_intake_mock.health_items_state()
+health_intake = health_intake_mock.health_intake_snapshot()
+health_intake["items"] = list(health_items["items"])
+
 data = {
     "machines": machines,
     "sessions": sessions + m.ASSISTANT,
@@ -188,8 +205,16 @@ data = {
     "todos": m.sorted_todos(),
     "runs": m.RUNS,
     "memory": m.MEMORY,
+    "health_items": health_items,
+    "health_intake": health_intake,
+    "health_intake_ui": {f"{locale}.{version}.{page}": health_intake_ui.answer({
+        "context": {"locale": locale, "ui_version": version},
+        "state": json.dumps({"kind": kind, "edit": edit})})
+        for locale in ("en", "zh-Hans") for version in (4, 10)
+        for page, kind, edit in (("water", "water", False), ("protein", "protein", False),
+                                 ("water-settings", "water", True), ("protein-settings", "protein", True))},
     "inbox": m.INBOX,
-    "mail_accounts": m.MAIL_ACCOUNTS,
+    "mail_accounts": mail_mock.MAIL_ACCOUNTS,
     "mail": MAIL,
     "lark": LARK,
     "lark_conversations": m.LARK_CHATS,

@@ -24,18 +24,21 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// serveAPIPluginForTest serves part of the app's API (/api/v1/examplefeed/…, and /api/v1/lark/… taken over from the
+// serveAPIExtensionForTest serves part of the app's API (/api/v1/examplefeed/…, and /api/v1/lark/… taken over from the
 // hub) on its socket, and pushes two events once initialized: one of a type it declared, one it did not.
 func serveAPIExtensionForTest() {
 	ln, err := net.Listen("unix", os.Getenv("PERSONA_PLUGIN_SOCKET"))
 	if err != nil {
 		os.Exit(1)
 	}
-	var sends atomic.Int32
+	var sends, avatarReads atomic.Int32
 	var role, caps atomic.Value
 	role.Store("")
 	caps.Store([]string(nil))
 	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveTestLarkAvatars(w, r, &avatarReads) {
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/role") {
 			_ = json.NewEncoder(w).Encode(map[string]any{"role": role.Load(), "capabilities": caps.Load()})
 			return
@@ -170,7 +173,7 @@ func TestExtensionAPI(t *testing.T) {
 		}
 	}
 	if _, out := call(t, mux, "GET", "/api/v1/examplefeed/role", master, ""); out["role"] != "center" ||
-		fmt.Sprint(out["capabilities"]) != "[inbox_group]" {
+		fmt.Sprint(out["capabilities"]) != "[inbox_group inbox_group_state tool_images tool_views]" {
 		t.Fatalf("the hub's role and capabilities at initialize: %v", out)
 	}
 	// A send it declared a receipt for is kept by the hub, which relays it (hub/extensions_link.go): the report
@@ -213,7 +216,7 @@ func TestExtensionAPI(t *testing.T) {
 		t.Fatalf("an event of a type it did not declare went out: %v", b)
 	}
 
-	if md := h.extensions.extensionInstructions(); !strings.Contains(md, "The example feed is read with its skill.") {
+	if md := h.extensions.extensionInstructions(context.Background(), ""); !strings.Contains(md, "The example feed is read with its skill.") {
 		t.Fatalf("instructions: %q", md)
 	}
 	first := h.extensions.extensionSkillsFor("mac")
@@ -344,5 +347,21 @@ func TestExtensionConnectorUnknownCapability(t *testing.T) {
 	if err := reg.Add(proc.New(proc.Config{ID: "examplechat2", Name: "x", Manifest: declared})); err == nil ||
 		!strings.Contains(err.Error(), "unknown capability") {
 		t.Fatalf("not through a plugin: %v", err)
+	}
+}
+
+// The additive catalog capability does not replace the connector's ordinary
+// tools. Older hubs use the same unknown-capability filter for catalog (verified
+// against the pre-catalog base); current hubs retain both declarations.
+func TestExtensionConnectorCatalogRegistration(t *testing.T) {
+	ps := newExtensions(t.TempDir(), nil, func(string, ...any) {})
+	declared := connector.Manifest{Capabilities: []connector.Capability{connector.CapTools, connector.CapCatalog}}
+	kept := ps.knownOnly("example-catalog", declared)
+	if !slices.Equal(kept.Capabilities, declared.Capabilities) {
+		t.Fatalf("capabilities %v", kept.Capabilities)
+	}
+	reg := connector.NewRegistry(nil)
+	if err := reg.Add(proc.New(proc.Config{ID: "examplecatalog", Name: "Example Catalog", Manifest: kept})); err != nil {
+		t.Fatal(err)
 	}
 }

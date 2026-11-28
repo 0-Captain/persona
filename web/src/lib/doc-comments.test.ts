@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { clientIdFor, ON_DOCUMENT, parseThreads, readComments, replyText, sendComment, sendKey, setResolved, sortThreads, writeErrorText, type DocThread } from "./doc-comments";
+import { clientIdFor, findDocPeople, ON_DOCUMENT, parseThreads, readComments, replyText, sendComment, sendKey, setResolved, sortThreads, writeErrorText, type DocThread } from "./doc-comments";
 
 const URL1 = "https://example.feishu.cn/docx/AbC123";
 
@@ -51,8 +51,8 @@ describe("client_id：重试不发两次", () => {
 describe("writeErrorText", () => {
   it("用 hub 的原话；不支持的文档说清楚", () => {
     expect(writeErrorText(new ApiError(502, "飞书网关未登录飞书", { error: "飞书网关未登录飞书" }))).toBe("飞书网关未登录飞书");
-    expect(writeErrorText(new ApiError(400, "x", { error: "x", code: "comment_unsupported" }))).toBe("这种文档不能这样评论");
-    expect(writeErrorText(new TypeError("Failed to fetch"))).toBe("连不上 hub");
+    expect(writeErrorText(new ApiError(400, "x", { error: "x", code: "comment_unsupported" }))).toBe("此类文档暂不支持该评论方式");
+    expect(writeErrorText(new TypeError("Failed to fetch"))).toBe("无法连接 hub");
   });
 });
 
@@ -102,6 +102,18 @@ describe("请求", () => {
     expect(calls[0].path).toBe("/api/v1/lark/documents/comments/c1/resolve");
     expect(json(0)).toEqual({ url: URL1, resolved: true });
     expect(t?.[0].resolved).toBe(true);
+  });
+
+  it("names the manager the reader reads the document as on every request, none for the default's", async () => {
+    vi.stubGlobal("fetch", answer({ ok: true, threads: [] }));
+    await readComments(URL1, "m-2");
+    await sendComment(URL1, ON_DOCUMENT, "ok", [], "id6", "m-2");
+    await sendComment(URL1, { kind: "thread", id: "c1", name: "Sample", text: "" }, "ok", [], "id7", "m-2");
+    await setResolved(URL1, "c1", true, "m-2");
+    await findDocPeople(URL1, "a", undefined, "m-2");
+    await readComments(URL1, "assistant");
+    await readComments(URL1);
+    expect(calls.map((c) => new Headers(c.init.headers).get("X-Persona-Manager"))).toEqual(["m-2", "m-2", "m-2", "m-2", "m-2", null, null]);
   });
 
   it("写失败时抛出 hub 的话", async () => {

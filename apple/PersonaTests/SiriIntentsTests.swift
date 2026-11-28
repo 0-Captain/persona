@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Pure logic behind AskPersonaIntent / AgentTaskIntent / AgentsStatusIntent.
 struct SiriIntentsTests {
@@ -65,6 +66,17 @@ struct SiriIntentsTests {
         #expect(PersonalAgentEntity(id: "plain", title: "甲").session.sessionKey == "plain")
     }
 
+    /// The personal Agent intents and New To-Do go to the group the app shows (#1924): the key Make Current Hub writes.
+    @MainActor @Test func intentsReadTheGroupTheAppSelected() throws {
+        let name = "SiriIntentsTests." + UUID().uuidString
+        let d = try #require(UserDefaults(suiteName: name))
+        defer { d.removePersistentDomain(forName: name) }
+        #expect(IntentText.hubGroupKey == AppModel.hubGroupKey)
+        #expect(IntentSupport.selectedGroup(d) == "")
+        d.set("work", forKey: AppModel.hubGroupKey)
+        #expect(IntentSupport.selectedGroup(d) == "work")
+    }
+
     @Test func sentWording() {
         #expect(PersonalAgentIntentText.sent(status: "sent", to: "甲", error: nil) == "已交给「甲」")
         #expect(PersonalAgentIntentText.sent(status: "failed", to: "甲", error: "boom") == "发给「甲」失败：boom")
@@ -96,5 +108,40 @@ struct SiriIntentsTests {
         } catch {
             #expect(error.localizedDescription == TodoIntentText.oldHub)
         }
+    }
+
+    // MARK: Ask Claude / Ask Persona
+
+    @Test func askClaudeFlowSendsClientMsgIDAndIntentViaToRuntimeSession() async throws {
+        let hub = FakeHub()
+        let sessionsJSON = """
+        {"sessions":[{"machine_id":"mac","session_id":"agy-live","title":"Runtime Chat","cwd":"/tmp","status":"idle","state":"idle","source_kind":"runtime","capabilities":{"read":true,"send":true}}]}
+        """
+        let msgPath = "/api/v1/sessions/mac/agy-live/messages"
+        hub.on("GET", "/api/v1/sessions", json: sessionsJSON)
+        hub.on("POST", msgPath) { req in
+            let body = try #require(req.body)
+            let fields = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let id = fields["client_msg_id"] as? String ?? ""
+            guard !id.isEmpty else {
+                throw APIError(status: 400, message: "missing client_msg_id", fields: ["code": "codex_send_guard", "delivered": "none"])
+            }
+            return Data("{}".utf8)
+        }
+
+        let expectedID = UUID()
+        let session = try await AskClaudeFlow.sendToLatest(hub.client, machineID: "mac", group: "",
+                                                           machineName: "Mac", text: "Check build status",
+                                                           clientMsgID: expectedID)
+        #expect(session.sessionID == "agy-live")
+
+        let sent = hub.sent("POST", msgPath)
+        try #require(sent.count == 1)
+        let body = try #require(sent[0].body)
+        let fields = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(fields["text"] as? String == "Check build status")
+        #expect(fields["via"] as? String == "intent")
+        #expect(fields["client_msg_id"] as? String == expectedID.uuidString)
+        #expect(sent[0].headers[OpRetry.header] == expectedID.uuidString.lowercased())
     }
 }

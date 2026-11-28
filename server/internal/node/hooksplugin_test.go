@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,13 +49,27 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 			t.Errorf("%s: the plugin's hooks %v, the settings' %v", kind, inPlugin, inSettings)
 		}
 	}
-	// The assistant's have the Feishu gate on Bash; the agents' do not.
-	bash := func(kind string) bool {
+	// The assistant's have the Feishu gate on Bash, every command. The agents' have a Bash hook only on a Mac, and only
+	// for commands running cua-driver (cua_gate.go, #4349).
+	bash := func(kind string) (all, cuaOnly bool) {
 		pre := readSettings(t, filepath.Join(n.dir, kind+"-hooks", "hooks", "hooks.json"))["hooks"].(map[string]any)["PreToolUse"].([]any)
-		return slices.ContainsFunc(pre, func(m any) bool { return m.(map[string]any)["matcher"] == "Bash" })
+		for _, m := range pre {
+			if m.(map[string]any)["matcher"] != "Bash" {
+				continue
+			}
+			cmd, _ := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
+			if strings.HasSuffix(cmd, " "+nodeclient.CuaOnlyFlag) {
+				cuaOnly = true
+			} else {
+				all = true
+			}
+		}
+		return all, cuaOnly
 	}
-	if bash("claude") || !bash("assistant") {
-		t.Errorf("the Bash gate: agents %v, assistant %v", bash("claude"), bash("assistant"))
+	agentsAll, agentsCua := bash("claude")
+	assistantAll, assistantCua := bash("assistant")
+	if agentsAll || agentsCua != (runtime.GOOS == "darwin") || !assistantAll || assistantCua {
+		t.Errorf("the Bash gates: agents every command %v / cua-driver only %v, assistant %v / %v", agentsAll, agentsCua, assistantAll, assistantCua)
 	}
 }
 
@@ -140,11 +156,27 @@ func TestHerdrStartManagedWithHooksPlugin(t *testing.T) {
 	}
 	waitCalls(t, f, "pane.send_input", 1)
 	dir := personaDir(home)
+	// A managed launcher's start gets a private per-start settings file: its gateway env and the model this start
+	// runs, not the shared "<launcher>-env-settings.json" (#17035). A per-start alias must change neither the
+	// launcher's file nor another conversation's start.
+	settings, err := filepath.Glob(filepath.Join(dir, "launcher-settings", "model-aliases-*.json"))
+	if err != nil || len(settings) != 1 {
+		t.Fatalf("per-start settings %v, %v; want one model-aliases file", settings, err)
+	}
+	if info, err := os.Stat(settings[0]); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the per-start settings must be private: %v", err)
+	}
+	s := readSettings(t, settings[0])
+	env, _ := s["env"].(map[string]any)
+	if env["ANTHROPIC_BASE_URL"] != "https://gateway.example.com" || env["ANTHROPIC_MODEL"] != "m" || s["model"] != "m" {
+		t.Fatalf("the launcher's gateway and model are missing: %v", s)
+	}
 	want := inAgentEnv(dir, "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --session-id "+startID+
-		" --settings "+shellQuote(filepath.Join(dir, "launcher-settings", "work_gw-env-settings.json"))+
+		" --settings "+shellQuote(settings[0])+
 		" --mcp-config "+shellQuote(filepath.Join(dir, "mcp.json"))+
+		" --allowedTools "+shellQuote(pluginToolsRule(dir))+
+		" --model m"+
 		" --plugin-dir "+shellQuote(filepath.Join(dir, "agent-plugin"))+
-		" --allowedTools "+shellQuote("Bash(sh "+filepath.Join(dir, "agent-plugin", "skills", "persona-office", "scripts", "office.sh")+" *)")+
 		" --plugin-dir "+shellQuote(filepath.Join(dir, "claude-hooks"))+
 		" --plugin-dir "+shellQuote(filepath.Join(dir, "claude-live-replies")), shellQuote)
 	if typed := f.trace("pane.send_input"); !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {

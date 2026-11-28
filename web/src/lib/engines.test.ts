@@ -5,13 +5,14 @@ import {
   currentEngine,
   detectionText,
   engineDetail,
+  engineState,
+  orcaStopped,
   engineFooter,
   engineName,
   engineOptions,
   engineSaveError,
   KNOWN_ENGINES,
   alsoOpenText,
-  canStartIn,
   currentHosts,
   ENGINE_HOSTS,
   hostOptions,
@@ -54,7 +55,7 @@ describe("engine choice (iOS EngineSelectionModel)", () => {
 
   it("lists every known engine when the node reports none (offline, older hubs)", () => {
     const m = machine({ engine: "future" });
-    expect(engineOptions(m).map((e) => e.id)).toEqual(["herdr", "herdr-core", "herdr-both", "orca", "paseo"]);
+    expect(engineOptions(m).map((e) => e.id)).toEqual(["herdr", "herdr-core", "herdr-both", "orca", "tern", "rex", "paseo", "cindy", "t3code"]);
     expect(engineOptions(m).every((e) => !e.available)).toBe(true);
     expect(engineOptions({ engines: [] }).length).toBe(KNOWN_ENGINES.length);
     // known ones stay selectable offline; an unknown one only while reported available
@@ -65,9 +66,17 @@ describe("engine choice (iOS EngineSelectionModel)", () => {
 
   it("names and describes the known engines like iOS", () => {
     expect(engineName("herdr-both")).toBe("herdr + Herdr App");
-    expect(engineDetail("herdr-both")).toBe("终端和桌面 App 的会话都显示");
+    expect(engineDetail("herdr-both")).toBe("同时显示终端与桌面端的会话");
     expect(engineName("paseo")).toBe("Paseo");
-    expect(engineDetail("paseo")).toBe("Paseo 里的 Agent");
+    expect(engineDetail("paseo")).toBe("Paseo 中的 Agent");
+    expect(engineName("tern")).toBe("Tern");
+    expect(engineDetail("tern")).toBe("Tern 中的终端");
+    expect(engineName("rex")).toBe("Rex");
+    expect(engineDetail("rex")).toBe("Rex 中的终端");
+    expect(engineName("cindy")).toBe("Cindy");
+    expect(engineDetail("cindy")).toBe("Cindy 中的 Agent");
+    expect(engineName("t3code")).toBe("T3 Code");
+    expect(engineDetail("t3code")).toBe("T3 Code 中的 Agent");
     expect(engineDetail("future")).toBeUndefined();
   });
 
@@ -76,13 +85,45 @@ describe("engine choice (iOS EngineSelectionModel)", () => {
       { id: "herdr", name: "herdr", available: true, version: "0.9.5" },
       { id: "herdr-core", name: "Herdr App", available: true },
       { id: "orca", name: "Orca", available: false, version: "1.0" },
+      { id: "tern", name: "Tern", available: true, version: "0.4.1" },
     ];
     const on = machine({ online: true, engines });
     expect(detectionText("herdr", on)).toBe("检测到可用 · 0.9.5");
     expect(detectionText("herdr-core", on)).toBe("检测到可用");
-    expect(detectionText("orca", on)).toBe("没检测到");
-    expect(detectionText("paseo", on)).toBe("还没有检测结果");
-    expect(detectionText("herdr", machine({ engines }))).toBe("电脑离线，没有检测结果");
+    expect(detectionText("orca", on)).toBe("未检测到");
+    expect(detectionText("tern", on)).toBe("检测到可用 · 0.4.1");
+    expect(detectionText("paseo", on)).toBe("暂无检测结果");
+    expect(detectionText("herdr", machine({ engines }))).toBe("电脑离线，暂无检测结果");
+  });
+
+  it("tells a closed Orca from one that is not there, and shows an incompatible one's version (#17037)", () => {
+    const on = (orca: Record<string, unknown>) => machine({ online: true, engines: [{ id: "orca", name: "Orca", available: false, ...orca }] });
+    expect(detectionText("orca", on({ state: "stopped" }))).toBe("已安装，未运行");
+    expect(detectionText("orca", on({ state: "stopped", version: "1.4.277" }))).toBe("已安装，未运行 · 1.4.277");
+    expect(detectionText("orca", on({ state: "incompatible", version: "1.4.100", note: "update" }))).toBe("不兼容 · 1.4.100");
+    expect(detectionText("orca", on({ state: "missing" }))).toBe("未检测到");
+    expect(detectionText("orca", on({ state: "from-the-future" }))).toBe("未检测到");
+    expect(detectionText("orca", on({ available: true, state: "running", version: "1.4.277" }))).toBe("检测到可用 · 1.4.277");
+  });
+
+  it("reads a state it does not know as unknown", () => {
+    expect(engineState({ state: "stopped" })).toBe("stopped");
+    expect(engineState({ state: "sleeping" })).toBe("unknown");
+    expect(engineState({})).toBe("unknown");
+    expect(engineState(undefined)).toBe("unknown");
+  });
+
+  it("says Orca is stopped only for an online computer that enables it and whose node says so (#17037)", () => {
+    const stopped = [{ id: "orca", name: "Orca", available: false, state: "stopped" }];
+    const m = (extra: Partial<Machine>) => machine({ online: true, engine_hosts: ["herdr", "orca"], engine_default: "herdr", engines: stopped, ...extra });
+    expect(orcaStopped(m({}))).toBe(true); // in the set, not the default
+    expect(orcaStopped(m({ engine_hosts: ["orca"], engine_default: "orca" }))).toBe(true);
+    expect(orcaStopped(m({ engine_hosts: ["herdr"], engine_default: "herdr" }))).toBe(false); // not enabled
+    expect(orcaStopped(m({ online: false }))).toBe(false);
+    expect(orcaStopped(m({ engines: [{ id: "orca", name: "Orca", available: true, state: "running" }] }))).toBe(false);
+    expect(orcaStopped(m({ engines: [{ id: "orca", name: "Orca", available: false, state: "incompatible", note: "x" }] }))).toBe(false);
+    expect(orcaStopped(m({ engines: [{ id: "orca", name: "Orca", available: false }] }))).toBe(false); // an older node
+    expect(orcaStopped(machine({ online: true, engine: "orca", engines: stopped }))).toBe(true); // an older hub: its single engine
   });
 
   it("offers 保存 only for a change the hub can take", () => {
@@ -94,10 +135,10 @@ describe("engine choice (iOS EngineSelectionModel)", () => {
   });
 
   it("explains the choice, offline included, and a failed save", () => {
-    expect(engineFooter("herdr", true)).toBe("只显示所选引擎里的会话。");
-    expect(engineFooter("orca", false)).toBe("机器离线，选择会在连接后生效。只显示所选引擎里的会话。");
-    expect(engineFooter("herdr-both", true)).toContain("从网页新建的会话仍开在 herdr 里");
-    expect(engineFooter("herdr-both", false)).toBe("机器离线，选择会在连接后生效。同时显示两个引擎里的会话。");
+    expect(engineFooter("herdr", true)).toBe("仅显示所选引擎中的会话。");
+    expect(engineFooter("orca", false)).toBe("机器当前离线，设置将在重新连接后生效。仅显示所选引擎中的会话。");
+    expect(engineFooter("herdr-both", true)).toContain("从网页端新建的会话仍会在 herdr 中启动");
+    expect(engineFooter("herdr-both", false)).toBe("机器当前离线，设置将在重新连接后生效。将同时显示两个引擎中的会话。");
     expect(engineSaveError("暂时无法保存")).toBe("保存失败：暂时无法保存");
   });
 });
@@ -107,6 +148,7 @@ describe("engine host sets (#2576)", () => {
     expect(supportsHostSets(machine())).toBe(false);
     expect(currentHosts(machine({ engine: "herdr-both" }))).toEqual({ hosts: ["herdr", "herdr-core"], default: "herdr" });
     expect(currentHosts(machine({ engine: "orca" }))).toEqual({ hosts: ["orca"], default: "orca" });
+    expect(currentHosts(machine({ engine: "tern" }))).toEqual({ hosts: ["tern"], default: "tern" });
     expect(currentHosts(machine())).toEqual({ hosts: ["herdr"], default: "herdr" });
     const m = machine({ engine: "orca", engine_hosts: ["herdr", "orca"], engine_default: "orca" });
     expect(supportsHostSets(m)).toBe(true);
@@ -123,6 +165,9 @@ describe("engine host sets (#2576)", () => {
     c = toggleHost(c, "orca"); // none
     expect(c).toEqual({ hosts: [], default: "" });
     expect(normalizeHosts(["paseo", "herdr", "nope"], "paseo")).toEqual({ hosts: ["herdr", "paseo"], default: "paseo" });
+    // Tern goes between Orca and Paseo (#2154), and may be the default
+    expect(toggleHost({ hosts: ["herdr", "paseo"], default: "herdr" }, "tern")).toEqual({ hosts: ["herdr", "tern", "paseo"], default: "herdr" });
+    expect(normalizeHosts(["paseo", "tern", "orca"], "tern")).toEqual({ hosts: ["orca", "tern", "paseo"], default: "tern" });
     expect(sameHosts({ hosts: ["herdr"], default: "herdr" }, { hosts: ["herdr"], default: "herdr" })).toBe(true);
     expect(sameHosts({ hosts: ["herdr", "orca"], default: "herdr" }, { hosts: ["herdr", "orca"], default: "orca" })).toBe(false);
   });
@@ -131,31 +176,38 @@ describe("engine host sets (#2576)", () => {
     const m = machine({
       online: true,
       engines: [
+        { id: "paseo", name: "Paseo", available: false },
+        { id: "tern", name: "Tern", available: true, version: "0.4.1" },
         { id: "orca", name: "Orca", available: true },
         { id: "herdr-both", name: "herdr + Herdr App", available: false },
         { id: "herdr", name: "herdr", available: true },
       ],
     });
-    expect(hostOptions(m).map((e) => e.id)).toEqual(["herdr", "orca"]);
-    expect(hostOptions(machine()).map((e) => e.id)).toEqual(ENGINE_HOSTS);
+    expect(hostOptions(m).map((e) => e.id)).toEqual(["herdr", "orca", "tern", "paseo"]);
+    const offline = hostOptions(machine());
+    expect(offline.map((e) => e.id)).toEqual(ENGINE_HOSTS);
+    expect(offline.map((e) => e.name)).toEqual(["herdr", "Herdr App", "Orca", "Tern", "Rex", "Paseo", "Cindy", "T3 Code"]);
   });
 
-  it("offers a host to start in only among those that can start sessions", () => {
-    expect(startHosts(machine({ engine_hosts: ["herdr", "herdr-core", "orca"], engine_default: "herdr" }))).toEqual(["herdr", "orca"]);
-    expect(startHosts(machine({ engine: "herdr-both" }))).toEqual(["herdr"]);
-    expect(canStartIn("herdr-core")).toBe(false);
+  it("offers every enabled host to start in", () => {
+    expect(startHosts(machine({ engine_hosts: ["herdr", "herdr-core", "orca"], engine_default: "herdr" }))).toEqual(["herdr", "herdr-core", "orca"]);
+    expect(startHosts(machine({ engine: "herdr-both" }))).toEqual(["herdr", "herdr-core"]);
+    expect(startHosts(machine({ engine_hosts: ["herdr-core", "tern"], engine_default: "tern" }))).toEqual(["herdr-core", "tern"]);
   });
 
   it("names the other hosts a session is open in", () => {
     expect(alsoOpenText({})).toBe("");
     expect(alsoOpenText({ also_open_in: ["orca"] })).toContain("Orca");
-    expect(hostsFooter({ hosts: [], default: "" }, true)).toContain("没有启用终端引擎");
+    expect(alsoOpenText({ also_open_in: ["tern"] })).toContain("Tern");
+    expect(hostsFooter({ hosts: [], default: "" }, true)).toContain("未启用任何终端引擎");
     expect(hostsFooter({ hosts: ["herdr", "orca"], default: "orca" }, false)).toContain("Orca");
+    expect(hostsFooter({ hosts: ["herdr", "tern"], default: "tern" }, true)).toContain("Tern");
   });
 
   it("names a set by its engines, for the header's engine pill", () => {
     expect(hostsName({ hosts: ["herdr", "orca"], default: "herdr" })).toBe("herdr + Orca");
     expect(hostsName({ hosts: ["orca"], default: "orca" })).toBe("Orca");
+    expect(hostsName({ hosts: ["orca", "tern"], default: "tern" })).toBe("Orca + Tern");
     expect(hostsName({ hosts: [], default: "" })).not.toBe("");
   });
 });

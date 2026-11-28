@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/connector/github"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -102,10 +102,13 @@ func TestCIWatchCancellationAndOutboxRestart(t *testing.T) {
 
 type fakeCIExtensions struct {
 	ExtensionTools
-	call func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error)
+	call func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error)
 }
 
-func (f fakeCIExtensions) PRChecks(ctx context.Context, repo string, number int) (github.PRCheckSnapshot, time.Time, bool, error) {
+// ConnectorTool: none of its tools is a connector's.
+func (f fakeCIExtensions) ConnectorTool(string) bool { return false }
+
+func (f fakeCIExtensions) PRChecks(ctx context.Context, repo string, number int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 	return f.call(ctx, repo, number)
 }
 
@@ -120,12 +123,12 @@ func TestCIConnectorPreferredAndRateLimit(t *testing.T) {
 	s.putWork(ctx, e)
 	reset := turnEnd.Add(50 * time.Minute)
 	calls := 0
-	s.ext = fakeCIExtensions{call: func(_ context.Context, repo string, number int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	s.ext = fakeCIExtensions{call: func(_ context.Context, repo string, number int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		calls++
 		if repo != "example/repo" || number != 12 {
 			t.Errorf("target %s #%d", repo, number)
 		}
-		return github.PRCheckSnapshot{}, reset, true, nil
+		return githubwire.PRCheckSnapshot{}, reset, true, nil
 	}}
 	nodeCalls := 0
 	f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) { nodeCalls++; return nil, nil })
@@ -146,10 +149,10 @@ func TestCIWatchCancelledDuringPoll(t *testing.T) {
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		close(entered)
 		<-release
-		return github.PRCheckSnapshot{Pending: true, Count: 1}, time.Time{}, true, nil
+		return githubwire.PRCheckSnapshot{Pending: true, Count: 1}, time.Time{}, true, nil
 	}}
 	go func() {
 		s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, turnEnd.Add(time.Minute))
@@ -244,9 +247,9 @@ func TestCIWatchRespectsMachineAndGuestPrivacy(t *testing.T) {
 				t.Fatal(err)
 			}
 			connectorCalls, nodeCalls := 0, 0
-			s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+			s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 				connectorCalls++
-				return github.PRCheckSnapshot{Count: 1}, time.Time{}, true, nil
+				return githubwire.PRCheckSnapshot{Count: 1}, time.Time{}, true, nil
 			}}
 			f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) { nodeCalls++; return nil, nil })
 			e := db.SessionWork{MachineID: "box", SessionID: "ci", Work: proto.WorkState{CI: &proto.WorkCI{Repo: "example/repo", Number: 12}}}
@@ -424,10 +427,10 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 		f.sessions["box"] = []proto.Session{c}
 		f.mu.Unlock()
 	}
-	s.hub = h
-	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	setHub(s, h)
+	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		armed = true
-		return github.PRCheckSnapshot{Count: 1, Fingerprint: "old", Failures: []string{"old failure"}}, time.Time{}, true, nil
+		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "old", Failures: []string{"old failure"}}, time.Time{}, true, nil
 	}}
 	sends := 0
 	f.answerNode(DeviceSessionSendOnce, func(_ string, _ json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
@@ -465,7 +468,7 @@ func TestCIWatchGuardCannotOverwriteNewTurn(t *testing.T) {
 		s.work.entries[[2]string{"box", "ci"}] = &next
 		s.work.mu.Unlock()
 	}
-	s.hub = h
+	setHub(s, h)
 	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
 	got := entryOf(t, s, "ci")
 	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
@@ -483,7 +486,7 @@ func TestCIWatchTrustChangesDuringRead(t *testing.T) {
 			at := turnEnd.Add(3 * time.Minute)
 			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "hash", ObservedAt: turnEnd}}}
 			s.putWork(ctx, e)
-			s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+			s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 				if kind == "work" {
 					f.mu.Lock()
 					f.hello.Assistant.WorkMachines = []string{"box"}
@@ -491,7 +494,7 @@ func TestCIWatchTrustChangesDuringRead(t *testing.T) {
 				} else if err := s.guestSet(ctx, "box", "ci", []string{"other"}); err != nil {
 					t.Fatal(err)
 				}
-				return github.PRCheckSnapshot{Count: 1, Fingerprint: "hash", Failures: []string{"sensitive"}}, time.Time{}, true, nil
+				return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "hash", Failures: []string{"sensitive"}}, time.Time{}, true, nil
 			}}
 			sends := 0
 			f.answerNode(DeviceSessionSendOnce, func(_ string, _ json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
@@ -579,12 +582,12 @@ func TestCIWatchRetriesTransientConnectorFailure(t *testing.T) {
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	calls := 0
-	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		calls++
 		if calls == 1 {
-			return github.PRCheckSnapshot{}, time.Time{}, true, errors.New("GitHub GET /checks: 503 temporarily unavailable")
+			return githubwire.PRCheckSnapshot{}, time.Time{}, true, errors.New("GitHub GET /checks: 503 temporarily unavailable")
 		}
-		return github.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
+		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
 	}}
 	f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) { return nil, errors.New("unknown method git.pr") })
 	sends := 0
@@ -627,7 +630,7 @@ func TestCIWatchDisabledGuardCannotOverwriteNewTurn(t *testing.T) {
 		s.work.switches.Wake = false
 		s.work.mu.Unlock()
 	}
-	s.hub = h
+	setHub(s, h)
 	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
 	got := entryOf(t, s, "ci")
 	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
@@ -698,7 +701,7 @@ func TestCIWatchTriageDoesNotReviveAfterTurnStarts(t *testing.T) {
 			}
 		}
 	}
-	s.hub = h
+	setHub(s, h)
 	triage(t, s, "ci")
 	if calls < 2 {
 		t.Fatalf("only %d transcript reads", calls)
@@ -722,12 +725,12 @@ func TestCIWatchURLWithoutSessionDirectory(t *testing.T) {
 	}
 	s.putWork(ctx, e)
 	calls := 0
-	s.ext = fakeCIExtensions{call: func(_ context.Context, repo string, n int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	s.ext = fakeCIExtensions{call: func(_ context.Context, repo string, n int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		calls++
 		if repo != "example/repo" || n != 12 {
 			t.Fatalf("wrong PR %s #%d", repo, n)
 		}
-		return github.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
+		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
 	}}
 	sends := 0
 	f.answerNode(DeviceSessionSendOnce, func(_ string, _ json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
@@ -778,8 +781,8 @@ func TestCIOutboxDoesNotSendWhenPersistenceFails(t *testing.T) {
 	at := turnEnd.Add(3 * time.Minute)
 	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Repo: "example/repo", Number: 12, Observed: "ready", ObservedAt: turnEnd}}}
 	s.putWork(ctx, e)
-	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
-		return github.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
+	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
+		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
 	}}
 	sends := 0
 	f.answerNode(DeviceSessionSendOnce, func(_ string, _ json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
@@ -864,7 +867,7 @@ func TestCIWatchRetiredWhileTranscriptReadIsBlocked(t *testing.T) {
 					}
 				}
 			}
-			s.hub = h
+			setHub(s, h)
 			go func() { defer close(done); s.triageTurn(ctx, s.newWorkView(ctx), "box", c) }()
 			select {
 			case <-entered:
@@ -1109,8 +1112,9 @@ func TestCICompletedTodoGuardsAfterRetirementWriteFailure(t *testing.T) {
 type restoredTodoCIStore struct {
 	failingDeferredWorkStore
 	todoStore
-	doneAt   time.Time
-	failTodo bool
+	doneAt     time.Time
+	reopenedAt *time.Time
+	failTodo   bool
 }
 
 func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
@@ -1120,7 +1124,11 @@ func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
 	if s.doneAt.IsZero() {
 		return nil, nil
 	}
-	return []db.TodoRow{{ID: "done", DoneAt: &s.doneAt}}, nil
+	row := db.TodoRow{ID: "done", DoneAt: &s.doneAt, ReopenedAt: s.reopenedAt}
+	if s.reopenedAt != nil {
+		row.DoneAt = nil
+	}
+	return []db.TodoRow{row}, nil
 }
 func (*restoredTodoCIStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, error) {
 	return nil, nil
@@ -1209,7 +1217,7 @@ func TestCIWatchClosedTodoStaysQuietAfterTriage(t *testing.T) {
 	s.waitWorkEvents()
 }
 
-func TestCIWatchNewTurnProofSurvivesTwoRestarts(t *testing.T) {
+func TestCIWatchReopenedTodoSurvivesTwoRestarts(t *testing.T) {
 	for _, observedStart := range []bool{false, true} {
 		name := "missed start"
 		if observedStart {
@@ -1232,8 +1240,10 @@ func TestCIWatchNewTurnProofSurvivesTwoRestarts(t *testing.T) {
 			if old.Work.RetiredTurnAt == nil {
 				t.Fatal("node turn not recorded")
 			}
-			// First restart: a genuinely new node turn ended while the manager
-			// was away, or its new start was observed locally.
+			// First restart: the todo was reopened before a new node turn ended
+			// while the manager was away, or its new start was observed locally.
+			reopened := st.doneAt.Add(time.Minute)
+			st.reopenedAt = &reopened
 			first := newServiceOn(t, f, st)
 			if !first.loadWork(ctx) {
 				t.Fatal("first restart failed")
@@ -1245,8 +1255,8 @@ func TestCIWatchNewTurnProofSurvivesTwoRestarts(t *testing.T) {
 			f.setSessions("box", c)
 			first.workTurnSettled(ctx, "box", "ci")
 			watched := entryOf(t, first, "ci")
-			if watched.Work.CI == nil || watched.Work.CI.TodoProof == "" || watched.WakeAt == nil {
-				t.Fatalf("new turn lacked durable proof: %+v", watched)
+			if watched.Work.CI == nil || watched.WakeAt == nil {
+				t.Fatalf("reopened todo did not start a watch: %+v", watched)
 			}
 			// Match the database's JSON round trip instead of sharing a pointer
 			// with the in-memory store across the simulated process restart.
@@ -1263,43 +1273,32 @@ func TestCIWatchNewTurnProofSurvivesTwoRestarts(t *testing.T) {
 			row.Work = persisted
 			st.rows[[2]string{"box", "ci"}] = row
 			st.wmu.Unlock()
-			// Second restart loses the in-memory started map, but the proof is
-			// bound to this watch and the same persisted todo version.
+			// Second restart loses the in-memory started map, but the persisted
+			// open todo still allows the watch to run.
 			second := newServiceOn(t, f, st)
 			if !second.loadWork(ctx) {
 				t.Fatal("second restart failed")
 			}
 			calls := 0
-			second.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+			second.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 				calls++
-				return github.PRCheckSnapshot{Count: 1, Pending: true, Fingerprint: "pending"}, time.Time{}, true, nil
+				return githubwire.PRCheckSnapshot{Count: 1, Pending: true, Fingerprint: "pending"}, time.Time{}, true, nil
 			}}
 			second.workWake(ctx, second.newWorkView(ctx), [2]string{"box", "ci"}, time.Now())
 			got := entryOf(t, second, "ci")
 			if calls != 1 || got.Work.CI == nil || got.WakeAt == nil {
 				t.Fatalf("watch lost after second restart: calls %d, %+v", calls, got)
 			}
-			// A reopen invalidates the proof even if a completion has the same
-			// wall-clock timestamp, and a later completion invalidates it too.
-			reopened := st.doneAt.Add(time.Second)
-			second.todos.mu.Lock()
-			second.todos.todos["done"].ReopenedAt = &reopened
-			second.todos.mu.Unlock()
-			closed, _, err := second.ciClosedTodo(ctx, "box", "ci", got.Work.CI.TodoProof, proto.WorkState{}, time.Time{})
-			if err != nil || !closed {
-				t.Fatalf("old proof accepted after reopen: %v %v", closed, err)
-			}
-			second.todos.mu.Lock()
-			second.todos.todos["done"].ReopenedAt = nil
-			second.todos.mu.Unlock()
+			// Completing the reopened todo stops the persisted watch as well.
 			newer := st.doneAt.Add(10 * time.Minute)
 			second.todos.mu.Lock()
 			second.todos.todos["done"].DoneAt = &newer
+			delete(second.todos.activeBySession, [2]string{"box", "ci"})
 			second.todos.mu.Unlock()
 			second.workWake(ctx, second.newWorkView(ctx), [2]string{"box", "ci"}, time.Now())
 			got = entryOf(t, second, "ci")
 			if got.Work.CI != nil || got.WakeAt != nil {
-				t.Fatalf("older proof survived a new completion: %+v", got)
+				t.Fatalf("watch survived a new completion: %+v", got)
 			}
 			first.waitWorkEvents()
 			second.waitWorkEvents()
@@ -1364,8 +1363,8 @@ func TestCIWatchUnusableSourcesFallBack(t *testing.T) {
 			startCIWatch(c, &e, turnEnd, "", "")
 			s.putWork(ctx, e)
 			if tc.connectorErr != nil {
-				s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
-					return github.PRCheckSnapshot{}, time.Time{}, true, tc.connectorErr
+				s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
+					return githubwire.PRCheckSnapshot{}, time.Time{}, true, tc.connectorErr
 				}}
 			}
 			f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) { return nil, tc.nodeErr })
@@ -1412,11 +1411,11 @@ func TestCIWatchPendingAndRateLimitsDoNotExhaustSourceRetries(t *testing.T) {
 	e.Work.CI.SourceErrors = 2
 	s.putWork(ctx, e)
 	limited := true
-	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error) {
+	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		if limited {
-			return github.PRCheckSnapshot{}, turnEnd.Add(20 * time.Minute), true, nil
+			return githubwire.PRCheckSnapshot{}, turnEnd.Add(20 * time.Minute), true, nil
 		}
-		return github.PRCheckSnapshot{Count: 1, Pending: true, Fingerprint: "pending"}, time.Time{}, true, nil
+		return githubwire.PRCheckSnapshot{Count: 1, Pending: true, Fingerprint: "pending"}, time.Time{}, true, nil
 	}}
 	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, turnEnd.Add(time.Minute))
 	got := entryOf(t, s, "ci")
@@ -1521,7 +1520,7 @@ func TestNonCIWaitStillRejectsActivityDuringTriage(t *testing.T) {
 			}
 		}
 	}
-	s.hub = h
+	setHub(s, h)
 	triage(t, s, "ci")
 	if gets != 2 {
 		t.Fatalf("session reads %d", gets)

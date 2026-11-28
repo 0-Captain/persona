@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -27,48 +28,83 @@ func Swap(target, newBin string) (string, error) {
 // Restore puts prev back in target's place (prev stays).
 func Restore(target, prev string) error { return copyFile(prev, target) }
 
-// copyFile copies from to to through to.new in the same directory and a rename.
+// copyFile copies from to to through to.new in the same directory and a rename (replaceFile).
 func copyFile(from, to string) error {
 	in, err := os.Open(from)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := to + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	return replaceFile(to, 0o755, func(out *os.File) error {
+		_, err := io.Copy(out, in)
+		return err
+	})
+}
+
+// replaceFile puts what write writes in path's place through path.new in the same directory and a rename. The temp
+// file is synced before the rename and the directory after it, so a crash or power loss right after (the hub execs the
+// new binary next) leaves the old file or the whole new one, never an empty or partial one. A failure removes the
+// temp file.
+func replaceFile(path string, perm os.FileMode, write func(*os.File) error) error {
+	tmp := path + ".new"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	err = write(out)
+	if err == nil {
+		err = out.Sync()
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
 	if err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, to)
+	syncDir(filepath.Dir(path))
+	return nil
 }
 
-// Pending is an update under way, kept next to the binary across the restart (docs/operations/hub-update.md "Preparing"): the one
+// syncDir makes a rename in dir durable, best effort. Windows cannot sync a directory handle, so it is skipped there.
+func syncDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+}
+
+// Pending is an update under way, kept next to the binary across the restart (docs/operations/hub-update.md "Prepare"): the one
 // piece of hub state outside Postgres, because going back must work when the new version cannot reach the database
 // or does not start at all.
 type Pending struct {
-	FromVersion string    `json:"from_version"`
-	FromBuild   int64     `json:"from_build"`
-	ToVersion   string    `json:"to_version"`
-	ToBuild     int64     `json:"to_build"`
-	Target      string    `json:"target"` // the binary the hub runs
-	Prev        string    `json:"prev"`   // the one to go back to
-	Started     time.Time `json:"started"`
-	Online      []string  `json:"online"` // the machines connected before the restart: they must come back
-	Starts      int       `json:"starts"` // how many times the new version started (crash loops)
-	Auto        bool      `json:"auto"`
-	PID         int       `json:"pid"`        // the hub's process
-	Args        []string  `json:"args"`       // how it was started
-	HealthURL   string    `json:"health_url"` // where the watchdog asks
-	Nodes       string    `json:"nodes"`      // the downloaded node binaries, put in place once confirmed
-	// Programs are the programs swapped with the hub (personad-wechat): going back puts them back too.
+	FromVersion string                `json:"from_version"`
+	FromBuild   int64                 `json:"from_build"`
+	ToVersion   string                `json:"to_version"`
+	ToBuild     int64                 `json:"to_build"`
+	Target      string                `json:"target"` // the binary the hub runs
+	Prev        string                `json:"prev"`   // the one to go back to
+	Started     time.Time             `json:"started"`
+	Online      []string              `json:"online"` // the machines connected before the restart: they must come back
+	Starts      int                   `json:"starts"` // how many times the new version started (crash loops)
+	Auto        bool                  `json:"auto"`
+	PID         int                   `json:"pid"`        // the hub's process
+	Args        []string              `json:"args"`       // how it was started
+	HealthURL   string                `json:"health_url"` // where the watchdog asks
+	Nodes       string                `json:"nodes"`      // the downloaded node binaries, put in place once confirmed
+	Development *DevelopmentCandidate `json:"development,omitempty"`
+	Backup      *DevelopmentBackup    `json:"backup,omitempty"`
+	Web         string                `json:"web,omitempty"`
+	WebPrev     string                `json:"web_prev,omitempty"`
+	// RecoveryReady means every program preimage was saved before any live replacement.
+	RecoveryReady bool `json:"recovery_ready,omitempty"`
+	// Programs are the programs swapped with the hub (persona-hub and persona-manager): going back puts them back too.
 	Programs []Swapped `json:"programs,omitempty"`
 	// Run is the program the hub goes on as, when it is not Target: the persona-hub swapped with personad, for a hub
 	// that runs as persona-hub. Target stays personad, the release's main download, so a build that does not know Run
@@ -126,6 +162,9 @@ func RestoreAll(p Pending) error {
 		}
 		if s.Prev == "" {
 			err = os.Remove(s.Target)
+			if err == nil {
+				syncDir(filepath.Dir(s.Target))
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}
@@ -136,18 +175,35 @@ func RestoreAll(p Pending) error {
 			keep(err)
 		}
 	}
+	if p.WebPrev != "" {
+		_, prevErr := os.Lstat(p.WebPrev)
+		if _, err := os.Lstat(p.Web); err == nil && errors.Is(prevErr, os.ErrNotExist) && p.RecoveryReady {
+			// The intent was journaled but not renamed, or a previous recovery
+			// already restored it. Repeating recovery must preserve that Web.
+		} else if errors.Is(err, os.ErrNotExist) {
+			keep(os.Rename(p.WebPrev, p.Web))
+			syncDir(filepath.Dir(p.Web))
+			syncDir(filepath.Dir(p.WebPrev))
+		} else if err == nil {
+			keep(errors.New("web directory changed during update; previous Web retained"))
+		} else {
+			keep(err)
+		}
+	}
 	return first
 }
 
 // RolledBack says an update went back, for the old version to record when it starts (history, bad build).
 type RolledBack struct {
-	FromVersion string    `json:"from_version"`
-	ToVersion   string    `json:"to_version"`
-	ToBuild     int64     `json:"to_build"`
-	Started     time.Time `json:"started"`
-	At          time.Time `json:"at"`
-	Reason      string    `json:"reason"`
-	Auto        bool      `json:"auto"`
+	Development *DevelopmentCandidate `json:"development,omitempty"`
+	Backup      *DevelopmentBackup    `json:"backup,omitempty"`
+	FromVersion string                `json:"from_version"`
+	ToVersion   string                `json:"to_version"`
+	ToBuild     int64                 `json:"to_build"`
+	Started     time.Time             `json:"started"`
+	At          time.Time             `json:"at"`
+	Reason      string                `json:"reason"`
+	Auto        bool                  `json:"auto"`
 }
 
 // Dir is where the markers and downloads live: ~/.persona/update.
@@ -171,7 +227,7 @@ func Load(path string, v any) (bool, error) {
 	return true, json.Unmarshal(b, v)
 }
 
-// Save writes a marker whole (a temp file and a rename).
+// Save writes a marker whole (a synced temp file and a rename, replaceFile).
 func Save(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -180,9 +236,8 @@ func Save(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	return replaceFile(path, 0o600, func(out *os.File) error {
+		_, err := out.Write(b)
 		return err
-	}
-	return os.Rename(tmp, path)
+	})
 }

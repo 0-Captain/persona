@@ -2,7 +2,11 @@ package extmgr
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -51,29 +56,59 @@ func TestExtensionIdentityChecksConfiguredNodesBeforeCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy, calls := extensionNodeMachine(t, h, "legacy-node", "linux", "amd64", false, false)
-	_, _ = extensionNodeMachine(t, h, "modern-node", "linux", "amd64", false)
-	if err := reg.SetConfig(t.Context(), "example-helper", json.RawMessage(`{"computers":["legacy-node"]}`), "test"); err != nil {
-		t.Fatal(err)
+	modern, _ := extensionNodeMachine(t, h, "modern-node", "linux", "amd64", false)
+	// during holds the legacy node's calls made by the last preflight alone. The config change also syncs the program
+	// to its computers in the background (have, put, start: not the preflight's doing); holding the node's sync lock
+	// around the preflight keeps those calls out of this window.
+	var during []browserCallSeen
+	check := func(computers string) error {
+		t.Helper()
+		if err := reg.SetConfig(t.Context(), "example-helper", json.RawMessage(`{"computers":`+computers+`}`), "test"); err != nil {
+			t.Fatal(err)
+		}
+		l := h.extensions.nodes.lock("legacy-node")
+		l.Lock()
+		defer l.Unlock()
+		n := len(calls())
+		err := h.checkRenameNodeCapabilities(t.Context(), reg.SnapshotExact("example-helper"))
+		during = calls()[n:]
+		return err
 	}
-	if err := h.checkRenameNodeCapabilities(t.Context(), reg.SnapshotExact("example-helper")); err == nil {
-		t.Fatal("legacy configured node did not block identity commit")
+	refused := func(err error, key, want string) {
+		t.Helper()
+		var m *i18n.Message
+		if !errors.As(err, &m) || m.Key != key {
+			t.Fatalf("refusal %v, want %s", err, key)
+		}
+		if text := m.Text(i18n.En); !strings.Contains(text, want) {
+			t.Fatalf("refusal does not name %q: %s", want, text)
+		}
 	}
-	for _, call := range calls() {
+	refused(check(`["legacy-node"]`), "extension-identity.node_outdated", "Update the node on legacy-node ")
+	if len(during) == 0 {
+		t.Fatal("the preflight did not probe the legacy node")
+	}
+	for _, call := range during {
 		if call.Method != "plugin.node.identity" {
-			t.Fatal("capability preflight mutated a legacy node")
+			t.Fatalf("capability preflight mutated a legacy node: %s", call.Method)
 		}
 	}
 	legacy.mu.Lock()
 	legacy.online = false
 	legacy.mu.Unlock()
-	if err := h.checkRenameNodeCapabilities(t.Context(), reg.SnapshotExact("example-helper")); err == nil {
-		t.Fatal("offline configured node did not block identity commit")
+	refused(check(`["legacy-node"]`), "extension-identity.node_unreachable", "Can't reach legacy-node. Connect it,")
+	// A picked ID the fleet no longer has (removed, or from before the hub moved) is not a node to wait for (#2510).
+	if err := check(`["modern-node","gone-node"]`); err != nil {
+		t.Fatalf("a machine ID that is not a computer blocked the identity change: %v", err)
 	}
-	if err := reg.SetConfig(t.Context(), "example-helper", json.RawMessage(`{"computers":["modern-node"]}`), "test"); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.checkRenameNodeCapabilities(t.Context(), reg.SnapshotExact("example-helper")); err != nil {
-		t.Fatal(err)
+	refused(check(`["gone-node","legacy-node","modern-node"]`), "extension-identity.node_unreachable", "Can't reach legacy-node.")
+	// A node whose link dropped before it answered the probe is not reported as outdated.
+	modern.mu.Lock()
+	modern.peer = nil
+	modern.mu.Unlock()
+	refused(check(`["legacy-node","modern-node"]`), "extension-identity.node_unreachable", "Can't reach legacy-node, modern-node. Connect them,")
+	if text := i18n.Localize(check(`["legacy-node","modern-node"]`), i18n.ZhHans); !strings.Contains(text, "legacy-node、modern-node") {
+		t.Fatalf("zh-Hans list: %s", text)
 	}
 }
 
@@ -650,5 +685,145 @@ func TestNodeProgramsForgotten(t *testing.T) {
 	h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"2.0.0","state":"stopped"}`))
 	if v := h.extensions.nodes.views("example-helper"); len(v) != 0 {
 		t.Fatalf("a state for a plugin that is gone: %+v", v)
+	}
+}
+
+func TestNodePackageConcurrentSamePlatform(t *testing.T) {
+	ctx := context.Background()
+	h, _ := extensionTestHub(t)
+	boxA, seenA := extensionNodeMachine(t, h, "box-a", "darwin", "arm64", false)
+	boxB, seenB := extensionNodeMachine(t, h, "box-b", "darwin", "arm64", false)
+
+	reg := h.extensions.reg
+	pv, err := reg.Preview(ctx, "dir:"+helperPackage(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install(ctx, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetConfig(ctx, "example-helper", json.RawMessage(`{"computers": ["box-a", "box-b"]}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for _, m := range []*Machine{boxA, boxB} {
+		wg.Add(1)
+		go func(m *Machine) {
+			defer wg.Done()
+			h.syncExtensionNodes(ctx, m)
+		}(m)
+	}
+	wg.Wait()
+
+	ext := reg.Get("example-helper")
+	pkgA, err := h.extensions.nodePackage(ext, "darwin-arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkgA.size <= 0 || pkgA.digest == "" {
+		t.Fatalf("invalid package: %+v", pkgA)
+	}
+	for _, v := range h.extensions.view(ctx, ext).Nodes {
+		if v.State != "running" || v.Error != "" {
+			t.Fatalf("concurrent same-platform sync failed for %s: %+v", v.MachineID, v)
+		}
+	}
+	if len(seenA()) == 0 || len(seenB()) == 0 {
+		t.Fatalf("expected calls to both machines: a=%d b=%d", len(seenA()), len(seenB()))
+	}
+}
+
+// Every caller of nodePackage gets a file whose bytes match the digest and size it was handed, even while other
+// callers for the same platform are building the same package (#15444).
+func TestNodePackageFileMatchesWhileOthersBuild(t *testing.T) {
+	ctx := context.Background()
+	h, _ := extensionTestHub(t)
+	dir := helperPackage(t)
+	payload := make([]byte, 4<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node", "helper-mac"), payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := h.extensions.reg
+	pv, err := reg.Preview(ctx, "dir:"+dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install(ctx, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	ext := reg.Get("example-helper")
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			time.Sleep(time.Duration(i) * 3 * time.Millisecond) // sleep-ok: stagger callers so reads overlap competing builds
+			pkg, err := h.extensions.nodePackage(ext, "darwin-arm64")
+			if err != nil {
+				t.Errorf("caller %d: build node package: %v", i, err)
+				return
+			}
+			raw, err := os.ReadFile(pkg.file)
+			if err != nil {
+				t.Errorf("caller %d: read node package: %v", i, err)
+				return
+			}
+			if got := int64(len(raw)); got != pkg.size {
+				t.Errorf("caller %d: package size = %d, want %d", i, got, pkg.size)
+			}
+			if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != pkg.digest {
+				t.Errorf("caller %d: package digest = %s, want %s", i, got, pkg.digest)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestNodePackageBuildLocksReleasedAfterDrop(t *testing.T) {
+	ctx := context.Background()
+	h, _ := extensionTestHub(t)
+	ps := h.extensions
+	pv, err := ps.reg.Preview(ctx, "dir:"+helperPackage(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.reg.Install(ctx, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	ext := ps.reg.Get("example-helper")
+	pn := &ps.nodes
+	key := ext.Record.ID + "/" + ext.Record.Version + "/darwin-arm64"
+
+	// Keep a build lock held across drop to check that another builder cannot get a different lock for the key.
+	unlockBuild := pn.lockPkgBuild(key)
+	pn.mu.Lock()
+	entry := pn.pkgLocks[key]
+	pn.mu.Unlock()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := ps.nodePackage(ext, "darwin-arm64"); err != nil {
+				t.Errorf("build node package: %v", err)
+			}
+		})
+	}
+	pn.drop(ps.root, ext.Record.ID, "")
+	pn.mu.Lock()
+	retained := entry != nil && pn.pkgLocks[key] == entry
+	pn.mu.Unlock()
+	unlockBuild()
+	wg.Wait()
+	if !retained {
+		t.Error("drop removed an active package build lock")
+	}
+
+	pn.mu.Lock()
+	defer pn.mu.Unlock()
+	if got := len(pn.pkgLocks); got != 0 {
+		t.Fatalf("retained %d package build locks, want 0", got)
 	}
 }

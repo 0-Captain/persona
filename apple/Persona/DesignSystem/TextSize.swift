@@ -1,7 +1,5 @@
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// The app's own text size (Settings › Interface Style › Text Size: Small / Standard / Large), on top of the system's. It moves the Dynamic Type
 /// size one step down or up from whatever the system is set to, so every `Theme.Font` level, every `@ScaledMetric`
@@ -36,14 +34,6 @@ enum TextSize: String, CaseIterable, Identifiable {
 
     /// `ui.textSize` (also a launch argument: `-ui.textSize large`).
     static var current: TextSize { TextSize(rawValue: UserDefaults.standard.string(forKey: "ui.textSize") ?? "") ?? .standard }
-
-    /// The Mac's fonts at this size (`Theme.Font.scale`: body 12 / 13 / 14); the Mac has no system text size under it,
-    /// so it applies to `.large` as `macLook` does. Nothing on the iPhone, where the text styles follow Dynamic Type.
-    func applyToMacFonts() {
-        #if os(macOS)
-        Theme.Font.scale = Theme.textScale(applied(to: .large))
-        #endif
-    }
 }
 
 extension Theme {
@@ -108,6 +98,33 @@ extension View {
     func scaledFrame(minWidth: CGFloat? = nil, maxWidth: CGFloat? = nil, minHeight: CGFloat? = nil, maxHeight: CGFloat? = nil,
                      alignment: Alignment = .center) -> some View {
         modifier(ScaledFlexibleFrame(minWidth: minWidth, maxWidth: maxWidth, minHeight: minHeight, maxHeight: maxHeight, alignment: alignment))
+    }
+
+    /// A square a finger hits (`Theme.Size.tapTarget`): larger with the text like `scaledFrame`, never smaller than the
+    /// token, which `scaledFrame` alone takes under 44 pt at Small and the system's smaller sizes. For a small control
+    /// whose hit area is wider than what it draws (the delete button in an uploaded avatar's corner).
+    func tapTargetFrame(alignment: Alignment = .center) -> some View {
+        scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget, alignment: alignment)
+            .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget, alignment: alignment)
+    }
+
+    /// At least as tall as a finger needs (`Theme.Size.tapTarget`), as wide as it is: a row or a heading that is a button
+    /// and draws less than that (#3753). Grows with the text like `tapTargetFrame`, never below the token.
+    func tapTargetHeight(alignment: Alignment = .center) -> some View {
+        scaledFrame(minHeight: Theme.Size.tapTarget, alignment: alignment)
+            .frame(minHeight: Theme.Size.tapTarget, alignment: alignment)
+    }
+
+    /// A line of text that is a button, hit like a finger-sized row without taking a row's room: the touch area grows
+    /// `Theme.Space.l` above and below (a caption line plus that is about `Theme.Size.tapTarget`), the layout does not.
+    /// For links in a row under a card, where a taller row would push the card's own buttons under the composer (#5392).
+    /// `.all` for a glyph or a small well that must stay where it is drawn (a field's clear ×, a card's corner ×): it
+    /// grows that much on every side, so a 17 pt glyph is hit as a 49 pt square (#6577). Not for a `Menu`'s label: a
+    /// menu is hit only in the frame its label lays out, so it takes `tapTargetFrame` there.
+    func tapTargetOutset(_ edges: Edge.Set = .vertical) -> some View {
+        padding(edges, Theme.Space.l)
+            .contentShape(.rect)
+            .padding(edges, -Theme.Space.l)
     }
 }
 

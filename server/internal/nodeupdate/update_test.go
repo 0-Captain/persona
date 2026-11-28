@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,7 +66,7 @@ func TestMain(m *testing.M) {
 func fixtures(t *testing.T) (string, string) {
 	t.Helper()
 	fixtureOnce.Do(func() {
-		for _, version := range []string{"old", "next"} {
+		for _, version := range []string{"old", "intermediate", "next"} {
 			cmd := exec.Command("go", "build", "-o", filepath.Join(fixtureDir, version), "-ldflags=-X main.version="+version, "./testdata")
 			if out, err := cmd.CombinedOutput(); err != nil {
 				fixtureErr = fmt.Errorf("build fixture: %w: %s", err, out)
@@ -78,6 +79,17 @@ func fixtures(t *testing.T) (string, string) {
 	}
 	return filepath.Join(fixtureDir, "old"), filepath.Join(fixtureDir, "next")
 }
+
+func intermediateFixture(t *testing.T) []byte {
+	t.Helper()
+	fixtures(t)
+	data, err := os.ReadFile(filepath.Join(fixtureDir, "intermediate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func testManager(t *testing.T) (*Manager, []byte, *atomic.Int32) {
 	t.Helper()
 	old, next := fixtures(t)
@@ -95,7 +107,7 @@ func testManager(t *testing.T) (*Manager, []byte, *atomic.Int32) {
 		t.Fatal(err)
 	}
 	count := new(atomic.Int32)
-	m := &Manager{exe: exe, version: "old", timeout: time.Hour, restart: func() { count.Add(1) }, startWatch: func(string, string, string) error { return nil }}
+	m := &Manager{exe: exe, version: "old", timeout: time.Hour, restart: func(string) { count.Add(1) }, startWatch: func(string, string, string) error { return nil }}
 	t.Cleanup(m.Close)
 	return m, data, count
 }
@@ -177,6 +189,35 @@ func TestVerifiedCommitResponseAndExactConfirmation(t *testing.T) {
 	}
 }
 
+func TestRepeatedCommitReturnsPreflightFailureWithoutCancelingRollback(t *testing.T) {
+	m, data, restarts := testManager(t)
+	oldHash := hash(t, m.exe)
+	target := spec(data, "next")
+	id := receive(t, m, data, target)
+	if _, err := m.Commit(t.Context(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.ResponseWritten(id)
+	reason := errors.New("exit status 23")
+	m.PreflightFailed(id, reason)
+	if again := receive(t, m, data, target); again != id {
+		t.Fatalf("upload ID = %q, want %q", again, id)
+	}
+	if _, err := m.Commit(t.Context(), id, nil); err != reason {
+		t.Fatalf("commit error = %v, want %v", err, reason)
+	}
+	if err := m.Abort(id); err == nil {
+		t.Fatal("abort accepted after the candidate was installed")
+	}
+	p, err := loadPending(markerPath(m.exe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarts.Load() != 1 || hash(t, p.Backup) != oldHash || hash(t, m.exe) != target.SHA256 {
+		t.Fatal("failed preflight disturbed the rollback transaction")
+	}
+}
+
 func TestInvalidArtifactsNeverReplaceInstalledFile(t *testing.T) {
 	_, next := fixtures(t)
 	good, err := os.ReadFile(next)
@@ -254,6 +295,7 @@ func TestPersonaNodeNeverReplacesPersonad(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _, _ := testManager(t) // the resident is the fixture, a build of another package: personad
+	installExternally(t, m, intermediateFixture(t))
 	before := hash(t, m.exe)
 	id := receive(t, m, data, spec(data, "next"))
 	if _, err := m.Commit(context.Background(), id, nil); err == nil || !strings.Contains(err.Error(), "not replacing it with persona-node") {
@@ -656,6 +698,16 @@ func TestProcessIdentityIgnoresResidentAndWatchdogTimezone(t *testing.T) {
 }
 
 func TestSupervisedProcessExecPreservesSymlinkArgsEnvironmentAndRoot(t *testing.T) {
+	t.Run("install", func(t *testing.T) { testSupervisedProcessExec(t, false) })
+	t.Run("adopt", func(t *testing.T) { testSupervisedProcessExec(t, true) })
+	t.Run("adopt legacy", func(t *testing.T) {
+		t.Setenv("FIXTURE_LEGACY_ADOPTION", "1")
+		testSupervisedProcessExec(t, true)
+	})
+}
+
+func testSupervisedProcessExec(t *testing.T, adopt bool) {
+	t.Helper()
 	old, next := fixtures(t)
 	dir, err := os.MkdirTemp("/tmp", "nu-process-*")
 	if err != nil {
@@ -722,10 +774,23 @@ func TestSupervisedProcessExecPreservesSymlinkArgsEnvironmentAndRoot(t *testing.
 		call(t, peer, "chunk", proto.NodeUpdateChunkParams{ID: begin.ID, Offset: offset, Data: data[offset:end]}, &chunk)
 		offset = chunk.Offset
 	}
+	var installed os.FileInfo
+	if adopt {
+		replaceExternally(t, exe, data)
+		installed, err = os.Stat(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var accepted proto.NodeUpdateCommitResult
 	call(t, peer, "commit", proto.NodeUpdateCommitParams{ID: begin.ID}, &accepted)
 	if !accepted.Accepted {
 		t.Fatal("commit not accepted")
+	}
+	if adopt && os.Getenv("FIXTURE_LEGACY_ADOPTION") != "" {
+		if _, err := os.Stat(markerPath(exe)); !os.IsNotExist(err) {
+			t.Fatalf("legacy target would see an unsupported marker: %v", err)
+		}
 	}
 	before, _ := os.ReadFile(proof)
 	if !bytes.Contains(before, []byte(`"version":"old"`)) {
@@ -758,6 +823,9 @@ func TestSupervisedProcessExecPreservesSymlinkArgsEnvironmentAndRoot(t *testing.
 	if _, err := os.Stat(markerPath(exe)); !os.IsNotExist(err) {
 		t.Fatal("pending transaction not confirmed")
 	}
+	if adopt {
+		assertInstalledUntouched(t, exe, installed, spec(data, "next").SHA256)
+	}
 	if st, err := os.Lstat(link); err != nil || st.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("updater replaced symlink instead of its target")
 	}
@@ -781,6 +849,22 @@ func call(t *testing.T, p *rpc.Peer, method string, params, result any) {
 		t.Fatalf("%s: %v", method, err)
 	}
 }
+
+// procState is pid's state and start time (fields 3 and 22 of /proc/<pid>/stat), both "" when it is gone or there is
+// no /proc.
+func procState(pid int) (state, start string) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", ""
+	}
+	s := string(b)
+	f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+	if len(f) < 20 {
+		return "", ""
+	}
+	return f[0], f[19]
+}
+
 func waitFor(t *testing.T, timeout time.Duration, predicate func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -797,7 +881,7 @@ func TestCapabilityRequiresResidentSupervisor(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XPC_SERVICE_NAME", "")
 	t.Setenv("INVOCATION_ID", "")
-	if ok, reason := New("old", func() {}).Capability(); ok || reason == "" {
+	if ok, reason := New("old", func(string) {}, Options{}).Capability(); ok || reason == "" {
 		t.Fatal("unsupervised node advertised safe update")
 	}
 	var m *Manager
@@ -894,6 +978,307 @@ func TestNewProcessCrashAndMissingConfirmationRollbackWithoutHub(t *testing.T) {
 			restored := start()
 			defer func() { _ = restored.Process.Kill(); _ = restored.Wait() }()
 			waitFor(t, 5*time.Second, func() bool { b, _ := os.ReadFile(proof); return bytes.Contains(b, []byte(`"version":"old"`)) })
+		})
+	}
+}
+
+// onlyPS makes PATH a folder with just ps: what a container without systemd has, and no systemd-run.
+func onlyPS(t *testing.T, script string) {
+	t.Helper()
+	bin := t.TempDir()
+	if script == "" {
+		ps, err := exec.LookPath("ps")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ps, filepath.Join(bin, "ps")); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+}
+
+func TestDeclaredSupervisorEnablesUpdatesWithoutServiceManager(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("a declared supervisor counts on Linux and macOS only")
+	}
+	t.Setenv("XPC_SERVICE_NAME", "")
+	t.Setenv("INVOCATION_ID", "")
+	onlyPS(t, "")
+	declared := New("old", func(string) {}, Options{Supervised: true})
+	t.Cleanup(declared.Close)
+	if ok, reason := declared.Capability(); !ok {
+		t.Fatalf("a node whose supervisor said so cannot take updates: %s", reason)
+	}
+	if declared.Executable() == "" {
+		t.Fatal("no executable resolved")
+	}
+	undeclared := New("old", func(string) {}, Options{})
+	t.Cleanup(undeclared.Close)
+	if ok, _ := undeclared.Capability(); ok {
+		t.Fatal("a node nobody restarts advertised safe update")
+	}
+}
+
+func TestDeclaredSupervisorNeedsPsThatReportsStartTimes(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("a declared supervisor counts on Linux and macOS only")
+	}
+	t.Setenv("XPC_SERVICE_NAME", "")
+	t.Setenv("INVOCATION_ID", "")
+	// BusyBox's ps fails on -p / -o lstart; another may answer with nothing.
+	for name, script := range map[string]string{
+		"busybox": "#!/bin/sh\necho \"ps: invalid option -- 'p'\" >&2\nexit 1\n",
+		"empty":   "#!/bin/sh\nexit 0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			onlyPS(t, script)
+			m := New("old", func(string) {}, Options{Supervised: true})
+			t.Cleanup(m.Close)
+			if ok, reason := m.Capability(); ok || reason != psNoStart {
+				t.Fatalf("got %v %q, want the ps reason", ok, reason)
+			}
+		})
+	}
+	// The hub shows the node's reason in the app's language by matching this original text.
+	if got := i18n.T(i18n.ZhHans, "devices-deploy.node_ps_no_start"); got != psNoStart {
+		t.Fatalf("hub catalog has %q for the node's %q", got, psNoStart)
+	}
+}
+
+// superviseFixture runs the fixture the way a container's entry script runs the node: `node --attach --supervised`,
+// started again shortly after every exit, with neither systemd's nor launchd's environment.
+type fixtureSupervisor struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	starts  int
+	stopped bool
+	done    chan struct{}
+}
+
+func superviseFixture(t *testing.T, exe string, env []string) *fixtureSupervisor {
+	t.Helper()
+	s := &fixtureSupervisor{done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for {
+			s.mu.Lock()
+			if s.stopped {
+				s.mu.Unlock()
+				return
+			}
+			cmd := exec.Command(exe, "node", "--attach", "--supervised")
+			cmd.Env = env
+			if err := cmd.Start(); err != nil {
+				s.mu.Unlock()
+				t.Error(err)
+				return
+			}
+			s.cmd, s.starts = cmd, s.starts+1
+			s.mu.Unlock()
+			_ = cmd.Wait()
+			time.Sleep(50 * time.Millisecond) // sleep-ok: the supervisor's own restart delay, not a wait for state
+		}
+	}()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		s.stopped = true
+		if s.cmd != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		s.mu.Unlock()
+		<-s.done
+	})
+	return s
+}
+
+func (s *fixtureSupervisor) current() (pid, starts int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cmd.Process.Pid, s.starts
+}
+
+type fixtureProof struct {
+	Version string
+	PID     int
+}
+
+// proofOf reads what the running fixture wrote about itself; false while there is none (or it is being written).
+func proofOf(path string) (fixtureProof, bool) {
+	var p fixtureProof
+	b, err := os.ReadFile(path)
+	return p, err == nil && json.Unmarshal(b, &p) == nil
+}
+
+// A node whose supervisor is neither systemd nor launchd (a container's entry script) is updated the same way: the new
+// program runs in place, and when it never confirms, the detached watchdog puts the old one back and stops it, and the
+// supervisor's restart runs the old program again.
+func TestDeclaredSupervisorUpdateConfirmsOrRollsBack(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("a declared supervisor counts on Linux and macOS only")
+	}
+	old, next := fixtures(t)
+	data, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, outcome string
+		diskDrift     bool
+	}{
+		{name: "confirmed", outcome: "confirmed"},
+		{name: "unconfirmed", outcome: "unconfirmed"},
+		{name: "startup-crash", outcome: "startup-crash"},
+		{name: "confirmed-with-disk-drift", outcome: "confirmed", diskDrift: true},
+		{name: "unconfirmed-with-disk-drift", outcome: "unconfirmed", diskDrift: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "nu-declared-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			dir, err = filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(dir, "node")
+			if err := copyFile(old, exe); err != nil {
+				t.Fatal(err)
+			}
+			proof := filepath.Join(dir, "proof")
+			// The fake systemd-run on PATH records any call: a declared supervisor must not use it.
+			systemdLog := filepath.Join(dir, "systemd-run-called")
+			env := append(os.Environ(), "HOME="+dir, "PERSONA_HOME="+dir, "INVOCATION_ID=", "XPC_SERVICE_NAME=",
+				"FIXTURE_PROOF="+proof, "NODE_UPDATE_FAKE_SYSTEMD_LOG="+systemdLog)
+			if tc.outcome == "startup-crash" {
+				env = append(env, "FIXTURE_CRASH=next")
+			}
+			s := superviseFixture(t, exe, env)
+			waitFor(t, 5*time.Second, func() bool { b, _ := os.ReadFile(proof); return bytes.Contains(b, []byte(`"version":"old"`)) })
+			firstPID, _ := s.current()
+
+			rollbackVersion := "old"
+			if tc.diskDrift {
+				replaceExternally(t, exe, intermediateFixture(t))
+				rollbackVersion = "intermediate"
+			}
+			oldHash := hash(t, exe)
+			peer, c := fixturePeer(t, filepath.Join(dir, "fixture.sock"))
+			defer c.Close()
+			defer peer.Close(io.EOF)
+			var begin proto.NodeUpdateBeginResult
+			call(t, peer, "begin", spec(data, "next"), &begin)
+			for offset := int64(0); offset < int64(len(data)); {
+				end := min(offset+MaxChunk, int64(len(data)))
+				var got proto.NodeUpdateChunkResult
+				call(t, peer, "chunk", proto.NodeUpdateChunkParams{ID: begin.ID, Offset: offset, Data: data[offset:end]}, &got)
+				offset = got.Offset
+			}
+			var accepted proto.NodeUpdateCommitResult
+			call(t, peer, "commit", proto.NodeUpdateCommitParams{ID: begin.ID}, &accepted)
+			if !accepted.Accepted {
+				t.Fatal("commit not accepted")
+			}
+			p, err := loadPending(markerPath(exe))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.WatchPID < 2 || p.WatchStart == "" {
+				t.Fatal("the detached watchdog did not record itself")
+			}
+			if p.From != rollbackVersion || p.OldHash != oldHash || hash(t, p.Backup) != oldHash {
+				t.Fatal("rollback did not capture the executable that was on disk")
+			}
+			_, watchBirth := procState(p.WatchPID) // while it runs: the pid names it as long as this start does
+			// The watchdog reads the transaction's deadline on every tick, so the test can bring it forward. A crashing
+			// new program has nothing to show first: its deadline comes now. An unconfirmed one must be seen running in
+			// place before the watchdog takes it back, so its deadline comes once it is (below): set now, a slow start
+			// could outlast it and the new program would never be seen.
+			soon := func() {
+				t.Helper()
+				if err := locked(exe, func() error {
+					p, err := loadPending(markerPath(exe))
+					if err != nil {
+						return err
+					}
+					p.Deadline = time.Now().Add(800 * time.Millisecond)
+					return savePending(p)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.outcome == "startup-crash" {
+				soon()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_ = peer.Call(ctx, "response-written", proto.NodeUpdateCommitParams{ID: begin.ID}, nil)
+			cancel()
+			_ = c.Close()
+			peer.Close(io.EOF)
+
+			switch tc.outcome {
+			case "confirmed":
+				// The new program replaced the old one in the same process: the supervisor saw nothing exit.
+				waitFor(t, 8*time.Second, func() bool { p, ok := proofOf(proof); return ok && p.Version == "next" })
+				if got, _ := proofOf(proof); got.PID != firstPID {
+					t.Fatalf("new version runs as pid %d, not in place of %d", got.PID, firstPID)
+				}
+				peer, c := fixturePeer(t, filepath.Join(dir, "fixture.sock"))
+				call(t, peer, "confirm", proto.NodeUpdateConfirmParams{Version: "next"}, nil)
+				_ = c.Close()
+				peer.Close(io.EOF)
+				if _, err := os.Stat(markerPath(exe)); !os.IsNotExist(err) {
+					t.Fatal("pending transaction not confirmed")
+				}
+				if pid, starts := s.current(); pid != firstPID || starts != 1 {
+					t.Fatalf("the supervisor restarted the node (%d starts)", starts)
+				}
+				// The watchdog the old image started is the new image's child, and exits now that the update is confirmed.
+				// Only the new image can reap it (osproc.ReapInherited); unreaped, it stays a zombie as long as the node runs.
+				if runtime.GOOS == "linux" {
+					if watchBirth == "" {
+						t.Fatalf("the watchdog %d did not run", p.WatchPID)
+					}
+					deadline := time.Now().Add(10 * time.Second)
+					tick := time.NewTicker(20 * time.Millisecond)
+					defer tick.Stop()
+					for state, start := procState(p.WatchPID); start == watchBirth; state, start = procState(p.WatchPID) {
+						if time.Now().After(deadline) {
+							t.Fatalf("the watchdog %d was not reaped 10s after the exec: state %s", p.WatchPID, state)
+						}
+						<-tick.C
+					}
+				}
+				data, err := os.ReadFile(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sum := sha256.Sum256(data); hash(t, exe) != hex.EncodeToString(sum[:]) {
+					t.Fatal("installed file is not the new version")
+				}
+			default:
+				// Nobody confirms: the watchdog restores the old file and stops the node; the supervisor's restart
+				// runs the old program, which clears the transaction.
+				if tc.outcome == "unconfirmed" {
+					waitFor(t, 5*time.Second, func() bool { p, ok := proofOf(proof); return ok && p.Version == "next" && p.PID == firstPID })
+					soon()
+				}
+				waitFor(t, 10*time.Second, func() bool {
+					p, ok := proofOf(proof)
+					pid, _ := s.current()
+					return ok && p.Version == rollbackVersion && p.PID == pid && pid != firstPID
+				})
+				waitFor(t, 5*time.Second, func() bool { _, err := os.Stat(markerPath(exe)); return os.IsNotExist(err) })
+				if hash(t, exe) != oldHash {
+					t.Fatal("old executable was not restored")
+				}
+			}
+			if _, err := os.Stat(systemdLog); !os.IsNotExist(err) {
+				t.Fatal("a declared supervisor's update went through systemd-run")
+			}
 		})
 	}
 }

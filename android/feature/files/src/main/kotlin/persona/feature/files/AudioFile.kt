@@ -29,7 +29,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 
-/** Audio in the file viewer (docs/android/android.md "File viewer", web `ui/Media.tsx`): what the player knows to open. */
+/** Audio in the file viewer (docs/android/android.md "Files and Git in chat", web `ui/Media.tsx`): what the player knows to open. */
 internal object AudioFiles {
     private val extensions = setOf("mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "3gp", "mid", "midi")
 
@@ -79,7 +79,7 @@ internal fun AudioFile(file: SessionFileContent, download: suspend (path: String
             // another page is still writing are left alone.
             dir.listFiles()?.forEach { if (it != into && !it.name.contains(".part")) it.delete() }
             try {
-                download(file.path, into)
+                val _ = download(file.path, into)
                 AudioLoad.Ready(into)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -149,7 +149,7 @@ internal fun AudioPlayer(name: String, file: File) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, player) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && playing) { runCatching { player?.pause() }; playing = false }
+            if (event == Lifecycle.Event.ON_STOP && playing) { val _ = runCatching { player?.pause() }; playing = false }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }

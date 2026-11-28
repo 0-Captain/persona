@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -156,6 +157,30 @@ func TestOneTool(t *testing.T) {
 	}
 }
 
+func TestOneToolCarriesPaneWithoutSession(t *testing.T) {
+	old := dial
+	t.Cleanup(func() { dial = old })
+	// Herdr's and herdr-core's panes come before Orca's (nodeclient.HookPane): a run inside either must not see its own.
+	t.Setenv(nodeclient.HerdrPaneEnv, "")
+	t.Setenv(nodeclient.HerdrCorePaneEnv, "")
+	t.Setenv(nodeclient.OrcaPaneEnv, "tab:leaf")
+	t.Setenv("CODEX_THREAD_ID", "10000000-0000-0000-0000-000000000001")
+	var request map[string]any
+	dial = func(_ context.Context, req any) ([]byte, error) {
+		request = req.(map[string]any)
+		b, _ := json.Marshal(proto.TextResult("ok", false))
+		return b, nil
+	}
+	var out, errOut bytes.Buffer
+	if code := Main(context.Background(), []string{"task_spawn", `{"prompt":"work","title":"task"}`}, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+	if request["pane"] != "orca:tab:leaf" || request["session_id"] != nil || request["assistant"] != nil || request["name"] != "task_spawn" ||
+		request["codex_thread_id"] != os.Getenv("CODEX_THREAD_ID") {
+		t.Fatalf("node request %v, want pane metadata and no caller-supplied session or assistant", request)
+	}
+}
+
 // failureKind is the kind of a failure written as the one JSON line on stderr ("" when stderr is not exactly that).
 func failureKind(stderr string) string {
 	line, ok := strings.CutSuffix(stderr, "\n")
@@ -272,6 +297,7 @@ func TestKindBeforeWords(t *testing.T) {
 		retry int
 	}{
 		{proto.ErrorResult(proto.ToolErrorDeclined, "主人在手机上拒绝了", 0), exitDeclined, 0},
+		{proto.ErrorResult(proto.ToolErrorUnanswered, "Nobody answered the confirmation card on the phone", 0), exitUnanswered, 0},
 		{proto.ErrorResult(proto.ToolErrorUnavailable, "Telegram 没登录", 0), exitUnavailable, 0},
 		{proto.ErrorResult(proto.ToolErrorRateLimited, "too many requests", 30), exitRateLimited, 30},
 		{proto.ErrorResult(proto.ToolErrorRateLimited, "Telegram is not available: Telegram 限流，12 秒后再试", 0), exitRateLimited, 12},

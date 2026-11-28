@@ -12,6 +12,72 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TerminalCriticalPathTest {
+    @Test fun initiallyPollingPageRegistersReadOnlyPresenceUntilExitAndAfterReconnect() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val transport = FakeTerminal()
+            transport.features.value = setOf("terminal_control")
+            val model = TerminalViewModel(SessionKey("machine", "session"), transport, dispatcher)
+            model.grid(TerminalSize(40, 20))
+            val first = launch { model.run() }
+            runCurrent()
+            try {
+                assertTrue(transport.screens > 0)
+                assertEquals("polling must still report a viewer", 1, transport.subscriptions.size)
+                assertNull(transport.subscriptions.last().size)
+                assertFalse(transport.subscriptions.last().takeover)
+                assertFalse(model.state.value.streaming)
+                assertEquals(TerminalControl.Watching, model.state.value.control)
+                advanceTimeBy(1500); runCurrent()
+                assertEquals("a quiet polling page must not subscribe on every tick", 1, transport.subscriptions.size)
+                transport.connection.value = ConnectionState.Connecting
+                advanceTimeBy(250); runCurrent()
+                transport.connection.value = ConnectionState.Online
+                advanceTimeBy(250); runCurrent()
+                assertEquals("reconnect must restore the viewer", 2, transport.subscriptions.size)
+                assertNull(transport.subscriptions.last().size)
+                assertFalse(transport.subscriptions.last().takeover)
+            } finally { first.cancelAndJoin() }
+            assertEquals(1, transport.unsubscribes)
+            transport.subscriptions.clear()
+            val second = launch { model.run() }
+            runCurrent()
+            try {
+                assertEquals("returning to the retained polling page registers again", 1, transport.subscriptions.size)
+                assertNull(transport.subscriptions.last().size)
+            } finally { second.cancelAndJoin() }
+            assertEquals(2, transport.unsubscribes)
+            advanceTimeBy(1500); runCurrent()
+            assertEquals("leaving the page must not recreate presence", 1, transport.subscriptions.size)
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun aPollingPageUnsubscribesAndRegistersAgainWhenShown() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val transport = FakeTerminal()
+            val model = TerminalViewModel(SessionKey("machine", "session"), transport, dispatcher)
+            val first = launch { model.run() }
+            runCurrent()
+            model.grid(TerminalSize(40, 20)); advanceTimeBy(250); runCurrent()
+            assertEquals(1, transport.subscriptions.size)
+            transport.events.emit(TerminalEvent("machine", "session", error = "unsupported stream", unsupported = true))
+            advanceTimeBy(250); runCurrent()
+            assertTrue(transport.screens > 0)
+            assertEquals(1, transport.subscriptions.size)
+            first.cancelAndJoin()
+            assertEquals(1, transport.unsubscribes)
+            transport.subscriptions.clear()
+            val second = launch { model.run() }
+            runCurrent()
+            try { assertEquals(1, transport.subscriptions.size) }
+            finally { second.cancelAndJoin() }
+            assertEquals(2, transport.unsubscribes)
+        } finally { Dispatchers.resetMain() }
+    }
+
     @Test fun resumesFramesRecoversGapsReleasesControlAndBatchesWheel() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
@@ -58,6 +124,88 @@ class TerminalCriticalPathTest {
             assertEquals(FakeTerminal.Keys(emptyList(), "只看时走 keys"), transport.keys.last())
             run.cancelAndJoin()
             assertEquals(1, transport.unsubscribes)
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun resumeSessionBringsBackASessionThatIsNotRunning() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val transport = FakeTerminal()
+            val resumer = FakeResumer()
+            val model = TerminalViewModel(SessionKey("machine", "session"), transport, dispatcher, resumer = resumer)
+            val failures = mutableListOf<String?>()
+            val collecting = launch { model.resumeFailures.collect { failures += it } }
+            val run = launch { model.run() }
+            runCurrent(); model.grid(TerminalSize(40, 20)); advanceTimeBy(250); runCurrent()
+            suspend fun notRunning() { transport.events.emit(TerminalEvent("machine", "session", error = "session not running")); advanceTimeBy(250); runCurrent() }
+            notRunning()
+            assertEquals(TerminalNote.NoTerminal, model.state.value.note)
+            assertTrue(model.state.value.resumable)
+            // The hub refused: its words are shown and the note stays.
+            resumer.failure = TerminalResumeFailed("no such directory")
+            model.resume(); runCurrent()
+            assertEquals(listOf<String?>("no such directory"), failures)
+            assertFalse(model.state.value.resuming)
+            assertEquals(TerminalNote.NoTerminal, model.state.value.note)
+            // On its way: one request at a time, then the terminal connects at once instead of after the back-off.
+            resumer.failure = null; resumer.gate = CompletableDeferred()
+            model.resume(); model.resume(); runCurrent()
+            assertTrue(model.state.value.resuming)
+            assertEquals(2, resumer.calls)
+            val subscriptions = transport.subscriptions.size
+            resumer.gate!!.complete(Unit); runCurrent()
+            assertFalse(model.state.value.resuming)
+            assertNull(model.state.value.note)
+            advanceTimeBy(250); runCurrent()
+            assertEquals(subscriptions + 1, transport.subscriptions.size)
+            assertFalse(model.state.value.resumable)
+            // A session a message resumes (Codex): no Resume session.
+            resumer.can = false
+            notRunning()
+            assertEquals(TerminalNote.NoTerminal, model.state.value.note)
+            assertFalse(model.state.value.resumable)
+            run.cancelAndJoin(); collecting.cancel()
+        } finally { Dispatchers.resetMain() }
+    }
+
+    private class FakeResumer : TerminalResumer {
+        var can = true
+        var failure: Exception? = null
+        var gate: CompletableDeferred<Unit>? = null
+        var calls = 0
+        override fun canResume(key: SessionKey) = can
+        override suspend fun resume(key: SessionKey) { calls++; gate?.await(); failure?.let { throw it } }
+    }
+
+    @Test fun aStoppedAgentCanResumeWhileItsRetainedShellStreams() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            var stopped = true
+            var resumed = 0
+            val resumer = object : TerminalResumer {
+                override fun canResume(key: SessionKey) = true
+                override fun isStopped(key: SessionKey) = stopped
+                override suspend fun resume(key: SessionKey) { resumed++; stopped = false }
+            }
+            val transport = FakeTerminal()
+            val model = TerminalViewModel(SessionKey("machine", "session"), transport, dispatcher,
+                MemoryTerminalPreferences(drive = false), resumer)
+            val run = launch { model.run() }
+            runCurrent()
+            transport.events.emit(TerminalEvent("machine", "session", "shell", 1, true, 40, 20,
+                Base64.getEncoder().encodeToString("$ ".toByteArray())))
+            advanceTimeBy(250); runCurrent()
+            assertTrue(model.state.value.loaded)
+            assertNull(model.state.value.note)
+            assertTrue(model.state.value.resumable)
+            assertEquals(0, resumed)
+            model.resume(); runCurrent()
+            advanceTimeBy(250); runCurrent()
+            assertEquals(1, resumed)
+            assertFalse(model.state.value.resumable)
+            run.cancelAndJoin()
         } finally { Dispatchers.resetMain() }
     }
 

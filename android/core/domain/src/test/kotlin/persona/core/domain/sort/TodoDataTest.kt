@@ -93,6 +93,27 @@ class TodoDataTest {
     }
 
     @Test
+    fun orderedByDueDate() {
+        // #1683: needs you stays on top; the rest by due date (a due day counts to its end), none after; done last.
+        val sessions = mapOf(SessionKey("server", "needs") to s("needs", "needs_you"))
+        val lookup: (SessionKey) -> Session? = { sessions[it] }
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val todos = listOf(
+            Todo(id = "done", title = "d", doneAt = "2026-11-02T12:00:00Z", createdAt = "2026-11-01T10:00:00Z", dueDate = "2020-01-01"),
+            Todo(id = "none", title = "n", createdAt = "2026-11-02T10:00:00Z"),
+            Todo(id = "day", title = "d", createdAt = "2026-11-02T10:00:00Z", dueDate = "2026-11-12"),
+            Todo(id = "overdue", title = "o", createdAt = "2026-11-02T10:00:00Z", dueDate = "2020-01-01"),
+            Todo(id = "morning", title = "m", createdAt = "2026-11-02T10:00:00Z", dueAt = "2026-11-12T01:00:00Z"),
+            Todo(id = "needs", title = "n", createdAt = "2026-11-02T10:00:00Z", agents = listOf(todoAgent("needs"))),
+        )
+        assertEquals(listOf("needs", "overdue", "morning", "day", "none", "done"), todos.ordered(lookup, zone).map { it.id })
+        val day = todos.first { it.id == "day" }
+        assertEquals(java.time.Instant.parse("2026-11-12T15:59:59Z"), day.dueBy(zone))
+        assertEquals(true, todos.first { it.id == "overdue" }.isOverdue(zone = zone))
+        assertEquals(false, todos.first { it.id == "done" }.isOverdue(zone = zone))
+    }
+
+    @Test
     fun byTodoGrouping() {
         // Pinned: server/pin1; muted: server/mute1
         val pins = AgentPreferences(sessions = listOf("server/pin1"))
@@ -120,10 +141,9 @@ class TodoDataTest {
             todos = todos
         )
 
-        // Project › To-do › Agent (#3156): sessions without a cwd are in the project "Other" ("-"); the headings hold no rows
-        assertEquals(listOf("todo-project/-", "todo/t2", "todo/t1", TodoNoneGroup, "todo-loose/todo/none/-"),
-            result.groups.filter { it.id != "pinned" }.map { it.id })
-        // Pinned first, then two to-do sections, and a final "No to-do" section (grouped by project inside).
+        // As iOS (#4338 A5): a section per to-do, then "No to-do", each a flat list.
+        assertEquals(listOf("todo/t2", "todo/t1", TodoNoneGroup), result.groups.filter { it.id != "pinned" }.map { it.id })
+        // Pinned first, then two to-do sections, and a final "No to-do" section.
         val nonPinnedGroups = result.groups.filter { it.id != "pinned" && it.rows.isNotEmpty() }
         assertEquals(3, nonPinnedGroups.size)
 
@@ -131,7 +151,7 @@ class TodoDataTest {
         // Todo state Unread ranks before FollowUp, so section t2 comes before t1.
         assertEquals("todo/t2", (nonPinnedGroups[0].id).zhAny())
         assertEquals("todo/t1", (nonPinnedGroups[1].id).zhAny())
-        assertEquals("todo-loose/todo/none/-", (nonPinnedGroups[2].id).zhAny())
+        assertEquals(TodoNoneGroup, (nonPinnedGroups[2].id).zhAny())
 
         // In section t2: a2 (unread) vs mute1 (muted working). Rank: Unread < Muted -> a2 first
         assertEquals(listOf("a2", "mute1"), (nonPinnedGroups[0].rows.map { it.session.sessionId }).zhAny())
@@ -141,6 +161,19 @@ class TodoDataTest {
 
         // In the "No to-do" section: sFree (needs_you) vs sDone (seen). NeedsYou < Seen -> free first
         assertEquals(listOf("free", "a_done"), (nonPinnedGroups[2].rows.map { it.session.sessionId }).zhAny())
+    }
+
+    // #17054: an Agent opened by hand in Orca (a terminal or one of Orca's chats) is opened by hand like herdr's.
+    @Test
+    fun agentsOpenedByHandInOrcaJoinTheOpenedByHandSection() {
+        val terminal = AgentSession(s("orca-tab", "idle").copy(spaceKind = "orca", paneId = "orca:tab1:leaf1"))
+        val chat = AgentSession(s("orca-chat", "idle").copy(spaceKind = "orca", sourceKind = "runtime", sourceInstanceId = "orca"))
+        val started = AgentSession(s("orca-started", "idle").copy(spaceKind = "orca", paneId = "orca:tab2:leaf1", startedByPersona = true))
+        val groups = buildAgentList(sessions = listOf(terminal, chat, started), pins = AgentPreferences(), mutes = AgentPreferences(),
+            settings = AgentListSettings(grouping = AgentGrouping.Todo), todos = emptyList()).groups
+        assertEquals(listOf(TodoManualGroup, TodoNoneGroup), groups.map { it.id })
+        assertEquals(setOf("orca-tab", "orca-chat"), groups.single { it.id == TodoManualGroup }.rows.map { it.session.sessionId }.toSet())
+        assertEquals(listOf("orca-started"), groups.single { it.id == TodoNoneGroup }.rows.map { it.session.sessionId })
     }
 
     @Test
@@ -153,22 +186,24 @@ class TodoDataTest {
         fun groups(settings: AgentListSettings = AgentListSettings(grouping = AgentGrouping.Todo), sessions: List<AgentSession> = listOf(onTodo, manual, started, elsewhere)) =
             buildAgentList(sessions = sessions, pins = AgentPreferences(), mutes = AgentPreferences(), settings = settings, todos = listOf(todo)).groups
         fun List<AgentListGroup>.of(id: String) = single { it.id == id }
-        fun loose(group: String) = "todo-loose/$group/-"
         val list = groups()
-        assertEquals(listOf("todo-project/-", "todo/t1", TodoManualGroup, loose(TodoManualGroup), TodoNoneGroup, loose(TodoNoneGroup)), list.map { it.id })
-        assertEquals(listOf("manual"), list.of(loose(TodoManualGroup)).rows.map { it.session.sessionId })
+        assertEquals(listOf("todo/t1", TodoManualGroup, TodoNoneGroup), list.map { it.id })
+        assertEquals(listOf("manual"), list.of(TodoManualGroup).rows.map { it.session.sessionId })
         assertFalse(list.of(TodoManualGroup).folded)
         // "No to-do" is folded under to-dos while nothing in it needs you…
         assertEquals(true, list.of(TodoNoneGroup).folded)
-        assertEquals(listOf("orca", "started"), list.of(loose(TodoNoneGroup)).rows.map { it.session.sessionId })
+        assertEquals(listOf("orca", "started"), list.of(TodoNoneGroup).rows.map { it.session.sessionId })
         // …open once the user opened it, or when something in it waits, or with no to-do above it.
         assertFalse(groups(AgentListSettings(grouping = AgentGrouping.Todo, expandedIdle = setOf(TodoNoneOpened))).of(TodoNoneGroup).folded)
         assertFalse(groups(sessions = listOf(onTodo, AgentSession(s("waits", "needs_you")))).of(TodoNoneGroup).folded)
         assertFalse(groups(sessions = listOf(elsewhere)).of(TodoNoneGroup).folded)
-        // "Opened by hand" is not a to-do: with only it above, "No to-do" stays open (web: groups with a todoId).
+        // With only "Opened by hand" above, "No to-do" folds as well, as iOS's Unassigned under any section (#4338 A5).
         val manualOnly = groups(sessions = listOf(manual, elsewhere))
-        assertEquals(listOf(TodoManualGroup, loose(TodoManualGroup), TodoNoneGroup, loose(TodoNoneGroup)), manualOnly.map { it.id })
-        assertFalse(manualOnly.of(TodoNoneGroup).folded)
+        assertEquals(listOf(TodoManualGroup, TodoNoneGroup), manualOnly.map { it.id })
+        assertEquals(true, manualOnly.of(TodoNoneGroup).folded)
+        // A search opens it.
+        val titled = listOf(AgentSession(onTodo.session.copy(title = "orca one")), AgentSession(elsewhere.session.copy(title = "orca two")))
+        assertFalse(groups(AgentListSettings(grouping = AgentGrouping.Todo, query = "orca"), titled).of(TodoNoneGroup).folded)
     }
 
     @Test
@@ -193,8 +228,8 @@ class TodoDataTest {
         val byGroup = result.groups.filter { it.id.startsWith("todo/") }.associate { it.id to it.rows.map { r -> r.session.sessionId }.toSet() }
         assertEquals(setOf("a1", "a3"), byGroup["todo/t2"])
         assertEquals(setOf("a2"), byGroup["todo/t1"])
-        // The project heading counts the agent waiting for you once.
-        assertEquals(1, result.groups.filter { it.id.startsWith(TodoProjectPrefix) }.sumOf { it.stateCounts?.get(AgentState.NeedsYou) ?: 0 })
+        // The sections count the agent waiting for you once.
+        assertEquals(1, result.groups.filter { it.id.startsWith("todo/t") }.sumOf { it.stateCounts?.get(AgentState.NeedsYou) ?: 0 })
     }
 
     @Test

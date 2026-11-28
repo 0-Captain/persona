@@ -7,11 +7,14 @@ package sysmon
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,9 +29,11 @@ type Collector interface {
 type cpuTimes struct{ busy, total uint64 }
 
 // cpuPercent is the busy share between two readings; nil when there is nothing to compare (the first reading,
-// a counter that went backwards).
+// a counter that went backwards). Busy grows by more than total when idle + iowait went backwards (Linux iowait
+// may decrease, proc(5)): that is also a counter going backwards, so one sample is lost rather than a CPU above
+// 100% drawn.
 func cpuPercent(prev, cur cpuTimes) *float64 {
-	if prev.total == 0 || cur.total <= prev.total || cur.busy < prev.busy {
+	if prev.total == 0 || cur.total <= prev.total || cur.busy < prev.busy || cur.busy-prev.busy > cur.total-prev.total {
 		return nil
 	}
 	v := round1(100 * float64(cur.busy-prev.busy) / float64(cur.total-prev.total))
@@ -51,6 +56,10 @@ func netRates(prev, cur netCounters) (rx, tx *float64) {
 	r, t := round1(float64(cur.rx-prev.rx)/dt), round1(float64(cur.tx-prev.tx)/dt)
 	return &r, &t
 }
+
+// listEvery: how often a collector checks again which network interfaces (and on Windows, drives) count; one plugged
+// in or renamed shows within a minute.
+const listEvery = time.Minute
 
 func round1(v float64) float64 { return float64(int64(v*10+0.5)) / 10 }
 
@@ -105,12 +114,18 @@ func linuxSystem(osr map[string]string) proto.System {
 	return s
 }
 
-// parseProcStat reads /proc/stat: all CPUs, each core, and the boot time.
+// parseProcStat reads /proc/stat: all CPUs, each core, and the boot time. Other lines are skipped before they are
+// split: intr and softirq hold a counter per interrupt, thousands on a big host.
 func parseProcStat(b []byte) (all cpuTimes, cores []cpuTimes, boot int64) {
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
+	cores = make([]cpuTimes, 0, bytes.Count(b, []byte("\ncpu")))
+	for len(b) > 0 {
+		var line []byte
+		line, b, _ = bytes.Cut(b, []byte("\n"))
+		line = bytes.TrimLeftFunc(line, unicode.IsSpace)
+		if !bytes.HasPrefix(line, []byte("cpu")) && !bytes.HasPrefix(line, []byte("btime")) {
+			continue
+		}
+		f := strings.Fields(string(line))
 		if len(f) < 2 {
 			continue
 		}
@@ -291,6 +306,29 @@ func profilerModel(b []byte) string {
 	return ""
 }
 
+// ioregModel is the model name from the "product-name" line of `ioreg -p IODeviceTree -rd1 -n product` (Apple
+// silicon), without its parenthesised size and year, as system_profiler's Model Name has it: "MacBook Pro (14-inch,
+// 2021)" is "MacBook Pro". Nothing else of the output is read.
+func ioregModel(b []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), "=")
+		if !ok || strings.TrimSpace(k) != `"product-name"` {
+			continue
+		}
+		v, ok = strings.CutPrefix(strings.TrimSpace(v), `<"`) // a string; data that is not prints as hex
+		if !ok {
+			return ""
+		}
+		v = strings.TrimSuffix(v, `">`)
+		if i := strings.Index(v, " ("); i > 0 && strings.HasSuffix(v, ")") {
+			v = v[:i]
+		}
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // vmStat is one row of `vm_stat <interval>` in pages (the gauges; the counters after them are not used).
 type vmStat struct {
 	free, active, speculative, inactive, wired, purgeable, fileBacked, anonymous, compressor uint64
@@ -302,7 +340,11 @@ func parseVMStatHeader(line string) (uint64, bool) {
 	if !ok {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(strings.Fields(rest)[0], 10, 64)
+	f := strings.Fields(rest)
+	if len(f) == 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(f[0], 10, 64)
 	return n, err == nil && n > 0
 }
 
@@ -494,4 +536,210 @@ func unescapeMount(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// powerSupply holds the raw text of one /sys/class/power_supply/<name> entry.
+type powerSupply struct {
+	Type       string
+	Scope      string
+	Present    string
+	Status     string
+	Capacity   string
+	EnergyNow  string
+	EnergyFull string
+	ChargeNow  string
+	ChargeFull string
+}
+
+func clampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return round1(v)
+}
+
+func parseBatteryStatus(status string) *bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "charging":
+		v := true
+		return &v
+	case "discharging", "not charging", "not_charging", "full":
+		v := false
+		return &v
+	default:
+		return nil
+	}
+}
+
+// parsePowerSupplies returns the system battery percentage and charging state from /sys/class/power_supply entries.
+// Peripheral batteries (scope == "Device", e.g. Bluetooth mice/keyboards/controllers) and absent/unreadable batteries
+// are skipped; returns (nil, nil) when no valid system battery is present.
+func parsePowerSupplies(supplies []powerSupply) (pct *float64, charging *bool) {
+	var sum float64
+	var count int
+	var anyCharging, anyKnown bool
+	for _, s := range supplies {
+		if !strings.EqualFold(strings.TrimSpace(s.Type), "Battery") {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(s.Scope), "Device") {
+			continue
+		}
+		if strings.TrimSpace(s.Present) == "0" {
+			continue
+		}
+		var capVal float64
+		var ok bool
+		if c, err := strconv.ParseFloat(strings.TrimSpace(s.Capacity), 64); err == nil && !math.IsNaN(c) && !math.IsInf(c, 0) && c >= 0 && c <= 100 {
+			capVal, ok = round1(c), true
+		} else if en, err1 := strconv.ParseFloat(strings.TrimSpace(s.EnergyNow), 64); err1 == nil && en >= 0 {
+			if ef, err2 := strconv.ParseFloat(strings.TrimSpace(s.EnergyFull), 64); err2 == nil && ef > 0 {
+				capVal, ok = clampPercent(100*en/ef), true
+			}
+		} else if cn, err1 := strconv.ParseFloat(strings.TrimSpace(s.ChargeNow), 64); err1 == nil && cn >= 0 {
+			if cf, err2 := strconv.ParseFloat(strings.TrimSpace(s.ChargeFull), 64); err2 == nil && cf > 0 {
+				capVal, ok = clampPercent(100*cn/cf), true
+			}
+		}
+		if !ok {
+			continue
+		}
+		sum += capVal
+		count++
+		if st := parseBatteryStatus(s.Status); st != nil {
+			anyKnown = true
+			if *st {
+				anyCharging = true
+			}
+		}
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	v := round1(sum / float64(count))
+	if anyKnown {
+		c := anyCharging
+		return &v, &c
+	}
+	return &v, nil
+}
+
+// parseTermuxBatteryStatus parses the JSON output of `termux-battery-status`.
+func parseTermuxBatteryStatus(b []byte) (pct *float64, charging *bool) {
+	var out struct {
+		Percentage *float64 `json:"percentage"`
+		Status     string   `json:"status"`
+	}
+	if json.Unmarshal(b, &out) != nil || out.Percentage == nil {
+		return nil, nil
+	}
+	p := *out.Percentage
+	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 100 {
+		return nil, nil
+	}
+	v := round1(p)
+	return &v, parseBatteryStatus(out.Status)
+}
+
+// parsePmsetBatt parses `pmset -g batt` on macOS, returning nil when no InternalBattery is present (e.g. Mac mini/Studio).
+func parsePmsetBatt(b []byte) (pct *float64, charging *bool) {
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.Contains(line, "InternalBattery") {
+			continue
+		}
+		pctIdx := strings.IndexByte(line, '%')
+		if pctIdx <= 0 {
+			continue
+		}
+		start := pctIdx - 1
+		for start >= 0 && ((line[start] >= '0' && line[start] <= '9') || line[start] == '.') {
+			start--
+		}
+		p, err := strconv.ParseFloat(line[start+1:pctIdx], 64)
+		if err != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 100 {
+			continue
+		}
+		v := round1(p)
+		low := strings.ToLower(line)
+		switch {
+		case strings.Contains(low, "; charging") || strings.Contains(low, "; finishing charge"):
+			c := true
+			return &v, &c
+		case strings.Contains(low, "; discharging") || strings.Contains(low, "; charged") || strings.Contains(low, "; not charging"):
+			c := false
+			return &v, &c
+		default:
+			return &v, nil
+		}
+	}
+	return nil, nil
+}
+
+// thermalReading is one hwmon or thermal_zone temperature reading in millidegrees Celsius.
+type thermalReading struct {
+	Name   string
+	Label  string
+	MilliC int64
+}
+
+func excludedThermalName(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "" {
+		return false
+	}
+	if t == "pa" || strings.HasPrefix(t, "pa_") || strings.HasPrefix(t, "pa-") ||
+		(strings.HasPrefix(t, "pa") && len(t) > 2 && t[2] >= '0' && t[2] <= '9') ||
+		strings.HasSuffix(t, "-pa") || strings.HasSuffix(t, "_pa") {
+		return true
+	}
+	for _, sub := range []string{"sdr", "bcl", "ibat", "vbat", "iwlwifi", "wifi", "wlan", "modem", "battery", "batt", "chg", "usb"} {
+		if strings.HasPrefix(t, sub) || strings.Contains(t, "_"+sub) || strings.Contains(t, "-"+sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func thermalPriority(name, label string) int {
+	n := strings.ToLower(strings.TrimSpace(name))
+	l := strings.ToLower(strings.TrimSpace(label))
+	for _, hi := range []string{"x86_pkg_temp", "coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "cpuss", "cpu", "soc", "package", "tctl", "tdie"} {
+		if strings.HasPrefix(l, hi) || strings.Contains(l, hi) || strings.HasPrefix(n, hi) {
+			return 3
+		}
+	}
+	for _, mid := range []string{"aoss", "acpitz", "tsens", "mtktscpu", "k8temp", "thinkpad", "dell_smm", "apple_smc", "big", "little", "cluster"} {
+		if strings.HasPrefix(n, mid) || strings.HasPrefix(l, mid) {
+			return 2
+		}
+	}
+	return 1
+}
+
+// selectTempC picks the best valid host/CPU/SoC temperature in °C (0 < temp <= 125), returning nil if none is valid.
+func selectTempC(readings []thermalReading) *float64 {
+	bestPrio := 0
+	var bestTemp float64
+	for _, r := range readings {
+		if excludedThermalName(r.Name) || excludedThermalName(r.Label) {
+			continue
+		}
+		c := float64(r.MilliC) / 1000.0
+		if math.IsNaN(c) || math.IsInf(c, 0) || c <= 0 || c > 125 {
+			continue
+		}
+		p := thermalPriority(r.Name, r.Label)
+		c = round1(c)
+		if p > bestPrio || (p == bestPrio && c > bestTemp) {
+			bestPrio = p
+			bestTemp = c
+		}
+	}
+	if bestPrio == 0 {
+		return nil
+	}
+	return &bestTemp
 }

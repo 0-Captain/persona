@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // setupSteps are the step lines of a --json run, by step.
@@ -80,7 +81,7 @@ func TestSetupChildModeWithoutServices(t *testing.T) {
 			}
 			e.pingDB = func(context.Context, string) error {
 				cfg, _ := readHubJSON(e.root)
-				raw, _ := cfg.get("token")
+				raw, _ := cfg.Get("token")
 				_ = json.Unmarshal(raw, &token)
 				return nil
 			}
@@ -120,7 +121,7 @@ func TestSetupNoSystemdStaysChild(t *testing.T) {
 	e.o.noService = true
 	e.pingDB = func(context.Context, string) error {
 		cfg, _ := readHubJSON(e.root)
-		raw, _ := cfg.get("token")
+		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		return nil
 	}
@@ -378,6 +379,7 @@ func TestSetupBuiltinManagerProblems(t *testing.T) {
 
 func TestSetupFlagsConflict(t *testing.T) {
 	setupTestHome(t)
+	pinSetupLang(t, i18n.ZhHans)
 	var out, errOut bytes.Buffer
 	if err := SetupCommand(context.Background(), []string{"--no-service", "--manager-service"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "--manager-service") {
 		t.Fatalf("%v", err)
@@ -404,7 +406,7 @@ func TestFreshManagerMode(t *testing.T) {
 		if err := freshManagerMode(o, c.service, c.force); err != nil {
 			t.Fatal(err)
 		}
-		if got := string(o.marshal()); got != c.want {
+		if got := string(o.Marshal()); got != c.want {
 			t.Errorf("%s service=%v force=%v: %s, want %s", c.in, c.service, c.force, got, c.want)
 		}
 	}

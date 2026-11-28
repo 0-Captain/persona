@@ -63,19 +63,20 @@ func fetchGeneric(ctx context.Context, c *client, now time.Time) (Result, error)
 		}
 		var list []proto.UsageWindow
 		checked := map[int]time.Time{}
-		for j, w := range a.Windows {
-			if j >= WindowsMost || w.UsedPercent == nil {
+		for _, w := range a.Windows {
+			if len(list) >= WindowsMost {
+				break
+			}
+			if w.UsedPercent == nil {
 				continue
 			}
 			minutes := w.WindowMinutes
 			if m, ok := KindMinutes(w.Label); ok {
 				minutes = m
 			}
-			used := *w.UsedPercent
-			if p, ok := percent(used / 100); !ok {
+			used, ok := clampPercent(*w.UsedPercent) // already 0-100: kept as sent, only clamped
+			if !ok {
 				continue
-			} else {
-				used = p
 			}
 			if minutes <= 0 {
 				continue

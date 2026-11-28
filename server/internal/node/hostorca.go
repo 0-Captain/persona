@@ -18,13 +18,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// orcaHost is the Orca desktop app (docs/plans/plan-orca-support.md "Orca source"), through its runtime's unix socket. A pane
+// orcaHost is the Orca desktop app (docs/integrations/orca.md "Orca source"), through its runtime's unix socket. A pane
 // is one of Orca's terminals, its id Orca's pane key "<tabId>:<leafId>" — what worktree.ps names agents by and what
 // Orca puts in the terminal's processes as ORCA_PANE_KEY; the terminal's handle and incarnation (what the runtime's
 // terminal.* calls take) are looked up from it. Spaces are worktrees, slots their tabs.
 //
 // Phase 1: listing, state (Orca's own hooks, polled), plain-text reads, typing, keys, prompts, process → session,
-// closing. No colors, no history, no live stream, no starting or renaming. The socket pushes nothing: no Watcher, the
+// closing, starting and explicit worktree/tab renames. No colors, no history, no live stream. The socket pushes nothing: no Watcher, the
 // node polls every second.
 //
 // Orca writes whatever it is sent into the terminal, and pastes a prompt only when it recognises an agent in front:
@@ -33,7 +33,8 @@ import (
 type orcaHost struct {
 	c *orcart.Client
 	// scan lists the agent processes in front in Orca's terminals, by pane key (scanOrcaProcs).
-	scan func() (map[string][]orcaProc, error)
+	scan              func() (map[string][]orcaProc, error)
+	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
@@ -54,6 +55,65 @@ type orcaHost struct {
 	view     *orcaView               // the last look, reused by Agents right after a Snapshot
 	viewAt   time.Time
 	launches map[string]orcaLaunch // fresh panes whose shell may receive one launch command
+	// made are the terminals this host created, by the pane key creation gave them (the node's name for the pane):
+	// Orca re-keys one its UI does not adopt (orphaned, a new tabId and leafId, the same handle and incarnation,
+	// #5547), and it is still found by its handle under that key. rekeyed: such a key -> the pane key Orca gives it now.
+	made      map[string]orcart.Terminal
+	rekeyed   map[string]string
+	agentTabs map[string]orcaStartTerminal
+	// missing are the methods the runtime missingIn (its id) answered method_not_found to (hostorca_panes.go).
+	missing   map[string]bool
+	missingIn string
+	// listSeq / listApplied keep delayed older terminal.list responses from clobbering newer cached terminals (#2133).
+	listSeq     uint64
+	listApplied uint64
+}
+
+// track remembers a terminal this host created (h.mu held), to find it by handle if Orca re-keys it.
+func (h *orcaHost) track(t orcart.Terminal) {
+	if h.made == nil {
+		h.made = map[string]orcart.Terminal{}
+	}
+	delete(h.agentTabs, t.PaneKey())
+	h.made[t.PaneKey()] = t
+}
+
+// madeAs is the pane key this host created t under, when t is one of its terminals that Orca re-keyed or orphaned
+// since (the same handle and incarnation); made is a copy of h.made.
+func madeAs(made map[string]orcart.Terminal, t orcart.Terminal) (string, orcart.Terminal, bool) {
+	for key, m := range made {
+		if m.Handle == t.Handle && (m.IncarnationID == "" || m.IncarnationID == t.IncarnationID) {
+			return key, m, true
+		}
+	}
+	return "", orcart.Terminal{}, false
+}
+
+// rekeyedKey: key is a terminal this host made that Orca orphaned and re-keyed (as of the last listing).
+func (h *orcaHost) rekeyedKey(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.rekeyed[key] != ""
+}
+
+// paneKeys are the keys a pane's processes and agent row may carry: the node's, then the one Orca re-keyed it to.
+func (h *orcaHost) paneKeys(key string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if now := h.rekeyed[key]; now != "" {
+		return []string{key, now}
+	}
+	return []string{key}
+}
+
+// procsIn are the agent processes in a pane, under any of its keys (paneKeys).
+func (h *orcaHost) procsIn(procs map[string][]orcaProc, key string) []orcaProc {
+	for _, k := range h.paneKeys(key) {
+		if ps := procs[k]; len(ps) > 0 {
+			return ps
+		}
+	}
+	return nil
 }
 
 var (
@@ -61,9 +121,13 @@ var (
 	_ host.PlainScreen = (*orcaHost)(nil)
 	_ host.Organizer   = (*orcaHost)(nil)
 	_ host.Launcher    = (*orcaHost)(nil)
+	_ host.EnvLauncher = (*orcaHost)(nil)
+	_ shellOpener      = (*orcaHost)(nil)
 )
 
-func newOrcaHost(c *orcart.Client) *orcaHost { return &orcaHost{c: c, scan: orcaScan} }
+func newOrcaHost(c *orcart.Client) *orcaHost {
+	return &orcaHost{c: c, scan: orcaScan, inspectCloseShell: inspectOrcaCloseShell}
+}
 
 // orcaScan is how a new Orca host lists agent processes (tests swap in a fake process table).
 var orcaScan = scanOrcaProcs
@@ -105,46 +169,95 @@ func orcaErr(err error) error {
 // the layout's tabs (read again only when something changed). A list that failed a moment ago fails again at once:
 // the node asks for Agents right after a failed Snapshot, and a wedged Orca must not cost it twice.
 func (h *orcaHost) terminals(ctx context.Context) ([]orcart.Terminal, []orcart.Tab, error) {
+	return h.listTerminals(ctx, false)
+}
+
+// listTerminals is terminals. fresh (the update inventory's read, hostorca_update.go) takes no failure from a moment
+// ago and keeps none of its own, reads the layouts in the same call instead of reusing them, and fails on a list Orca
+// cut short.
+func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Terminal, []orcart.Tab, error) {
 	h.mu.Lock()
-	if h.failErr != nil && time.Since(h.failedAt) < time.Second {
+	if !fresh && h.failErr != nil && time.Since(h.failedAt) < time.Second {
 		err := h.failErr
 		h.mu.Unlock()
 		return nil, nil, err
 	}
+	// Taken before the list: a terminal created while it is asked for is not taken for gone.
+	made := maps.Clone(h.made)
+	h.listSeq++
+	seq := h.listSeq
 	h.mu.Unlock()
-	l, err := h.c.Terminals(ctx, false)
-	if err == nil {
+	layouts := fresh
+	l, err := h.c.Terminals(ctx, layouts)
+	if err == nil && !layouts {
 		key := orcaTopology(l)
 		h.mu.Lock()
 		stale := key != h.topology || time.Since(h.tabsAt) > orcaLayoutMaxAge
 		h.mu.Unlock()
 		if stale {
-			if l, err = h.c.Terminals(ctx, true); err == nil {
-				h.mu.Lock()
-				h.tabs, h.tabsAt, h.topology = l.Tabs, time.Now(), orcaTopology(l)
-				h.mu.Unlock()
-			}
+			layouts = true
+			l, err = h.c.Terminals(ctx, true)
 		}
 	}
 	if err != nil {
 		err = orcaErr(err)
-		h.mu.Lock()
-		h.failedAt, h.failErr = time.Now(), err
-		h.mu.Unlock()
+		if !fresh {
+			h.mu.Lock()
+			h.failedAt, h.failErr = time.Now(), err
+			h.mu.Unlock()
+		}
 		return nil, nil, err
 	}
+	if fresh && l.Truncated {
+		return nil, nil, orcart.ErrPartial // a terminal left out could be an agent's
+	}
+	var named []orcart.Tab
+	if layouts {
+		named = h.namedTabs(ctx, l.Tabs) // the names renames gave them (hostorca_panes.go)
+	}
+	h.mu.Lock()
+	if layouts && seq >= h.listApplied {
+		h.tabs, h.tabsAt, h.topology = named, time.Now(), orcaTopology(l)
+	}
+	tabs := h.tabs
+	h.mu.Unlock()
 	var terms []orcart.Terminal
 	byPane := map[string]orcart.Terminal{}
+	rekeyed := map[string]string{}
+	listed := map[string]bool{}
 	for _, t := range l.Terminals {
-		if t.IsLocal() && !t.Orphaned && t.TabID != "" && t.LeafID != "" {
-			terms = append(terms, t)
-			byPane[t.PaneKey()] = t
+		if !t.IsLocal() {
+			continue
 		}
+		// A terminal this host made that Orca orphaned and re-keyed keeps the pane key it was made under (#5547). One
+		// the user moved to another tab is still in Orca's UI: it is listed where it is now.
+		key, m, ok := madeAs(made, t)
+		if ok {
+			listed[key] = true
+		}
+		if now := t.PaneKey(); ok && t.Orphaned && now != key {
+			rekeyed[key] = now
+			t.TabID, t.LeafID = m.TabID, m.LeafID
+		} else if t.Orphaned || t.TabID == "" || t.LeafID == "" {
+			continue
+		}
+		terms = append(terms, t)
+		byPane[t.PaneKey()] = t
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.failErr, h.terms = nil, byPane
-	return terms, h.tabs, nil
+	if seq < h.listApplied {
+		return terms, tabs, nil
+	}
+	h.listApplied = seq
+	for key := range made {
+		if !listed[key] {
+			delete(h.made, key) // gone
+			delete(h.agentTabs, key)
+		}
+	}
+	h.failErr, h.terms, h.rekeyed = nil, byPane, rekeyed
+	return terms, tabs, nil
 }
 
 // orcaTopology is what decides whether the layouts must be read again: the terminals (by pane) and each worktree's
@@ -193,6 +306,8 @@ type orcaView struct {
 	procsKnown bool
 	// fallback: terminal.agentStatus of agent panes without a usable row.
 	fallback map[string]string
+	// rekeyed: a pane key this host created a terminal under -> the one Orca re-keyed it to (orcaHost.rekeyed).
+	rekeyed map[string]string
 }
 
 func (h *orcaHost) look(ctx context.Context) (*orcaView, error) {
@@ -201,6 +316,9 @@ func (h *orcaHost) look(ctx context.Context) (*orcaView, error) {
 		return nil, err
 	}
 	v := &orcaView{terms: terms, tabs: tabs, rows: map[string]orcart.AgentRow{}, fallback: map[string]string{}}
+	h.mu.Lock()
+	v.rekeyed = maps.Clone(h.rekeyed)
+	h.mu.Unlock()
 	v.trees = h.worktrees(ctx)
 	for _, w := range v.trees {
 		for _, a := range w.Agents {
@@ -260,6 +378,11 @@ func (h *orcaHost) Snapshot(ctx context.Context) (*host.Layout, error) {
 	if err != nil {
 		return nil, err
 	}
+	return v.layout(), nil
+}
+
+// layout is the view as the node's layout: spaces (worktrees), slots (tabs), panes and the agent panes among them.
+func (v *orcaView) layout() *host.Layout {
 	l := &host.Layout{}
 	spaces := map[string]bool{}
 	addSpace := func(id, path, branch, parent string) {
@@ -270,9 +393,13 @@ func (h *orcaHost) Snapshot(ctx context.Context) (*host.Layout, error) {
 		l.Spaces = append(l.Spaces, host.Space{ID: id, Label: orcaSpaceLabel(branch, path), Number: len(l.Spaces) + 1,
 			Cwd: path, Branch: strings.TrimPrefix(branch, "refs/heads/"), ParentID: orcaParent(id, parent)})
 	}
-	// Orca's sidebar order (worktree.ps), then any worktree only the terminals name.
+	// Orca's sidebar order (worktree.ps), then any worktree only the terminals name. A worktree on an SSH target is not
+	// this computer's (its terminals are left out too): every action here needs a local one, and that computer's node
+	// lists it (#17050).
 	for _, w := range v.trees {
-		addSpace(w.WorktreeID, w.Path, w.Branch, w.ParentWorktreeID)
+		if localComposerWorkspace(w) {
+			addSpace(w.WorktreeID, w.Path, w.Branch, w.ParentWorktreeID)
+		}
 	}
 	for _, t := range v.terms {
 		addSpace(t.WorktreeID, t.WorktreePath, t.Branch, "")
@@ -293,12 +420,17 @@ func (h *orcaHost) Snapshot(ctx context.Context) (*host.Layout, error) {
 	}
 	for _, t := range v.terms {
 		a := v.agent(t)
+		// listTerminals only includes an orphan when it can map it back to
+		// a terminal this host created. Keep its identity for the saved receipt.
+		if t.Connected {
+			a.Tokens = map[string]string{orcaHandleToken: t.Handle, orcaIncarnationToken: t.IncarnationID}
+		}
 		l.Panes = append(l.Panes, a)
 		if a.Agent != "" {
 			l.Agents = append(l.Agents, a)
 		}
 	}
-	return l, nil
+	return l
 }
 
 // Spaces reads the complete worktree catalog, including worktrees with no terminal.
@@ -309,13 +441,39 @@ func (h *orcaHost) Spaces(ctx context.Context) ([]host.Space, error) {
 		return nil, orcaErr(err)
 	}
 	out := make([]host.Space, 0, len(trees))
+	var heads map[string]string
+	if slices.ContainsFunc(trees, func(w orcart.Worktree) bool { return w.WorkspaceKind == "git" && w.Branch == "" }) {
+		// Optional detached identity metadata is bulk-read, without blocking the main inventory.
+		headCtx, cancel := context.WithTimeout(ctx, time.Second)
+		heads, _ = h.c.WorktreeHeads(headCtx)
+		cancel()
+	}
+	projectPaths := map[string]string{}
 	for _, w := range trees {
-		if w.WorktreeID != "" {
+		if w.IsMain != nil && *w.IsMain && (w.HostID == "" || w.HostID == "local") {
+			projectPaths[orcaProjectID(w)] = w.Path
+		}
+	}
+	for _, w := range trees {
+		if w.WorktreeID != "" && localComposerWorkspace(w) { // an SSH target's is that computer's (#17050)
 			out = append(out, host.Space{ID: w.WorktreeID, Label: orcaSpaceLabel(w.Branch, w.Path),
-				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: orcaParent(w.WorktreeID, w.ParentWorktreeID)})
+				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: orcaParent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
+				ProjectID: orcaProjectID(w), ProjectName: w.Repo, ProjectPath: projectPaths[orcaProjectID(w)], IsMain: w.IsMain,
+				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID]})
 		}
 	}
 	return out, nil
+}
+
+func orcaProjectID(w orcart.Worktree) string {
+	if w.RepoID != "" {
+		return w.RepoID
+	}
+	// Older Orca versions still use the documented <repo-id>::<path> workspace address.
+	if id, _, ok := strings.Cut(w.WorktreeID, "::"); ok {
+		return id
+	}
+	return ""
 }
 
 // orcaParent is a worktree's parent space, never itself.
@@ -380,7 +538,7 @@ var orcaStatus = map[string]string{
 	"working": proto.StatusWorking, "blocked": proto.StatusBlocked, "waiting": proto.StatusBlocked, "done": proto.StatusDone,
 }
 
-// agent is a terminal as an agent pane. Its agent is the claude or codex process in front in it (by its
+// agent is a terminal as an agent pane. Its agent is the supported agent process in front in it (by its
 // ORCA_PANE_KEY; not suspended, not in the background, not inside a herdr nested in the terminal): Orca keeps an
 // agent's row (and its identity on the terminal) after the agent exits, so neither alone says one runs there. Only
 // when the processes could not be listed do the row and the identity decide (for listing; writes are refused then).
@@ -395,9 +553,19 @@ func (v *orcaView) agent(t orcart.Terminal) host.Agent {
 		Cwd: t.WorktreePath, Title: stripSpinner(t.Title), RawTitle: t.Title,
 	}
 	row, hasRow := v.rows[key]
+	ps := v.procs[key]
+	// A terminal Orca re-keyed (#5547): its processes may carry either key, and Orca's row is under the new one.
+	if now := v.rekeyed[key]; now != "" {
+		if !hasRow {
+			row, hasRow = v.rows[now]
+		}
+		if len(ps) == 0 {
+			ps = v.procs[now]
+		}
+	}
 	var started time.Time
 	if v.procsKnown {
-		if ps := v.procs[key]; len(ps) > 0 {
+		if len(ps) > 0 {
 			a.Agent, a.ForegroundCwd, started = ps[0].agent, ps[0].cwd, ps[0].start
 		}
 	} else if k := orcaAgents[t.AgentIdentity]; k != "" && hasRow && row.HasLivePty && orcaAgents[row.AgentType] == k {

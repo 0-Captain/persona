@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// Claude Code's ultracode switch on the web (#3428): the row in the model and effort popover, the line above the composer
-// after a resume, the workflow mark on the thinking chip and on agent rows; nothing of it on an older hub.
+// Claude Code's ultracode switch on the web (#3428): the row in the model panel's flyout of the model that runs (#5032), the
+// line above the composer after a resume, the workflow mark on the model pill and on agent rows; nothing of it on an older hub.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -14,8 +14,10 @@ vi.hoisted(() => {
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 
-const { ModelEffortPopover } = await import("./ModelEffortPopover");
-const { ModeChips } = await import("./SessionDialogs");
+// the panel draws what it is given for the current model's flyout (ui/model-panel has its own tests)
+vi.mock("../../ui/model-panel/ModelPanel", () => ({ ModelPanel: ({ currentExtra }: { currentExtra?: React.ReactNode }) => <div data-testid="panel">{currentExtra}</div> }));
+
+const { AgentModelPill } = await import("./ModelPill");
 const { UltracodeLostNote, UltracodeStartRow, UltracodeSwitchRow } = await import("./Ultracode");
 const { SessionRow } = await import("../Sidebar");
 
@@ -64,21 +66,22 @@ afterEach(() => {
 const modes = () => calls.filter((c) => c.url.endsWith("/modes"));
 const theSwitch = () => document.body.querySelector<HTMLButtonElement>('[role="switch"]');
 
-describe("the popover's ultracode row", () => {
-  const anchor = () => {
-    const a = document.createElement("button");
-    document.body.append(a);
-    return a;
+describe("the panel's ultracode row", () => {
+  const open = async (s: Session) => {
+    render(<AgentModelPill session={s} />);
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>("button[data-model-pill]")!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
   };
 
-  it("sits under the efforts on a hub that has it, and turning it on sends {ultracode: true} at once", async () => {
+  it("is under the model that runs on a hub that has it, and turning it on sends {ultracode: true} at once", async () => {
     const s = { ...base, ultracode: false };
     upsertSession(s);
-    render(<ModelEffortPopover session={s} anchor={anchor()} onClose={() => {}} apply={async () => true} />);
-    await flush();
+    await open(s);
     const row = document.body.querySelector('[data-testid="ultracode-row"]')!;
     expect(row.textContent).toContain("ultracode");
-    expect(row.textContent).toContain("每个任务都编排多 Agent workflow · 很费额度 · 只对本会话");
+    expect(row.textContent).toContain("每个任务都将以多 Agent 工作流运行 · 消耗较多额度 · 仅对当前会话生效");
     expect(theSwitch()!.getAttribute("aria-checked")).toBe("false");
     await act(async () => theSwitch()!.click());
     await flush();
@@ -89,8 +92,8 @@ describe("the popover's ultracode row", () => {
 
   it("is not there on an older hub", async () => {
     hub([]);
-    render(<ModelEffortPopover session={base} anchor={anchor()} onClose={() => {}} apply={async () => true} />);
-    await flush();
+    await open(base);
+    expect(document.body.querySelector('[data-testid="panel"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="ultracode-row"]')).toBeNull();
     expect(theSwitch()).toBeNull();
   });
@@ -138,7 +141,7 @@ describe("the switch row", () => {
 
   it("a change queued elsewhere says a change waits, not tied to where the switch stands", () => {
     render(<UltracodeSwitchRow session={{ ...base, status: "working", state: "working", ultracode: false, ultracode_pending: true }} />);
-    expect(host.querySelector("[data-ultracode-line]")!.textContent).toBe("有一次切换在排队，这一轮结束后生效");
+    expect(host.querySelector("[data-ultracode-line]")!.textContent).toBe("已有切换请求正在等待，将于本轮结束后生效");
     expect(theSwitch()!.getAttribute("aria-checked")).toBe("false");
     expect(theSwitch()!.disabled).toBe(false);
   });
@@ -149,7 +152,7 @@ describe("the switch row", () => {
     render(<UltracodeSwitchRow session={base} />);
     await act(async () => theSwitch()!.click());
     await flush();
-    expect(host.querySelector('[role="alert"]')!.textContent).toBe("ultracode 没有切换成：这台机器上的 personad 太旧，还不支持 ultracode，需要更新 node");
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe("切换 ultracode 失败：这台机器上的 personad 太旧，还不支持 ultracode，需要更新 node");
     expect(theSwitch()!.getAttribute("aria-checked")).toBe("false");
     // the node updated meanwhile: the next click goes to the hub
     expect(theSwitch()!.disabled).toBe(false);
@@ -166,7 +169,7 @@ describe("the switch row", () => {
     render(<UltracodeSwitchRow session={base} />);
     await act(async () => theSwitch()!.click());
     await flush();
-    expect(host.querySelector('[role="alert"]')!.textContent).toBe("ultracode 没有切换成：未能确认 ultracode 状态，请在终端里确认");
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe("切换 ultracode 失败：未能确认 ultracode 状态，请在终端里确认");
     expect(theSwitch()!.getAttribute("aria-checked")).toBe("false");
     expect(theSwitch()!.disabled).toBe(false);
   });
@@ -179,7 +182,7 @@ describe("the switch row", () => {
     await flush();
     const quota = host.querySelector("[data-ultracode-quota]")!;
     expect(quota.textContent).toContain("Claude 额度：5 小时 86% · 每周 41%");
-    expect(quota.textContent).toContain("额度快用完了");
+    expect(quota.textContent).toContain("额度即将耗尽");
     // under a reason it can't be turned on for, only the numbers: one orange line, the one that blocks it
     render(<UltracodeSwitchRow session={{ ...base, ultracode_note: "请升级到 Claude Code 2.1.284 或更新版本，旧版不支持独立的 ultracode 开关" }} />);
     await flush();
@@ -201,9 +204,9 @@ describe("after a resume turned it off", () => {
     upsertSession(lost);
     render(<UltracodeLostNote session={lost} />);
     const note = host.querySelector('[data-testid="ultracode-lost"]')!;
-    expect(note.textContent).toContain("恢复后 ultracode 已关");
+    expect(note.textContent).toContain("恢复会话后 ultracode 已关闭");
     // a narrow screen may cut it: the whole of it on hover
-    expect(note.querySelector('[title="恢复后 ultracode 已关"]')).not.toBeNull();
+    expect(note.querySelector('[title="恢复会话后 ultracode 已关闭"]')).not.toBeNull();
     const reopen = host.querySelector<HTMLButtonElement>('[data-testid="ultracode-reopen"]')!;
     expect(reopen.className).toContain("whitespace-nowrap");
     await act(async () => reopen.click());
@@ -214,7 +217,7 @@ describe("after a resume turned it off", () => {
   it("× dismisses it: {ultracode_dismiss_lost: true}", async () => {
     upsertSession(lost);
     render(<UltracodeLostNote session={lost} />);
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="关掉这条提示"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="关闭提示"]')!.click());
     await flush();
     expect(modes().map((c) => c.body)).toEqual([{ ultracode_dismiss_lost: true }]);
     expect(getState().sessions.mac?.[0]?.ultracode_lost_at).toBeUndefined();
@@ -259,26 +262,40 @@ describe("New agent's switch", () => {
     await flush();
     expect(host.querySelector("[data-ultracode-quota-warn]")).not.toBeNull();
   });
+
+  it("an out-of-date quota fades and says how old it is, as the usage bars do (#1906)", async () => {
+    const at = new Date(Date.now() + 3 * 86400_000).toISOString();
+    answer = () => json({ accounts: [{ id: "c", provider: "claude", name: "Claude", sampled_at: new Date(Date.now() - 2 * 3600_000).toISOString(), local: true, stale: true,
+      windows: [{ label: "7d", window_minutes: 10080, used_percent: 62, resets_at: at }] }] });
+    render(<UltracodeStartRow on={false} onChange={() => {}} blocked="" />);
+    await flush();
+    const line = host.querySelector("[data-ultracode-quota]")!;
+    expect(line.textContent).toContain("每周 62%");
+    expect(line.firstElementChild!.className).toContain("opacity-70");
+    const stale = host.querySelector("[data-ultracode-quota-stale]")!;
+    expect(stale.textContent).toBe("已过期 · 2小时前"); // its own line: the age is never cut off with the numbers
+    expect(stale.className).toContain("opacity-70");
+  });
 });
 
 describe("the workflow mark", () => {
   const marks = (html: string) => html.match(/data-ultracode-mark/g)?.length ?? 0;
 
-  it("on the thinking chip while it is on, an icon and no words", () => {
+  it("on the model pill while it is on, an icon and no words", () => {
     hub(["ultracode"]);
-    const on = renderToStaticMarkup(<ModeChips session={{ ...base, ultracode: true }} />);
+    const on = renderToStaticMarkup(<AgentModelPill session={{ ...base, ultracode: true }} />);
     expect(marks(on)).toBe(1);
-    expect(on).toContain('aria-label="ultracode 开"');
-    expect(marks(renderToStaticMarkup(<ModeChips session={{ ...base, ultracode: false }} />))).toBe(0);
-    expect(marks(renderToStaticMarkup(<ModeChips session={base} />))).toBe(0);
+    expect(on).toContain('aria-label="ultracode 已开启"');
+    expect(marks(renderToStaticMarkup(<AgentModelPill session={{ ...base, ultracode: false }} />))).toBe(0);
+    expect(marks(renderToStaticMarkup(<AgentModelPill session={base} />))).toBe(0);
   });
 
-  it("on a Codex thread's \"ultra\" effort chip, the same mark", () => {
-    const codex = { ...base, agent: "codex", effort: "ultra", efforts: ["low", "medium", "high", "ultra"] } as Session;
-    const html = renderToStaticMarkup(<ModeChips session={codex} effortOnly />);
+  it("on a Codex thread's pill at its \"ultra\" effort, the same mark", () => {
+    const codex = { ...base, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true }, model: "gpt-5.5", effort: "ultra", efforts: ["low", "medium", "high", "ultra"] } as Session;
+    const html = renderToStaticMarkup(<AgentModelPill session={codex} />);
     expect(marks(html)).toBe(1);
-    expect(html).toContain("很费额度");
-    expect(marks(renderToStaticMarkup(<ModeChips session={{ ...codex, effort: "high" }} effortOnly />))).toBe(0);
+    expect(html).toContain("消耗较多额度");
+    expect(marks(renderToStaticMarkup(<AgentModelPill session={{ ...codex, effort: "high" }} />))).toBe(0);
   });
 
   it("beside an agent row's title in the AI colour; a row without it is as before", () => {

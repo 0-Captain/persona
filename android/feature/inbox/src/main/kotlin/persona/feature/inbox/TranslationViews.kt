@@ -14,6 +14,7 @@ import persona.core.contracts.api.ItemTranslation
 import persona.core.contracts.api.TranslationPrefs
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
+import persona.core.inbox.*
 
 /** Settings › Translation on a mail row: the hub's translation of its subject and preview, while mail is translated. */
 @Composable
@@ -35,7 +36,7 @@ internal fun MailTranslationBar(target: String, translating: Boolean, translated
     val language = TranslationPrefs.languageName(target)
     when {
         translating -> Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-            JSpinner(Modifier.size(Tokens.Space.m))
+            JSpinner(Modifier.size(Tokens.Space.Standard.m))
             Spacer(Modifier.width(Tokens.Space.s))
             Text(stringResource(R.string.inbox_translating, language), style = PersonaTheme.type.caption, color = palette.ink3, maxLines = 1)
         }

@@ -1,10 +1,11 @@
 import { CSRF_HEADERS } from "../lib/compatibility";
+import { HubUnreachableError, isNetworkFailure } from "../lib/network-failure";
 // The admin API client (docs/operations/admin.md "API"): a session cookie, not the web client's bearer token. Writes carry the
 // session's CSRF token, which lives in memory only (GET state hands it out again after a reload).
 import { currentLanguage, t } from "../i18n";
 import { previewConsent } from "../lib/extension-model";
 import { catalogOf, catalogQuery, marketView, type Catalog, type Market, type ExtensionRemovalResult } from "../lib/extension-market";
-import type { AddedMachine, AdminExtension, AdminExtensions, AssistantCards, ConnectorRepair, ExtensionMetrics, ExtensionPreview, LinkPair, LogLine, LogsPage, MeshView, MetricsOverview, MetricsWindow, UsageSource, UsageSourceInput, UsageSources, UsageSourceType, UsageTestResult } from "./types";
+import type { AddedMachine, AdminExtension, AdminExtensions, ConnectorRepair, ExtensionMetrics, ExtensionPreview, LinkPair, LogLine, LogsPage, MeshView, MetricsOverview, MetricsWindow, UsageSource, UsageSourceInput, UsageSources, UsageSourceType, UsageTestResult } from "./types";
 
 export class AdminError extends Error {
   status: number;
@@ -22,7 +23,8 @@ export class AdminError extends Error {
 
 export type Transport = (url: string, init: RequestInit) => Promise<Response>;
 
-let transport: Transport = (url, init) => fetch(url, init);
+// fetch's own rejection is the one TypeError that means the hub was not reached (lib/network-failure.ts)
+let transport: Transport = (url, init) => fetch(url, init).catch((e: unknown) => { throw e instanceof TypeError ? new HubUnreachableError(e) : e; });
 let csrf = "";
 let onLoginRequired: () => void = () => {};
 
@@ -127,7 +129,7 @@ export function errorText(e: unknown): string {
     if (e.code === "rate_limited") return e.retryAfter ? t("admin-api.rate_limited_seconds", { count: e.retryAfter }) : t("admin-api.rate_limited");
     return MESSAGES[e.code] ?? e.message;
   }
-  if (e instanceof TypeError) return t("admin-api.hub_unreachable");
+  if (isNetworkFailure(e)) return t("admin-api.hub_unreachable");
   return e instanceof Error ? e.message : String(e);
 }
 
@@ -153,11 +155,6 @@ export const linkPair = (id: string) => adminApi<LinkPair>(`/machines/${enc(id)}
 
 export const repairConnector = (id: string, pairLink: string, address?: string) =>
   adminApi<ConnectorRepair>(`/machines/${enc(id)}/connector`, "POST", { pair_link: pairLink, address: address || undefined });
-
-// ── the assistant's cards (docs/operations/admin.md "Assistant cards"): one switch, live at once; the preview never calls the hub ──
-
-export const getAssistantCards = () => adminApi<AssistantCards>("/assistant");
-export const setPersonaView = (on: boolean) => adminApi<AssistantCards>("/assistant", "PUT", { persona_view: on });
 
 // ── extensions (docs/operations/admin.md "Extensions"): install, upgrade, roll back, uninstall, switch ──
 
@@ -216,16 +213,25 @@ export const upgradeExtension = async (id: string, pv: ExtensionPreview) =>
 export const rollbackExtension = async (id: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/rollback`, "POST");
 
 export const setExtensionEnabled = async (id: string, enabled: boolean) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/enabled`, "PUT", { enabled });
+/** On, off, or null back to the default for its source (docs/extensions/extensions.md "Sandbox"); the answer is the extension. */
+export const setExtensionSandbox = async (id: string, enabled: boolean | null) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/sandbox`, "PUT", { enabled });
+/** Let a sandboxed extension reach one more host (#5697): host, host:port or an http(s) URL; the answer is the extension. */
+export const allowExtensionHost = async (id: string, host: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/egress/allow`, "POST", { host });
+export const revokeExtensionHost = async (id: string, host: string) => adminApi<AdminExtension>(`${await extRoot()}/${enc(id)}/egress/allow?host=${enc(host)}`, "DELETE");
 
 export const uninstallExtension = async (id: string, keepData: boolean) =>
   adminApi<ExtensionRemovalResult>(`${await extRoot()}/${enc(id)}`, "DELETE", { keep_data: keepData });
 
-// ── extension markets (docs/extensions/extensions.md "Extension markets"): the apps' routes under /extensions/-/, behind the admin session. Installing
+// ── extension markets (docs/extensions/extensions.md "Extension marketplace"): the apps' routes under /extensions/-/, behind the admin session. Installing
 // and upgrading from a market's preview go through installExtension / upgradeExtension above (the preview's id and digest).
 
 const markets = async () => `${await extRoot()}/-/markets`;
 export const getMarkets = async () => adminApi<{ markets?: Market[] }>(await markets()).then((r) => (r.markets ?? []).map(marketView));
-export const addMarket = async (spec: string, token?: string) => adminApi<Market>(await markets(), "POST", token ? { spec, token } : { spec }).then(marketView);
+export const addMarket = async (spec: string, token?: string, keys?: string[]) =>
+  adminApi<Market>(await markets(), "POST", { spec, ...(token ? { token } : {}), ...(keys?.length ? { keys } : {}) }).then(marketView);
+/** A private market's trusted keys (docs/extensions/extensions.md "Private market keys"): add one, remove one by key id. */
+export const addMarketKey = async (id: string, key: string) => adminApi<Market>(`${await markets()}/${enc(id)}/keys`, "POST", { key }).then(marketView);
+export const removeMarketKey = async (id: string, keyID: string) => adminApi<Market>(`${await markets()}/${enc(id)}/keys/${enc(keyID)}`, "DELETE").then(marketView);
 export const removeMarket = async (id: string) => adminApi<{ ok: boolean }>(`${await markets()}/${enc(id)}`, "DELETE");
 export const refreshMarket = async (id: string) => adminApi<Market>(`${await markets()}/${enc(id)}/refresh`, "POST").then(marketView);
 export const setMarketToken = async (id: string, token: string) => adminApi<Market>(`${await markets()}/${enc(id)}/token`, "PUT", { token }).then(marketView);
@@ -235,7 +241,7 @@ export const getCatalog = async (q?: string, market?: string, refresh?: boolean)
 export const previewFromMarket = async (market: string, extension: string) =>
   adminApi<ExtensionPreview>(`${await extRoot()}/-/catalog/preview`, "POST", { market, extension, plugin: extension });
 
-// ── how the extensions run (docs/extensions/extensions.md "Activity"): counts and logs, on a hub from #1857 on (older ones 404) ──
+// ── how the extensions run (docs/extensions/extensions.md "Runtime status"): counts and logs, on a hub from #1857 on (older ones 404) ──
 
 export const getMetricsOverview = (window: MetricsWindow = "24h") => adminApi<MetricsOverview>(`/extensions/-/metrics?window=${window}`);
 
@@ -277,7 +283,7 @@ export const followExtensionLogs: LogFollower = (...args) => follower(...args);
 // ── usage sources (docs/server/usage-windows.md "Account-pool gateways"): the gateways whose usage windows join the sidebar's ──
 
 export const getUsageSources = () => adminApi<UsageSources>("/usage-sources");
-export const saveUsageSettings = (s: { enabled?: boolean; poll_minutes?: number }) => adminApi<UsageSources>("/usage-sources", "PUT", s);
+export const saveUsageSettings = (s: { enabled?: boolean; poll_minutes?: number; hidden_providers?: string[] }) => adminApi<UsageSources>("/usage-sources", "PUT", s);
 export const addUsageSource = (s: UsageSourceInput) => adminApi<{ source: UsageSource }>("/usage-sources", "POST", s);
 export const editUsageSource = (id: string, s: UsageSourceInput) => adminApi<{ source: UsageSource }>(`/usage-sources/${enc(id)}`, "PUT", s);
 export const removeUsageSource = (id: string) => adminApi<{ ok: boolean }>(`/usage-sources/${enc(id)}`, "DELETE");

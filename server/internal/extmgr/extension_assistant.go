@@ -2,12 +2,9 @@ package extmgr
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,10 +18,10 @@ import (
 // assistant with assistant.prepare (the files only when that machine does not have them yet), and its instructions are
 // added to the assistant's CLAUDE.md; the assistant asks for both (app.call plugins.assistant, assistant_apps.go).
 
-// pluginSkillMost is the most a plugin's skills may weigh, all files together.
+// extensionSkillMost is the most a plugin's skills may weigh, all files together.
 const extensionSkillMost = 8 << 20
 
-// PluginSkill is one plugin skill as assistant.prepare carries it: Files only when the machine needs them.
+// ExtensionSkill is one plugin skill as assistant.prepare carries it: Files only when the machine needs them.
 type ExtensionSkill struct {
 	Name      string            `json:"name"`
 	Extension string            `json:"plugin"`
@@ -32,11 +29,21 @@ type ExtensionSkill struct {
 	Files     map[string][]byte `json:"files,omitempty"` // relative path → content
 }
 
-// pluginSkills are the skills of every plugin switched on, read from their packages.
+// extensionSkills are the skills of every plugin switched on, read from their packages, then those their programs
+// wrote in their data directories (dataSkillsOf). A name taken already (by another extension's skill) is left out.
 func (ps *extensions) extensionSkills() []ExtensionSkill {
 	var out []ExtensionSkill
 	if ps == nil {
 		return out
+	}
+	taken := map[string]string{}
+	add := func(s ExtensionSkill) {
+		if by, ok := taken[s.Name]; ok {
+			ps.logf("plugin %s: skill %s: not sent, %s has one with that name", s.Extension, s.Name, by)
+			return
+		}
+		taken[s.Name] = s.Extension
+		out = append(out, s)
 	}
 	for _, p := range ps.reg.List() {
 		if !p.Record.Enabled || p.Problem != "" || p.Dir == "" {
@@ -47,7 +54,6 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 			for _, dir := range a.Skills {
 				root := filepath.Join(p.Dir, filepath.FromSlash(dir))
 				files := map[string][]byte{}
-				h := sha256.New()
 				err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 					if err != nil || d.IsDir() || !d.Type().IsRegular() {
 						return err
@@ -65,24 +71,26 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 					ps.logf("plugin %s: skill %s: not sent (%v, %d bytes)", p.Record.ID, dir, err, total)
 					continue
 				}
-				names := make([]string, 0, len(files))
-				for n := range files {
-					names = append(names, n)
-				}
-				sort.Strings(names)
-				for _, n := range names {
-					h.Write([]byte(n))
-					h.Write([]byte{0})
-					h.Write(files[n])
-				}
-				out = append(out, ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: hex.EncodeToString(h.Sum(nil))[:16], Files: files})
+				add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: skillDigest(files), Files: files})
 			}
+		}
+	}
+	for _, p := range ps.reg.List() {
+		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if extension.DeclaresMemorySources(p) {
+			continue // its data skills are text it writes, an outlet around the hub's filter (memory_sources.go)
+		}
+		skills, _ := ps.dataSkillsOf(p)
+		for _, s := range skills {
+			add(s)
 		}
 	}
 	return out
 }
 
-// pluginSkillsFor is pluginSkills for machine id, the files left out of those it was sent already.
+// extensionSkillsFor is extensionSkills for machine id, the files left out of those it was sent already.
 func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
 	all := ps.extensionSkills()
 	if ps == nil {
@@ -102,18 +110,23 @@ func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
 	return out
 }
 
-// pluginInstructions are the plugins' parts of the assistant's CLAUDE.md, each under its plugin's name.
-func (ps *extensions) extensionInstructions() string {
+// extensionInstructions are the plugins' parts of the assistant's CLAUDE.md, each under its plugin's name: those of
+// their packages, then those of their data directories as adopted now (dataInstructions; base is the digest of the
+// hub's own part, "" when the caller renders none).
+func (ps *extensions) extensionInstructions(ctx context.Context, base string) string {
 	if ps == nil {
 		return ""
 	}
+	data := ps.dataInstructions(ctx, base)
 	var b strings.Builder
 	for _, p := range ps.reg.List() {
-		if !p.Record.Enabled || p.Problem != "" || p.Dir == "" {
+		// An extension that declares memory_sources gives its memory through the hub's filter, not here
+		// (memory_sources.go).
+		if !p.Record.Enabled || p.Problem != "" || extension.DeclaresMemorySources(p) {
 			continue
 		}
 		for _, a := range p.Manifest.AssistantParts() { // with the declarative instructions (contributes.prompts)
-			if a.Instructions == "" {
+			if a.Instructions == "" || p.Dir == "" {
 				continue
 			}
 			text, err := os.ReadFile(filepath.Join(p.Dir, filepath.FromSlash(a.Instructions)))
@@ -124,6 +137,7 @@ func (ps *extensions) extensionInstructions() string {
 			b.WriteString(strings.TrimSpace(string(text)))
 			b.WriteString("\n")
 		}
+		b.WriteString(data[p.Record.ID])
 	}
 	return b.String()
 }
@@ -157,6 +171,10 @@ func (ps *extensions) assistantGates(ctx context.Context, userRules func(connect
 			g := proto.CommandGate{Plugin: p.Record.ID, Command: gf.Command, Script: gf.Script, Title: gf.Title, BaseEnv: gf.BaseEnv,
 				Secret: gf.Secret, AllowedEnv: gf.AllowedEnv, Headers: gf.Headers, PathPrefix: gf.PathPrefix, Actions: gf.Actions, Tool: gf.Tool,
 				Auth: gf.ProxyAuth()}
+			if gf.SocketEnv != "" {
+				// Relayed (#12904): no Auth, so a node from before still runs it on the socket where that is here.
+				g.Relay, g.SocketEnv, g.Auth = true, gf.SocketEnv, nil
+			}
 			if gf.Connector != "" && userRules != nil {
 				g.Rules = append(g.Rules, userRules(gf.Connector)...)
 			}
@@ -217,7 +235,7 @@ func (ps *extensions) assistantCredentials(ctx context.Context, id, contribution
 	out := map[string]string{}
 	for _, n := range names {
 		if v, ok := res.Env[n]; ok {
-			out[n] = v
+			out[n] = extension.HostLoopbackURL(v) // a sandboxed program says host.persona.internal; a gate outside it dials 127.0.0.1 (#13540)
 		}
 	}
 	return out
@@ -274,7 +292,11 @@ func (h *Manager) assistantLark(ctx context.Context) (proto.AssistantLark, error
 	larkRules := append(connector.LarkRules(h.cfg.ConnectorGate, h.cfg.LarkGate), connector.LarkRules(h.connectors.UserRules(), nil)...)
 	out := proto.AssistantLark{Rules: larkRules, Prefer: lc.Prefer}
 	if lc.CLI != nil {
-		out.CLI = &proto.LarkCLI{Bin: lc.CLI.Bin, Profile: lc.CLI.Profile}
+		profile, err := h.larkCLIExecutionProfile(ctx)
+		if err != nil {
+			return proto.AssistantLark{}, err
+		}
+		out.CLI = &proto.LarkCLI{Bin: lc.CLI.Bin, Profile: profile}
 	}
 	out.Gates = h.extensions.assistantGates(ctx, func(id string) []proto.LarkRule {
 		if id == connector.Lark {
@@ -295,6 +317,11 @@ func (ps *extensions) assistantMCPServers() []proto.AssistantMCPServer {
 	seen := map[string]bool{}
 	for _, p := range ps.reg.List() {
 		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if extension.DeclaresMemorySources(p) && len(p.Manifest.MCPServers()) > 0 {
+			// Its own MCP servers could recall its entries around the hub's filter (memory_sources.go).
+			ps.logf("plugin %s: mcp servers withheld from the assistant: it declares memory_sources", p.Record.ID)
 			continue
 		}
 		for _, m := range p.Manifest.MCPServers() {

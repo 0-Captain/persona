@@ -19,14 +19,14 @@ import (
 // Codex started from the phone (docs/integrations/codex.md "Starting from the phone"), the way session.start does it, against real Codex in the
 // isolated herdr: the launcher runs through codex-start with the first message in a file, the start answers with the
 // thread that message began, the pane lists as that one session, on the route its launcher implies. Env as
-// TestLiveCodexDaemon; PERSONA_CODEX_START=daemon (a 0.163 attached to the test's own app-server with --remote: the
+// TestLiveCodexDaemon; PERSONA_CODEX_START_VARIANT=daemon (a 0.163 attached to the test's own app-server with --remote: the
 // app-server route), plain (a Codex without the daemon: 0.153) or config (a 0.163 launcher with -c, in its own process:
 // the terminal route, and the note says why). The launchers all carry -c (no notify hook, no update check), so a plain
 // 0.163 — which would start or join the daemon of the Codex in use — is never run here.
 func TestLiveCodexStart(t *testing.T) {
-	bin, work, variant := os.Getenv("PERSONA_CODEX_BIN"), os.Getenv("PERSONA_CODEX_WORK"), os.Getenv("PERSONA_CODEX_START")
+	bin, work, variant := os.Getenv("PERSONA_CODEX_BIN"), os.Getenv("PERSONA_CODEX_WORK"), os.Getenv("PERSONA_CODEX_START_VARIANT")
 	if bin == "" || work == "" || variant == "" {
-		t.Skip("PERSONA_CODEX_BIN / PERSONA_CODEX_WORK / PERSONA_CODEX_START not set")
+		t.Skip("PERSONA_CODEX_BIN / PERSONA_CODEX_WORK / PERSONA_CODEX_START_VARIANT not set")
 	}
 	home, _ := os.UserHomeDir()
 	if variant == "plain" {
@@ -45,7 +45,7 @@ func TestLiveCodexStart(t *testing.T) {
 	case "plain", "config":
 		n = liveCodexNode(c)
 	default:
-		t.Fatalf("PERSONA_CODEX_START=%s", variant)
+		t.Fatalf("PERSONA_CODEX_START_VARIANT=%s", variant)
 	}
 	words = append(words, strings.Fields(os.Getenv("PERSONA_CODEX_ARGS"))...)
 	// What New gives a node and the start and the listing write to.
@@ -107,11 +107,15 @@ func startPrompt(n int) string {
 		"\"double\" 'single' $HOME ${PATH} $(whoami) `date` \\n back\\slash; & | > < * ? ~ #\n第二行：中文、标点「」——\t制表符\n%s", n, strings.Repeat("测试长文本", 300))
 }
 
-// liveStartRound starts one Codex the phone's way in a fresh directory and checks what came of it.
+// liveStartRound starts one Codex the phone's way in a fresh directory and checks what came of it. The directory is a
+// git repository, like a fresh clone: Codex asks to trust only those (#2351), and the start answers that.
 func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, variant string, r int) error {
 	lastServiceError = ""
 	dir := mkdir(t, filepath.Join(work, fmt.Sprintf("start-%s%s-%d", variant, os.Getenv("PERSONA_CODEX_COLS"), r)))
 	dir, _ = filepath.EvalSymlinks(dir)
+	if _, err := liveRun("git", "-C", dir, "init", "-q"); err != nil {
+		return fmt.Errorf("git init: %w", err)
+	}
 	defer closeWorkspaceOf(c, dir)
 	prompt := startPrompt(r)
 	began := time.Now()
@@ -123,6 +127,10 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	t.Logf("LIVE start-%s round %d: answered %s in %s", variant, r, s.SessionID, took.Round(100*time.Millisecond))
 	if took > codexStartWait {
 		return fmt.Errorf("answered after %s", took)
+	}
+	// Codex asked whether to trust the folder and the start said yes: Codex saved the answer.
+	if cfg, _ := os.ReadFile(filepath.Join(n.codexHome(), "config.toml")); !strings.Contains(string(cfg), "[projects.\""+dir+"\"]\ntrust_level = \"trusted\"") {
+		return fmt.Errorf("%s is not trusted in config.toml", dir)
 	}
 	lc := &liveCodex{t: t, n: n, c: c, pane: s.PaneID, dir: dir, id: s.SessionID}
 	// The thread is the one the message began, byte for byte.

@@ -1,6 +1,8 @@
+import AppIntents
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Pure logic behind the intents: wording, selection rules and what each interaction kind resolves to.
 /// Everything here runs without a hub, which is why it is testable at all.
@@ -271,6 +273,15 @@ struct IntentsTests {
         ]
     }
 
+    @Test func waitingCountsAndApprovesOnlyTheAuthoritativeCard() {
+        let original = waitingCard("original", session: "plain", created: 10)
+        var copy = waitingCard("copy", session: "persona", created: 1)
+        copy.mirrorOf = original.id
+        let waiting = IntentPicker.waiting([copy, original], sessions: waitingSessions, mutes: waitingMutes)
+        #expect(waiting.cards.map(\.id) == ["original"])
+        #expect(waiting.first?.id == "original")
+    }
+
     @Test func waitingSkipsMutedAndQuietCards() {
         for c in waitingCases {
             let waiting = IntentPicker.waiting(c.cards, sessions: waitingSessions, mutes: waitingMutes)
@@ -347,10 +358,15 @@ struct IntentsTests {
 
         let plan = ApproveFirstIntent.resolution(for: interaction(.plan))
         #expect(plan?.approve == true)
-        #expect(plan?.mode == "bypassPermissions")
+        #expect(plan?.mode == "acceptEdits") // never auto-run everything from Siri
 
         #expect(ApproveFirstIntent.resolution(for: interaction(.question)) == nil)
         #expect(ApproveFirstIntent.resolution(for: interaction(.screen)) == nil)
+    }
+
+    /// Same rule as the notification and Live Activity buttons: saying yes from a locked phone needs Face ID.
+    @Test func approvingFromSiriNeedsUnlock() {
+        #expect(ApproveFirstIntent.authenticationPolicy == .requiresAuthentication)
     }
 
     @Test func approveRepliesDescribeWhatHappened() {

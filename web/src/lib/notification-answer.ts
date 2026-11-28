@@ -2,6 +2,7 @@
 // hands the click to an open page of the app (lib/sw-click.ts clickNotification), which answers the card as the card's
 // own buttons do (lib/card-answer.ts), with its own token, and stays where it is. The worker never sees the token.
 import { t } from "../i18n";
+import { requestRoute } from "./card-focus";
 import { toast } from "../ui/atoms";
 import { stripBase } from "./base";
 import { answerCard } from "./card-answer";
@@ -35,7 +36,8 @@ export function failedTagsOver(pending: readonly Interaction[]): string[] {
 
 const isNote = (m: unknown): m is NoteMessage => {
   const n = m as Partial<NoteMessage> | null;
-  return n?.type === NOTE_MESSAGE && typeof n.ix === "string" && typeof n.until === "number" && ["allow", "deny", "open"].includes(n.action ?? "");
+  return n?.type === NOTE_MESSAGE && typeof n.ix === "string" && typeof n.until === "number" && ["allow", "deny", "open"].includes(n.action ?? "") &&
+    (n.created_at === undefined || typeof n.created_at === "string");
 };
 
 /**
@@ -48,7 +50,7 @@ export function planClick(m: unknown, interactions: readonly Interaction[], now:
   // until is the worker's Date.now() and now the page's: one browser on one machine, so the same clock
   if (!isNote(m) || now > m.until) return undefined;
   if (m.action === "open") return m.url?.startsWith("/") && !m.url.startsWith("//") ? { open: m.url } : undefined;
-  const ix = interactions.find((x) => x.id === m.ix);
+  const ix = interactions.find((x) => x.id === m.ix && (m.created_at === undefined || x.created_at === m.created_at));
   if (ix?.kind !== "permission" || needsFieldValues(ix) || answering.has(ix.id)) return undefined;
   const allow = m.action === "allow";
   return { ix, allow, body: allow ? allowBody() : denyBody() };
@@ -70,7 +72,7 @@ async function answer(ix: Interaction, allow: boolean, body: Resolution) {
     const r = await answerCard(ix, body);
     if (r.ok) return;
     // nobody is looking at the page: the failure is a notification of its own, a click opens the conversation
-    const route = { name: "session", mid: ix.machine_id, sid: ix.session_id } as const;
+    const route = requestRoute(ix);
     if (document.visibilityState === "visible" && document.hasFocus()) toast(r.error, "error");
     else {
       postNotification({ title: allow ? t("notify.allow_failed") : t("notify.deny_failed"), body: r.error, tag: failedTag(ix.id), url: href(route) }, () => navigate(route));

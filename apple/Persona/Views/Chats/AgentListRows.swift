@@ -61,10 +61,14 @@ struct AgentListRows {
     }
 
     /// A repository with nothing going on: in Idle Repositories (`ChatsView.isQuiet`).
-    func isQuiet(_ r: RepoTree.Repo) -> Bool { all && r.sessions.allSatisfy { !order.stays($0) } }
+    func isQuiet(_ r: RepoTree.Repo) -> Bool { !r.structured && all && r.sessions.allSatisfy { !order.stays($0) } }
 
     /// A working tree's agents, then its nested spaces' while its「N 个子项」is open (`ChatsView.childWorktreeRows`).
     private func worktree(_ w: RepoTree.Worktree) -> [Session] {
+        if w.catalog {
+            let own = w.sessions.count > 1 && folded(w.agentsFoldID) ? [] : order.ordered(w.sessions)
+            return own + (folded(w.childrenFoldID) ? [] : w.children.flatMap(worktree))
+        }
         let quiet = all && w.treeSessions.allSatisfy { !order.stays($0) }
         let open = searching || (quiet ? expandedQuiet.contains(w.id) : !isFolded(w.id))
         guard open else { return [] }
@@ -92,9 +96,23 @@ struct AgentListRows {
         }
     }
 
+    /// By App: per app, its projects' rows (running and offline, the latest first) while the section and the project are open.
+    func apps(_ groups: [AppGroup]) -> [Session] {
+        groups.flatMap { app in
+            folded(app.id) ? [] : app.showsProjects ? app.projects.flatMap { folded($0.id) ? [] : $0.sessions } : app.sessions
+        }
+    }
+
     /// By To-do: a section per todo, Unassigned last; `isFolded` per group (Unassigned has its own default, `TodoAgentGroup.folded`).
     func todos(_ groups: [TodoAgentGroup], isFolded: (TodoAgentGroup) -> Bool) -> [Session] {
         groups.flatMap { g in !searching && isFolded(g) ? [] : g.sessions }
+    }
+
+    /// By Pinned (#4352): per direction while its section is open, its to-dos' Agents in the tree's order (those the list
+    /// has), then By To-do's last sections; `isOther` per one of those, as `todos` takes it.
+    func directions(_ sections: DirectionAgentSections, isOther: (TodoAgentGroup) -> Bool) -> [Session] {
+        sections.entries.flatMap { e in folded(e.key) ? [] : e.tasks.flatMap { $0.lines.compactMap(\.session) } }
+            + todos(sections.others, isFolded: isOther)
     }
 
     static func hostID(_ ref: MachineRef) -> String { "machine/" + ref.path }

@@ -7,16 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connector/github"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/extmgr/githubport"
+	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -50,28 +52,47 @@ func (h *Manager) builtinTools() []string {
 	return names
 }
 
-// connectorChanged is a connector's realtime event: collect the inbox or archive soon.
+// connectorChanged is a connector's realtime event: collect the inbox or archive soon, and run the subscriptions that
+// read it (#6247), in the background: the event's caller never waits on their store.
 func (h *Manager) connectorChanged(id string, scope connector.Scope) {
 	switch scope {
 	case connector.ScopeInbox:
 		h.kickInbox()
 	case connector.ScopeChats, connector.ScopeItems:
-		h.kbKick()
+		h.kbKick(id, scope)
+	}
+	if subs := h.subsLive.Load(); subs != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), subscriptionKickWait)
+			defer cancel()
+			subs.ConnectorChanged(ctx, id)
+		}()
 	}
 }
+
+// subscriptionKickWait bounds how long a changed event's look at the subscriptions may take.
+const subscriptionKickWait = 10 * time.Second
 
 // callConnector runs a connector's tool for an agent or assistant conversation (by: none when the user acts in a
 // connector's thread); a write the gate leaves to the user is asked on the phone like mail_send, in that conversation.
 func (h *Manager) callConnector(ctx context.Context, by asker, name string, args json.RawMessage) proto.ToolResult {
-	if inHealth(h.askerCwd(by)) { // a health conversation's writes: on the phone each time (assistant.go inHealth)
+	h.requestLarkCLIRecovery(ctx)
+	if by.machine == "" || by.session == "" {
+		ctx = connector.WithoutOwnerCaller(ctx)
+	}
+	if inSpace(h.askerCwd(by)) { // a space conversation's writes: on the phone each time (hubglue.go inSpace)
 		ctx = connector.ConfirmEach(ctx)
 	}
 	// The ledger of what went out (sent_ledger.go) is told of the write with this ctx: who asked, and the card the user answered.
 	trace := &sentTrace{by: by}
 	ctx = context.WithValue(ctx, sentTraceKey{}, trace)
+	if name == mailwire.ToolMove {
+		ctx = context.WithValue(ctx, mailMoveKey{}, &mailMoveCall{})
+	}
 	return h.connectors.Call(ctx, name, args, func(ctx context.Context, summary string, input json.RawMessage) bool {
 		r, id := h.approveCard(ctx, by, name, summary, input)
 		trace.card, trace.answeredBy = id, r.AnsweredBy
+		connector.TellAskOutcome(ctx, r.Outcome()) // a card nobody answered is no decline
 		return r.Allow != nil && *r.Allow
 	})
 }
@@ -125,7 +146,7 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	// Settings › Connectors' switch: off, the connector stops and brings nothing in (Registry.SetEnabled); kept in
-	// settings.
+	// settings. An extension's connector restarts the extension (setConnectorEnabled).
 	api.HandleFunc("PUT /api/v1/connectors/{id}/settings", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if h.connectors.Get(id) == nil {
@@ -192,11 +213,11 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeForgetErr(w, err)
 			return
 		}
-		h.logf("connector %s: deleted %d chat(s), %d person(s), %d inbox item(s)", id, res.Chats, res.People, res.Inbox)
+		h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d knowledge item(s), %d inbox item(s)", id, res.Chats, res.People, res.Posts, res.Items, res.Inbox)
 		writeJSON(w, res)
 	})
 	// "Delete saved knowledge base content": "Add to knowledge base" turned off first (and kept off: on, the next round
-	// would bring it back), then the knowledge base's chats and people of it go. The connector keeps running: the inbox
+	// would bring it back), then its knowledge-base content goes. The connector keeps running: the inbox
 	// and the tools are untouched.
 	api.HandleFunc("DELETE /api/v1/connectors/{id}/archive", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -210,14 +231,14 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 		}
 		var res sourceForgotten
 		var err error
-		res.Chats, res.People, err = h.forgetArchive(r.Context(), id)
-		h.auditConnector(r.Context(), id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": res.Chats, "people": res.People}, err))
+		res.KBForgotten, err = h.forgetArchive(r.Context(), id)
+		h.auditConnector(r.Context(), id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": res.Chats, "people": res.People, "posts": res.Posts, "items": res.Items}, err))
 		if err != nil {
 			h.logf("connector %s: delete the archive: %v", id, err)
 			writeForgetErr(w, err)
 			return
 		}
-		h.logf("connector %s: deleted %d chat(s), %d person(s) from the knowledge base", id, res.Chats, res.People)
+		h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d item(s) from the knowledge base", id, res.Chats, res.People, res.Posts, res.Items)
 		writeJSON(w, res)
 	})
 	h.imessageRoutes(api)
@@ -226,40 +247,43 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 // sourceForgotten is what deleting a source's data removed (DELETE /api/v1/connectors/{id}/data,
 // DELETE /api/v1/imessage/data).
 type sourceForgotten struct {
-	Chats  int `json:"chats"`
-	People int `json:"people"`
-	Inbox  int `json:"inbox"`
+	assistantwire.KBForgotten
+	Inbox int `json:"inbox"`
 }
 
-// forgetSource removes what the hub kept of a source (a connector's id): the knowledge base's chats and people (and
-// their index rows, their places in projects, the cursor), and has the manager remove the inbox's items. The caller
+// forgetSource removes what the hub kept of a source (a connector's id): its knowledge-base content (and
+// its index rows, project associations and cursors), and has the manager remove the inbox's items. The caller
 // stops the source first. The inbox's items go whatever the knowledge base answers, and either part fails while the
 // assistant (the manager) is away: asked again, the deletion finishes what is left.
 func (h *Manager) forgetSource(ctx context.Context, source string) (sourceForgotten, error) {
 	var out sourceForgotten
 	var kerr, ierr error
-	out.Chats, out.People, kerr = h.forgetArchive(ctx, source)
+	out.KBForgotten, kerr = h.forgetArchive(ctx, source)
 	out.Inbox, ierr = h.forgetInbox(ctx, source)
+	h.avatars.Drop(source) // the pictures its rows and pages showed
 	err := errors.Join(kerr, ierr)
-	h.auditConnector(ctx, source, auditConnectorDataDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "inbox": out.Inbox}, err))
+	h.auditConnector(ctx, source, auditConnectorDataDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items, "inbox": out.Inbox}, err))
 	return out, err
 }
 
-// forgetArchive removes a source's chats and people from the knowledge base, with their index rows, their places in
-// projects and the cursor; it says how many chats and people went.
-func (h *Manager) forgetArchive(ctx context.Context, source string) (int, int, error) {
+// forgetArchive removes a connector's knowledge-base content, including its declared archive sources.
+func (h *Manager) forgetArchive(ctx context.Context, source string) (assistantwire.KBForgotten, error) {
 	if h.kbOff() {
-		return 0, 0, nil
+		return assistantwire.KBForgotten{}, nil
 	}
 	// A big source takes a while (every chat's directory, the projects' timelines): longer than a call's default, and
 	// not cut short when the app gives up waiting.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kbForgetWait)
 	defer cancel()
-	var f assistantwire.KBForgotten
-	if err := h.kbAsk(ctx, assistantwire.MethodKBForget, map[string]any{"source": source}, &f); err != nil {
-		return 0, 0, err
+	p := assistantwire.KBForget{Source: source}
+	if c := h.connectorByID(source); c != nil {
+		p.ArchiveSources = h.forgetArchiveSources(c)
 	}
-	return f.Chats, f.People, nil
+	f, err := buswire.Call(ctx, h.kbCaller(), assistantwire.KBForgetMethod, p)
+	if err != nil {
+		return assistantwire.KBForgotten{}, err
+	}
+	return f, nil
 }
 
 // kbForgetWait is how long deleting a source's data waits for the knowledge base.
@@ -280,9 +304,15 @@ func writeForgetErr(w http.ResponseWriter, err error) {
 }
 
 // withQR draws a QR step's code for the app (whatever the connector sent as QR is replaced: the code is always URL's).
+// A device-code step whose URL already carries its code (`user_code=` in the query, as Lark's does) gets one too, so
+// the phone can scan it instead of the code being typed (#5818); one whose page asks for the code (GitHub's) does not.
 func withQR(p *connector.Prompt) error {
 	p.QR = nil
-	if p.Kind != connector.PromptQRCode {
+	if p.Kind == connector.PromptDeviceCode {
+		if !urlCarriesCode(p.URL, p.UserCode) {
+			return nil
+		}
+	} else if p.Kind != connector.PromptQRCode {
 		return nil
 	}
 	if p.URL == "" {
@@ -294,6 +324,15 @@ func withQR(p *connector.Prompt) error {
 	}
 	p.QR = &connector.QRCode{Size: size, Rows: rows}
 	return nil
+}
+
+// urlCarriesCode: raw is an https URL whose query's user_code is code, so opening it needs nothing typed.
+func urlCarriesCode(raw, code string) bool {
+	if code == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.Query().Get("user_code") == code
 }
 
 // connectorLogin is connector id's sign-in, or writes why there is none.
@@ -346,6 +385,18 @@ func (h *Manager) setConnectorOptions(ctx context.Context, id string, raw json.R
 
 // applyConnectorOptions is setConnectorOptions without the mutes.
 func (h *Manager) applyConnectorOptions(ctx context.Context, id string, raw json.RawMessage) error {
+	if id == "larkcli" && h.larkCLIRecovery.preferencesUnread.Load() {
+		h.requestLarkCLIRecovery(ctx)
+		return errBotSettingsUnread
+	}
+
+	if id == "larkcli" {
+		h.larkCLIRefreshMu.Lock()
+		defer h.larkCLIRefreshMu.Unlock()
+		if h.larkCLIRecovery.preferencesUnread.Load() {
+			return errBotSettingsUnread
+		}
+	}
 	o, ok := connector.As[connector.Options](h.connectors.Get(id))
 	if !ok {
 		return fmt.Errorf("%s has no settings", id)
@@ -370,10 +421,28 @@ func (h *Manager) applyConnectorOptions(ctx context.Context, id string, raw json
 	return nil
 }
 
-// setConnectorEnabled switches a connector and keeps the choice for the next start.
+// setConnectorEnabled switches a connector and keeps the choice for the next start. A switch that changes an
+// extension's connector restarts that extension (connectorSwitched): its program learns which connectors are on only
+// at initialize.
 func (h *Manager) setConnectorEnabled(ctx context.Context, id string, on bool) error {
+	if id == "larkcli" && h.larkCLIRecovery.preferencesUnread.Load() {
+		h.requestLarkCLIRecovery(ctx)
+		return errBotSettingsUnread
+	}
+
+	if id == "larkcli" {
+		h.larkCLIRefreshMu.Lock()
+		defer h.larkCLIRefreshMu.Unlock()
+		if h.larkCLIRecovery.preferencesUnread.Load() {
+			return errBotSettingsUnread
+		}
+	}
+
+	h.kbPostsMu.Lock()
 	was := h.connectors.Enabled(id)
-	if err := h.connectors.SetEnabled(id, on); err != nil {
+	err := h.connectors.SetEnabled(id, on)
+	h.kbPostsMu.Unlock()
+	if err != nil {
 		return err
 	}
 	if id == "wechat" {
@@ -382,25 +451,48 @@ func (h *Manager) setConnectorEnabled(ctx context.Context, id string, on bool) e
 	if was != on {
 		h.auditConnector(ctx, id, auditConnectorEnabled, map[string]any{"enabled": on})
 	}
-	if h.store == nil {
-		return nil
+	if h.store != nil {
+		var cs connectorSettings
+		if _, err := h.store.Setting(ctx, connectorSettingsKey, &cs); err != nil {
+			return err
+		}
+		if cs.Switch == nil {
+			cs.Switch = map[string]bool{}
+		}
+		cs.Switch[id] = on
+		if err := h.store.PutSetting(ctx, connectorSettingsKey, cs); err != nil {
+			return err
+		}
 	}
-	var cs connectorSettings
-	if _, err := h.store.Setting(ctx, connectorSettingsKey, &cs); err != nil {
-		return err
+	if was != on {
+		// After the choice is kept: the restart registers the connector again with the switch it reads from there
+		// (addExtensionConnector).
+		h.extensions.connectorSwitched(ctx, id, on)
 	}
-	if cs.Switch == nil {
-		cs.Switch = map[string]bool{}
-	}
-	cs.Switch[id] = on
-	return h.store.PutSetting(ctx, connectorSettingsKey, cs)
+	return nil
 }
 
 // setConnectorFeed turns one of a connector's feeds on or off and keeps the choice for the next start; turned on, the
 // inbox or the archive goes again soon.
 func (h *Manager) setConnectorFeed(ctx context.Context, id string, f connector.Feed, on bool) error {
+	if id == "larkcli" && h.larkCLIRecovery.preferencesUnread.Load() {
+		h.requestLarkCLIRecovery(ctx)
+		return errBotSettingsUnread
+	}
+
+	if id == "larkcli" {
+		h.larkCLIRefreshMu.Lock()
+		defer h.larkCLIRefreshMu.Unlock()
+		if h.larkCLIRecovery.preferencesUnread.Load() {
+			return errBotSettingsUnread
+		}
+	}
+
+	h.kbPostsMu.Lock()
 	was := h.connectors.Feeds(id, f)
-	if err := h.connectors.SetFeed(id, f, on); err != nil {
+	err := h.connectors.SetFeed(id, f, on)
+	h.kbPostsMu.Unlock()
+	if err != nil {
 		return err
 	}
 	if was != on {
@@ -421,9 +513,12 @@ func (h *Manager) setConnectorFeed(ctx context.Context, id string, f connector.F
 		}
 	}
 	if on && f == connector.FeedInbox {
+		if c := h.connectors.Get(id); c != nil && c.Manifest().InboxSwitch {
+			h.inbox.owed.Store(true) // mail is read on a full round: the next one is that (inboxLoop)
+		}
 		h.kickInbox()
 	} else if on {
-		h.kbKick()
+		h.kbKick(id, connector.ScopeChats)
 	}
 	return nil
 }
@@ -431,19 +526,42 @@ func (h *Manager) setConnectorFeed(ctx context.Context, id string, f connector.F
 // restoreConnectorSwitches applies the user's switches before the connectors start. One the user never switched is
 // on, unless it was added to start off (addConnectorOff: a built-in plugin's waits for the user to turn it on).
 func (h *Manager) restoreConnectorSwitches(ctx context.Context) {
-	cs := h.connectorSettings(ctx)
+	cs, err := h.readConnectorSettings(ctx)
+	if err != nil {
+		h.logf("connectors: settings: %v", err)
+	}
 	for _, c := range h.connectors.All() {
+		if c.ID() == "larkcli" {
+			h.larkCLIRecovery.preferencesUnread.Store(err != nil)
+			if err != nil {
+				h.deferLarkCLIRecovery()
+				_ = h.connectors.SetEnabled(c.ID(), false)
+				_ = h.connectors.SetFeed(c.ID(), connector.FeedInbox, false)
+				continue
+			}
+		}
 		h.restoreSwitchesOf(c, cs)
 	}
 }
 
-// connectorSettings are the user's connector switches and settings.
-func (h *Manager) connectorSettings(ctx context.Context) connectorSettings {
+// readConnectorSettings distinguishes missing/default preferences from an unread
+// record. Decode only into a temporary value and bound database I/O.
+func (h *Manager) readConnectorSettings(ctx context.Context) (connectorSettings, error) {
 	var cs connectorSettings
 	if h.store != nil {
-		if _, err := h.store.Setting(ctx, connectorSettingsKey, &cs); err != nil {
-			h.logf("connectors: settings: %v", err)
+		readCtx, cancel := context.WithTimeout(ctx, botSettingsReadTimeout)
+		defer cancel()
+		if _, err := h.store.Setting(readCtx, connectorSettingsKey, &cs); err != nil {
+			return connectorSettings{}, err
 		}
+	}
+	return cs, nil
+}
+
+func (h *Manager) connectorSettings(ctx context.Context) connectorSettings {
+	cs, err := h.readConnectorSettings(ctx)
+	if err != nil {
+		h.logf("connectors: settings: %v", err)
 	}
 	return cs
 }
@@ -530,7 +648,7 @@ func (s connectorSecrets) Save(ctx context.Context, data []byte) error {
 		return err
 	}
 	if s.id == "wechat" {
-		s.h.reportWeChatIdentity(data)
+		return s.h.reportWeChatIdentity(ctx, data)
 	}
 	return nil
 }
@@ -544,13 +662,20 @@ func (s connectorSecrets) Delete(ctx context.Context) error {
 		return err
 	}
 	if s.id == "wechat" {
-		s.h.reportWeChatIdentity(nil)
+		return s.h.reportWeChatIdentity(ctx, nil)
 	}
 	return nil
 }
 
 // startConnectors registers the connectors, applies the user's switches and runs them.
 func (h *Manager) startConnectors(ctx context.Context) {
+	// Recovery cannot replace the placeholder until options and switches have
+	// been restored, before Registry.Start can launch its watchers.
+	h.larkCLIRefreshMu.Lock()
+	defer func() { h.larkCLIRefreshMu.Unlock(); h.requestLarkCLIRecovery(ctx) }()
+	if h.cfg.Lark.CLI != nil {
+		h.larkCLIRecovery.preferencesUnread.Store(true)
+	}
 	h.registerConnectors()
 	h.attachExtensions(ctx) // the plugins' connectors, after the hub's own: those ids are taken
 	h.migrateIMessage(ctx)  // manager.json's imessage.machine into Settings › Extensions › Messages, once (imessage_extension.go)
@@ -567,78 +692,62 @@ func (h *Manager) registerConnectors() {
 			h.logf("mail connector: %v", err)
 		}
 	}
-	// GitHub on every hub: hub.json's github.auth.from_machine reads that computer's gh login; without it (or
-	// before it) the user signs in from the app with the device flow (connector/github/login.go).
-	gh := github.Config{}
-	if h.cfg.GitHub != nil {
-		gh = *h.cfg.GitHub
-	}
-	if _, err := gh.HTTPClient(0); err != nil {
-		h.logf("github: %v (every GitHub request fails until it is fixed)", err)
-	}
-	var ghc *github.Connector
-	if gh.Configured() {
-		name := gh.Auth.FromMachine
-		if m := h.localMachine(name); m != nil {
-			name = m.cfg.Name
+	// GitHub on every hub that has its module (githubport): hub.json's github.auth.from_machine reads that computer's
+	// gh login; without it (or before it) the user signs in from the app with the device flow.
+	if newGitHub := githubport.Factory(h.modules()); newGitHub != nil {
+		gh := githubwire.Config{}
+		if h.cfg.GitHub != nil {
+			gh = *h.cfg.GitHub
 		}
-		ghc = github.New(gh, name, h.ghToken(gh.Auth.FromMachine))
-	} else {
-		ghc = github.New(gh, "", nil)
+		if _, err := netproxy.Parse(gh.Proxy); err != nil {
+			h.logf("github: %v (every GitHub request fails until it is fixed)", err)
+		}
+		var ghc githubwire.Connector
+		if gh.Configured() {
+			name := gh.Auth.FromMachine
+			if m := h.localMachine(name); m != nil {
+				name = m.name()
+			}
+			ghc = newGitHub(gh, name, h.ghToken(gh.Auth.FromMachine))
+		} else {
+			ghc = newGitHub(gh, "", nil)
+		}
+		ghc.UseSecrets(h.secretsFor("github"))
+		if err := h.addConnector(ghc); err != nil {
+			h.logf("github connector: %v", err)
+		}
 	}
-	ghc.UseSecrets(h.secretsFor("github"))
-	if err := h.addConnector(ghc); err != nil {
-		h.logf("github connector: %v", err)
+	// lark-cli is a separate source from the optional Lark gateway extension. It
+	// is deliberately absent when lark.cli is unset, preserving existing hubs.
+	if h.cfg.Lark.CLI != nil && cliport.Available(h.modules()) {
+		if err := h.syncLarkCLIProfile(context.Background()); err != nil {
+			if !errors.Is(err, errBotSettingsUnread) {
+				h.deferLarkCLIRecovery()
+			}
+			h.logf("larkcli profile sync: %v", err)
+		}
+		lc := h.newLarkCLIConnector(h.effectiveLarkCLIProfile(context.Background()))
+		if err := h.addConnector(lc); err != nil {
+			h.logf("larkcli connector: %v", err)
+		}
+	}
+	// The Lark user sync's reads reach the knowledge base through its own connector (internal/modules/lark/larksync):
+	// on every hub with the lark module; it hands over nothing until a binding has run.
+	if c := h.larkSyncConnector(); c != nil {
+		if err := h.addConnector(c); err != nil {
+			h.logf("larksync connector: %v", err)
+		}
 	}
 	// Messages (imessage) is registered once the extensions are there: its Mac is the extension's, else manager.json's
 	// (applyIMessage, startConnectors).
 }
 
-// siblingProgram is a program released with personad (update.ProgramNames) next to the running personad ("" when there
-// is none).
-func siblingProgram(name string) string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	p := filepath.Join(filepath.Dir(exe), name)
-	if _, err := os.Stat(p); err != nil {
-		return ""
-	}
-	return p
-}
-
-// sameBuild holds a built-in plugin's program (named name, for people) to the hub's build: the two come from one
-// build (`version -v` says the same).
-func sameBuild(h *Manager, name, path string) func(context.Context) error {
-	want := fmt.Sprintf("%s\nchannel %s, build %d", h.version, h.build.Channel, h.build.Number)
-	return func(ctx context.Context) error {
-		if _, err := os.Stat(path); err != nil {
-			return errors.New(i18n.T(h.userLang(), "hub-connectors.program_missing", i18n.Args{"name": name, "path": path}))
-		}
-		vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(vctx, path, "version", "-v").Output()
-		if err != nil {
-			return errors.New(i18n.T(h.userLang(), "hub-connectors.program_fails", i18n.Args{"name": name, "err": err.Error()}))
-		}
-		if got := strings.TrimSpace(string(out)); got != strings.TrimSpace(want) {
-			first := func(s string) string { line, _, _ := strings.Cut(s, "\n"); return line }
-			return errors.New(i18n.T(h.userLang(), "hub-connectors.program_version", i18n.Args{"name": name, "got": first(got), "want": first(want)}))
-		}
-		return nil
-	}
-}
-
 // ghToken reads the token of machine's gh login (credential.gh_token); it never goes to a log.
-func (h *Manager) ghToken(machine string) github.TokenSource {
+func (h *Manager) ghToken(machine string) githubwire.TokenSource {
 	return func(ctx context.Context, host string) (string, error) {
 		m := h.localMachine(machine)
 		if m == nil {
-			return "", github.ErrNoMachine
+			return "", githubwire.ErrNoMachine
 		}
 		var out struct {
 			Token string `json:"token"`
@@ -647,17 +756,17 @@ func (h *Manager) ghToken(machine string) github.TokenSource {
 		var re *rpc.Error
 		switch {
 		case errors.Is(err, errOffline):
-			return "", github.ErrOffline
+			return "", githubwire.ErrOffline
 		case errors.As(err, &re) && strings.HasPrefix(re.Message, "unknown method"):
-			return "", github.ErrNodeTooOld
+			return "", githubwire.ErrNodeTooOld
 		case errors.As(err, &re) && re.Code == proto.CodeNoGh:
-			return "", github.ErrNoGh
+			return "", githubwire.ErrNoGh
 		case errors.As(err, &re) && re.Code == proto.CodeNotSignedIn:
-			return "", github.ErrNotSignedIn
+			return "", githubwire.ErrNotSignedIn
 		case err != nil:
-			return "", fmt.Errorf("%s: %s", m.cfg.Name, github.Scrub(err.Error()))
+			return "", fmt.Errorf("%s: %s", m.name(), githubwire.Scrub(err.Error()))
 		case out.Token == "":
-			return "", github.ErrNotSignedIn
+			return "", githubwire.ErrNotSignedIn
 		}
 		return out.Token, nil
 	}

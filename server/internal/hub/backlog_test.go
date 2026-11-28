@@ -11,8 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fakeNode answers session.items after_seq from n items (seq 1..n, one item per line) the way the node does: at most
-// 500 per call, more_after when items are left.
+// fakeNode models n one-item turns. The initial page takes the latest turns, and a catch-up takes up to 500 items.
 func fakeNode(t *testing.T, n int) *Machine {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -23,13 +22,21 @@ func fakeNode(t *testing.T, n int) *Machine {
 	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		var p struct {
 			AfterSeq *int `json:"after_seq"`
+			Turns    int  `json:"turns"`
 		}
 		_ = json.Unmarshal(params, &p)
-		if method != "session.items" || p.AfterSeq == nil {
+		if method != "session.items" || p.AfterSeq == nil && p.Turns <= 0 {
 			return nil, fmt.Errorf("unexpected %s %s", method, params)
 		}
+		initial := p.AfterSeq == nil
+		var after int
+		if initial {
+			after = max(0, n-p.Turns)
+		} else {
+			after = *p.AfterSeq
+		}
 		var items []proto.Item
-		for s := *p.AfterSeq + 1; s <= n && len(items) < 500; s++ {
+		for s := after + 1; s <= n && len(items) < 500; s++ {
 			items = append(items, proto.Item{ID: fmt.Sprintf("i%d", s), Seq: s, Role: "assistant", Kind: proto.KindText})
 		}
 		more := len(items) > 0 && items[len(items)-1].Seq < n
@@ -37,7 +44,7 @@ func fakeNode(t *testing.T, n int) *Machine {
 		if more {
 			to = items[len(items)-1].Seq
 		}
-		return map[string]any{"items": items, "has_more": false, "more_after": more, "history": "h1", "from_seq": *p.AfterSeq, "to_seq": to}, nil
+		return map[string]any{"items": items, "has_more": initial && after > 0, "more_after": more, "history": "h1", "from_seq": after, "to_seq": to}, nil
 	}
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
@@ -115,6 +122,25 @@ func TestBacklogCatchUpCapsAndSaysSo(t *testing.T) {
 		if b.MoreAfter {
 			t.Fatal("only the last batch says more_after")
 		}
+	}
+}
+
+// A runtime's capped rewatch replay arrives as live events rather than through sendBacklog. Its final batch must
+// still tell the subscriber to fetch the rest instead of looking like a complete, contiguous catch-up.
+func TestRuntimeItemsForwardMoreAfter(t *testing.T) {
+	m := newMachine(&Hub{}, MachineConfig{ID: "m1", Name: "m1"})
+	c := &client{out: make(chan []byte, 2), subs: map[[2]string]bool{{"m1", "s1"}: true}}
+	h := &Hub{clients: map[*client]struct{}{c: {}}}
+	m.hub = h
+	from, to := 3501, 4001
+	m.onEvent("session.items", json.RawMessage(`{"session_id":"s1","items":[],"history":"h1","from_seq":3501,"to_seq":4001,"more_after":true}`))
+	batches := drain(t, c)
+	if len(batches) != 1 || !batches[0].MoreAfter {
+		t.Fatalf("a capped runtime batch lost more_after: %+v", batches)
+	}
+	if batches[0].History != "h1" || batches[0].FromSeq == nil || *batches[0].FromSeq != from ||
+		batches[0].ToSeq == nil || *batches[0].ToSeq != to || m.lastSeq["s1"] != to {
+		t.Fatalf("the capped batch's continuity changed: %+v, last seq %d", batches[0], m.lastSeq["s1"])
 	}
 }
 

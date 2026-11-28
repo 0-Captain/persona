@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"sync"
@@ -343,9 +342,10 @@ func (n *Node) ultracodeHook(req sockRequest, in hookInput) {
 }
 
 // ultracodeRow fills a Claude row's ultracode fields and runs a queued switch once its turn is over. Only a running
-// row reads its transcript: an offline one shows what was last seen of its process, and no version of the past.
-func (n *Node) ultracodeRow(s *proto.Session) {
-	if s.Agent != "claude" || n.isAssistantSession(s.SessionID) {
+// row reads its transcript: an offline one shows what was last seen of its process, and no version of the past. pass
+// is the list's (codexListPass; nil: each lookup made again).
+func (n *Node) ultracodeRow(s *proto.Session, pass *codexListPass) {
+	if s.Agent != "claude" || n.isAssistantSessionIn(s.SessionID, pass) {
 		return
 	}
 	running := s.PaneID != "" && s.Status != proto.StatusOffline
@@ -474,7 +474,7 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 	defer unlock()
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
-		return fmt.Errorf("这个 Agent 没在运行：发一条消息恢复它以后再改")
+		return n.noPaneForModes(id)
 	}
 	if a, ok := n.agent(id); !ok || a.Agent != "claude" {
 		return ultracodeUnsupported("只有 Claude Code Agent 支持 ultracode")
@@ -504,9 +504,14 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 		n.notifySessions()
 		return nil
 	}
+	prevSince := u.Since
+	prevPending, prevNote := u.pending, u.note
+	prevFailures, prevRetryAt := u.failures, u.retryAt
 	u.pending, u.note = ultraBool(*on), ""
 	u.failures, u.retryAt = 0, time.Time{}
+	dismissed := false
 	if dismiss {
+		dismissed = !u.LostDismissed || u.LostAt != nil
 		u.LostDismissed = true
 		u.LostAt = nil
 	}
@@ -515,7 +520,24 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 		n.persistUltracode(id)
 	}
 	_, err = n.applyUltracode(ctx, id, pane)
+	if err != nil && !dismissed && prevPending != nil {
+		var re *rpc.Error
+		if errors.As(err, &re) && deliveredOf(re) == deliveredNone {
+			// Nothing was typed and no dismissal committed: restore the prior queued toggle only if the same Claude
+			// process generation is still running (never carry a queued toggle onto a newly resumed process).
+			n.mu.Lock()
+			u := n.ultracodeLocked(id)
+			if u.Since.Equal(prevSince) && u.pending == nil {
+				u.pending, u.note = prevPending, prevNote
+				u.failures, u.retryAt = prevFailures, prevRetryAt
+			}
+			n.mu.Unlock()
+		}
+	}
 	n.notifySessions()
+	if err != nil && dismissed {
+		return partialModesErr(err)
+	}
 	return err
 }
 
@@ -708,7 +730,7 @@ func (n *Node) startUltracode(ctx context.Context, id, pane string, on *bool) (u
 	n.mu.Unlock()
 	typed, err := n.applyUltracode(ctx, id, pane)
 	if err != nil {
-		log.Printf("start %s: ultracode: %v", id, err)
+		n.logf("start %s: ultracode: %v", id, err)
 	}
 	return typed && err != nil
 }

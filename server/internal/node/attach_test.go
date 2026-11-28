@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/link"
 )
 
@@ -193,11 +194,13 @@ func TestAttachServesExtraConnections(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	extra <- b
+	go func() { _, _ = a.Write([]byte("{}\n")) }() // a connection is served once its first line came (attach_resume.go)
 	wait("a tailcat connection")
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if c, err := net.Dial("unix", AttachSocketPath()); err == nil {
 			defer c.Close()
+			_, _ = c.Write([]byte("{}\n"))
 			break
 		}
 		if time.Now().After(deadline) {
@@ -212,6 +215,7 @@ func TestAttachServesExtraConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	_, _ = c.Write([]byte("{}\n"))
 	wait("a relay after tailcat stopped")
 	cancel()
 	if err := <-done; err != nil {
@@ -234,5 +238,27 @@ func shortHome(t *testing.T) string {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	clearPersonaHome(t)
 	return home
+}
+
+func clearPersonaHome(t *testing.T) {
+	t.Helper()
+	current, legacy := compat.EnvNames("PERSONA_HOME")
+	t.Setenv(current, "")
+	t.Setenv(legacy, "")
+}
+
+func TestAttachSocketPathIsolateFromPersonaHome(t *testing.T) {
+	current, legacy := compat.EnvNames("PERSONA_HOME")
+	for _, envVar := range []string{current, legacy} {
+		t.Run(envVar, func(t *testing.T) {
+			t.Setenv(envVar, "/some/real/persona/dir")
+			home := shortHome(t)
+			sock := AttachSocketPath()
+			if !strings.HasPrefix(sock, home) {
+				t.Fatalf("%s set: AttachSocketPath() = %q, want path under %q", envVar, sock, home)
+			}
+		})
+	}
 }

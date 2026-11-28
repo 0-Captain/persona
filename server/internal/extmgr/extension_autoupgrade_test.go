@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,18 +68,33 @@ func TestExtensionIdentitySuccessorPreviewAndNotificationOnly(t *testing.T) {
 
 // upgradeMarket is a site market serving one plugin's versions: the index lists the last one published.
 type upgradeMarket struct {
-	t     *testing.T
-	mu    sync.Mutex
-	index []byte
-	pkgs  map[string][]byte
-	reads int
-	down  bool
-	srv   *httptest.Server
+	t         *testing.T
+	mu        sync.Mutex
+	index     []byte
+	pkgs      map[string][]byte
+	reads     int
+	downloads int
+	down      bool
+	srv       *httptest.Server
+
+	hold        atomic.Bool
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
 }
 
 func newUpgradeMarket(t *testing.T) *upgradeMarket {
 	mk := &upgradeMarket{t: t, pkgs: map[string][]byte{}}
 	mk.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/plugins/"+extension.IndexFile && mk.hold.Load() {
+			mk.startOnce.Do(func() { close(mk.started) })
+			select {
+			case <-mk.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		mk.mu.Lock()
 		defer mk.mu.Unlock()
 		switch {
@@ -87,6 +104,7 @@ func newUpgradeMarket(t *testing.T) *upgradeMarket {
 			mk.reads++
 			_, _ = w.Write(mk.index)
 		case mk.pkgs[strings.TrimPrefix(r.URL.Path, "/plugins/pkg/")] != nil:
+			mk.downloads++
 			_, _ = w.Write(mk.pkgs[strings.TrimPrefix(r.URL.Path, "/plugins/pkg/")])
 		default:
 			http.NotFound(w, r)
@@ -94,6 +112,24 @@ func newUpgradeMarket(t *testing.T) *upgradeMarket {
 	}))
 	t.Cleanup(mk.srv.Close)
 	return mk
+}
+
+// holdNextRead blocks the next index read outside mk.mu, so publish and readCount remain usable. It is for one read;
+// releaseRead is idempotent and also runs at cleanup so a failed test cannot leave the server handler blocked.
+func (mk *upgradeMarket) holdNextRead() <-chan struct{} {
+	mk.started = make(chan struct{})
+	mk.release = make(chan struct{})
+	mk.hold.Store(true)
+	mk.t.Cleanup(mk.releaseRead)
+	return mk.started
+}
+
+func (mk *upgradeMarket) releaseRead() {
+	if mk.release == nil {
+		return
+	}
+	mk.hold.Store(false)
+	mk.releaseOnce.Do(func() { close(mk.release) })
 }
 
 // publish makes dir the market's newest version of its plugin.
@@ -138,11 +174,19 @@ func editManifest(t *testing.T, dir string, f func(m map[string]any)) {
 
 // upgradeHub is a hub with the market mk registered and example-ui 1.0.0 installed from it.
 func upgradeHub(t *testing.T) (h *Manager, mux http.Handler, phone string, mk *upgradeMarket, dir, mid string) {
+	return upgradeHubWith(t, nil)
+}
+
+// upgradeHubWith is upgradeHub with change made to example-ui's manifest before it is published and installed.
+func upgradeHubWith(t *testing.T, change func(m map[string]any)) (h *Manager, mux http.Handler, phone string, mk *upgradeMarket, dir, mid string) {
 	h, phone, _ = marketDevices(t)
 	mux = h.routes()
 	mk = newUpgradeMarket(t)
 	h.extensions.markets.client = mk.srv.Client()
 	dir = uiPackage(t)
+	if change != nil {
+		editManifest(t, dir, change)
+	}
 	mk.publish(dir)
 	code, out := call(t, mux, "POST", "/api/v1/plugins/-/markets", phone, fmt.Sprintf(`{"spec": %q}`, mk.srv.URL+"/plugins/"))
 	if code != 200 {
@@ -298,6 +342,107 @@ func TestExtensionAutoUpgradeMorePermissions(t *testing.T) {
 		_, d := call(t, mux, "GET", "/api/v1/plugins/example-ui/-/", phone, "")
 		return d["version"] == "1.2.0" && d["upgrade_note"] == nil && d["upgrade"] == nil
 	})
+}
+
+func TestExtensionAutoUpgradeNewHubSecretNeedsConsent(t *testing.T) {
+	h, mux, phone, mk, dir, mid := upgradeHub(t)
+	ctx := context.Background()
+	u := h.extensionUpgrades()
+	old := h.extensions.reg.Snapshot("example-ui")
+	downloads := func() int {
+		mk.mu.Lock()
+		defer mk.mu.Unlock()
+		return mk.downloads
+	}
+	before := downloads()
+	setUIVersion(t, dir, "1.1.0")
+	editManifest(t, dir, func(m map[string]any) {
+		m["secrets"] = []any{map[string]any{"name": "api_key", "title": "API key", "required": true}}
+	})
+	mk.publish(dir)
+	if _, err := h.marketRead(ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+
+	// A hub-only secret leaves the digest unchanged but still needs consent before any download.
+	up, _, entry, ok := u.candidateIn(old, i18n.En)
+	if !ok || up.State != upgradeNeedsConsent || extension.Digest(entry.Parsed) != granted(old) {
+		t.Fatalf("secret-only candidate: %+v, found %v", up, ok)
+	}
+	if len(up.AddedPermissions) != 1 || up.AddedPermissions[0].Key != "secrets" ||
+		up.AddedPermissions[0].Title != "Use more secrets" || up.AddedPermissions[0].Detail != "API key" {
+		t.Fatalf("secret disclosure: %+v", up.AddedPermissions)
+	}
+	if up := upgradeOf(t, mux, phone); up["state"] != upgradeNeedsConsent {
+		t.Fatalf("before the first upgrade check: %v", up)
+	}
+	u.upgrade(ctx)
+	var saved extensionUpgradeSettings
+	if ok, err := h.store.Setting(ctx, extensionUpgradesKey, &saved); err != nil || !ok {
+		t.Fatalf("saved consent notice: %v, %v", ok, err)
+	}
+	note := saved.Last["example-ui"]
+	if saved.Notified["example-ui"] != "1.1.0" || note.Kind != upgradeNeedsConsent ||
+		note.To != "1.1.0" || !strings.Contains(note.Detail, "API key") {
+		t.Fatalf("saved consent notice: %+v", saved)
+	}
+
+	// Repeated checks, a refreshed index and reloading the saved settings must not tell the user again.
+	u.upgrade(ctx)
+	if _, err := h.marketRead(ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	u.upgrade(ctx)
+	reloaded := &extensionUpgrades{h: h, busy: h.extensionBusy}
+	reloaded.load(ctx)
+	reloaded.upgrade(ctx)
+	if reloaded.settings.Last["example-ui"] != note || reloaded.settings.Notified["example-ui"] != "1.1.0" {
+		t.Fatalf("consent notice changed after reload: %+v", reloaded.settings)
+	}
+	if got := downloads(); got != before || installedVersion(h) != "1.0.0" {
+		t.Fatalf("automatic work before consent: downloads %d -> %d, version %s", before, got, installedVersion(h))
+	}
+	th := hubOf(h)
+	th.mu.Lock()
+	var pushes []map[string]any
+	for _, push := range th.pushes {
+		if push["collapse_id"] == "plugin_upgrade.example-ui" {
+			pushes = append(pushes, push)
+		}
+	}
+	th.mu.Unlock()
+	if len(pushes) != 1 {
+		t.Fatalf("consent pushes: %v", pushes)
+	}
+	for _, l := range i18n.Langs {
+		payload := pushes[0]["payloads"].(map[string]any)[string(l)].(map[string]any)
+		n := payload["extension_upgrade"].(map[string]any)
+		if n["kind"] != upgradeNeedsConsent || n["version"] != "1.1.0" {
+			t.Fatalf("%s push: %v", l, payload)
+		}
+	}
+	if up := upgradeOf(t, mux, phone); up["state"] != upgradeNeedsConsent {
+		t.Fatalf("after repeated upgrade checks: %v", up)
+	}
+
+	code, pv := call(t, mux, "POST", "/api/v1/plugins/-/catalog/preview", phone, fmt.Sprintf(`{"market": %q, "plugin": "example-ui"}`, mid))
+	if code != 200 || pv["more_permissions"] != true {
+		t.Fatalf("manual preview: %d %v", code, pv)
+	}
+	if code, out := call(t, mux, "POST", "/api/v1/plugins/example-ui/-/upgrade", phone, fmt.Sprintf(`{"preview_id": %q}`, pv["preview_id"])); code == 200 {
+		t.Fatalf("upgrade without consent succeeded: %v", out)
+	}
+	if v := installedVersion(h); v != "1.0.0" {
+		t.Fatalf("upgraded without consent: %s", v)
+	}
+	if code, out := call(t, mux, "POST", "/api/v1/plugins/example-ui/-/upgrade", phone, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"])); code != 200 {
+		t.Fatalf("confirmed upgrade: %d %v", code, out)
+	}
+	u.upgrade(ctx)
+	_, detail := call(t, mux, "GET", "/api/v1/plugins/example-ui/-/", phone, "")
+	if detail["version"] != "1.1.0" || detail["upgrade_note"] != nil || detail["upgrade"] != nil {
+		t.Fatalf("after confirmation: %v", detail)
+	}
 }
 
 // A version that adds a channel (whose messages reach the assistant as the owner's own) waits for the user even
@@ -697,7 +842,7 @@ func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
 func TestPrintUpgrades(t *testing.T) {
 	var b strings.Builder
-	printUpgrades(&b, upgradesView{Auto: true, Upgrades: []ExtensionUpgrade{
+	printUpgrades(i18n.ZhHans, &b, upgradesView{Auto: true, Upgrades: []ExtensionUpgrade{
 		{ID: "example-a", From: "1.0.0", To: "1.1.0", State: upgradeWaitingIdle, Detail: "扩展正在用"},
 		{ID: "example-b", Market: "m1", From: "0.6.0", To: "0.7.0", State: upgradeNeedsConsent,
 			AddedPermissions: []extension.PermissionLine{{Title: "访问更多网络", Detail: "api.example.com"}}},
@@ -710,10 +855,43 @@ func TestPrintUpgrades(t *testing.T) {
 			t.Fatalf("no %q in:\n%s", want, out)
 		}
 	}
+	// A rename: the command names the ID its market lists it under, and the line says the ID changes (#2511).
 	b.Reset()
-	printUpgrades(&b, upgradesView{})
+	printUpgrades(i18n.ZhHans, &b, upgradesView{Auto: true, Upgrades: []ExtensionUpgrade{{ID: "old-name", Market: "m1", From: "1.0.0", To: "1.1.0",
+		State: upgradeNeedsConsent, RenameFrom: "old-name", RenameTo: "new-name"}}})
+	out = b.String()
+	if !strings.Contains(out, "market:m1/new-name") || strings.Contains(out, "market:m1/old-name") ||
+		!strings.Contains(out, i18n.T(i18n.ZhHans, "extension-identity.confirmation", i18n.Args{"from": "old-name", "to": "new-name"})) {
+		t.Fatalf("rename hint:\n%s", out)
+	}
+	b.Reset()
+	printUpgrades(i18n.ZhHans, &b, upgradesView{})
 	if !strings.Contains(b.String(), "都是最新的") {
 		t.Fatal(b.String())
+	}
+	// The same list in English, the terminal's language on most hubs (#5520): no Chinese left in it.
+	b.Reset()
+	printUpgrades(i18n.En, &b, upgradesView{Auto: true, Upgrades: []ExtensionUpgrade{
+		{ID: "example-a", From: "1.0.0", To: "1.1.0", State: upgradeWaitingIdle, Detail: "in use"},
+		{ID: "example-b", Market: "m1", From: "0.6.0", To: "0.7.0", State: upgradeNeedsConsent,
+			AddedPermissions: []extension.PermissionLine{{Title: "Access more network hosts", Detail: "api.example.com"}}},
+		{ID: "example-c", From: "2.0.0", To: "2.1.0", State: upgradeSkipped},
+	}})
+	out = b.String()
+	for _, want := range []string{"Extension auto-upgrade: on", "Upgradable:", "waiting until idle: in use",
+		"Waiting for your confirmation:", "Access more network hosts", "(Settings › Extensions in the app, or personad extension install market:m1/example-b)",
+		"Skipped:", "rolled back"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("no %q in:\n%s", want, out)
+		}
+	}
+	if han := regexp.MustCompile(`\p{Han}`); han.MatchString(out) {
+		t.Fatalf("Chinese in the English list:\n%s", out)
+	}
+	b.Reset()
+	printUpgrades(i18n.En, &b, upgradesView{})
+	if got := b.String(); got != "Extension auto-upgrade: off\nExtensions installed from marketplaces are all up to date\n" {
+		t.Fatalf("%q", got)
 	}
 }
 
@@ -759,5 +937,60 @@ func TestExtensionUpgradesConcurrentChanges(t *testing.T) {
 	u.mu.Unlock()
 	if got, _ := json.Marshal(saved); string(got) != string(want) {
 		t.Fatalf("saved %s\nwant %s", got, want)
+	}
+}
+
+// An installed extension's saved config: address is what the market's catalog, the upgrades list (and its note) and
+// the market upgrade's preview name for a newer version that adds the entry, as its settings page does (#8570).
+func TestInstalledConfigAddressInCatalogAndUpgrade(t *testing.T) {
+	h, mux, phone, mk, dir, mid := upgradeHubWith(t, func(m map[string]any) {
+		m["configuration"] = map[string]any{"type": "object", "properties": map[string]any{
+			"base_url": map[string]any{"type": "string", "title": "Gateway", "format": "uri"}}}
+	})
+	ctx := context.Background()
+	if err := h.extensions.reg.SetConfig(ctx, "example-ui", json.RawMessage(`{"base_url":"https://gateway.example.com:8443"}`), "app"); err != nil {
+		t.Fatal(err)
+	}
+	setUIVersion(t, dir, "1.1.0")
+	editManifest(t, dir, func(m map[string]any) {
+		m["permissions"].(map[string]any)["network"] = []any{"config:base_url"}
+	})
+	mk.publish(dir)
+	if _, err := h.marketRead(ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	const want = "now: gateway.example.com:8443"
+	detail := func(lines []extension.PermissionLine) string {
+		for _, l := range lines {
+			if l.Key == "network_config" {
+				return l.Detail
+			}
+		}
+		return ""
+	}
+	var item *CatalogItem
+	for _, it := range h.catalogIn(i18n.En, "", mid) {
+		if it.ID == "example-ui" {
+			item = &it
+		}
+	}
+	if item == nil || !item.Upgradable || !strings.Contains(detail(item.Permissions), want) {
+		t.Fatalf("catalog: %+v", item)
+	}
+	up, _, _, ok := h.extensionUpgrades().candidateIn(h.extensions.reg.Snapshot("example-ui"), i18n.En)
+	if !ok || up.State != upgradeNeedsConsent || !strings.Contains(detail(up.AddedPermissions), want) {
+		t.Fatalf("upgrades: %+v, found %v", up, ok)
+	}
+	if note := upgradeConsentText(i18n.En, up); !strings.Contains(note, "gateway.example.com:8443") {
+		t.Fatalf("note: %q", note)
+	}
+	code, pv := call(t, mux, "POST", "/api/v1/plugins/-/catalog/preview", phone, fmt.Sprintf(`{"market": %q, "plugin": "example-ui"}`, mid))
+	if code != 200 || pv["upgrade"] != true {
+		t.Fatalf("preview: %d %v", code, pv)
+	}
+	for _, key := range []string{"permissions", "added_permissions"} {
+		if !strings.Contains(fmt.Sprint(pv[key]), "gateway.example.com:8443") {
+			t.Errorf("preview %s: %v", key, pv[key])
+		}
 	}
 }

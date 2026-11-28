@@ -2,14 +2,15 @@ package persona.core.data
 
 import persona.core.contracts.*
 import persona.core.contracts.api.*
-import persona.feature.inbox.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.file.Files
+import persona.core.inbox.*
 
 /** The data side of "AI draft", "Hand to AI" and the row labels. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -130,7 +131,7 @@ class InboxHandOffRepositoryTest {
             val instructions = mutableListOf<Pair<String, String>>()
             val actions = object : InboxActionsTransport {
                 override suspend fun collectNow() = Unit
-                override suspend fun context(itemId: String) = "上下文"
+                override suspend fun context(itemId: String) = InboxItemContext("上下文")
                 override suspend fun draft(itemId: String, instruction: String): String {
                     instructions += itemId to instruction
                     return "能赶上，周五前给你。"
@@ -150,6 +151,95 @@ class InboxHandOffRepositoryTest {
             assertTrue(runCatching { bare.draftReply("item", "") }.exceptionOrNull() is IllegalStateException)
         } finally {
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun agentHandOffRecordsInTheBackgroundForTheItemsManager() = runTest {
+        val directory = Files.createTempDirectory("inbox-agent-handoff-record").toFile()
+        val recordingStarted = CompletableDeferred<Unit>()
+        val finishRecording = CompletableDeferred<Unit>()
+        val recordingFinished = CompletableDeferred<Unit>()
+        try {
+            AssistantManagerChoice.choose("hub", null, "assistant")
+            val transport = ItemsTransport(buildJsonArray {
+                add(buildJsonObject { put("id", "item"); put("kind", "mail"); put("title", "Example"); put("manager", "m-2") })
+            })
+            val agents = RecordingSender()
+            val main = RecordingMain()
+            val calls = mutableListOf<List<Any?>>()
+            transport.onRecordAgentHandOff = { item, session, title, client ->
+                assertEquals(1, agents.sent.size) // Recording starts only after the outbox accepts the message.
+                calls += listOf(item, session, title, client, currentCoroutineContext()[RequestManager]?.id)
+                recordingStarted.complete(Unit)
+                try {
+                    finishRecording.await()
+                    buildJsonObject {
+                        put("item", buildJsonObject { put("id", "item"); put("kind", "mail"); put("title", "Recorded") })
+                    }
+                } finally { recordingFinished.complete(Unit) }
+            }
+            val repository = repository(transport, directory, backgroundScope, main = main, agents = agents)
+            repository.snapshot.first { it.contentSource != null }
+            repository.refresh()
+            val id = repository.snapshot.value.records.single().item.id
+            val key = SessionKey("laptop", "agent")
+            val result = withTimeout(1_000) {
+                repository.handOff(InboxHandOffRequest(id, "Handle this", "laptop", "agent", "op-agent",
+                    targetTitle = "Example agent"))
+            }
+            assertEquals(key, result) // The still-running record request must not hold this return.
+            assertEquals(listOf(Triple(key, "Handle this", "op-agent")), agents.sent)
+            recordingStarted.await()
+            assertEquals(listOf<List<Any?>>(listOf("item", key, "Example agent", "op-agent", "m-2")), calls)
+            assertEquals("Example", repository.snapshot.value.records.single().item.title)
+            finishRecording.complete(Unit)
+            recordingFinished.await()
+            assertTrue(main.sent.isEmpty())
+            assertEquals("Example", repository.snapshot.value.records.single().item.title) // The next refresh, not this response, updates the row.
+            assertEquals("m-2", repository.snapshot.value.records.single().manager)
+        } finally {
+            finishRecording.complete(Unit)
+            advanceUntilIdle()
+            // Join the repository owner's real IO work too; the test scheduler alone does not drain Dispatchers.IO.
+            backgroundScope.coroutineContext[Job]!!.cancelAndJoin()
+            AssistantManagerChoice.reset()
+            val _ = runCatching { directory.deleteRecursively() }
+        }
+    }
+
+    @Test fun agentHandOffRecordingFailuresNeverResendOrFailTheAcceptedMessage() = runTest {
+        val directory = Files.createTempDirectory("inbox-agent-handoff-record-failure").toFile()
+        try {
+            val transport = ItemsTransport(JsonArray(emptyList()))
+            val agents = RecordingSender()
+            val main = RecordingMain()
+            val failures = listOf(HttpFailure(400), java.io.IOException("offline"), HttpFailure(502),
+                UnsupportedOperationException("old transport"))
+            var attempts = 0
+            val repository = repository(transport, directory, backgroundScope, main = main, agents = agents)
+            val key = SessionKey("laptop", "agent")
+            failures.forEachIndexed { index, failure ->
+                val attempted = CompletableDeferred<Unit>()
+                transport.onRecordAgentHandOff = { _, _, _, _ ->
+                    attempts++
+                    assertEquals(index + 1, agents.sent.size)
+                    try { throw failure } finally { attempted.complete(Unit) }
+                }
+                val result = withTimeout(1_000) {
+                    repository.handOff(InboxHandOffRequest("item", "Handle this", "laptop", "agent",
+                        "op-$index", targetTitle = "Example agent"))
+                }
+                assertEquals(key, result)
+                attempted.await()
+                assertEquals(index + 1, attempts)
+            }
+            assertEquals(failures.size, attempts)
+            assertEquals(failures.indices.map { Triple(key, "Handle this", "op-$it") }, agents.sent)
+            assertTrue(main.sent.isEmpty())
+        } finally {
+            advanceUntilIdle()
+            backgroundScope.coroutineContext[Job]!!.cancelAndJoin()
+            val _ = runCatching { directory.deleteRecursively() }
         }
     }
 
@@ -206,11 +296,114 @@ class InboxHandOffRepositoryTest {
         }
     }
 
+    @Test fun mainHandOffUsesTheItemsManagerAndReturnsItsSession() = runTest {
+        val directory = Files.createTempDirectory("inbox-handoff-route").toFile()
+        try {
+            AssistantManagerChoice.choose("hub", null, "assistant")
+            val transport = ItemsTransport(buildJsonArray {
+                add(buildJsonObject { put("id", "item"); put("kind", "mail"); put("title", "Example"); put("manager", "m-2") })
+            })
+            val calls = mutableListOf<List<String?>>()
+            transport.onHandOff = { item, text, client ->
+                calls += listOf(item, text, client, currentCoroutineContext()[RequestManager]?.id)
+                buildJsonObject {
+                    put("session", buildJsonObject { put("machine_id", "hub-machine"); put("session_id", "main-m-2") })
+                    put("item", buildJsonObject { put("id", "item"); put("kind", "mail"); put("title", "Handed off") })
+                }
+            }
+            val main = RecordingMain()
+            val repository = repository(transport, directory, backgroundScope, main = main)
+            repository.snapshot.first { it.contentSource != null }
+            repository.refresh()
+            val id = repository.snapshot.value.records.single().item.id
+            val result = repository.handOff(InboxHandOffRequest(id, "Summarize", operationId = "attempt-1"))
+            assertEquals(SessionKey("hub-machine", "main-m-2"), result)
+            assertEquals(listOf(listOf("item", "Summarize", "attempt-1", "m-2")), calls)
+            assertTrue(main.sent.isEmpty())
+            assertEquals("Handed off", repository.snapshot.value.records.single().item.title)
+            assertEquals("m-2", repository.snapshot.value.records.single().manager)
+        } finally {
+            AssistantManagerChoice.reset()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun oldHandOffRoutesFallBackButUnclearFailuresRetainTheAttempt() = runTest {
+        val directory = Files.createTempDirectory("inbox-handoff-fallback").toFile()
+        try {
+            val transport = ItemsTransport(JsonArray(emptyList()))
+            val main = RecordingMain()
+            val repository = repository(transport, directory, backgroundScope, main = main)
+            for (status in listOf(404, 405)) {
+                transport.onHandOff = { _, _, _ -> throw HttpFailure(status) }
+                assertNull(repository.handOff(InboxHandOffRequest("item", "Summarize", operationId = "attempt-$status")))
+            }
+            assertEquals(listOf("attempt-404", "attempt-405"), main.sent.map { it.first })
+            val calls = mutableListOf<String>()
+            var failure: Exception? = HttpFailure(502)
+            transport.onHandOff = { _, _, client ->
+                calls += client
+                failure?.let { throw it }
+                buildJsonObject { put("session", buildJsonObject { put("machine_id", "hub-machine"); put("session_id", "main") }) }
+            }
+            val request = InboxHandOffRequest("item", "Summarize", operationId = "same-attempt")
+            for (error in listOf(HttpFailure(502), java.io.IOException("connection lost"))) {
+                failure = error
+                assertSame(error, runCatching { repository.handOff(request) }.exceptionOrNull())
+            }
+            failure = null
+            assertEquals(SessionKey("hub-machine", "main"), repository.handOff(request))
+            assertEquals(listOf("same-attempt", "same-attempt", "same-attempt"), calls)
+            assertEquals(2, main.sent.size)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun offlineMainHandOffDoesNotQueueOrCallTheHub() = runTest {
+        val directory = Files.createTempDirectory("inbox-handoff-offline").toFile()
+        try {
+            val transport = ItemsTransport(JsonArray(emptyList()))
+            var called = false
+            transport.onHandOff = { _, _, _ -> called = true; JsonObject(emptyMap()) }
+            val main = RecordingMain()
+            val link = object : HubConnection {
+                override val state = MutableStateFlow(ConnectionState.WaitingForNetwork)
+                override val events = MutableSharedFlow<ServerEvent>()
+                override fun reconnect() = Unit
+                override fun send(message: JsonObject) = false
+            }
+            val repository = repository(transport, directory, backgroundScope, main = main, link = link)
+            val error = runCatching { repository.handOff(InboxHandOffRequest("item", "Summarize")) }.exceptionOrNull()
+            assertTrue(error is java.io.IOException)
+            assertEquals("network offline", error?.message)
+            assertFalse(called)
+            assertTrue(main.sent.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun malformedMainHandOffReceiptDoesNotFallBackToAnotherSend() = runTest {
+        val directory = Files.createTempDirectory("inbox-handoff-receipt").toFile()
+        try {
+            val transport = ItemsTransport(JsonArray(emptyList()))
+            val main = RecordingMain()
+            val repository = repository(transport, directory, backgroundScope, main = main)
+            for (session in listOf(JsonObject(emptyMap()), buildJsonObject { put("machine_id", "hub"); put("session_id", "") })) {
+                transport.onHandOff = { _, _, _ -> buildJsonObject { put("session", session) } }
+                assertTrue(runCatching { repository.handOff(InboxHandOffRequest("item", "Summarize")) }.exceptionOrNull() is java.io.IOException)
+            }
+            assertTrue(main.sent.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
+    private class HttpFailure(override val status: Int) : java.io.IOException("HTTP $status"), HubCodedFailure {
+        override val code: String? = null
+    }
+
     private fun repository(
         transport: ItemsTransport, directory: java.io.File, owner: CoroutineScope,
         machines: MutableStateFlow<List<Machine>> = MutableStateFlow(emptyList()),
         main: MainConversationSender? = null, agents: MessageSender? = null, actions: InboxActionsTransport? = null,
         mainOf: (suspend (String) -> SessionKey)? = null,
+        link: HubConnection? = null,
     ) = RealInboxRepository(
         object : InboxAssistantConnection { override val current = MutableStateFlow<InboxAssistantTransport?>(transport) },
         InboxReplyJournal(directory, "hub/generation"),
@@ -223,7 +416,7 @@ class InboxHandOffRepositoryTest {
             override val pending = MutableStateFlow<List<Interaction>>(emptyList())
             override suspend fun refresh() = Unit
             override suspend fun resolve(id: String, resolution: Resolution) = Unit
-        }, owner, mainConversationSender = main, actions = actions, messageSender = agents, mainConversationOf = mainOf,
+        }, owner, hubConnection = link, mainConversationSender = main, actions = actions, messageSender = agents, mainConversationOf = mainOf,
     ) { _, _ -> error("unused") }
 
     private class RecordingMain : MainConversationSender {
@@ -237,12 +430,23 @@ class InboxHandOffRepositoryTest {
         val sent = mutableListOf<Triple<SessionKey, String, String>>()
         override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) {
             sent += Triple(session, text, clientMessageId)
+            // These recording tests accept at the fake hub; delivery evidence, not send() or a Sent row, releases the record.
+            AuthoritativeMessageDeliveries.publish(AuthoritativeMessageDelivery("hub/generation", clientMessageId, session, text))
         }
     }
 
     private class ItemsTransport(private val items: JsonArray, override val scope: String = "hub/generation") : InboxAssistantTransport {
         /** What the hub says of triage with the list (#1773); none: an older hub. */
         var triage: JsonObject? = null
+        var onHandOff: suspend (String, String, String) -> JsonObject = { _, _, _ ->
+            throw UnsupportedOperationException("Inbox hand-off route unavailable")
+        }
+        override suspend fun handOff(itemId: String, text: String, clientId: String) = onHandOff(itemId, text, clientId)
+        var onRecordAgentHandOff: suspend (String, SessionKey, String, String) -> JsonObject = { _, _, _, _ ->
+            throw UnsupportedOperationException("Inbox Agent hand-off route unavailable")
+        }
+        override suspend fun recordAgentHandOff(itemId: String, session: SessionKey, title: String, clientId: String) =
+            onRecordAgentHandOff(itemId, session, title, clientId)
         override suspend fun inbox() = buildJsonObject { put("items", items); triage?.let { put("triage", it) } }
         override suspend fun setDone(itemId: String, done: Boolean) = JsonObject(emptyMap())
         override suspend fun reply(itemId: String?, feedId: String?, text: String, clientId: String) = JsonObject(emptyMap())

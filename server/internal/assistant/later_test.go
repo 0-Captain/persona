@@ -271,6 +271,9 @@ func TestLaterHandledLeavesTheQueue(t *testing.T) {
 	if _, err := e.st.Setting(ctx, laterKey, &stored); err != nil || len(stored) != 1 || stored[0].Text != "第二个" {
 		t.Fatalf("stored: %+v %v", stored, err)
 	}
+	if cur := todoNow(e.s, "todo_a"); cur.DoneAt != nil { // an Agent's question: its supervised task goes on (#1854)
+		t.Fatalf("the task was closed: %+v", cur)
+	}
 }
 
 // A Handled press whose change can't be written is an error, not "not there": the question stays, in memory and stored. A
@@ -281,11 +284,11 @@ func TestLaterHandledStoreFailureIsNotHandled(t *testing.T) {
 	ctx := context.Background()
 	a, _, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "要不要先停写？", e.clk.Now())
 
-	e.st.failPut = errors.New("database unavailable")
+	e.st.setFailPut(errors.New("database unavailable"))
 	if ok, err := e.s.laterHandled(ctx, a.ID, e.clk.Now()); ok || err == nil {
 		t.Fatalf("not written: %v %v, want an error", ok, err)
 	}
-	e.st.failPut = nil
+	e.st.setFailPut(nil)
 	if open := e.s.laterOpen(ctx, e.clk.Now()); len(open) != 1 || open[0].ID != a.ID {
 		t.Fatalf("queue: %+v", open)
 	}
@@ -295,7 +298,7 @@ func TestLaterHandledStoreFailureIsNotHandled(t *testing.T) {
 	}
 
 	fresh := newBoardEnvOn(t, e.st)
-	e.st.failSetting = errors.New("database unavailable")
+	e.st.setFailSetting(errors.New("database unavailable"))
 	if ok, err := fresh.s.laterHandled(ctx, a.ID, e.clk.Now()); ok || err == nil {
 		t.Fatalf("not read: %v %v, want an error", ok, err)
 	}

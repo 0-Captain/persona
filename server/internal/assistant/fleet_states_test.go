@@ -1,16 +1,24 @@
 package assistant
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The finished push's decision and the unified states (fleet_push.go, fleet.go), moved from the hub's tests.
+
+// markStates is fillStateMarks with the machine's whole list.
+func (s *Service) markStates(machine string, list []proto.Session, now time.Time) {
+	s.fillStateMarks(machine, list, now, true)
+}
 
 func TestTurnTracker(t *testing.T) {
 	t0 := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
@@ -339,10 +347,50 @@ func TestMarkStatesForgetsEndedSessions(t *testing.T) {
 
 // The history keeps that a secret field was filled in, not what with; the answer itself is not changed.
 func TestRedacted(t *testing.T) {
-	r := proto.Resolution{Values: map[string]string{"password": "example-password", "name": "example"}}
-	kept := redacted(proto.Interaction{Fields: []proto.Field{{Key: "password", Secret: true}}}, r)
-	if kept.Values["password"] != "<redacted>" || kept.Values["name"] != "example" || r.Values["password"] != "example-password" {
+	r := proto.Resolution{Values: map[string]string{"code": "example-password", "api_key": "example-key", "name": "example"}}
+	kept := redacted(proto.Interaction{Fields: []proto.Field{{Key: "code", Secret: true}}}, r)
+	if kept.Values["code"] != redactedValue || kept.Values["api_key"] != redactedValue || kept.Values["name"] != "example" || r.Values["code"] != "example-password" || r.Values["api_key"] != "example-key" {
 		t.Fatal("redaction changed the answer or leaked a secret")
+	}
+}
+
+func TestRedactedText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ix   proto.Interaction
+		want string
+	}{
+		{"secret", proto.Interaction{Secret: true}, redactedValue},
+		{"secret terminal", proto.Interaction{Secret: true, Dialog: &dialogwire.Dialog{}}, redactedValue},
+		{"terminal", proto.Interaction{Dialog: &dialogwire.Dialog{}}, "synthetic input"},
+		{"ordinary", proto.Interaction{}, "synthetic input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proto.Resolution{Text: "synthetic input"}
+			if kept := redacted(tc.ix, r); kept.Text != tc.want || r.Text != "synthetic input" {
+				t.Fatal("text redaction changed the answer or kept the wrong value")
+			}
+			if kept := redacted(tc.ix, proto.Resolution{}); kept.Text != "" {
+				t.Fatal("empty text was changed")
+			}
+		})
+	}
+}
+
+func TestRedactedContent(t *testing.T) {
+	ix := proto.Interaction{Elicitation: &proto.Elicitation{RequestedSchema: json.RawMessage(`{"properties":{"code":{"format":"password"},"hidden":{"writeOnly":true},"label":{"type":"string"}}}`)}}
+	content := map[string]any{"code": "example-code", "hidden": "example-hidden", "access_token": "example-token", "label": "example", "count": float64(3), "enabled": true}
+	r := proto.Resolution{Content: content}
+	kept := redacted(ix, r)
+	want := map[string]any{"code": redactedValue, "hidden": redactedValue, "access_token": redactedValue, "label": "example", "count": float64(3), "enabled": true}
+	if !reflect.DeepEqual(kept.Content, want) || r.Content["code"] != "example-code" || r.Content["hidden"] != "example-hidden" || r.Content["access_token"] != "example-token" {
+		t.Fatal("content redaction changed the answer or kept the wrong values")
+	}
+	for _, elicitation := range []*proto.Elicitation{nil, {RequestedSchema: json.RawMessage(`invalid`)}} {
+		kept := redacted(proto.Interaction{Elicitation: elicitation}, r)
+		if kept.Content["access_token"] != redactedValue || kept.Content["label"] != "example" {
+			t.Fatal("credential names were not redacted without a valid schema")
+		}
 	}
 }
 
@@ -421,5 +469,43 @@ func TestTurnError(t *testing.T) {
 		if (got != "") != tc.cut || kind != "" {
 			t.Errorf("turnError(%s, %q) = %q, %q", tc.state, tc.text, got, kind)
 		}
+	}
+}
+
+// A live terminal row whose node kept StatusBlocked (for example, a generic dialog or approval overlay confirmed by
+// the node's screen read, or before an approval card reaches the manager) must remain StateNeedsYou in the assistant
+// even when PendingInteractions is 0 and ActivityAt keeps advancing.
+func TestDecorateInventoryPreservesNodeBlockedStatus(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+
+	makeRaw := func(status string, activityAt time.Time) proto.Session {
+		at := activityAt
+		return proto.Session{
+			SessionID: "s1", Agent: "codex", CodexRoute: "terminal", AsksRead: true,
+			Status: status, AttentionReason: "waiting",
+			Activity: "Running command", ActivityAt: &at,
+			UpdatedAt: activityAt,
+		}
+	}
+
+	// Simulate the session already being in StateNeedsYou for 20s while ActivityAt advances.
+	s.fleet.mu.Lock()
+	s.fleet.stateSince = map[[2]string]stateMark{
+		{"m1", "s1"}: {state: proto.StateNeedsYou, at: time.Now().Add(-20 * time.Second)},
+	}
+	s.fleet.mu.Unlock()
+
+	for pass := 1; pass <= 2; pass++ {
+		out := s.decorateInventory("m1", []proto.Session{makeRaw(proto.StatusBlocked, time.Now().Add(-time.Second))}, true)
+		if len(out) != 1 || out[0].State != proto.StateNeedsYou || out[0].Status != proto.StatusBlocked {
+			t.Fatalf("pass %d: got state=%s status=%s, want needs_you/blocked", pass, out[0].State, out[0].Status)
+		}
+	}
+
+	// Once the node clears stale StatusBlocked after a fresh screen read and reports StatusWorking, the row becomes working.
+	outWorking := s.decorateInventory("m1", []proto.Session{makeRaw(proto.StatusWorking, time.Now().Add(-time.Second))}, true)
+	if len(outWorking) != 1 || outWorking[0].State != proto.StateWorking || outWorking[0].Status != proto.StatusWorking {
+		t.Fatalf("node-validated working: got state=%s status=%s, want working", outWorking[0].State, outWorking[0].Status)
 	}
 }

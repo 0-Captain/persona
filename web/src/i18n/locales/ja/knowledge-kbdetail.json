@@ -31,12 +31,10 @@
   "code_dirs": "コードのフォルダー",
   "copy_path": "パスをコピー",
   "message_line": "{sender}：{text}",
-  "recording_started": "開始",
-  "recording_duration": "長さ",
-  "recording_device": "デバイス",
-  "recording_language": "言語",
-  "recording_partial": "文字起こし中です。完了後に補完されます",
-  "transcript": "文字起こし",
-  "transcript_empty": "文字起こしはまだありません",
-  "bookmark": "ブックマーク"
+  "recording_minutes": "議事録",
+  "recording_day_recap": "1日の振り返り",
+  "recording_transcript": "文字起こし",
+  "recording_photos": "写真",
+  "recording_photo_label": "写真{n}",
+  "recording_paused_module_off": "ハブのマシンで会議の録音がオフになっているため、議事録の作成と文字起こしは一時停止しています。すでに保存されている内容はそのまま閲覧できます。"
 }

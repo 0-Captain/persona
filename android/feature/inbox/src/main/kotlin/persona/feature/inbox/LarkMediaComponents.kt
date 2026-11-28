@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -29,6 +30,7 @@ import kotlinx.coroutines.delay
 import persona.core.designsystem.*
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PhIcons
+import persona.core.inbox.*
 
 /** Merge-forward card shown in message flow. */
 @Composable
@@ -48,7 +50,7 @@ fun LarkMergeForwardCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
         ) {
-            JIcon(PhIcons.ChatsCircle, modifier = Modifier.size(Tokens.Space.xl), tint = palette.accent)
+            JIcon(PhIcons.ChatsCircle, modifier = Modifier.size(Tokens.Size.iconXS), tint = palette.accent)
             Text(
                 part.title.ifBlank { stringResource(R.string.inbox_lark_forward) },
                 style = PersonaTheme.type.callout,
@@ -132,15 +134,17 @@ fun LarkForwardedSheet(
                                 )
                             }
                         }
-                        if (msg.parts.isNotEmpty()) {
-                            msg.parts.forEach { p ->
-                                when (p) {
-                                    is LarkPart.Text -> Text(p.text, style = PersonaTheme.type.body, color = palette.ink)
-                                    else -> Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
+                        ReadingContent {
+                            if (msg.parts.isNotEmpty()) {
+                                msg.parts.forEach { p ->
+                                    when (p) {
+                                        is LarkPart.Text -> Text(p.text, style = PersonaTheme.type.body, color = palette.ink)
+                                        else -> Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
+                                    }
                                 }
+                            } else {
+                                Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
                             }
-                        } else {
-                            Text(msg.text, style = PersonaTheme.type.body, color = palette.ink)
                         }
                     }
                 }
@@ -179,12 +183,16 @@ fun LarkVoiceView(
     }
 
     val shape = RoundedCornerShape(Tokens.Radius.control)
+    // The play / pause icon carries the name, not the bubble: a content description on the merging bubble would
+    // replace its merged duration text, and TalkBack would stop reading the length (#3904, #4085).
+    val voiceLabel = stringResource(R.string.inbox_lark_audio)
+    val toggleLabel = stringResource(if (isPlaying) R.string.inbox_lark_media_pause else R.string.inbox_lark_media_play)
 
     Row(
         modifier
             .clip(shape)
             .background(palette.ink.copy(alpha = 0.06f))
-            .clickable { isPlaying = !isPlaying }
+            .clickable(role = Role.Button, onClickLabel = toggleLabel) { isPlaying = !isPlaying }
             .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)
@@ -192,14 +200,15 @@ fun LarkVoiceView(
         // Play / Pause button
         Box(
             Modifier
-                .size(Tokens.Space.xxxl)
+                .size(Tokens.Space.Standard.xxl)
                 .clip(CircleShape)
                 .background(palette.accent),
             contentAlignment = Alignment.Center
         ) {
             JIcon(
                 if (isPlaying) PhIcons.Pause else PhIcons.Play,
-                modifier = Modifier.size(Tokens.Space.l),
+                contentDescription = voiceLabel,
+                modifier = Modifier.size(Tokens.Space.Standard.l),
                 tint = palette.onAccent
             )
         }
@@ -248,13 +257,18 @@ fun LarkVideoView(
         "%02d:%02d".format(s / 60, s % 60)
     }
 
+    // The play icon carries the name, not the preview: a content description on the merging preview would replace
+    // its merged duration badge, and TalkBack would stop reading the length (#3904, #4085).
+    val videoLabel = stringResource(R.string.inbox_lark_video)
+    val playLabel = stringResource(R.string.inbox_lark_media_play)
+
     Box(
         modifier
             .fillMaxWidth()
             .heightIn(min = ContentTokens.mediaPreviewMinHeight, max = ContentTokens.mediaPreviewMaxHeight)
             .clip(shape)
             .background(palette.mediaScrim)
-            .clickable(onClick = onPlay),
+            .clickable(role = Role.Button, onClickLabel = playLabel, onClick = onPlay),
         contentAlignment = Alignment.Center
     ) {
         // Play icon in center
@@ -265,7 +279,12 @@ fun LarkVideoView(
                 .background(palette.mediaControlFill),
             contentAlignment = Alignment.Center
         ) {
-            JIcon(PhIcons.Play, modifier = Modifier.size(Tokens.Space.xxl), tint = palette.onMediaBackdrop)
+            JIcon(
+                PhIcons.Play,
+                contentDescription = videoLabel,
+                modifier = Modifier.size(Tokens.Space.Standard.xl),
+                tint = palette.onMediaBackdrop
+            )
         }
 
         // Duration badge
@@ -291,10 +310,12 @@ fun LarkVideoPlayerDialog(
     onDismiss: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
+    val densities = currentTextDensities()
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        RetainedTextDensity(densities) {
         Box(Modifier.fillMaxSize().background(palette.mediaBackdrop)) {
             AndroidView(
                 factory = { ctx ->
@@ -317,6 +338,7 @@ fun LarkVideoPlayerDialog(
             ) {
                 JButton(stringResource(R.string.inbox_close), onClick = onDismiss, kind = JButtonKind.Secondary, size = JButtonSize.Small)
             }
+        }
         }
     }
 }

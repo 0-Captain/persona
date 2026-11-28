@@ -73,11 +73,15 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 	return end
 }
 
-func testNode(t *testing.T) (*Node, string) {
+func testNode(t testing.TB) (*Node, string) {
 	t.Helper()
 	home := t.TempDir()
 	n := &Node{home: home, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
-		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}}}
+		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
+		// observation with watchShell (shellsettle_test.go).
+		shellSettled: true, readyPoll: 20 * time.Millisecond}
+	t.Cleanup(n.starts.close)
 	return n, home
 }
 
@@ -96,7 +100,13 @@ func writeCodexToolLines(t *testing.T, path string, from, n int) {
 
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	waitWithin(t, 5*time.Second, what, ok)
+}
+
+// waitWithin is waitFor with its own limit, for waits on real programs (the live tests) that take longer.
+func waitWithin(t *testing.T, d time.Duration, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -213,13 +223,14 @@ func TestQuickMetaCountsBigToolResultsAsActivity(t *testing.T) {
 	}
 }
 
-// Parsed transcripts are kept for the 16 offline sessions used last; a watched one and a live one stay however old.
+// Parsed transcripts are kept for the maxFiles offline sessions used last; a watched one and a live one stay however old.
 func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	n, home := testNode(t)
 	dir := filepath.Join(home, ".claude", "projects", "-work")
 	_ = os.MkdirAll(dir, 0o700)
 	id := func(i int) string { return fmt.Sprintf("11111111-2222-3333-4444-%012d", i) }
-	for i := 0; i < 20; i++ {
+	total := maxFiles + 4
+	for i := 0; i < total; i++ {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
 	withHub(t, n)
@@ -230,7 +241,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	n.mu.Lock()
 	n.agents[id(1)] = host.Agent{}
 	n.mu.Unlock()
-	for i := 1; i < 20; i++ {
+	for i := 1; i < total; i++ {
 		if _, err := n.file(id(i)); err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +251,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	if len(n.files) != maxFiles {
 		t.Fatalf("%d parsed transcripts kept, want %d", len(n.files), maxFiles)
 	}
-	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(19)] == nil || n.files[id(2)] != nil {
+	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(total-1)] == nil || n.files[id(2)] != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
 	}
 }

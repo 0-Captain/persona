@@ -1,6 +1,5 @@
 import SwiftUI
 
-#if os(iOS) || os(visionOS)
 /// One extra entry, not a second messaging implementation: destinations are the inbox's native chat.
 struct LarkConversationsView: View {
     @Environment(AppModel.self) private var model
@@ -12,7 +11,7 @@ struct LarkConversationsView: View {
     }
 }
 
-/// The Feishu accounts on the hub's Lark gateway (docs/extensions/feishu.md「多账号」): with more than one signed in, chips over the
+/// The Feishu accounts on the hub's Lark gateway (docs/extensions/feishu.md「Multiple accounts」): with more than one signed in, chips over the
 /// list pick whose chats it shows; each account keeps its own list and cache.
 private struct LarkAccountsPage: View {
     @State private var choice: LarkAccountChoice
@@ -29,15 +28,24 @@ private struct LarkAccountsPage: View {
 private struct LarkConversationsPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
-    @Environment(\.tabIsActive) private var active
+    /// iPhone Duo's bars down the side: the shell's bar is the side rail there (`ShellSideRail`).
+    @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.scenePhase) private var phase
     @State private var store: LarkConversationsModel
-    @State private var path: [LarkConversation] = []
+    @State private var path = NavigationPath()
+    /// The personal Agents listed with the chats (`LarkAgentFeed`), while Settings › Lark › AI Assistants in Messages is on.
+    @State private var agentFeed = LarkAgentFeedModel()
+    /// The "AI Assistants" pill: the Agents alone, no Feishu chat and no paging.
+    @State private var agentsOnly = false
     @State private var query = ""
     @State private var pins = LarkPinnedInteraction()
     @State private var canExpandPins = false
     @State private var scroll = LarkConversationScroll()
     /// The end of the list (the spinner) is on screen: pages keep coming while it stays there.
     @State private var endVisible = false
+    /// State stays live across a scan's awaits, including when the shell retains a hidden tab.
+    @State private var pageVisible = false
+    @State private var sceneActive = false
     /// Pages a search has asked for since the query last changed (`searchPageLimit`).
     @State private var searchPages = 0
     var choice: LarkAccountChoice
@@ -58,7 +66,24 @@ private struct LarkConversationsPage: View {
     private var display: LarkMessageDisplay { model.hub?.larkDisplay.policy ?? .hidden }
 
     private var filtered: [LarkConversation] {
-        LarkConversationsModel.listed(store.conversations, pinned: store.pinned, query: query, more: store.nextCursor != nil)
+        LarkConversationsModel.listed(store.conversations, pinned: store.filter == .all ? store.pinned : [],
+                                     query: query, more: store.nextCursor != nil)
+    }
+
+    private var mixesAgents: Bool { LarkHomePreference.shared.agentsInMessages }
+    private var agents: [PersonalAgentSession] { mixesAgents ? agentFeed.sessions : [] }
+    private var onlyAgents: Bool { agentsOnly && !agents.isEmpty }
+
+    /// The list: the chats `filtered` gives with the Agents put in by their latest message.
+    private func feed(_ chats: [LarkConversation]) -> [LarkFeedRow] {
+        LarkAgentFeed.rows(chats: chats, loaded: store.conversations, more: store.nextCursor != nil, agents: agents,
+                           query: query, agentsOnly: onlyAgents, unreadOnly: store.filter == .unread)
+    }
+
+    /// The shelf: pinned chats and pinned Agents, on the "All" list without a search.
+    private var shelf: [LarkFeedRow] {
+        guard store.filter == .all, query.isEmpty else { return [] }
+        return LarkAgentFeed.shelf(chats: store.pinned, agents: agents, pins: PersonalAgentPrefsStore.shared.prefs.pins, agentsOnly: onlyAgents)
     }
 
     var body: some View {
@@ -71,78 +96,89 @@ private struct LarkConversationsPage: View {
                         .listRowSeparator(.hidden)
                         .themedRow()
                 }
-                if query.isEmpty, !store.pinned.isEmpty {
-                    LarkPinnedShelf(conversations: store.pinned, interaction: $pins, expandable: $canExpandPins) { path.append($0) }
+                if !shelf.isEmpty {
+                    LarkPinnedShelf(conversations: shelf, interaction: $pins, expandable: $canExpandPins) { open($0) }
+                        .id("feishu-pins")
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { scroll.shelfChanged($0) }
                         .background(LarkConversationScroll.Finder(scroll: scroll))
                         .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.page, bottom: 0, trailing: Theme.Space.page))
                         .listRowSeparator(.hidden)
                         .themedRow()
                 }
-                if store.conversations.isEmpty {
-                    empty
-                        .listRowSeparator(.hidden)
-                } else {
-                    // Once per update: with a query it filters every loaded chat (`listed`), and three places read it.
-                    let rows = filtered
-                    if store.failed {
-                        Button { Task { await store.refresh() } } label: {
-                            Label(store.needsUpgrade ? String(localized: "Update the hub to sync pinned chats · Check Again") : String(localized: "Not updated · Retry"), systemImage: Theme.Icon.retry)
-                                .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        .listRowSeparator(.hidden)
-                    }
-                    let prefetch = query.isEmpty ? rows.dropLast(Self.prefetchRows).last?.id : nil
-                    ForEach(rows) { conversation in
-                        NavigationLink(value: conversation) { LarkConversationRow(conversation: conversation, display: display) }
-                            .accessibilityIdentifier("feishu-chat-" + conversation.id)
-                            .id(conversation.id)
-                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { scroll.reader.row(conversation.id, top: $0) }
-                            .onDisappear { scroll.reader.gone(conversation.id) }
-                            .onScrollVisibilityChange(threshold: 0.01) { visible in
-                                if visible, conversation.id == prefetch { Task { await store.more() } }
-                            }
-                            .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.page, bottom: 0, trailing: Theme.Space.page))
-                            .themedRow()
-                    }
-                    if rows.isEmpty, !query.isEmpty, !searchingOn {
-                        EmptyStateView(symbol: Theme.Icon.search, title: String(localized: "No Results for “\(query)”"),
-                                       message: store.nextCursor == nil ? String(localized: "You can search chat names and recent messages. Try another word.")
-                                                                        : String(localized: "Searched the latest \(store.conversations.count) chats."))
+                Section {
+                    if onlyAgents ? !agents.contains(where: { store.filter != .unread || $0.unreadCount > 0 }) : store.conversations.isEmpty && store.nextCursor == nil && agents.isEmpty {
+                        empty
                             .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                    }
-                    if store.nextCursor != nil {
-                        Group {
-                            if store.pageFailed {
-                                Button("Retry [Lark Conversations View 8924c7]") { Task { await store.more() } }.lineLimit(1)
-                            } else if !query.isEmpty, searchPages >= Self.searchPageLimit {
-                                Button("Search Older Chats") { searchPages = 0; Task { await loadAtEnd() } }.lineLimit(1)
-                            } else {
-                                VStack(spacing: Theme.Space.xs) {
-                                    ProgressView()
-                                    if !query.isEmpty {
-                                        Text("Searched \(store.conversations.count) chats, looking further back")
-                                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, Theme.Space.s)
-                                // Loads while it is on screen and goes on while it stays there (a short search's
-                                // results leave it in view); a task keyed on the cursor ran off screen too (#1034).
-                                .onScrollVisibilityChange(threshold: 0.01) { visible in
-                                    endVisible = visible
-                                    if visible { Task { await loadAtEnd() } }
-                                }
-                                .onDisappear { endVisible = false }
+                    } else {
+                        // Once per update: with a query it filters every loaded chat (`listed`), and three places read it.
+                        let rows = feed(onlyAgents ? [] : filtered)
+                        if store.failed, !onlyAgents {
+                            Button { Task { await store.refresh() } } label: {
+                                Label(store.needsUpgrade ? String(localized: "Update the hub to sync pinned chats · Check Again") : String(localized: "Not updated · Retry"), systemImage: Theme.Icon.retry)
+                                    .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                             }
+                            .listRowSeparator(.hidden)
                         }
-                        .frame(maxWidth: .infinity)
-                        .listRowSeparator(.hidden)
+                        let prefetch = query.isEmpty && store.filter == .all && !onlyAgents ? rows.dropLast(Self.prefetchRows).last?.id : nil
+                        ForEach(rows) { row in
+                            feedLink(row)
+                                .id(row.id)
+                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { scroll.reader.row(row.id, top: $0) }
+                                .onDisappear { scroll.reader.gone(row.id) }
+                                .onScrollVisibilityChange(threshold: 0.01) { visible in
+                                    if visible, row.id == prefetch { Task { await store.more() } }
+                                }
+                                .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.page, bottom: 0, trailing: Theme.Space.page))
+                                .themedRow()
+                        }
+                        if rows.isEmpty, !query.isEmpty, !searchingOn {
+                            EmptyStateView(symbol: Theme.Icon.search, title: String(localized: "No Results for “\(query)”"),
+                                           message: store.nextCursor == nil ? String(localized: "You can search chat names and recent messages. Try another word.")
+                                                                            : String(localized: "Searched the latest \(store.conversations.count) chats."))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                        if store.nextCursor != nil, !onlyAgents {
+                            Group {
+                                if store.pageFailed {
+                                    Button("Retry [Lark Conversations View 8924c7]") { Task { await store.more() } }.lineLimit(1)
+                                } else if scansPages, searchPages >= Self.searchPageLimit {
+                                    Button(store.filter == .unread ? String(localized: "lark.filter.continue") : String(localized: "Search Older Chats")) {
+                                        searchPages = 0; endVisible = true; resumePaging()
+                                    }.lineLimit(1)
+                                    .accessibilityIdentifier("feishu-filter-continue")
+                                } else {
+                                    VStack(spacing: Theme.Space.xs) {
+                                        ProgressView()
+                                        if !query.isEmpty {
+                                            Text("Searched \(store.conversations.count) chats, looking further back")
+                                                .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, Theme.Space.s)
+                                    // Loads while it is on screen and goes on while it stays there (a short search's
+                                    // results leave it in view); a task keyed on the cursor ran off screen too (#1034).
+                                    .onScrollVisibilityChange(threshold: 0.01) { visible in
+                                        endVisible = visible
+                                        if visible { resumePaging() }
+                                    }
+                                    .onDisappear { endVisible = false }
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .listRowSeparator(.hidden)
+                        }
                     }
+                } header: {
+                    filters(proxy: proxy)
+                        .id("feishu-filters")
+                        .textCase(nil)
+                        .listRowInsets(EdgeInsets())
                 }
             }
             .listStyle(.plain)
+            .listSectionSpacing(0)
             .accessibilityIdentifier("feishu-conversations")
             .onAppear {
                 store.willChange = { [weak scroll] in scroll?.reader.willChange() }
@@ -160,42 +196,65 @@ private struct LarkConversationsPage: View {
                 if phase != .idle { scroll.reader.cancel() }
                 store.holdScrolling(phase != .idle)
                 if (phase == .tracking || phase == .interacting) && old != .tracking && old != .interacting {
-                    pins.beginDrag(scrollOffset: offset, shelfPassed: shelfPassed(offset), canExpand: canExpandPins && query.isEmpty)
+                    pins.beginDrag(scrollOffset: offset, shelfPassed: shelfPassed(offset), canExpand: store.filter == .all && canExpandPins && query.isEmpty)
                 }
                 if old == .interacting && phase != .interacting && phase != .tracking {
                     updatePins(offset)
-                    withAnimation(Theme.Motion.expand) { _ = pins.endDrag(canExpand: canExpandPins && query.isEmpty) }
+                    withAnimation(Theme.Motion.expand) { _ = pins.endDrag(canExpand: store.filter == .all && canExpandPins && query.isEmpty) }
                 } else if old == .tracking && phase != .interacting { pins.cancelDrag() }
             }
             .themedPage()
             .pageSearchable(text: $query, prompt: String(localized: "lark.searchChats", defaultValue: "Search chats", comment: "Search field over the Lark chats list"))
             .navigationTitle("Messages [Quote Views 4da199]")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(shell == nil ? .visible : .hidden, for: .navigationBar)
+            // Under the Duo's side bars Lark Settings stands with the system's items at the column's top, as on the open
+            // Duo's tab, and the rail keeps the foot for the face and the system's search (#9837); no title there.
+            .toolbar(shell == nil || railEdge != nil ? .visible : .hidden, for: .navigationBar)
+            .toolbar(removing: shell != nil && railEdge != nil ? .title : nil)
             .safeAreaInset(edge: .top, spacing: 0) {
-                if let shell { topBar(shell) }
+                if let shell, railEdge == nil { topBar(shell) }
+            }
+            .overlay {
+                if let shell, let railEdge { sideRail(shell, edge: railEdge) }
             }
             .pageToolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { openConnectionSettings() } label: { Label("Lark Settings", systemImage: Theme.Icon.settings) }
+                        .accessibilityIdentifier("feishu-settings")
                 }
             }
             }
             .navigationDestination(for: LarkConversation.self) { LarkChatView(conversation: $0, messageComposer: true) }
+            .navigationDestination(for: PersonalAgentSession.self) { PersonalAgentSessionView(session: $0).id($0.id) }
         }
-        .onChange(of: store.accountID) { _, _ in path = []; pins = LarkPinnedInteraction() }
+        .onChange(of: store.accountID) { _, _ in path = NavigationPath(); pins = LarkPinnedInteraction() }
         .onChange(of: query) { _, _ in
             pins = LarkPinnedInteraction(); scroll.resetShelf()
             searchPages = 0
-            if endVisible { Task { await loadAtEnd() } }
+            resumePaging()
         }
         // A page held for a moving list lands when it rests: the end may still be on screen and want the next one.
-        .onChange(of: store.nextCursor) { _, cursor in if cursor != nil, endVisible { Task { await loadAtEnd() } } }
-        .onChange(of: store.pinned.isEmpty) { _, empty in
+        .onChange(of: store.nextCursor) { _, cursor in if cursor != nil { resumePaging() } }
+        .onTabVisibility(appear: { pageVisible = true; resumePaging() }, disappear: { pageVisible = false })
+        .onChange(of: phase, initial: true) { _, value in
+            sceneActive = VisibleScenePolicy.permits(value)
+            resumePaging()
+        }
+        .onChange(of: shelf.isEmpty) { _, empty in
             if empty { pins = LarkPinnedInteraction(); scroll.resetShelf() }
         }
+        // The Agents and their pins, read again on the hub's `agents` events (PersonalAgentSync).
+        .tabActiveTask(id: (model.connection.shown == .online) && mixesAgents) {
+            guard mixesAgents, let api = model.hub?.api else { return }
+            async let pinsRead: Void = PersonalAgentPrefsStore.shared.load(api)
+            await agentFeed.watch(api)
+            await pinsRead
+        }
         .onDisappear { pins.cancelDrag(); store.holdScrolling(false); store.willChange = {} }
-        .onChange(of: path.isEmpty, initial: true) { _, root in shell?.feishuAtRoot = root }
+        .onChange(of: path.isEmpty, initial: true) { _, root in
+            shell?.feishuAtRoot = root
+            if root { resumePaging() }
+        }
         .tabActiveTask(id: model.connection.shown == .online) {
             let changes = LarkSync.shared.listChanges()
             async let accounts: Void = choice.load()
@@ -219,20 +278,128 @@ private struct LarkConversationsPage: View {
     }
 
     /// A search with too little to show is still reading on through older pages.
+    private var scansPages: Bool { !query.isEmpty || store.filter == .unread }
+
     private var searchingOn: Bool {
         store.nextCursor != nil && !store.pageFailed && searchPages < Self.searchPageLimit
     }
 
     /// Pages while the end of the list is on screen; a search counts its pages and stops at `searchPageLimit`.
+    private func resumePaging() {
+        guard pageVisible, sceneActive, path.isEmpty, endVisible else { return }
+        Task { await loadAtEnd() }
+    }
+
     private func loadAtEnd() async {
-        while endVisible, let cursor = store.nextCursor, !store.pageFailed, !Task.isCancelled {
-            let searching = !query.isEmpty
+        let selected = store.filter
+        while !onlyAgents, pageVisible, sceneActive, path.isEmpty, selected == store.filter, endVisible, let cursor = store.nextCursor, !store.pageFailed, !Task.isCancelled {
+            let searching = scansPages
             if searching, searchPages >= Self.searchPageLimit { return }
             await store.more()
+            guard selected == store.filter else { return }
             // Nothing new on screen yet (another request had it, or the page waits for the list to rest): the cursor's
             // change asks again.
             if store.nextCursor == cursor { return }
             if searching { searchPages += 1 }
+        }
+    }
+
+    private func select(_ filter: LarkConversationsModel.Filter, proxy: ScrollViewProxy) {
+        let wasAgents = onlyAgents
+        agentsOnly = false
+        guard filter != store.filter || wasAgents else { return }
+        searchPages = 0
+        endVisible = false
+        pins = LarkPinnedInteraction()
+        scroll.resetShelf()
+        Task {
+            await store.select(filter)
+            let top = !shelf.isEmpty ? "feishu-pins" : "feishu-filters"
+            proxy.scrollTo(top, anchor: .top)
+        }
+    }
+
+    /// The section header pins below the page bar; the pinned shelf remains ordinary scrolling content above it.
+    private func filters(proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: Theme.Space.flush) {
+            filter(.all, title: String(localized: "lark.filter.all"), proxy: proxy)
+            filter(.unread, title: String(localized: "lark.filter.unread"), proxy: proxy)
+            if !agents.isEmpty { agentsPill(proxy: proxy) }
+        }
+        .padding(.horizontal, Theme.Space.xxs)
+        .background {
+            RoundedRectangle(cornerRadius: Theme.Radius.control)
+                .fill(Theme.Fill.well)
+                .padding(.vertical, Theme.Space.sm)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Theme.Space.page)
+        .background(Theme.pageBackground)
+    }
+
+    private func filter(_ value: LarkConversationsModel.Filter, title: String, proxy: ScrollViewProxy) -> some View {
+        pill(title, selected: store.filter == value && !onlyAgents, id: value.rawValue) { select(value, proxy: proxy) }
+    }
+
+    /// "AI Assistants": the personal Agents alone (the Feishu filter underneath stays as it was).
+    private func agentsPill(proxy: ScrollViewProxy) -> some View {
+        pill(String(localized: "lark.filter.agents", defaultValue: "AI Assistants", comment: "Messages filter: only the personal AI assistants"),
+             selected: onlyAgents, id: "agents") {
+            guard !onlyAgents else { return }
+            agentsOnly = true
+            searchPages = 0
+            endVisible = false
+            pins = LarkPinnedInteraction()
+            scroll.resetShelf()
+            proxy.scrollTo(!shelf.isEmpty ? "feishu-pins" : "feishu-filters", anchor: .top)
+        }
+    }
+
+    private func pill(_ title: String, selected: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            Haptics.tap()
+        } label: {
+            Text(title)
+                .font(selected ? Theme.Font.captionStrong : Theme.Font.caption)
+                // Section headers supply a secondary foreground; explicit semantic colors keep these controls legible.
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.vertical, Theme.Space.xs)
+                .background(selected ? Theme.Fill.pressed : .clear, in: .rect(cornerRadius: Theme.Radius.control))
+                .padding(.vertical, Theme.Space.s)
+                .tapTargetHeight()
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("feishu-filter-" + id)
+    }
+
+    private func open(_ row: LarkFeedRow) {
+        switch row {
+        case .chat(let c): path.append(c)
+        case .agent(let s): path.append(s)
+        }
+    }
+
+    @ViewBuilder private func feedLink(_ row: LarkFeedRow) -> some View {
+        switch row {
+        case .chat(let c):
+            NavigationLink(value: c) { LarkConversationRow(conversation: c, display: display) }
+                .accessibilityIdentifier("feishu-chat-" + c.id)
+        case .agent(let s):
+            NavigationLink(value: s) { LarkAgentRow(session: s) }
+                .accessibilityIdentifier("feishu-agent-" + s.id)
+                .contextMenu {
+                    let pinned = PersonalAgentPrefsStore.shared.prefs.isPinned(s.id)
+                    Button(pinned ? String(localized: "lark.agent.unpin", defaultValue: "Unpin", comment: "Messages: unpin a personal AI assistant")
+                                  : String(localized: "lark.agent.pin", defaultValue: "Pin", comment: "Messages: pin a personal AI assistant to the shelf"),
+                           systemImage: pinned ? Theme.Icon.unpin : Theme.Icon.pin) {
+                        PersonalAgentPrefsStore.shared.update(model.hub?.api) { $0.togglePin(s.id) }
+                    }
+                }
         }
     }
 
@@ -253,10 +420,11 @@ private struct LarkConversationsPage: View {
             notice(String(localized: "Lark isn't connected yet"), detail: String(localized: "Connect a Lark account on the hub and your chats will show up here."), action: String(localized: "Connection Settings")) { openConnectionSettings() }
         } else if store.needsUpgrade {
             notice(String(localized: "Hub update needed"), detail: String(localized: "After updating, pinned chats show up and your current Lark account syncs."), action: String(localized: "Check Again [Lark Chat View c25fb8]")) { Task { await store.refresh() } }
-        } else if store.failed {
+        } else if store.failed || store.pageFailed {
             notice(String(localized: "Couldn't load chats"), detail: String(localized: "Check the Lark connection and try again later."), action: String(localized: "Retry [Components b8784c]")) { Task { await store.refresh() } }
         } else {
-            Text("No chats yet").font(Theme.Font.body).foregroundStyle(.secondary)
+            Text(store.filter == .unread ? String(localized: "lark.filter.empty") : String(localized: "No chats yet"))
+                .font(Theme.Font.body).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xxl)
         }
     }
@@ -270,8 +438,10 @@ private struct LarkConversationsPage: View {
         .frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xxl)
     }
 
+    /// The chat connector's page of the default assistant, whose account and switches these chats follow
+    /// (`SettingsPage.feishu`), whichever assistant is current.
     private func openConnectionSettings() {
-        model.settingsPath = NavigationPath([SettingsPage.feishu])
+        model.settingsPath = NavigationPath([SettingsPage.feishu(manager: model.settingsRoute(nil))])
         if shell != nil { model.shellSettings = true }
         else { model.selectedTab = .settings }
     }
@@ -292,5 +462,18 @@ private struct LarkConversationsPage: View {
         .padding(.horizontal, Theme.Space.l).padding(.top, Theme.Space.xxs)
         .shellTopBarScaled().modifier(ShellBarAtRest(page: 2))
     }
+
+    /// The bar as the side rail (iPhone Duo): the tab bar, the face, and under it the system's search (#9837: it lay over
+    /// Lark Settings there, which is with the page's buttons at the column's top now).
+    private func sideRail(_ shell: ShellState, edge: HorizontalEdge) -> some View {
+        @Bindable var model = model
+        return ShellSideRail(edge: edge) {
+            ShellPersonaButton(id: "feishu-sidebar") { shell.drawer.open() }
+            ShellRailSlot()
+        } switcher: {
+            ShellSwitch(tab: $model.selectedTab, axis: .vertical) { EmptyView() } workMenu: { EmptyView() }
+        }
+        .shellTopBarScaled()
+        .modifier(ShellBarAtRest(page: 2)) // ShellMovingBar stands in while the strip slides
+    }
 }
-#endif

@@ -1,7 +1,7 @@
 # /agent in Lark
 
 > **Since 2026-11-04 (#1520, extensions step 3, 3c)**: the whole path that connects Lark through the Lark gateway (the App's `/api/v1/lark/…`, the Lark sources of the Inbox and knowledge base, Moments,
-> the assistant's `ol` gate and credentials, /agent, personal Agents) is no longer in the open-source repository; it is provided by the extension that connects Lark (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md` ("Step 3")).
+> the assistant's `ol` gate and credentials, /agent, personal Agents) is no longer in the open-source repository; it is provided by the extension that connects Lark (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md` ("Step 3 plan: moving the Lark gateway into an extension")).
 > The behavior described below is provided by the extension unchanged; the hub source files mentioned here (`hub/lark*.go`, the `internal/lark` client…) have been deleted. The open-source version keeps only the official lark-cli, the Lark bot and Lark Mail.
 
 In any Lark conversation (group chat, direct chat, a topic in a topic group, a thread reply in a regular group) or in a document comment, when **I send** a message starting with `/agent`, the hub immediately starts an Agent to handle it.
@@ -12,14 +12,28 @@ The code lives in the Lark extension (formerly the hub's lark_agent.go); configu
 
 ## What counts as a request
 
-- My own message (`isMine`: sent by a person, not a bot, not recalled) that, after stripping leading @mentions, starts with the prefix (default `/agent`, case-insensitive),
-  followed by a space, newline, colon or nothing (`/agents` does not count). The text after the prefix is the request and may be empty (the Agent works out what to do from the context and the quoted message).
-- **Only my own messages**: someone else sending `/agent` does not trigger anything (the Agent runs with all my permissions: Lark, mail, all my computers).
+When the Lark extension's Agent feature is enabled, either of these triggers can make a chat message a request:
+
+- **Prefix**: after stripping leading @mentions, my message starts with the configured prefix (`agent_prefix`, default `/agent`, case-insensitive),
+  followed by a space, newline, colon or nothing (`/agents` does not count). The text after the prefix is the request and may be empty;
+  the Agent works out what to do from the context and the quoted message.
+- **Self-mention**: I @mention myself in my own chat message. The mention's user ID must match the signed-in account's user ID;
+  a display name or plain text that looks like an @mention is not proof of identity. The self-mention is removed from the request text,
+  which may be empty so the Agent can use the conversation and quoted message as context.
+- **Independent switches**: `agent_trigger_prefix` and `agent_trigger_self_mention` both default to `true`. Turning either off leaves the other available;
+  turning both off prevents new chat requests through either trigger. Changing `agent_prefix` changes only the prefix, not the self-mention trigger.
+- **Only my own messages** (`isMine`: sent by a person, not a bot, not recalled): someone else sending `/agent` or @mentioning me does not trigger anything,
+  even if their display name matches mine. The Agent runs with all my permissions: Lark, mail, all my computers.
+- A message containing both the prefix and a self-mention is handled **once**, not as two requests. The self-mention and any matched prefix are removed from the request text.
+- A request from either enabled trigger in the same topic continues the same Agent conversation; the existing `/stop` behavior is unchanged.
 - Only live events are used (the Lark gateway's `message.upserted` on `/agent/v1/events`, which carries the whole message); messages from before the hub started, or older than 10 minutes, are ignored,
   so restarts and redelivery do not answer old messages again. Each message is handled once (the Lark gateway resends the same message when it is edited or its topic gets a new reply).
-- Messages ending with the current suffix, the default suffix "🤖 AI 代答，仅供参考" or the old "🤖" are skipped (they are Agent replies, which also do not start with the prefix); a request that merely quotes these words is handled normally.
+- Messages ending with the current suffix, the default suffix "🤖 AI 代答，仅供参考" or the old "🤖" are skipped as Agent replies, even if they contain either trigger;
+  a request that merely quotes these words is handled normally.
 
-## Context handed to the Agent (`larkAgentContext`)
+Document comments still use the prefix trigger, controlled by `agent_trigger_prefix`; self-mentions trigger requests only in chat messages.
+
+## Context handed to the Agent
 
 This is the biggest difference from the listener in herdr: a request can come from anywhere and the Agent starts knowing nothing, so the hub gathers context first and puts it in the first message (`<persona-context>` tags):
 
@@ -44,7 +58,8 @@ and the tags collapse into one line next to the bubble, "Context · N items", fo
 
 ## How it runs
 
-- Like the Inbox's AI twin, it is a headless Agent in the assistant's directory (`assistant.send`), so it has all the assistant's tools. New requests open with `purpose: "lark.agent"`: configure its provider / launcher, model, and effort under **Settings › Model configuration › Lark /agent** (`docs/assistant/model-config.md`). With no newly saved override, or after restoring following, it inherits **Agents** (`agent.new`), not the main chat or old `lark_agent.launcher` / extension launcher defaults. Retired per-purpose records remain inert; only new user saves use the independent override namespace (#5921). The resolved launcher, model, and effort are passed to the node before it starts the conversation. Existing topic conversations retain their running settings; saving applies to new `/agent` conversations. The chat appears in the history of the "Persona" tab, where you can open it to see what it looked up; no "done" notification is pushed when it finishes (the result is the reply in Lark).
+- Like the Inbox's AI twin, it is a headless Agent in the assistant's directory (`assistant.send`), so it has all the assistant's tools. New requests open with `purpose: "lark.agent"`: configure its provider / launcher, model, and effort under **Settings › Model configuration › Lark /agent** (`docs/assistant/model-config.md`). With no newly saved override, or after restoring following, it inherits **Agents** (`agent.new`), not the main chat or old `lark_agent.launcher` / extension launcher defaults. Retired per-purpose records remain inert; only new user saves use the independent override namespace (#5921). The resolved launcher, model, and effort are passed to the node before it starts the conversation. An existing topic conversation follows the current binding on its next input too, including after the setting is reset to follow Agents; an explicit per-message choice still wins. A change to another execution engine preserves the conversation's identity through the durable logical-switch flow, with its original input queued behind the switch and the context handoff carried into the new segment. A running turn is not interrupted, and its permission mode is unchanged (#14750). The chat appears in the history of the "Persona" tab, under **Auto Chats › Lark /agent** (`origin: lark_agent`, `docs/protocol/protocol.md` "Origin of assistant chats"), where you can open it to see what it looked up; no "done" notification is pushed when it finishes (the result is the reply in Lark).
+  It is named like any other chat, "MMDD | kind | topic" after its first turn: the title the extension gives it ("/agent · <chat> · <request>") shows until then and is only a hint for the model (#3758, `docs/assistant/assistant.md` "Chat titles"). This needs the extension to call the hub with its own scoped token: with the hub's full token the chat counts as the user's and keeps the extension's title.
 - On receiving a request it first reacts to the message with the "OnIt" emoji, and switches it to "DONE" after replying.
 - The Agent submits its answer with the MCP tool `lark_agent_reply` (accepted only from the chat started for that request); the hub sends it with the Lark gateway's `POST /messages/:id/replies`
   (`editorType: markdown`, `replyMode: thread` inside a topic). If the turn ends before the Agent's first reply without calling the tool, the hub sends its last reply paragraph.
@@ -55,7 +70,8 @@ and the tags collapse into one line next to the bubble, "Context · N items", fo
   After the first reply, a turn that ends without calling the tool sends nothing (whether and what to send is the Agent's call). The prompt asks it to send only meaningful progress and results.
 - **Dispatched tasks**: the extension opens the chat with `report_tasks: true`. Tasks this chat dispatches with `task_plan` / `agent_start` behave like the main chat's
   "quiet tasks" (`docs/assistant/unified-entry.md`): no separate pushes; finished, waiting for the user, interrupted, failed to start are all delivered as task notices (`Reporting` in `prompts/assistant/task_notice.md`)
-  into this /agent chat (queued after the current turn if it is busy); it then sends the result to the topic with `lark_agent_reply`.
+  into this /agent chat (queued after the current turn if it is busy); it then sends the result to the topic with `lark_agent_reply`. With `assistant.agent_tasks` on, an Agent's
+  `report_to_supervisor` also returns through this chat's notice path, without adding a supervision ledger or changing these task notices.
   The registration lives in `assistant.task_reporters` in the settings table (14 days) and survives hub restarts.
 - **Stopping (#3308)**: sending `/stop` (also `/停止`, `/停`, optionally preceded by an @mention) in the request's topic, or quoting the request (or its reply), stops that request,
   even right after it was sent while the context is still being read. Only my own messages count (as with `/agent`, the request can only be mine, so the requester is me); others' are ignored, with no "not allowed" reply (replying that to a colleague in my name would be odd).
@@ -75,16 +91,10 @@ and the tags collapse into one line next to the bubble, "Context · N items", fo
 
 Model selection is stored by the manager through `GET` / `PUT /api/v1/model-config/purposes/lark.agent` (PATCH remains compatible). Read the current revision, save the selected fields, and read back `override` and `effective`. To follow Agents again, send `provider: null`, `model: null`, and `effort: null` with the current revision. This does not authorize sending Lark messages or alter the extension's trigger and reply settings.
 
-The legacy trigger configuration below illustrates the pre-extension shape; its `launcher` field no longer selects a model. Current trigger and machine settings belong to the Lark extension.
-
-```json
-"lark_agent": {
-  "enabled": true,
-  "launcher": "<your strongest launcher>",
-  "prefix": "/agent",
-  "context_messages": 40
-}
-```
+Trigger, machine and reply settings belong to the Lark extension and are kept in the hub's database, not in a file: turn /agent on and choose
+where it runs in **Settings › Extensions › <the Lark extension> › Settings** on any App or the web (its machine and launcher are picked from the hub's lists), or ask the
+assistant ("turn on /agent in Lark"), which changes them through `persona_settings` `extension.<id>` after a confirmation on the phone (`docs/extensions/extensions.md`,
+"Configuration: the form subset", #2385). The old `lark_agent` block in `hub.json` no longer takes effect.
 
 ## /agent in document comments (in the extension; formerly the hub's lark_agent_docs.go)
 
@@ -101,6 +111,16 @@ The legacy trigger configuration below illustrates the pre-extension shape; its 
 Once the extension that connects Lark through the Lark gateway is enabled, /agent is handled by the extension: the hub's own live events and /agent stop, and `lark_agent_reply` gives way to the extension's connector tool of the same name (with one extra parameter `request`: the request's message / comment id).
 The extension uses the hub's public API: `POST /api/v1/assistant/conversations` with `purpose: "lark.agent"` and the configured machine (`machine_id`) to open a chat, `POST /api/v1/sessions/{m}/{s}/messages` to continue the same topic,
 and `GET /api/v1/kb/chats/{id}/context` to get what the knowledge base knows about this conversation / project. Configuration lives in the extension (`agent`, `agent_launcher`, `agent_machine`); `lark_agent` in hub.json no longer takes effect.
+
+## Optional main-chat answers (#11130)
+
+The host offers an opt-in `mention` channel contract for the extension to adopt; this host change does not rewrite the extension's current per-request chats. With the channel's explicit `target: {kind: "main"}`, an owner's `/agent` request uses the unified `channel.receive` pipeline and the owner's main chat instead. Without that target, today's new chat per request or topic remains the default.
+
+The extension supplies `chat`, `topic`, the quoted message and gathered `context` with each request. They enter the main turn as escaped context, and the unified run reads the answer from that turn and returns it through the extension's existing `channel.send` reply path with the original request in `reply_to`. A busy main chat queues the request normally; `channel.receive` acknowledges accepted work before the model turn, while the extension remains responsible for the OnIt → DONE reactions.
+
+A mention turn is public even though it runs in main. Its localized prompt says not to reveal private context from other chats, sessions, mail or health unless the owner's request explicitly asks for the specific information, and the per-turn internal `public` marker suppresses the owner's live snapshot for that input only. It does not change the main conversation's origin or any later private turn.
+
+The main-chat receive path requires `owner: true`; a false or missing attestation is refused. Every non-owner request keeps using a separate guest conversation and never enters the owner's main chat. Proactive push/sync copies and approval fan-out are not enabled for mention channels by this contract.
 
 ## Not done yet
 

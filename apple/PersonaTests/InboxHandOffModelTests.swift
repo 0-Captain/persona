@@ -1,18 +1,26 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Hand to AI (docs/assistant/inbox.md "Item actions", #1194): Persona's main chat is the default and goes through the
-/// item's hand-off, Also Mark as Done follows the target until the user sets it, a retry of the same hand-off keeps its
-/// client id and text only while it may have gone, and an older hub gets the text as a plain message.
+/// item's hand-off, Also Mark as Done stays off for every target until the user sets it, a retry of the same hand-off
+/// keeps its client id and text only while it may have gone, and an older hub gets the text as a plain message.
 @MainActor
 struct InboxHandOffModelTests {
     private final class Calls {
         var handOffs: [(id: String, text: String, clientID: UUID)] = []
         var opened: [(key: SessionKey, text: String, clientID: UUID)] = []
         var asked: [String] = []
+        var askedClientIDs: [UUID] = []
         var started: [String] = []
-        var agents: [(key: SessionKey, text: String)] = []
+        var agents: [(key: SessionKey, text: String, markDone: Bool)] = []
+        var agentAccepted = true
+        var agentFiled = false
+        var agentError: String?
+        var agentDelay: Duration?
+        /// What `open()` went to.
+        var went: [(target: InboxHandOffModel.Target, key: SessionKey)] = []
         var done = 0
         /// What the hand-off throws first, in order; then it answers.
         var failures: [Error] = []
@@ -25,6 +33,7 @@ struct InboxHandOffModelTests {
     }
 
     private static let main = SessionKey(machineID: "server", sessionID: "main-1")
+    private static let fresh = SessionKey(machineID: "server", sessionID: "new-1")
     private static let look = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
     /// A failed retry of a hand-off already in doubt, which the same ask never hands over under a new id.
     private static let lookAgain = look + "\n" + String(localized: "To send it anyway, change the instructions or open Hand to AI again.")
@@ -36,6 +45,7 @@ struct InboxHandOffModelTests {
     private func model(_ calls: Calls, hub: APIClient? = nil) -> InboxHandOffModel {
         InboxHandOffModel(itemID: "lark:f1:11", deps: .init(
             load: { _ in
+                try Task.checkCancellation() // as URLSession does
                 if !calls.loadFailures.isEmpty { throw calls.loadFailures.removeFirst() }
                 var it = try JSON.decoder.decode(InboxItem.self, from: Data(Self.item.utf8))
                 if let p = calls.preview { it.preview = p }
@@ -47,13 +57,25 @@ struct InboxHandOffModelTests {
                 if !calls.failures.isEmpty { throw calls.failures.removeFirst() }
                 return Self.main
             },
-            openMain: { calls.opened.append(($0, $1, $2)) },
-            plainToMain: {
-                calls.asked.append($0)
+            record: { _, _, _, _, _ in },
+            showMain: { calls.opened.append(($0, $1, $2)) },
+            plainToMain: { text, clientID in
+                calls.asked.append(text)
+                calls.askedClientIDs.append(clientID)
                 if !calls.askFailures.isEmpty { throw calls.askFailures.removeFirst() }
+                return Self.main
             },
-            startNew: { calls.started.append($0) },
-            sendToAgent: { calls.agents.append(($0, $1)) },
+            startNew: {
+                calls.started.append($0)
+                return Self.fresh
+            },
+            sendToAgent: { key, text, markDone in
+                calls.agents.append((key, text, markDone))
+                if let delay = calls.agentDelay { try? await Task.sleep(for: delay) }
+                return calls.agentAccepted ? InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: calls.agentFiled) : .failed(calls.agentError)
+            },
+            waitForNewAgent: { _, _ in .sent },
+            open: { calls.went.append(($0, $1)) },
             markDone: { calls.done += 1 }))
     }
 
@@ -73,18 +95,27 @@ struct InboxHandOffModelTests {
         #expect(calls.done == 0 && calls.started.isEmpty && calls.asked.isEmpty && calls.agents.isEmpty)
     }
 
-    @Test func markAsDoneFollowsTheTargetUntilTheUserSetsIt() async {
+    @Test func markAsDoneStaysOffForEveryTargetUntilTheUserSetsIt() async {
+        let agent = SessionKey(machineID: "m", sessionID: "a")
+        for target: InboxHandOffModel.Target in [.main, .newChat, .agent(agent)] {
+            #expect(!InboxHandOffModel.marksDone(target))
+        }
+
         let m = model(Calls())
         m.target = .newChat
-        #expect(m.markDone)
-        m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
-        #expect(m.markDone)
+        #expect(!m.markDone)
+        m.target = .agent(agent)
+        #expect(!m.markDone)
         m.target = .main
         #expect(!m.markDone)
         m.setMarkDone(true)
         m.target = .newChat
         m.target = .main
         #expect(m.markDone) // the user's choice stays
+        m.setMarkDone(false)
+        m.target = .agent(agent)
+        m.target = .newChat
+        #expect(!m.markDone) // so does an explicit choice to leave the item open
 
         let calls = Calls(), checked = model(calls)
         checked.setMarkDone(true)
@@ -92,16 +123,82 @@ struct InboxHandOffModelTests {
         #expect(calls.done == 1 && calls.opened.count == 1)
     }
 
-    @Test func aNewChatAndAnAgentGetTheTextAndFileTheItem() async throws {
+    @Test func aNewChatAndAnAgentGetTheTextAndLeaveTheItemOpen() async throws {
         let calls = Calls(), m = model(calls)
         m.target = .newChat
         let started = await m.send(ask: "a")
-        #expect(started && calls.started.count == 1 && calls.done == 1 && calls.handOffs.isEmpty)
+        #expect(started && calls.started.count == 1 && calls.done == 0 && calls.handOffs.isEmpty)
         let agent = SessionKey(machineID: "m", sessionID: "a")
         m.target = .agent(agent)
         let sent = await m.send(ask: "b")
         let a = try #require(calls.agents.first)
-        #expect(sent && a.key == agent && ContextRef.parse(a.text).rest == "b" && calls.done == 2 && calls.handOffs.isEmpty)
+        #expect(sent && a.key == agent && ContextRef.parse(a.text).rest == "b" && !a.markDone && calls.done == 0 && calls.handOffs.isEmpty)
+    }
+
+    @Test func aUsersMarkAsDoneChoiceStillFilesNewChatsAndAgents() async throws {
+        let calls = Calls(), m = model(calls)
+        m.target = .newChat
+        m.setMarkDone(true)
+        let started = await m.send(ask: "a")
+        #expect(started && calls.done == 1)
+
+        let agent = SessionKey(machineID: "m", sessionID: "a")
+        m.target = .agent(agent)
+        let sent = await m.send(ask: "b")
+        let a = try #require(calls.agents.first)
+        #expect(sent && a.markDone && calls.done == 2)
+    }
+
+    @Test func handOffListsOnlyAgentsThatCanTakeAMessage() throws {
+        let good = try session("good")
+        let viewOnly = try session("view-only", viewOnly: true)
+        let offline = try session("offline", state: .offline)
+        let offlineMachine = try session("machine-offline", machine: "offline")
+        let assistant = try session("assistant", assistant: true)
+        let got = InboxHandOffModel.agents([good, viewOnly, offline, offlineMachine, assistant], limit: 8) { $0.id == "m" }
+        #expect(Set(got.map(\.sessionID)) == ["good"])
+        // A source's remembered Agent (#2121) passes the same test, so one that can't take it now counts as gone.
+        let takes = [good, viewOnly, offline, offlineMachine, assistant].map { s in InboxHandOffModel.takes(s) { $0.id == "m" } }
+        #expect(takes == [true, false, false, false, false])
+    }
+
+    @Test func aRefusedAgentSendKeepsTheItemAndSheet() async {
+        let calls = Calls(), m = model(calls)
+        calls.agentAccepted = false
+        calls.agentError = "Finish the draft on the computer first"
+        m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
+        let sent = await m.send(ask: "a")
+        #expect(!sent)
+        #expect(calls.agents.count == 1 && calls.done == 0)
+        #expect(m.sent == nil && m.error == "Finish the draft on the computer first")
+    }
+
+    @Test func anAgentSendFilesOnlyAfterItsDelayedDelivery() async throws {
+        let calls = Calls(), m = model(calls)
+        calls.agentDelay = .milliseconds(100)
+        m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
+        m.setMarkDone(true)
+        let sending = Task { await m.send(ask: "a") }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(m.sending && calls.done == 0)
+        #expect(await sending.value)
+        #expect(calls.done == 1 && m.sent?.key == SessionKey(machineID: "m", sessionID: "a"))
+    }
+
+    @Test func anAgentSendAlreadyFiledByTheOutboxDoesNotFileAgain() async {
+        let calls = Calls(), m = model(calls)
+        calls.agentFiled = true
+        m.target = .agent(SessionKey(machineID: "m", sessionID: "a"))
+        m.setMarkDone(true)
+        #expect(await m.send(ask: "a"))
+        #expect(calls.done == 0)
+    }
+
+    private func session(_ id: String, assistant: Bool = false, state: AgentState = .working, viewOnly: Bool = false, machine: String = "m") throws -> Session {
+        let source = viewOnly ? #","source_kind":"runtime","capabilities":{"read":true,"send":false}"# : ""
+        return try JSON.decoder.decode(Session.self, from: Data("""
+        {"machine_id":"\(machine)","session_id":"\(id)","title":"\(id)","cwd":"/tmp","status":"idle","state":"\(state.rawValue)","assistant":\(assistant)\(source)}
+        """.utf8))
     }
 
     @Test func aRetryKeepsTheClientIDOnlyWhileTheHandOffMayHaveGone() async {
@@ -172,7 +269,7 @@ struct InboxHandOffModelTests {
         let calls = Calls(), m = model(calls)
         calls.failures = [APIError(status: 503, message: "node offline", fields: ["code": "node_unreachable", "delivered": "none"])]
         _ = await m.send(ask: "a")
-        #expect(m.error == "node offline")
+        #expect(m.error == String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep."))
         _ = await m.send(ask: "a")
         let ids = calls.handOffs.map(\.clientID)
         #expect(ids.count == 2 && ids[0] != ids[1])
@@ -204,7 +301,7 @@ struct InboxHandOffModelTests {
         let c = Calls(), fresh = model(c)
         c.failures = [APIError(status: 502, message: "context canceled", fields: ["code": "internal"])]
         _ = await fresh.send(ask: "a")
-        #expect(fresh.error == "context canceled")
+        #expect(fresh.error?.contains("HTTP 502") == true && fresh.error?.contains("context canceled") == false)
         _ = await fresh.send(ask: "a")
         #expect(c.handOffs.count == 2 && c.handOffs[0].clientID != c.handOffs[1].clientID)
     }
@@ -243,7 +340,8 @@ struct InboxHandOffModelTests {
         }
         let went = await m.send(ask: "a")
         #expect(went && errors == [String(localized: "It may have reached the computer already. Check the chat before sending it again."),
-                                   String(localized: "Can't reach the hub"), nil, "offline", Self.lookAgain])
+                                   String(localized: "Can't reach the hub"), nil,
+                                   String(localized: "The assistant is offline or restarting. Try again shortly."), Self.lookAgain])
         #expect(calls.handOffs.count == 6 && Set(calls.handOffs.map(\.clientID)).count == 1 && calls.opened.count == 1)
     }
 
@@ -275,6 +373,7 @@ struct InboxHandOffModelTests {
         calls.askFailures = [URLError(.timedOut)]
         let first = await m.send(ask: "a")
         #expect(!first && m.error == look && calls.asked.count == 1)
+        #expect(calls.askedClientIDs == [calls.handOffs[0].clientID])
         let second = await m.send(ask: "a")
         #expect(!second && m.error == Self.lookAgain && calls.asked.count == 1)
         #expect(calls.handOffs.count == 2 && calls.handOffs[0].clientID == calls.handOffs[1].clientID)
@@ -329,18 +428,21 @@ struct InboxHandOffModelTests {
         #expect(calls.handOffs.count == 6 && Set(calls.handOffs.map(\.clientID)).count == 1)
     }
 
-    /// Loading the item sent nothing: a timeout or a proxy's 5xx says the hub is out of reach, not to look in the chat.
-    @Test func aFailedLoadSaysTheHubIsOutOfReach() async {
+    /// Loading sent nothing. A gateway response is not evidence of a network outage or an uncertain send.
+    @Test func aFailedLoadPreservesTheFailureKind() async {
         let calls = Calls(), m = model(calls)
-        let hub = String(localized: "Can't reach the hub")
         calls.loadFailures = [URLError(.timedOut), APIError(status: 502, message: "Bad Gateway"),
-                              APIError(status: 404, message: "no such item", fields: ["code": "not_found"])]
+                              APIError(status: 404, message: "no such item", fields: ["code": "not_found"]),
+                              APIError(status: 503, message: "Request failed", fields: ["code": "assistant_offline"]),
+                              URLError(.notConnectedToInternet)]
         var errors: [String?] = []
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             _ = await m.send(ask: "a")
             errors.append(m.error)
         }
-        #expect(errors == [hub, hub, "no such item"] && calls.handOffs.isEmpty)
+        #expect(errors == [String(localized: "The request timed out. Try again later."), "Bad Gateway", "no such item",
+                           String(localized: "The assistant is offline or restarting. Try again shortly."),
+                           String(localized: "Can't reach the hub")] && calls.handOffs.isEmpty)
         let went = await m.send(ask: "a")
         #expect(went && calls.handOffs.count == 1)
     }
@@ -357,7 +459,7 @@ struct InboxHandOffModelTests {
         c.failures = [APIError(status: 405, message: "Method Not Allowed")]
         c.askFailures = [APIError(status: 503, message: "Persona is offline", fields: ["code": "assistant_offline"])]
         let wentAnyway = await checked.send(ask: "a")
-        #expect(!wentAnyway && c.done == 0 && checked.error == "Persona is offline")
+        #expect(!wentAnyway && c.done == 0 && checked.error == String(localized: "The assistant is offline or restarting. Try again shortly."))
         c.failures = [APIError(status: 405, message: "Method Not Allowed")]
         _ = await checked.send(ask: "a")
         #expect(c.done == 1 && c.asked.count == 2 && c.handOffs[0].clientID != c.handOffs[1].clientID)
@@ -405,5 +507,241 @@ struct InboxHandOffModelTests {
         """)
         let answer = try await hub.client.inboxHandoff("lark:f1:11", text: "看看", clientID: UUID())
         #expect(answer.session == Self.main && answer.item == nil)
+    }
+
+    // MARK: The detail page's bar (InboxHandOffBar)
+
+    @Test func sendingMovesNothingAndOpenGoesWhereItWent() async {
+        let calls = Calls(), m = model(calls)
+        #expect(await m.send(ask: "a"))
+        #expect(calls.went.isEmpty)
+        m.open()
+        #expect(calls.went.count == 1 && calls.went[0].target == .main && calls.went[0].key == Self.main)
+
+        m.target = .newChat
+        #expect(await m.send(ask: "b"))
+        m.open()
+        #expect(calls.went.last?.target == .newChat && calls.went.last?.key == Self.fresh)
+
+        let agent = SessionKey(machineID: "m", sessionID: "a")
+        m.target = .agent(agent)
+        #expect(await m.send(ask: "c"))
+        m.open()
+        #expect(calls.went.last?.target == .agent(agent) && calls.went.last?.key == agent && calls.went.count == 3)
+    }
+
+    /// The Mac sheet (#5921): a send opens nothing while the sheet is up; once it has closed, where it went opens once.
+    @Test func aSendFromTheSheetOpensOnlyOnceTheSheetHasClosed() async {
+        let calls = Calls(), m = model(calls)
+        m.target = .newChat
+        #expect(await m.send(ask: "a"))
+        m.openWhenClosed()
+        #expect(calls.went.isEmpty && m.opensWhenClosed)
+        m.closed()
+        #expect(calls.went.count == 1 && calls.went[0].target == .newChat && calls.went[0].key == Self.fresh)
+        m.closed() // a second disappearance opens nothing more
+        #expect(calls.went.count == 1 && !m.opensWhenClosed)
+    }
+
+    @Test func aSheetClosedWithoutASendOpensNothing() async {
+        let calls = Calls(), m = model(calls)
+        m.closed() // Cancel
+        calls.failures = [APIError(status: 400, message: "no")]
+        #expect(!(await m.send(ask: "a")))
+        m.openWhenClosed() // nothing went, so nothing is waiting
+        m.closed() // Cancel after the error
+        #expect(calls.went.isEmpty && !m.opensWhenClosed)
+    }
+
+    @Test func aFailedSendHasNowhereToOpen() async {
+        let calls = Calls(), m = model(calls)
+        calls.failures = [APIError(status: 400, message: "no")]
+        #expect(!(await m.send(ask: "a")))
+        m.open()
+        #expect(calls.went.isEmpty && m.sent == nil && m.lastAsk == "a")
+    }
+
+    @Test func undoInTheWindowSendsNothing() async throws {
+        let calls = Calls(), m = model(calls)
+        m.queue(ask: "a", after: .seconds(60))
+        #expect(m.queued == "a")
+        #expect(m.undo() == "a")
+        #expect(m.queued == nil && m.undo() == nil)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(calls.handOffs.isEmpty && calls.done == 0)
+    }
+
+    @Test func aQueuedAskGoesWhenTheWindowRunsOut() async throws {
+        let calls = Calls(), m = model(calls)
+        m.queue(ask: "a", after: .milliseconds(10))
+        for _ in 0..<200 where calls.handOffs.isEmpty || m.sending { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(calls.handOffs.count == 1 && ContextRef.parse(calls.handOffs[0].text).rest == "a")
+        #expect(m.queued == nil && m.sent?.key == Self.main && calls.went.isEmpty)
+    }
+
+    @Test func viewSendsTheQueuedAskAtOnceAndOnlyOnce() async throws {
+        let calls = Calls(), m = model(calls)
+        m.queue(ask: "a", after: .milliseconds(30))
+        #expect(await m.sendQueued())
+        #expect(!(await m.sendQueued()))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(calls.handOffs.count == 1 && m.queued == nil)
+    }
+
+    @Test func aNewAskReplacesTheQueuedOne() async throws {
+        let calls = Calls(), m = model(calls)
+        m.queue(ask: "a", after: .seconds(60))
+        m.queue(ask: "b", after: .milliseconds(10))
+        for _ in 0..<200 where calls.handOffs.isEmpty || m.sending { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(calls.handOffs.count == 1 && ContextRef.parse(calls.handOffs[0].text).rest == "b")
+    }
+
+    @Test func theTargetIsRememberedAsAString() {
+        let agent = SessionKey(group: "work", machineID: "m", sessionID: "a")
+        for t: InboxHandOffModel.Target in [.main, .newChat, .agent(agent), .agent(SessionKey(machineID: "m", sessionID: "b"))] {
+            #expect(InboxHandOffModel.Target(stored: t.stored) == t)
+        }
+        #expect(InboxHandOffModel.Target(stored: "") == .main)
+        #expect(InboxHandOffModel.Target(stored: "agent:nonsense") == .main)
+    }
+
+    @Test func theChipsAsksAreTheSheetsPresets() {
+        #expect(InboxAsk.allCases.count == 3)
+        #expect(Set(InboxAsk.allCases.map(\.ask)).count == 3)
+        #expect(Set(InboxAsk.allCases.map(\.title)).count == 3)
+    }
+}
+
+/// The live Agent path through AppModel and the real outbox: a wait is not a final failure, and a later refusal keeps
+/// the hub's reason. FakeHub records every request and its operation id.
+@MainActor
+@Suite(.serialized)
+struct InboxHandOffDeliveryTests {
+    private let key = SessionKey(machineID: "m", sessionID: "handoff-delivery")
+
+    private func model(_ hub: FakeHub, folder: URL? = nil) -> AppModel {
+        let model = AppModel(stateFolder: folder ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.linksUpForTests = true
+        let json = #"{"machine_id":"m","session_id":"handoff-delivery","title":"t","cwd":"/tmp/p","status":"idle","state":"working"}"#
+        let session = try! JSON.decoder.decode(Session.self, from: Data(json.utf8))
+        model.applySessions([MachineRef(group: "", id: "m"): [session]])
+        return model
+    }
+
+    @Test func waitingThenDeliveredUsesOnePendingMessageAndOneID() async throws {
+        let hub = FakeHub()
+        let path = "/api/v1/sessions/m/\(key.sessionID)/messages"
+        var calls = 0
+        hub.on("POST", path) { _ in
+            calls += 1
+            if calls == 1 { throw URLError(.timedOut) }
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        let model = model(hub)
+        defer { model.outboxRetry.values.forEach { $0.cancel() } }
+        var result: InboxHandOffModel.AgentSendResult?
+        let sending = Task { @MainActor in result = await model.sendForHandOff(key, text: "context") }
+        for _ in 0..<300 where model.chat(key).pending.first?.state != .waiting { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(model.chat(key).pending.first?.state == .waiting)
+        #expect(result == nil && calls == 1, "waiting completed the hand-off before delivery")
+
+        model.flushOutbox()
+        for _ in 0..<300 where result == nil { try await Task.sleep(for: .milliseconds(10)) }
+        sending.cancel()
+        let delivered = try #require(result, "the outbox's delivery did not finish the hand-off")
+        #expect(delivered.delivered)
+        let requests = hub.sent("POST", path)
+        #expect(requests.count == 2)
+        #expect(Set(requests.map { $0.headers[OpRetry.header] ?? "" }).count == 1)
+        let pendingID = try #require(model.chat(key).pending.first).id.uuidString
+        #expect(requests.first?.headers[OpRetry.header]?.caseInsensitiveCompare(pendingID) == .orderedSame)
+        #expect(model.chat(key).pending.first?.state == .sent)
+    }
+
+    @Test func aRestoredWaitingHandOffFilesWhenItsRetryIsDelivered() async throws {
+        let hub = FakeHub()
+        let path = "/api/v1/sessions/m/\(key.sessionID)/messages"
+        var calls = 0
+        hub.on("POST", path) { _ in
+            calls += 1
+            if calls == 1 { throw URLError(.timedOut) }
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let first = model(hub, folder: folder)
+        var firstFilings: [PendingMessage.InboxHandOff] = []
+        first.inboxHandOffDoneForTests = { firstFilings.append($0) }
+        let item = try JSON.decoder.decode(InboxItem.self, from: Data(#"{"id":"mail:a:1","source":"mail","kind":"mail","account":"a","account_name":"A","title":"t","preview":"p","count":1,"manager":"mgr"}"#.utf8))
+        let sending = Task { @MainActor in _ = await first.sendForHandOff(key, text: "context", item: item, file: true) }
+        for _ in 0..<300 where first.chat(key).pending.first?.state != .waiting { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(first.chat(key).pending.first?.state == .waiting)
+        sending.cancel()
+        first.saveOutbox()
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(firstFilings.isEmpty)
+        first.outboxRetry.values.forEach { $0.cancel() }
+
+        let restored = model(hub, folder: folder)
+        var filings: [PendingMessage.InboxHandOff] = []
+        restored.inboxHandOffDoneForTests = { filings.append($0) }
+        restored.restoreOutbox()
+        #expect(restored.chat(key).pending.first?.inboxHandOff?.itemID == "mail:a:1")
+        restored.flushOutbox()
+        for _ in 0..<300 where filings.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        restored.outboxRetry.values.forEach { $0.cancel() }
+        #expect(filings.count == 1)
+        #expect(filings.first?.itemID == "mail:a:1" && filings.first?.manager == "mgr" && filings.first?.filed == true)
+        #expect(restored.chat(key).pending.first?.state == .sent)
+        let requests = hub.sent("POST", path)
+        #expect(requests.count == 2)
+        #expect(Set(requests.map { ($0.headers[OpRetry.header] ?? "").lowercased() }).count == 1)
+    }
+
+    @Test func aRefusalReturnsTheComputersReason() async throws {
+        let hub = FakeHub()
+        let path = "/api/v1/sessions/m/\(key.sessionID)/messages"
+        hub.on("POST", path) { _ in
+            throw APIError(status: 409, message: "Finish the draft on the computer first",
+                           fields: ["code": "input_draft", "delivered": "none"])
+        }
+        let result = await model(hub).sendForHandOff(key, text: "context")
+        #expect(!result.delivered)
+        #expect(result.error?.contains("Finish the draft on the computer first") == true)
+    }
+}
+
+extension InboxHandOffDeliveryTests {
+    @Test func aQueuedHandOffFilesOnItsSourcePairingAfterSwitchingToTheAgentsHub() async throws {
+        let source = FakeHub(url: "https://inbox.example"), destination = FakeHub(url: "https://agent.example")
+        let path = "/api/v1/inbox/same-id/done"
+        source.on("POST", path, json: #"{"ok":true}"#)
+        destination.on("POST", path, json: #"{"ok":true}"#)
+        let first = PairedHub(id: "source", config: source.client.config, group: "")
+        let second = PairedHub(id: "destination", config: destination.client.config, group: "g2")
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.registry = HubRegistry(hubs: [first, second])
+        model.hubGroup = "g2"
+        model.linkHooksForTests = (transport: try #require(source.client.transport), socket: { SyncSocket() })
+        model.buildLinks()
+        defer { for link in model.links { link.live.disconnect() } }
+        try #require(model.link("g2")).transportForTests = destination.client.transport
+        var message = PendingMessage(text: "Pass it on", images: [])
+        message.inboxHandOff = .init(itemID: "same-id", manager: "owner", sourceGroup: "", sourcePairing: "source")
+        let restored = try JSON.decoder.decode(PendingMessage.self, from: JSON.encoder.encode(message))
+        let target = SessionKey(group: "g2", machineID: "m", sessionID: "agent")
+        #expect(model.completeInboxHandOff(target, restored))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while source.sent("POST", path).isEmpty && destination.sent("POST", path).isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(source.sent("POST", path).map { $0.headers[APIClient.managerHeader] } == ["owner"])
+        #expect(destination.sent("POST", path).isEmpty)
+
+        let legacy = try JSON.decoder.decode(PendingMessage.InboxHandOff.self, from: Data(#"{"itemID":"same-id","filed":false}"#.utf8))
+        #expect(legacy.filingGroup(in: model.registry, destination: "g2") == nil)
+        #expect(legacy.filingGroup(in: HubRegistry(hubs: [second]), destination: "g2") == "g2")
+        #expect(restored.inboxHandOff?.filingGroup(in: HubRegistry(hubs: [second]), destination: "g2") == nil)
     }
 }

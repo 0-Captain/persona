@@ -35,9 +35,9 @@ func TestExtensionIdentityKeepsModelPurposeWithoutModelCalls(t *testing.T) {
 	if len(calls()) != 0 {
 		t.Fatal("identity preference test called a model")
 	}
-	out, handled, err := s.modelsRequest(context.Background(), assistantwire.MethodExtensionIdentity, json.RawMessage(`{}`))
-	if !handled || err != nil || out.(map[string]bool)["supported"] != true {
-		t.Fatalf("identity capability: %v %v %v", out, handled, err)
+	out, handled, err := s.modelsRequest(t.Context(), assistantwire.MethodExtensionIdentity, json.RawMessage(`{"future":true}`))
+	if data, marshalErr := json.Marshal(out); !handled || err != nil || marshalErr != nil || string(data) != `{"supported":true}` {
+		t.Fatalf("identity capability: %s, handled %v, error %v, marshal error %v", data, handled, err, marshalErr)
 	}
 }
 
@@ -243,6 +243,38 @@ func TestExtensionCompleteRefusesBadParams(t *testing.T) {
 	}
 }
 
+func TestModelRPCDecodingCompatibility(t *testing.T) {
+	s, _, _ := extensionModelService(t, "ok")
+	for _, tc := range []struct{ method, params, message string }{
+		{assistantwire.MethodModelsExtensionComplete, `{"extension":1}`, `no extension`},
+		{assistantwire.MethodModelsExtensionComplete, `{"extension":"kb-curator"}`, `params are required`},
+		{assistantwire.MethodModelsExtensionComplete, `{"extension":"kb-curator","params":{"future":true}}`, `json: unknown field "future"`},
+		{assistantwire.MethodModelsPurposeComplete, ``, `EOF`},
+		{assistantwire.MethodModelsPurposeComplete, `{"purpose":"subscription.recipe","future":true}`, `json: unknown field "future"`},
+	} {
+		out, handled, err := s.modelsRequest(t.Context(), tc.method, json.RawMessage(tc.params))
+		var wireErr *rpc.Error
+		if !handled || out != nil || !errors.As(err, &wireErr) || wireErr.Code != bus.CodeInvalidParams || wireErr.Message != "model.complete: "+tc.message {
+			t.Errorf("%s %s: reply %v, handled %v, error %v", tc.method, tc.params, out, handled, err)
+		}
+	}
+	_, handled, err := s.modelsRequest(t.Context(), assistantwire.MethodModelsExtensionComplete,
+		json.RawMessage(`{"extension":"kb-curator","future":true,"params":{"messages":[{"role":"user","content":"example"}]}}`))
+	if !handled || err != nil {
+		t.Fatalf("extension envelope with an unknown field: handled %v, error %v", handled, err)
+	}
+}
+
+func TestModelsUsableRejectsMalformedParams(t *testing.T) {
+	s, _, _ := modelService(t)
+	out, handled, err := s.modelsRequest(t.Context(), assistantwire.MethodModelsUsable, json.RawMessage(`{"purpose":`))
+	var wireErr *rpc.Error
+	if !handled || out != nil || !errors.As(err, &wireErr) || wireErr.Code != bus.CodeInvalidParams ||
+		wireErr.Message != "models.usable: unexpected end of JSON input" {
+		t.Fatalf("models.usable: reply %v, handled %v, error %v", out, handled, err)
+	}
+}
+
 func TestExtensionCompleteWithNothingToCall(t *testing.T) {
 	s, f, calls := extensionModelService(t, "ok")
 	if _, err := completeAs(s, "other", `{"messages":[{"role":"user","content":"a"}]}`); rpcCode(err) != assistantwire.CodeModelUnavailable {
@@ -293,6 +325,14 @@ func TestExtensionCompleteRespectsAHeldConnection(t *testing.T) {
 	if sent != 1 {
 		t.Fatalf("sent %d times while held", sent)
 	}
+	// A later fake model may get this same loopback address after the listener closes.
+	other := newFakeHub()
+	other.fakeModel(t)
+	next := other.hello.Models.AI
+	next.BaseURL = srv.URL
+	if ai.Held(next) != nil {
+		t.Fatal("an independent model fixture inherited the previous account's quota hold")
+	}
 }
 
 func TestReplySchemaSubset(t *testing.T) {
@@ -327,5 +367,77 @@ func TestReplySchemaSubset(t *testing.T) {
 	}
 	if _, err := decodeReply("没有 JSON"); err == nil {
 		t.Fatal("no JSON decoded")
+	}
+}
+
+// The manager's own calls (models.purpose_complete): only its built-in purposes, on Information processing's model,
+// with model.complete's schema check and retry.
+func TestPurposeCompleteRunsTheManagersPurposeOnInformationProcessing(t *testing.T) {
+	s, f, calls := extensionModelService(t, `{"tool":"x"`, `{"tool":"list","args":{}}`)
+	call := func(purpose string, params assistantwire.ModelCompleteParams) (assistantwire.ModelCompleteResult, error) {
+		raw, _ := json.Marshal(assistantwire.PurposeComplete{Purpose: purpose, Params: params})
+		out, ok, err := s.modelsRequest(context.Background(), assistantwire.MethodModelsPurposeComplete, raw)
+		var res assistantwire.ModelCompleteResult
+		if !ok {
+			return res, errors.New("not answered")
+		}
+		if err != nil {
+			return res, err
+		}
+		b, _ := json.Marshal(out)
+		_ = json.Unmarshal(b, &res)
+		return res, nil
+	}
+	params := assistantwire.ModelCompleteParams{System: "pick a tool", Messages: []assistantwire.ModelMessage{{Role: "user", Content: "tools"}},
+		JSONSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"}},"required":["tool","args"]}`),
+		Label:      "subscription pick"}
+	p := purposeOf(t, s, assistantwire.PurposeSubscriptionRecipe)
+	if p.CategoryID != "kb" || p.Kind != "api" || p.Effective.Model != "kb-model" || p.Name != "订阅方式起草" {
+		t.Fatalf("purpose %+v", p)
+	}
+	res, err := call(assistantwire.PurposeSubscriptionRecipe, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.JSON) != `{"args":{},"tool":"list"}` || res.Usage.Requests != 2 {
+		t.Fatalf("result %+v %s", res, res.JSON)
+	}
+	if c := calls(); len(c) != 2 || c[0].Model != "kb-model" || !strings.Contains(c[0].System, "pick a tool") || len(c[1].Messages) != 3 {
+		t.Fatalf("upstream got %+v", c)
+	}
+	for _, purpose := range []string{"kb", "assistant", "extension.kb-curator", ""} {
+		if _, err := call(purpose, params); rpcCode(err) != bus.CodeInvalidParams {
+			t.Errorf("purpose %q: %v", purpose, err)
+		}
+	}
+	if _, err := call(assistantwire.PurposeSubscriptionRecipe, assistantwire.ModelCompleteParams{}); rpcCode(err) != bus.CodeInvalidParams {
+		t.Fatalf("no messages: %v", err)
+	}
+	if len(calls()) != 2 {
+		t.Fatal("a refused call went out")
+	}
+	// models.usable names what it runs on, for the consent before a sample goes there.
+	usable := func() string {
+		raw, _ := json.Marshal(map[string]string{"purpose": assistantwire.PurposeSubscriptionRecipe})
+		out, ok, err := s.modelsRequest(context.Background(), assistantwire.MethodModelsUsable, raw)
+		if !ok || err != nil {
+			t.Fatalf("models.usable: %v %v", ok, err)
+		}
+		reply, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(reply)
+	}
+	provider, _ := json.Marshal(mc(s.lang(context.Background()), "provider_legacy_kb"))
+	if got, want := usable(), `{"usable":true,"provider":`+string(provider)+`,"model":"kb-model"}`; got != want {
+		t.Fatalf("models.usable = %s, want %s", got, want)
+	}
+	f.hello.Models.AI = ai.Config{}
+	if _, err := call(assistantwire.PurposeSubscriptionRecipe, params); rpcCode(err) != assistantwire.CodeModelUnavailable {
+		t.Fatalf("nothing set up: %v", err)
+	}
+	if got := usable(); got != `{"usable":false}` {
+		t.Fatalf("models.usable with nothing set up: %s", got)
 	}
 }

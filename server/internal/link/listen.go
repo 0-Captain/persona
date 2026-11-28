@@ -22,11 +22,14 @@ import (
 	"unicode"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-// The passive listener (docs/operations/link.md "Passive mode"): TLS with the connector's own identity, three endpoints and nothing
-// else. Pairing trades a one-time code for the hub's credential (its hash is kept); info and stream need that
-// credential; a stream is joined to the resident node's socket byte for byte, as active mode's streams are.
+// The passive listener (docs/operations/link.md "Passive mode"): TLS with the connector's own identity, four endpoints and nothing
+// else. Pairing trades a one-time code for the hub's credential (its hash is kept); info, attention and stream need
+// that credential; a stream is joined to the resident node's socket byte for byte, as active mode's streams are.
 
 // errBadCode: the pairing code is wrong, ran out or was used.
 var errBadCode = errors.New("bad pairing code")
@@ -58,6 +61,8 @@ type passive struct {
 	// handlers: the streams' handlers still running (serve waits for them when it stops).
 	handlers sync.WaitGroup
 
+	// syncMu serializes reading link.json and applying it to s.cfg (lock order: syncMu -> mu).
+	syncMu  sync.Mutex
 	mu      sync.Mutex
 	cfg     Passive
 	streams map[*pstream]struct{}
@@ -69,9 +74,23 @@ type passive struct {
 	seenSaid time.Time
 	// node: whether the last stream got through to the resident node (online | offline), and why not.
 	node, nodeErr string
+	// attention: the paired hub's latest "Needs you" summary (POST ConnectorAttentionPath), dropped with its
+	// credential or once the hub stopped coming in (attentionStale).
+	attention *Attention
 	// logged, suppressed: refusals are logged at most every refusalLog.
 	logged     time.Time
 	suppressed int
+
+	// testAfterPairUpdate, when non-nil in tests, runs in pair after Update releases
+	// the file lock and before syncing in-memory config.
+	testAfterPairUpdate func()
+	// testReadConfig, when non-nil in tests, replaces Read inside syncFromDisk.
+	testReadConfig func(string) (*Config, error)
+	// testAfterKeepNameUpdate, when non-nil in tests, runs in keepMachineName
+	// after Update releases the file lock and before acquiring s.mu.
+	testAfterKeepNameUpdate func()
+	// testDialNode, when non-nil in tests, overrides dialing the resident node socket in stream.
+	testDialNode func() (net.Conn, error)
 }
 
 // pstream is a stream from the hub to the resident node.
@@ -94,10 +113,11 @@ func runPassive(ctx context.Context, o Options, rep *reporter) {
 	}
 	var b backoff
 	for ctx.Err() == nil {
+		was := stampOf(o.Path) // a change from here on (another port, say) cuts the waits below short
 		c, err := Read(o.Path)
 		if err != nil {
 			rep.set(func(s *Status) { *s = Status{State: "waiting", Error: err.Error()} })
-			o.wait(ctx, b.next())
+			o.wait(ctx, b.next(), was)
 			continue
 		}
 		p := Passive{}
@@ -108,21 +128,21 @@ func runPassive(ctx context.Context, o Options, rep *reporter) {
 		id, err := loadIdentity(TLSDir(o.Path), time.Now())
 		if err != nil {
 			rep.set(func(s *Status) {
-				*s = Status{State: "waiting", Listen: listen, Error: "连接器的 TLS 身份：" + err.Error()}
+				*s = Status{State: "waiting", Listen: listen, Error: defaultText("link-errors.tls_identity", i18n.Args{"error": err})}
 			})
-			o.wait(ctx, b.next())
+			o.wait(ctx, b.next(), was)
 			continue
 		}
-		ln, err := net.Listen("tcp", listen)
+		ln, err := osproc.Listen("tcp", listen)
 		if err != nil {
 			wait := b.next()
 			retry := time.Now().Add(wait)
 			o.Logf("passive: listen %s: %v; next attempt in %s", listen, err, wait.Round(time.Second))
 			rep.set(func(s *Status) {
 				*s = Status{State: "waiting", Listen: listen, Machine: p.Machine, HubName: p.HubName, MachineName: p.MachineName, Retry: &retry,
-					Error: listen + "：" + describeListen(err)}
+					Error: defaultText("link-errors.listen_failed", i18n.Args{"listen": listen, "error": describeListen(err)})}
 			})
-			o.wait(ctx, wait)
+			o.wait(ctx, wait, was)
 			continue
 		}
 		b = backoff{}
@@ -135,11 +155,11 @@ func runPassive(ctx context.Context, o Options, rep *reporter) {
 func describeListen(err error) string {
 	switch {
 	case errors.Is(err, os.ErrPermission):
-		return "没有权限（1024 以下的端口要 root）"
+		return defaultText("link-errors.listen_permission")
 	case errors.Is(err, syscall.EADDRINUSE), strings.Contains(err.Error(), "address already in use"), strings.Contains(err.Error(), "Only one usage"):
-		return "端口被占用了"
+		return defaultText("link-errors.listen_in_use")
 	case errors.Is(err, syscall.EADDRNOTAVAIL), strings.Contains(err.Error(), "assign requested address"):
-		return "本机没有这个地址"
+		return defaultText("link-errors.listen_address_missing")
 	}
 	return err.Error()
 }
@@ -191,13 +211,7 @@ func (s *passive) serve(ctx context.Context, ln net.Listener) {
 	s.mu.Unlock()
 	o.Logf("passive: listening on %s (connector %s)", s.listen, s.id.fp)
 	s.report()
-	stamp := func() time.Time {
-		if fi, err := os.Stat(o.Path); err == nil {
-			return fi.ModTime()
-		}
-		return time.Time{}
-	}
-	was := stamp()
+	was := stampOf(o.Path)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for running := true; running; {
@@ -211,26 +225,22 @@ func (s *passive) serve(ctx context.Context, ln net.Listener) {
 			s.mu.Unlock()
 			s.report()
 		case <-tick.C:
-			now := stamp()
+			s.dropStaleAttention(time.Now())
+			now := stampOf(o.Path)
 			if now.Equal(was) {
 				continue
 			}
 			was = now
-			c, err := Read(o.Path)
-			if err != nil || c.CurrentMode() != ModePassive {
+			modeOK, addr, err := s.syncFromDisk(nil, listenAddr)
+			if err != nil || !modeOK {
 				running = false // Run's watcher ends ctx as well
 				continue
 			}
-			p := Passive{}
-			if c.Passive != nil {
-				p = *c.Passive
-			}
-			if p.ListenAddr() != listenAddr {
-				o.Logf("passive: moving from %s to %s", listenAddr, p.ListenAddr())
+			if addr != listenAddr {
+				o.Logf("passive: moving from %s to %s", listenAddr, addr)
 				running = false
 				continue
 			}
-			s.setConfig(p)
 		}
 	}
 	s.mu.Lock()
@@ -262,14 +272,140 @@ func (s *passive) config() Passive {
 // longer the one end.
 func (s *passive) setConfig(p Passive) {
 	s.mu.Lock()
+	s.setConfigLocked(p)
+	s.reportLocked()
+	s.mu.Unlock()
+}
+
+func (s *passive) setConfigLocked(p Passive) bool {
+	changed := !samePassive(s.cfg, p)
+	if !p.Paired() || p.TokenSHA256 != s.cfg.TokenSHA256 {
+		if s.attention != nil {
+			s.attention = nil // another hub's, or none's
+			changed = true
+		}
+	}
 	s.cfg = p
 	for st := range s.streams {
 		if !p.Paired() || st.token != p.TokenSHA256 {
 			st.end(closeCredential, "credential replaced")
 		}
 	}
+	return changed
+}
+
+type pairSync struct {
+	paired     Passive
+	prevPaired bool
+	prevToken  string
+	from       string
+}
+
+// syncFromDisk reloads passive mode's config from link.json under syncMu so concurrent pair()
+// calls and serve()'s config watcher cannot roll s.cfg backward to a stale snapshot. When ps
+// is non-nil, lastSeen/from are updated only if the latest on-disk config still holds that pairing;
+// if Read hits a transient non-ErrNotExist error after pair()'s Update, ps.paired is applied only
+// while s.cfg still matches the exact pre-pair credential state, so a concurrent newer pairing can
+// never be rolled back while the previous credential is still revoked immediately.
+// When expectedListen is non-empty and the mode ended or listen address moved, s.cfg is left
+// untouched so serve() shuts down streams with closeStopping.
+func (s *passive) syncFromDisk(ps *pairSync, expectedListen string) (modeOK bool, listenAddr string, err error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	read := Read
+	if s.testReadConfig != nil {
+		read = s.testReadConfig
+	}
+	c, err := read(s.o.Path)
+	if err != nil {
+		if expectedListen == "" {
+			if errors.Is(err, os.ErrNotExist) {
+				s.mu.Lock()
+				if !samePassive(s.cfg, Passive{}) || s.attention != nil {
+					s.cfg, s.attention = Passive{}, nil
+					s.reportLocked()
+				}
+				s.mu.Unlock()
+			} else if ps != nil {
+				s.o.Logf("passive: reload after pair: %v", err)
+				s.mu.Lock()
+				matchesPrePair := (ps.prevPaired && s.cfg.Paired() && s.cfg.TokenSHA256 == ps.prevToken) ||
+					(!ps.prevPaired && !s.cfg.Paired())
+				if matchesPrePair {
+					changed := s.setConfigLocked(ps.paired)
+					if !s.seenLocked(ps.from) && changed {
+						s.reportLocked()
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+		return false, "", err
+	}
+	if c.CurrentMode() != ModePassive {
+		if expectedListen == "" {
+			s.mu.Lock()
+			if !samePassive(s.cfg, Passive{}) || s.attention != nil {
+				s.cfg, s.attention = Passive{}, nil
+				s.reportLocked()
+			}
+			s.mu.Unlock()
+		}
+		return false, "", nil
+	}
+	cur := Passive{}
+	if c.Passive != nil {
+		cur = *c.Passive
+	}
+	listenAddr = cur.ListenAddr()
+	if expectedListen != "" && listenAddr != expectedListen {
+		return true, listenAddr, nil
+	}
+	s.mu.Lock()
+	changed := s.setConfigLocked(cur)
+	if ps != nil && samePairing(cur, ps.paired) {
+		if !s.seenLocked(ps.from) && changed {
+			s.reportLocked()
+		}
+	} else if changed {
+		s.reportLocked()
+	}
 	s.mu.Unlock()
-	s.report()
+	return true, listenAddr, nil
+}
+
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
+func samePairCode(a, b *PairCode) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.SHA256 == b.SHA256 && a.Expires.Equal(b.Expires)
+}
+
+func samePassive(a, b Passive) bool {
+	return a.Listen == b.Listen &&
+		a.HubID == b.HubID &&
+		a.HubName == b.HubName &&
+		a.Machine == b.Machine &&
+		a.MachineName == b.MachineName &&
+		a.TokenSHA256 == b.TokenSHA256 &&
+		sameTimePtr(a.PairedAt, b.PairedAt) &&
+		samePairCode(a.Code, b.Code)
+}
+
+func samePairing(cur, paired Passive) bool {
+	return cur.Paired() &&
+		cur.TokenSHA256 == paired.TokenSHA256 &&
+		cur.HubID == paired.HubID &&
+		cur.HubName == paired.HubName &&
+		cur.Machine == paired.Machine &&
+		sameTimePtr(cur.PairedAt, paired.PairedAt)
 }
 
 // report says what the listener is doing: connected while a stream is open, else listening (paired) or unpaired.
@@ -282,7 +418,7 @@ func (s *passive) report() {
 func (s *passive) reportLocked() {
 	now := time.Now()
 	st := Status{Listen: s.listen, Machine: s.cfg.Machine, HubName: s.cfg.HubName, MachineName: s.cfg.MachineName, Addrs: s.addrs,
-		Node: s.node, NodeError: s.nodeErr}
+		Node: s.node, NodeError: s.nodeErr, Attention: s.attention}
 	if !s.lastSeen.IsZero() {
 		seen := s.lastSeen
 		st.LastSeen, st.From = &seen, s.from
@@ -314,12 +450,20 @@ func (s *passive) seen(r *http.Request) {
 	from := remoteHost(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.seenLocked(from)
+}
+
+// seenLocked updates lastSeen/from under s.mu and reports status when the source
+// changed or it has not reported lately, returning whether it reported.
+func (s *passive) seenLocked(from string) bool {
 	now := time.Now()
 	changed := from != s.from
 	s.lastSeen, s.from = now, from
 	if changed || now.Sub(s.seenSaid) > 30*time.Second {
 		s.reportLocked()
+		return true
 	}
+	return false
 }
 
 func (s *passive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +472,8 @@ func (s *passive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.pair(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == ConnectorInfoPath:
 		s.info(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == ConnectorAttentionPath:
+		s.takeAttention(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == ConnectorStreamPath:
 		s.stream(w, r)
 	default: // nothing else is here: no shell, no files, no forwarding
@@ -355,7 +501,7 @@ func (s *passive) admit(w http.ResponseWriter, r *http.Request) (key string, ok 
 	key = sourceKey(remoteIP(r))
 	if wait := s.lim.retry(key, time.Now()); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(max(1, int((wait+time.Second-1)/time.Second))))
-		writeError(w, http.StatusTooManyRequests, "rate_limited", "认证失败太多次，稍后再试")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", defaultText("link-peer.rate_limited"))
 		return key, false
 	}
 	return key, true
@@ -398,6 +544,22 @@ func maskSource(ip netip.Addr) string {
 	return netip.PrefixFrom(ip, bits).Masked().String()
 }
 
+// wrongCredential answers a request without the paired hub's credential.
+var wrongCredential = defaultText("link-peer.wrong_credential")
+
+// authorized admits r when it carries the paired hub's credential, and answers it otherwise (429 blocked, 401 refused).
+func (s *passive) authorized(w http.ResponseWriter, r *http.Request) (Passive, bool) {
+	key, ok := s.admit(w, r)
+	if !ok {
+		return Passive{}, false
+	}
+	p, ok := s.credential(r)
+	if !ok {
+		s.refuse(w, r, key, "unauthorized", wrongCredential)
+	}
+	return p, ok
+}
+
 // credential is the paired hub's part of link.json when r carries its credential.
 func (s *passive) credential(r *http.Request) (Passive, bool) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -427,28 +589,31 @@ func (s *passive) pair(w http.ResponseWriter, r *http.Request) {
 	}
 	var req pairRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, pairBodyMax)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "要一个 JSON：{code, token, machine, hub_id, hub_name}")
+		writeError(w, http.StatusBadRequest, "bad_request", defaultText("link-peer.pair_json_required"))
 		return
 	}
 	machine, hubID, hubName := clipText(req.Machine, 128), clipText(req.HubID, 128), clipName(req.HubName)
 	switch {
 	case strings.TrimSpace(req.Code) == "":
-		writeError(w, http.StatusBadRequest, "bad_request", "没有 code")
+		writeError(w, http.StatusBadRequest, "bad_request", defaultText("link-peer.code_required"))
 		return
 	case !goodToken(req.Token):
-		writeError(w, http.StatusBadRequest, "bad_request", "token 要 32 到 512 个可打印的 ASCII 字符，不含空白")
+		writeError(w, http.StatusBadRequest, "bad_request", defaultText("link-peer.token_invalid"))
 		return
 	case machine == "":
-		writeError(w, http.StatusBadRequest, "bad_request", "没有 machine（hub 给这台电脑的机器 id）")
+		writeError(w, http.StatusBadRequest, "bad_request", defaultText("link-peer.machine_required"))
 		return
 	}
 	now := time.Now()
 	var paired Passive
+	var prevPaired bool
+	var prevToken string
 	err := Update(s.o.Path, func(c *Config) error {
 		p := c.Passive
 		if c.CurrentMode() != ModePassive || p == nil || p.Code == nil || !now.Before(p.Code.Expires) || !sameHash(req.Code, p.Code.SHA256) {
 			return errBadCode
 		}
+		prevPaired, prevToken = p.Paired(), p.TokenSHA256
 		at := now.UTC()
 		p.HubID, p.HubName, p.Machine, p.TokenSHA256, p.PairedAt, p.Code = hubID, hubName, machine, hashHex(req.Token), &at, nil
 		p.MachineName = clipName(req.MachineName)
@@ -457,16 +622,23 @@ func (s *passive) pair(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case errors.Is(err, errBadCode):
-		s.refuse(w, r, key, "bad_code", "配对码不对、过期了或者已经用过：在这台电脑上重新 persona-link pair --listen")
+		s.refuse(w, r, key, "bad_code", defaultText("link-peer.bad_code"))
 		return
 	case err != nil:
 		s.o.Logf("passive: pairing: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal", "存不下配对结果")
+		writeError(w, http.StatusInternalServerError, "internal", defaultText("link-peer.pair_save_failed"))
 		return
 	}
 	s.o.Logf("passive: paired with hub %q (%s) as %q, from %s", hubName, hubID, machine, maskSource(remoteIP(r)))
-	s.setConfig(paired) // the streams of a hub paired before end now
-	s.seen(r)
+	if s.testAfterPairUpdate != nil {
+		s.testAfterPairUpdate()
+	}
+	_, _, _ = s.syncFromDisk(&pairSync{
+		paired:     paired,
+		prevPaired: prevPaired,
+		prevToken:  prevToken,
+		from:       remoteHost(r),
+	}, "") // streams of a hub paired before end now; never roll back a newer link.json
 	writeJSON(w, http.StatusOK, map[string]string{"version": s.o.Version})
 }
 
@@ -498,44 +670,127 @@ func clipText(s string, n int) string {
 }
 
 func (s *passive) info(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.admit(w, r)
+	p, ok := s.authorized(w, r)
 	if !ok {
 		return
 	}
-	p, ok := s.credential(r)
-	if !ok {
-		s.refuse(w, r, key, "unauthorized", "凭据不对：这台电脑只认配对它的那台 hub")
+	keptName, err := s.keepMachineName(p, r.Header.Get(MachineNameHeader))
+	if errors.Is(err, errPairedAgain) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", wrongCredential)
 		return
 	}
-	s.seen(r)
-	s.keepMachineName(p, r.Header.Get(MachineNameHeader))
-	writeJSON(w, http.StatusOK, map[string]string{"machine": p.Machine, "version": s.o.Version})
+	info := ConnectorInfo{Machine: p.Machine, Version: s.o.Version, Features: []string{FeatureAttention}}
+	from := remoteHost(r)
+	s.mu.Lock()
+	if !s.cfg.Paired() || s.cfg.TokenSHA256 != p.TokenSHA256 {
+		// Another hub paired (or pairing was cleared) while keepMachineName ran.
+		s.mu.Unlock()
+		writeError(w, http.StatusUnauthorized, "unauthorized", wrongCredential)
+		return
+	}
+	nameChanged := keptName != "" && s.cfg.MachineName != keptName
+	if nameChanged {
+		s.cfg.MachineName = keptName
+	}
+	if s.attention != nil {
+		info.AttentionRev = s.attention.Rev
+	}
+	if !s.seenLocked(from) && nameChanged {
+		s.reportLocked()
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, info)
+}
+
+// ConnectorInfo is GET ConnectorInfoPath's answer: which computer pairing named and which build, what this connector
+// takes besides streams (FeatureAttention), and the Rev of the summary it holds, so the hub posts one again whenever
+// they differ (a post that failed, a connector that restarted). Older connectors answer only machine and version, and
+// older managers read only those.
+type ConnectorInfo struct {
+	Machine      string   `json:"machine"`
+	Version      string   `json:"version"`
+	Features     []string `json:"features,omitempty"`
+	AttentionRev string   `json:"attention_rev,omitempty"`
+}
+
+// attentionStale is how long a summary is kept after the paired hub last came in: four of its 30 s info reads (a
+// setting). A hub that stopped coming in may have answered the cards meanwhile; it posts the summary again when it
+// comes back. A variable so that tests can shrink it.
+var attentionStale = 2 * time.Minute
+
+// takeAttention is POST ConnectorAttentionPath: the paired hub's "Needs you" summary, kept for the status.
+func (s *passive) takeAttention(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authorized(w, r)
+	if !ok {
+		return
+	}
+	// One JSON object and nothing after it but white space, the whole body within the cap: a second value, anything
+	// else or a body over the cap is refused, however short the first object.
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, AttentionBodyMax))
+	var a Attention
+	err := dec.Decode(&a)
+	if err == nil {
+		if err = dec.Decode(&json.RawMessage{}); err == io.EOF {
+			err = nil
+		} else if err == nil {
+			err = errors.New("more than one value")
+		}
+	}
+	if err != nil || a.Rev == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "want one attention object with its rev, at most 64 KiB")
+		return
+	}
+	from := remoteHost(r)
+	s.mu.Lock()
+	if !s.cfg.Paired() || s.cfg.TokenSHA256 != p.TokenSHA256 {
+		// Another hub paired while the body came in: this summary went with the old credential (setConfig).
+		s.mu.Unlock()
+		writeError(w, http.StatusUnauthorized, "unauthorized", wrongCredential)
+		return
+	}
+	attnChanged := s.attention == nil || s.attention.Rev != a.Rev
+	if attnChanged {
+		s.attention = &a
+	}
+	if !s.seenLocked(from) && attnChanged {
+		s.reportLocked()
+	}
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// dropStaleAttention forgets the summary once the paired hub has not come in for attentionStale.
+func (s *passive) dropStaleAttention(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attention != nil && now.Sub(s.lastSeen) > attentionStale {
+		s.attention = nil
+		s.reportLocked()
+	}
 }
 
 // keepMachineName keeps what the paired hub calls this computer (MachineNameHeader, escaped) in link.json, when it
-// changed.
-func (s *passive) keepMachineName(p Passive, escaped string) {
+// changed. It returns the persisted name when updated, or errPairedAgain if link.json no longer holds p's credential.
+func (s *passive) keepMachineName(p Passive, escaped string) (string, error) {
 	raw, err := url.QueryUnescape(escaped)
 	name := clipName(raw)
 	if err != nil || name == "" || name == p.MachineName {
-		return
+		return "", nil
 	}
-	var kept Passive
 	err = Update(s.o.Path, func(c *Config) error {
 		if c.Passive == nil || c.Passive.TokenSHA256 != p.TokenSHA256 {
 			return errPairedAgain
 		}
 		c.Passive.MachineName = name
-		kept = *c.Passive
 		return nil
 	})
 	if err != nil {
-		return
+		return "", err
 	}
-	s.mu.Lock()
-	s.cfg = kept
-	s.mu.Unlock()
-	s.report()
+	if s.testAfterKeepNameUpdate != nil {
+		s.testAfterKeepNameUpdate()
+	}
+	return name, nil
 }
 
 func isUpgrade(r *http.Request) bool {
@@ -555,34 +810,43 @@ func isUpgrade(r *http.Request) bool {
 // stream joins a WebSocket from the hub to the resident node: the node's socket first, so that a node that is not
 // running is a 503 with the reason rather than a stream that ends at once.
 func (s *passive) stream(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.admit(w, r)
+	p, ok := s.authorized(w, r)
 	if !ok {
-		return
-	}
-	p, ok := s.credential(r)
-	if !ok {
-		s.refuse(w, r, key, "unauthorized", "凭据不对：这台电脑只认配对它的那台 hub")
 		return
 	}
 	if !isUpgrade(r) {
-		writeError(w, http.StatusBadRequest, "bad_request", "要 WebSocket 升级")
+		writeError(w, http.StatusBadRequest, "bad_request", defaultText("link-peer.websocket_required"))
 		return
 	}
-	s.seen(r)
-	node, err := net.DialTimeout("unix", s.o.Target, 2*time.Second)
+	from := remoteHost(r)
+	var node net.Conn
+	var err error
+	if s.testDialNode != nil {
+		node, err = s.testDialNode()
+	} else {
+		node, err = net.DialTimeout("unix", s.o.Target, 2*time.Second)
+	}
 	if err != nil {
 		msg := nodeMissing(runtime.GOOS, s.o.Target).Error() // how this OS runs it, as in active mode (#3723)
 		s.mu.Lock()
+		if !s.cfg.Paired() || s.cfg.TokenSHA256 != p.TokenSHA256 {
+			// Another hub paired (or pairing was cleared) while dialing the resident node.
+			s.mu.Unlock()
+			writeError(w, http.StatusUnauthorized, "unauthorized", wrongCredential)
+			return
+		}
 		s.node, s.nodeErr = "offline", msg
+		s.lastSeen, s.from = time.Now(), from
 		s.reportLocked()
 		s.mu.Unlock()
 		writeError(w, http.StatusServiceUnavailable, "node_unavailable", msg)
 		return
 	}
 	defer node.Close()
-	// Compressed like active mode's streams and the ssh connections before them: node traffic is JSON. No Origin check
-	// (InsecureSkipVerify): the credential is a header no browser page can set, as on the hub's own link endpoints.
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionContextTakeover})
+	// Compressed like active mode's streams and the ssh connections before them: node traffic is JSON, each message on
+	// its own (StreamCompression). No Origin check (InsecureSkipVerify): the credential is a header no browser page can
+	// set, as on the hub's own link endpoints.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: StreamCompression})
 	if err != nil {
 		return
 	}
@@ -591,7 +855,7 @@ func (s *passive) stream(w http.ResponseWriter, r *http.Request) {
 	defer nc.Close()
 	var once sync.Once
 	finished := make(chan struct{})
-	st := &pstream{token: p.TokenSHA256, since: time.Now(), from: remoteHost(r)}
+	st := &pstream{token: p.TokenSHA256, since: time.Now(), from: from}
 	st.end = func(code websocket.StatusCode, reason string) {
 		once.Do(func() {
 			go func() {
@@ -617,6 +881,7 @@ func (s *passive) stream(w http.ResponseWriter, r *http.Request) {
 	s.handlers.Add(1)
 	defer s.handlers.Done()
 	s.node, s.nodeErr = "online", ""
+	s.lastSeen, s.from = time.Now(), from
 	s.reportLocked()
 	s.mu.Unlock()
 	s.o.Logf("passive: stream from %s", maskSource(remoteIP(r)))

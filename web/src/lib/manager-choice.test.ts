@@ -7,7 +7,7 @@ import {
   chooseManager, conversationManager, defaultKnown, defaultManager, fromDefaultManager, fromShownManager, itemHeaders, managerHeaderFor, noteConversation, noteItemManager,
   onDefaultManager, ownedSub, ownerHeaders, parseOwnedSub, pinManager, resetManagerChoice, setRosterDefault, settleRosterDefault, shownManager, withManager,
 } from "./manager-choice";
-import { groupByManager, lastSyncedText, managerOrder, multiManager, offlineManagerOf, ownerIn, type ManagerList } from "./managers";
+import { lastSyncedText, managerOrder, multiManager, offlineManagerOf, ownerIn, type ManagerList } from "./managers";
 
 afterEach(() => resetManagerChoice());
 
@@ -30,6 +30,11 @@ describe("the manager the assistant page shows", () => {
     expect(managerHeaderFor("/assistant/conversations")).toBe("m-1");
     expect(managerHeaderFor("/assistant?archived=1")).toBe("m-1");
     expect(managerHeaderFor("/assistant/tasks/t1/run")).toBe("m-1");
+    // the new-chat page's token calendar is the current assistant's computers' (#9506); the island's totals are not
+    expect(managerHeaderFor("/usage/days?days=280")).toBe("m-1");
+    expect(managerHeaderFor("/usage/hours")).toBe("m-1");
+    expect(managerHeaderFor("/usage")).toBeUndefined();
+    expect(managerHeaderFor("/usage/windows")).toBeUndefined();
     // the health page has no switcher; others go by ownership
     expect(managerHeaderFor("/assistant?space=health")).toBeUndefined();
     expect(managerHeaderFor("/assistant/memory?space=health")).toBeUndefined();
@@ -77,6 +82,19 @@ describe("whose a request is", () => {
     setRosterDefault("m-1"); // m-1 became the default after the list was read
     expect(managerHeaderFor("/inbox/x/done")).toBeUndefined();
     expect(managerHeaderFor("/inbox/y/done")).toBe("assistant");
+  });
+
+  it("routes todos under /todos/:id and sub-routes to their noted manager", () => {
+    resetManagerChoice();
+    noteItemManager("/todos/t1", "assistant"); // default manager
+    noteItemManager("/todos/t2", "m-2");       // non-default manager
+    expect(managerHeaderFor("/todos/t2")).toBe("m-2");
+    expect(managerHeaderFor("/todos/t2/retry")).toBe("m-2");
+    expect(managerHeaderFor("/todos/t2/accept")).toBe("m-2");
+    expect(managerHeaderFor("/todos/t2/decisions")).toBe("m-2");
+    expect(managerHeaderFor("/todos/t2/agents/box/s1")).toBe("m-2");
+    expect(managerHeaderFor("/todos/t1")).toBeUndefined();
+    expect(managerHeaderFor("/todos/t1/retry")).toBeUndefined();
   });
 
   it("one conversation's routes go to its manager, never to the page's pick", () => {
@@ -223,20 +241,13 @@ describe("grouping by manager", () => {
     expect(multiManager(null)).toBe(false);
     expect(multiManager({ default: "assistant", managers: [ROSTER.managers[0], ROSTER.managers[3]] })).toBe(false);
     expect(multiManager(ROSTER)).toBe(true);
-    expect(groupByManager([{ id: "x" }], { default: "assistant", managers: [ROSTER.managers[0]] }, () => undefined)).toBeNull();
   });
 
-  it("the default first, then the roster's order, empty groups left out, unknown and none to the default", () => {
+  it("the default first, then the roster's order; none and unknown are the default's", () => {
     const list = { ...ROSTER, default: "m-1" };
     expect(managerOrder(list).map((m) => m.id)).toEqual(["m-1", "assistant", "m-2"]);
-    const items = [{ id: "a", manager: "assistant" }, { id: "b" }, { id: "c", manager: "m-2" }, { id: "d", manager: "m-9" }, { id: "e", manager: "m-1" }];
-    const groups = groupByManager(items, list, (x) => x.manager)!;
-    expect(groups.map((g) => [g.manager.id, g.items.map((x) => x.id)])).toEqual([
-      ["m-1", ["b", "d", "e"]],
-      ["assistant", ["a"]],
-      ["m-2", ["c"]],
-    ]);
     expect(ownerIn(list, undefined)).toBe("m-1");
+    expect(ownerIn(list, "m-9")).toBe("m-1");
     expect(ownerIn(list, "m-3")).toBe("m-1"); // still installing: nothing of its own is shown yet
   });
 
@@ -270,12 +281,7 @@ describe("api", () => {
       await api("/machines");
       // picking it also reads its page again (lib/store.ts)
       expect(seen).toEqual(["GET /assistant null", "GET /assistant m-1", "POST /assistant/conversations m-1", "GET /machines null"]);
-      // the health space stays the default manager's whatever the pick (docs/assistant/health.md): its list and a new conversation
-      seen.length = 0;
-      const { startHealthConversation } = await import("../views/health/reports");
-      await api("/assistant?space=health");
-      await startHealthConversation({ prompt: "x" }).catch(() => {});
-      expect(seen).toEqual(["GET /assistant?space=health null", "POST /assistant/conversations?space=health null"]);
+      // the health space's own requests: modules/health/reports.manager.test.ts
     } finally {
       globalThis.fetch = real;
     }

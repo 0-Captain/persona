@@ -14,6 +14,15 @@ type BackgroundTask struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// RunID: a workflow's run ("wf_…"), the key of its entry in Session.Workflows.
 	RunID string `json:"run_id,omitempty"`
+	// Status / EndedAt / ExitCode are set on retained entries in Session.BackgroundEnded(), never on running ones.
+	Status   string     `json:"status,omitempty"`
+	EndedAt  *time.Time `json:"ended_at,omitempty"`
+	ExitCode *int       `json:"exit_code,omitempty"`
+	// MovedFromForeground: a shell whose foreground command hit Claude Code's timeout and was moved to the background
+	// ("Command did not complete within its 120s timeout and was moved to the background"), not one the agent started
+	// there or the user backgrounded by hand. A command the turn meant to wait for and could not is the likeliest to
+	// hang (a cmp reading stdin, #16418), so the node judges it stalled sooner. Absent from older nodes (false).
+	MovedFromForeground bool `json:"moved_from_foreground,omitempty"`
 }
 
 // Workflow is a Claude Code workflow run (the Workflow tool): a script that drives many agents in the background and
@@ -38,18 +47,20 @@ type Workflow struct {
 	// AgentsStarted counts the agents it started so far (the total is not known before it ends: scripts fan out as
 	// they go), AgentsDone those that returned, AgentsFailed those the journal says failed (not counted as done; absent
 	// from older nodes, which counted them as done), AgentsRunning those still at it. Agents stopped when the run ended
-	// are none of the three.
+	// are none of the three. A retried agent counts once, as its latest attempt: the attempts it replaced are in no
+	// count, PhaseStats or Agents (#2323; older nodes counted each, running until the run ended).
 	AgentsStarted int        `json:"agents_started"`
 	AgentsDone    int        `json:"agents_done"`
 	AgentsFailed  int        `json:"agents_failed,omitempty"`
 	AgentsRunning int        `json:"agents_running"`
-	Tokens        int        `json:"tokens,omitempty"` // sum of each agent's latest usage, not cumulative usage
-	Calls         int        `json:"calls,omitempty"`  // all agents' tool calls, before Agents is capped
+	Tokens        int        `json:"tokens,omitempty"` // sum of each agent's latest usage, not cumulative usage; replaced attempts too
+	Calls         int        `json:"calls,omitempty"`  // all agents' tool calls, before Agents is capped; replaced attempts too
 	StartedAt     time.Time  `json:"started_at"`
 	EndedAt       *time.Time `json:"ended_at,omitempty"`   // nil while it runs
 	UpdatedAt     time.Time  `json:"updated_at,omitempty"` // its last sign of life (journal or an agent's transcript)
 	Error         string     `json:"error,omitempty"`      // a failed or killed run's error, first line
-	// Agents are its agents in the order they started (at most WorkflowAgentsMax, the latest kept).
+	// Agents are its agents in the order they started (at most WorkflowAgentsMax, the latest kept); a retried one is
+	// listed as its latest attempt, where that attempt started.
 	Agents []WorkflowAgent `json:"agents,omitempty"`
 }
 
@@ -120,4 +131,9 @@ type Subagent struct {
 	LastText  string        `json:"last_text,omitempty"`
 	Steps     int           `json:"steps,omitempty"`     // tool calls it made
 	LastTool  *WorkflowTool `json:"last_tool,omitempty"` // its latest tool call: what it is doing now while it runs
+	// Model is the model it ran on, its latest reply's in its own transcript (never <synthetic>), not the one its
+	// Agent call asked for (#5030).
+	Model string `json:"model,omitempty"`
+	// Tokens is its latest reply's context plus output tokens, as a workflow agent's (WorkflowAgent.Tokens).
+	Tokens int `json:"tokens,omitempty"`
 }

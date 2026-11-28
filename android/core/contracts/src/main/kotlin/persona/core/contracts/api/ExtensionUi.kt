@@ -12,6 +12,17 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import persona.core.contracts.generated.ExtensionGauge
+import persona.core.contracts.generated.ExtensionGraphEdge
+import persona.core.contracts.generated.ExtensionGraphNode
+import persona.core.contracts.generated.ExtensionMapLink
+import persona.core.contracts.generated.ExtensionMapMarker
+import persona.core.contracts.generated.ExtensionMapRoute
+import persona.core.contracts.generated.ExtensionMapViewport
+import persona.core.contracts.generated.ExtensionSceneCamera
+import persona.core.contracts.generated.ExtensionSceneLabel
+import persona.core.contracts.generated.ExtensionScenePin
+import persona.core.contracts.generated.ExtensionSceneShape
 
 /**
  * An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): the extension never runs code in the app; it answers with a
@@ -40,6 +51,13 @@ interface ExtensionUi {
         extension: String, ui: String, action: String, context: ExtensionUiContext? = null, state: String? = null,
         values: Map<String, String>? = null,
     ): ExtensionUiResult
+
+    /**
+     * `GET /api/v1/extensions/{id}/-/image/{token}` (UI version 6): a picture an extension serves itself (`ui.image`), at
+     * the [path] the hub wrote into the view for its `ref`. Only that hub-signed path is fetched with the device's
+     * credentials; an extension's `url` never is. A path that has expired (410) throws [ExtensionImageExpired].
+     */
+    suspend fun uiImage(path: String): ByteArray = throw UnsupportedOperationException("uiImage")
 }
 
 /**
@@ -88,6 +106,13 @@ data class ExtensionUiContext(
     val locale: String? = null,
     val platform: String? = null,
     @SerialName("ui_version") val uiVersion: Int? = null,
+    /**
+     * Inbox Sources only (#5278, #5661): the assistant's display name, the one the composer shows ("Ask {name}…").
+     * Sent even when empty (`""`): the key says this app opens Set Up with …. Never set for an extension.
+     */
+    val assistant: String? = null,
+    /** Components this client cannot draw even when it supports the rest of the UI version. */
+    val unsupported: List<String>? = null,
 )
 
 /**
@@ -106,7 +131,10 @@ data class ExtensionView(
     val filter: ExtensionViewFilter? = null,
     /** UI version 4: tabs on top; choosing one sends its action with `{name: value}` (and `q`). */
     val tabs: ExtensionViewTabs? = null,
-    /** UI version 4: `split` puts the sections of the `side` pane beside the rest where there is room, above them folded where not. */
+    /**
+     * UI version 4: `split` puts the sections of the `side` pane beside the rest where there is room, above them folded where not.
+     * UI version 8: `columns` draws a page's sections as cards side by side where there is room, one column on a phone.
+     */
     val layout: String? = null,
     /** UI version 5: the pending review's bar at the page's foot. */
     val review: ExtensionViewReview? = null,
@@ -165,7 +193,23 @@ data class ExtensionViewSection(
     /** UI version 4: `side` in a split view (the file tree); else the main pane. */
     val pane: String? = null,
     @Serializable(with = LenientItemsSerializer::class) val items: List<ExtensionViewItem> = emptyList(),
+    /** UI version 7: the section's key in a native stream (its node, which a press on its link or "Load more" names). */
+    val key: String? = null,
+    // UI version 8 (#9158, docs/extensions/extensions.md "UI version 8")
+    /** `full`: in a columns view the card takes the whole row; else one column. Other layouts ignore it. */
+    val span: String? = null,
+    /** One of the fixed icons, before the title, in [iconColor] (a named colour; it never colours text). */
+    val icon: String? = null,
+    @SerialName("icon_color") val iconColor: String? = null,
+    /** A link beside the title, pressed as a row's action is. */
+    val link: ExtensionViewSectionLink? = null,
+    /** 1 to 3: how many rows sit side by side on a wide screen; one on a narrow one and when absent. */
+    val columns: Int? = null,
 )
+
+/** A link beside a section's title (UI version 8): its words (1 to 40) and the action pressing it does (a push opens a page). */
+@Serializable
+data class ExtensionViewSectionLink(val title: String = "", val action: ExtensionViewAction = ExtensionViewAction())
 
 /** Reads a section's items one by one: an item that does not decode is skipped and the rest are drawn. */
 internal object LenientItemsSerializer : KSerializer<List<ExtensionViewItem>> {
@@ -300,6 +344,126 @@ data class ExtensionViewItem(
     val suggestions: Boolean? = null,
     /** code: an https link to lines on the site, `{start}` and `{end}` filled in. */
     @SerialName("line_url") val lineUrl: String? = null,
+    // UI version 6 (#5464): pictures, controls, more charts, a row's actions, grids and carousels, more fields, colours
+    /** image: where the picture comes from. */
+    val src: ExtensionImageSource? = null,
+    /** image: read out, and shown when the picture does not load. */
+    val alt: String? = null,
+    /** image: `square | landscape | wide | portrait | auto` (landscape when none). */
+    val aspect: String? = null,
+    val viewport: ExtensionMapViewport? = null,
+    val markers: List<ExtensionMapMarker>? = null,
+    val routes: List<ExtensionMapRoute>? = null,
+    val links: List<ExtensionMapLink>? = null,
+    val static: Boolean? = null,
+    @SerialName("show_list") val showList: Boolean? = null,
+    /** image: `fill` (cropped, the default) or `fit` (all of it). */
+    val fit: String? = null,
+    /** image: tapping does nothing (else the picture opens full screen). */
+    @SerialName("no_zoom") val noZoom: Boolean? = null,
+    /** row: a switch, a slider or a stepper. */
+    val control: ExtensionRowControl? = null,
+    /** row: extra actions, in its menu and (some) under a swipe. */
+    val actions: List<ExtensionRowAction>? = null,
+    /** row, metric: a small trend line. */
+    val spark: ExtensionSpark? = null,
+    /** row, metric, empty: the icon's named colour. */
+    @SerialName("icon_color") val iconColor: String? = null,
+    /** grid, carousel */
+    val tiles: List<ExtensionTile>? = null,
+    @SerialName("max_columns") val maxColumns: Int? = null,
+    /** carousel: `narrow | regular | wide`. */
+    val width: String? = null,
+    /** field (date, time, datetime): the first and last allowed, written like the value. */
+    val earliest: String? = null,
+    val latest: String? = null,
+    /** chart (donut): the words in the hole. */
+    val center: String? = null,
+    /** chart (candlestick): `green` (default) or `red`, a rising candle's colour. */
+    val rising: String? = null,
+    // UI version 10 (#9727): a graph's nodes and edges, laid out by the shared fixture algorithm.
+    val nodes: List<ExtensionGraphNode>? = null,
+    val edges: List<ExtensionGraphEdge>? = null,
+    val layout: String? = null,
+    val direction: String? = null,
+    val folded: List<String>? = null,
+    // UI version 11: the only model inputs are bounded declarative shapes and annotations.
+    val shapes: List<ExtensionSceneShape>? = null,
+    val labels: List<ExtensionSceneLabel>? = null,
+    val pins: List<ExtensionScenePin>? = null,
+    val camera: ExtensionSceneCamera? = null,
+    val poster: ExtensionImageSource? = null,
+)
+
+/**
+ * A picture's source (UI version 6): an https [url] loaded without credentials, or the extension's own [ref], for which
+ * the hub writes [path] (its own address, loaded with the device's credentials). [width] and [height] shape `auto`.
+ */
+@Serializable
+data class ExtensionImageSource(
+    val url: String? = null,
+    val ref: String? = null,
+    val path: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+/**
+ * A control in a row or a tile (UI version 6): [kind] `switch` ([on]), `slider` or `stepper` ([value] from [min] to
+ * [max] by [step]); changing it sends [action] with `{name: the new value}`.
+ */
+@Serializable
+data class ExtensionRowControl(
+    val kind: String = "",
+    val name: String = "",
+    val on: Boolean? = null,
+    val value: Double? = null,
+    val min: Double? = null,
+    val max: Double? = null,
+    val step: Double? = null,
+    val unit: String? = null,
+    val display: String? = null,
+    val disabled: Boolean? = null,
+    val action: ExtensionViewAction = ExtensionViewAction(),
+)
+
+/** One of a row's or a tile's extra actions (UI version 6); [swipe] ones also go under a swipe. */
+@Serializable
+data class ExtensionRowAction(
+    val title: String = "",
+    val icon: String? = null,
+    val role: String? = null,
+    val swipe: Boolean? = null,
+    val action: ExtensionViewAction = ExtensionViewAction(),
+)
+
+/** A small trend line (UI version 6): [values] only, in a named [color] or a [tone], [fill] shading under it. */
+@Serializable
+data class ExtensionSpark(
+    val values: List<Double> = emptyList(),
+    val color: String? = null,
+    val tone: String? = null,
+    val fill: Boolean? = null,
+)
+
+/** A tile of a grid or a carousel (UI version 6). */
+@Serializable
+data class ExtensionTile(
+    val key: String? = null,
+    val title: String = "",
+    val subtitle: String? = null,
+    val value: String? = null,
+    val icon: String? = null,
+    val image: ExtensionImageSource? = null,
+    val color: String? = null,
+    val badge: ExtensionViewBadge? = null,
+    val active: Boolean? = null,
+    val spark: ExtensionSpark? = null,
+    val control: ExtensionRowControl? = null,
+    val actions: List<ExtensionRowAction>? = null,
+    val action: ExtensionViewAction? = null,
+    /** UI version 9: the tile's value drawn in a ring, instead of its icon. */
+    val gauge: ExtensionGauge? = null,
 )
 
 @Serializable
@@ -370,11 +534,13 @@ data class ExtensionComposerButton(val title: String = "", val action: Extension
 data class ExtensionEmptyButton(val title: String = "", val action: ExtensionViewAction = ExtensionViewAction())
 
 @Serializable
-data class ExtensionViewAvatar(val url: String? = null, val text: String? = null)
+data class ExtensionViewAvatar(val url: String? = null, val text: String? = null,
+                               /** UI version 6: the extension's own picture; the hub writes [path] for it. */
+                               val ref: String? = null, val path: String? = null)
 
-/** [aspect]: `square` (default) or `wide`. */
+/** [aspect]: `square` (default) or `wide`; since UI version 6 a [ref] (with the hub's [path]) in place of [url]. */
 @Serializable
-data class ExtensionViewThumbnail(val url: String = "", val aspect: String? = null)
+data class ExtensionViewThumbnail(val url: String? = null, val aspect: String? = null, val ref: String? = null, val path: String? = null)
 
 /** [align]: `start` (default) or `end` (numbers). */
 @Serializable
@@ -386,18 +552,25 @@ data class ExtensionChartSeries(
     val name: String? = null,
     val tone: String? = null,
     val points: List<ExtensionChartPoint> = emptyList(),
+    /** UI version 6: a named colour. */
+    val color: String? = null,
 )
 
 /** A value at a label (a day, a model); [display] is how to write it ("¥1.20"), else the app writes it with the unit. */
 @Serializable
-data class ExtensionChartPoint(val label: String = "", val value: Double = 0.0, val display: String? = null)
+data class ExtensionChartPoint(
+    val label: String = "", val value: Double = 0.0, val display: String? = null,
+    /** UI version 6: a candlestick's. */
+    val open: Double? = null, val high: Double? = null, val low: Double? = null, val close: Double? = null, val volume: Double? = null,
+)
 
 /** One number of a stat_grid; [tone] colours its detail. */
 @Serializable
-data class ExtensionStat(val label: String = "", val value: String = "", val detail: String? = null, val tone: String? = null)
+data class ExtensionStat(val label: String = "", val value: String = "", val detail: String? = null, val tone: String? = null,
+                         /** UI version 6 */ val spark: ExtensionSpark? = null)
 
 @Serializable
-data class ExtensionViewBadge(val text: String = "", val tone: String? = null)
+data class ExtensionViewBadge(val text: String = "", val tone: String? = null, /** UI version 6: a named colour. */ val color: String? = null)
 
 /**
  * A button's action: [confirm] asks first, [submit] sends the page's fields with it. With [push] (UI version 3) it is not
@@ -471,3 +644,6 @@ class ExtensionUiNotFound(message: String) : Exception(message)
  * the item's own page instead; elsewhere it reads as any failure, in the hub's words.
  */
 class ExtensionUiForbidden(message: String) : Exception(message)
+
+/** A picture's hub path has expired (410): the page is drawn again, which signs its pictures anew. */
+class ExtensionImageExpired : Exception("expired")

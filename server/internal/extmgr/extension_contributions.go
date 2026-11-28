@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// ContributionView is one contribution of an extension and its switch (docs/extensions/extensions.md "Contribution switches").
+// ContributionView is one contribution of an extension and its switch (docs/extensions/extensions.md "Turning contributions on and off").
 type ContributionView struct {
 	Point   string `json:"point"`
 	ID      string `json:"id"`
@@ -123,6 +123,9 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 				writeErrCode(w, http.StatusConflict, "read_only", err)
 				return
 			}
+		}
+		if point == "text_lookup" {
+			h.textLookupChanged()
 		}
 		writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
 	})

@@ -5,18 +5,18 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: server-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-server
+  group: server-${{ github.repository }}-${{ github.ref_name }}-server
   cancel-in-progress: true
 jobs:
   server:
     name: Server ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [node, managers, other, build]
+        shard: [node, managers, other, build, core-node, core-managers, core-other]
     env:
       CI_SERVER_SHARD: ${{ matrix.shard }}
     steps:
@@ -29,18 +29,47 @@ jobs:
           go-version-file: server/go.mod
           cache: false
       - name: Restore shard Go caches
-        uses: actions/cache@v4
+        id: go-cache
+        # Only a manual main run saves (below); PRs and other refs restore main's entries and never write their own.
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
           key: server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          # Core Node compiles the core server. Reuse its main cache when Core Managers has no entry yet.
           restore-keys: |
             server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-
+            ${{ matrix.shard == 'core-managers' && format('server-go-v1-{0}-{1}-{2}-core-node-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
       - uses: oven-sh/setup-bun@v2
-        if: matrix.shard == 'other'
+        if: matrix.shard == 'other' || matrix.shard == 'core-other'
         with:
           bun-version: '1.4.2'
+      - name: Load the hub AppArmor profile on the hosted test VM
+        if: matrix.shard == 'other'
+        shell: bash
+        run: |
+          security=$(docker info --format '{{json .SecurityOptions}}')
+          if [[ "$security" == *apparmor* ]]; then
+            if ! command -v apparmor_parser >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends apparmor
+            fi
+            profiles=(deploy/docker/*.apparmor)
+            if [ "${#profiles[@]}" -ne 1 ] || [ ! -f "${profiles[0]}" ]; then
+              printf 'Expected one regular AppArmor profile file, found %s candidates\n' "${#profiles[@]}" >&2
+              exit 1
+            fi
+            sudo apparmor_parser -r "${profiles[0]}"
+          fi
       - name: Server checks
         run: scripts/ci/server.sh "$CI_SERVER_SHARD"
+      - name: Save shard Go caches
+        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}

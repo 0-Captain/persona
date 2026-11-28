@@ -4,12 +4,15 @@
 // the click, so a change to some computer does not draw the whole chat or page again.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadPages } from "../../lib/lazy-page";
 import { applyMachine, getState, reset } from "../../lib/store";
 import type { Machine } from "../../lib/types";
 import { useReadinessGate, type ReadinessGate } from "./Readiness";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// Add computer is its own chunk (views/LazyOverlay.tsx): in before it is drawn
+beforeAll(() => loadPages(), 60_000);
 
 const mac: Machine = { id: "mac", name: "Mac", online: true };
 let renders = 0;
@@ -57,7 +60,7 @@ describe("the readiness gate and the machine list", () => {
     // renamed after the holder last drew: the click still finds it, under its new name
     act(() => applyMachine({ ...mac, name: "小林的 MacBook", trust: "pending" }));
     act(() => gate!.confirm());
-    expect(document.body.textContent).toContain("有一台电脑想加入：小林的 MacBook");
+    expect(document.body.textContent).toContain("一台电脑请求加入：小林的 MacBook");
   });
 
   it("opens the machines page when no computer is waiting", () => {
@@ -65,6 +68,6 @@ describe("the readiness gate and the machine list", () => {
     mount(true);
     act(() => gate!.confirm());
     expect(location.pathname).toMatch(/\/machines$/);
-    expect(document.body.textContent).not.toContain("有一台电脑想加入");
+    expect(document.body.textContent).not.toContain("一台电脑请求加入");
   });
 });

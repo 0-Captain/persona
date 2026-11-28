@@ -1,18 +1,21 @@
 package linktray
 
 import (
+	"embed"
 	"fmt"
 	"image"
 	"image/color"
+	"image/png"
 	"math"
 	"strings"
 
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
+	xdraw "golang.org/x/image/draw"
 )
 
-// Glyphs are the tray's icons: 24×24 line drawings, stroked in the current color with round ends. The tray icon is
-// drawn from them (RenderIcon) and the panel gets the same set, so a state looks the same in both. Drawn for this
+// Glyphs are the panel's and pairing window's icons: 24×24 line drawings, stroked in the current color with round
+// ends. The tray icon itself is the Persona helper (RenderIcon). Drawn for this
 // tray, one per meaning; add one here before using a new name.
 var Glyphs = map[string]string{
 	"hotspot":      "M12 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3z M8.5 8.5a5 5 0 0 0 0 7 M15.5 8.5a5 5 0 0 1 0 7 M5.6 5.6a9 9 0 0 0 0 12.8 M18.4 5.6a9 9 0 0 1 0 12.8",
@@ -51,24 +54,52 @@ var Glyphs = map[string]string{
 	"power":        "M12 3v8 M7 6a7.5 7.5 0 1 0 10 0",
 }
 
-// glyphOf is the tray icon's drawing for a look (Mac: LinkLook.symbol), and whether it carries a colored badge: the
-// states that need the user get one, so they stand out in a row of monochrome icons.
-func glyphOf(l Look) (glyph string, badge bool) {
+// iconOf is how the tray icon shows a look on the Persona helper (Mac: LinkLook's menu bar image): faded while the
+// link is not up (connecting, down, not paired), and a colored badge on the states that need the user, so they stand
+// out in a row of icons.
+func iconOf(l Look) (faded, badge bool) {
 	switch l {
-	case LookConnected:
-		return "hotspot", false
-	case LookAwaitingConfirm:
-		return "hourglass", true
-	case LookNodeMissing:
-		return "hotspot", true
+	case LookConnected, LookListening:
+		return false, false
+	case LookAwaitingConfirm, LookNodeMissing:
+		return false, true
 	case LookConnecting:
-		return "sync", false
-	case LookListening:
-		return "antenna", false
+		return true, false
 	case LookDown:
-		return "offline", true
+		return true, true
 	}
-	return "link_plus", false
+	return true, false
+}
+
+// helperArt are the Persona helper at the notification area's sizes, made by scripts/assets/make_icon.py link from
+// the app icon (the same art as the desktop app's tray).
+//
+//go:embed art/helper-*.png
+var helperArt embed.FS
+
+var helperSizes = []int{16, 20, 24, 32, 40, 48}
+
+// helper is the helper at size×size: the drawing made for that size, else the next larger one scaled down.
+func helper(size int) (*image.NRGBA, error) {
+	from := helperSizes[len(helperSizes)-1]
+	for _, s := range helperSizes {
+		if s >= size {
+			from = s
+			break
+		}
+	}
+	f, err := helperArt.Open(fmt.Sprintf("art/helper-%d.png", from))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	src, err := png.Decode(f)
+	if err != nil {
+		return nil, err
+	}
+	out := image.NewNRGBA(image.Rect(0, 0, size, size))
+	xdraw.CatmullRom.Scale(out, out.Bounds(), src, src.Bounds(), xdraw.Src, nil)
+	return out, nil
 }
 
 // ToneColors are the badge's colors, the system's own status colors for a light and a dark taskbar.
@@ -79,16 +110,18 @@ var ToneColors = map[string][2]color.NRGBA{
 	ToneDanger:   {{0xC4, 0x2B, 0x1C, 0xFF}, {0xFF, 0x99, 0xA4, 0xFF}},
 }
 
-// RenderIcon draws the tray icon for look at size×size pixels, for a dark taskbar (white drawing) or a light one.
+// RenderIcon draws the tray icon for look at size×size pixels. The helper is in color on either taskbar; the badge
+// takes the light or dark taskbar's shade of its tone.
 func RenderIcon(look Look, size int, darkTaskbar bool) (*image.NRGBA, error) {
-	glyph, badge := glyphOf(look)
-	ink := color.NRGBA{0x1A, 0x1A, 0x1A, 0xFF}
-	if darkTaskbar {
-		ink = color.NRGBA{0xFF, 0xFF, 0xFF, 0xFF}
-	}
-	img, err := renderGlyph(glyph, size, ink, iconStroke(size))
+	faded, badge := iconOf(look)
+	img, err := helper(size)
 	if err != nil {
 		return nil, err
+	}
+	if faded {
+		for i := 3; i < len(img.Pix); i += 4 {
+			img.Pix[i] = uint8(uint32(img.Pix[i]) * fadedAlpha / 255)
+		}
 	}
 	if badge {
 		theme := 0
@@ -99,6 +132,9 @@ func RenderIcon(look Look, size int, darkTaskbar bool) (*image.NRGBA, error) {
 	}
 	return img, nil
 }
+
+// fadedAlpha is how much of the helper shows while the link is not up (of 255).
+const fadedAlpha = 110
 
 // iconStroke is the line width in the 24-unit drawing: one pixel at 16 px (100 %), as the system's own tray icons
 // draw, growing with the scale; never under one pixel.

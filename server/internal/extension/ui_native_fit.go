@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 
@@ -12,32 +13,39 @@ import (
 // presence for unchanged native properties. The input is strict native vocabulary;
 // assistant fields and executable/unknown properties can never be restored.
 func FitNative(raw []byte, slot UISlot, version int, lang i18n.Lang) (json.RawMessage, error) {
-	if err := wire.ValidateJSON("UIStreamView", raw); err != nil {
-		return nil, err
-	}
-	if err := wire.CheckViewJSON(raw); err != nil {
-		return nil, err
-	}
-	var view View
-	if err := json.Unmarshal(raw, &view); err != nil {
+	return FitNativeFor(raw, slot, version, nil, lang)
+}
+
+// FitNativeFor is FitNative honoring client-declared unsupported component types.
+func FitNativeFor(raw []byte, slot UISlot, version int, unsupported []string, lang i18n.Lang) (json.RawMessage, error) {
+	// Validated as UIStreamView (which holds it to View too), decoded and
+	// checked as CheckViewJSON checks it: that View is the one fitted.
+	view, err := wire.DecodeCheckedStreamViewJSON(raw)
+	if err != nil {
 		return nil, err
 	}
 	before, err := json.Marshal(view)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = fit(&view, slot, version, true, lang); err != nil {
+	if _, err = fit(&view, slot, version, unsupported, true, lang); err != nil {
 		return nil, err
 	}
 	after, err := json.Marshal(view)
 	if err != nil {
 		return nil, err
 	}
-	var source, old, next any
+	var source any
 	_ = json.Unmarshal(raw, &source)
-	_ = json.Unmarshal(before, &old)
-	_ = json.Unmarshal(after, &next)
-	fitted, err := json.Marshal(restorePresence(source, old, next))
+	if !bytes.Equal(before, after) {
+		var old, next any
+		_ = json.Unmarshal(before, &old)
+		_ = json.Unmarshal(after, &next)
+		source = restorePresence(source, old, next)
+	}
+	// Equal bytes decode to equal values, which restorePresence answers with
+	// source itself: a view that fitting left alone skips both decodes.
+	fitted, err := json.Marshal(source)
 	if err != nil {
 		return nil, err
 	}

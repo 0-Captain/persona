@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// sendAllowed is the kind of rule that stops confirming sends in a conversation (docs/assistant/assistant.md "Gate").
+// sendAllowed is the kind of rule that stops confirming sends in a conversation (docs/assistant/assistant.md "Lark: skill supplied by the Lark extension", Gate).
 var sendAllowed = proto.LarkRule{Method: "POST", Path: "/conversations/*/messages", Action: "allow"}
 
 // spaceRig is a node on a fake hub, with the proxied example gate (the given rules first) and a phone that says yes to
@@ -99,7 +99,7 @@ func (r *spaceRig) processNamed(cwd string) (env []string, name func(id string))
 
 // open is openIn for a process outside the health space, for the tests that are not about the space.
 func (p *gateProxy) open(command, session string) (base string, release func(), err error) {
-	return p.openIn(command, session, false)
+	return p.openIn(command, session, false, false)
 }
 
 // cards is how many cards the phone was asked.
@@ -121,7 +121,7 @@ func (r *spaceRig) check(cwd, session, command string) string {
 	return d
 }
 
-// A health conversation's Feishu writes are confirmed on the phone each time (docs/assistant/health.md "Outgoing"), also when a
+// A health conversation's Feishu writes are confirmed on the phone each time (docs/assistant/health.md "Outbound"), also when a
 // rule allows the route and the request reaches the gate proxy on its own instead of through the gated command: it is
 // refused, the API is not asked, and no card is made.
 func TestGateProxyHealthWriteWithAnAllowRuleNeedsTheCard(t *testing.T) {
@@ -518,11 +518,31 @@ func TestFakeCodexAppServer(t *testing.T) {
 			continue // a notification, or the node answering a request of ours
 		}
 		var result any = map[string]any{}
-		if m.Method == "thread/start" {
-			result = map[string]any{"thread": map[string]any{"id": thread, "path": ""}}
+		if dir := os.Getenv("PERSONA_FAKE_CODEX_TRACE"); dir != "" {
+			method := strings.ReplaceAll(m.Method, "/", "-")
+			if err := os.WriteFile(filepath.Join(dir, method), sc.Bytes(), 0o600); err != nil {
+				b, _ := json.Marshal(map[string]any{"id": m.ID, "error": map[string]any{"code": -32603, "message": "write failed"}})
+				fmt.Println(string(b))
+				continue
+			}
+		}
+		if m.Method == "thread/start" || m.Method == "thread/resume" {
+			if record := os.Getenv("PERSONA_FAKE_CODEX_START"); record != "" {
+				_ = os.WriteFile(record, append([]byte(nil), sc.Bytes()...), 0o600)
+			}
+			result = map[string]any{"thread": map[string]any{"id": thread, "path": os.Getenv("PERSONA_FAKE_CODEX_PATH")}}
+		}
+		if m.Method == "turn/start" && os.Getenv("PERSONA_FAKE_CODEX_COMPLETE") == "1" {
+			result = map[string]any{"turn": map[string]any{"id": "turn-1"}}
 		}
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
 		fmt.Println(string(b))
+		if m.Method == "turn/start" && os.Getenv("PERSONA_FAKE_CODEX_COMPLETE") == "1" {
+			done, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{
+				"threadId": thread, "turn": map[string]any{"id": "turn-1", "status": "completed"},
+			}})
+			fmt.Println(string(done))
+		}
 	}
 	os.Exit(0)
 }

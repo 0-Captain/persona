@@ -9,9 +9,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// The api extension point (docs/extensions/extensions.md "App API"): a plugin serves a part of the app's API under
+// The api extension point (docs/extensions/extensions.md "App endpoints"): a plugin serves a part of the app's API under
 // /api/v1/<prefix>/ on its HTTP side. The hub authenticates the request, then hands it over: before its own routes for
 // a prefix being moved out of the hub (migratablePrefixes: the plugin's wins), after them otherwise (a plugin cannot
 // take the hub's own API). It adds the plugin's features to the hub's and passes its events (api.broadcast) to the
@@ -42,7 +43,7 @@ func (ps *extensions) apiRoute(path string) (*hubExtension, extension.APIItem) {
 	return nil, extension.APIItem{}
 }
 
-// pluginAPIs serves the requests for a plugin's part of the API; the rest goes to next (the hub's own routes, mux).
+// extensionAPIs serves the requests for a plugin's part of the API; the rest goes to next (the hub's own routes, mux).
 func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hp, item := h.extensions.apiRoute(r.URL.Path)
@@ -70,8 +71,9 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 		p := principalOf(r.Context())
 		r.Header.Set("X-Persona-Device", p.ID)
 		r.Header.Set("X-Persona-Role", p.Role)
-		// A send it declared a receipt for is kept by the hub, which relayed it (the report's APIs).
-		_ = item
+		if item.Prefix == "lark" && p.Role == roleFull && p.Extension == "" {
+			r = withLarkAvatars(r, hp)
+		}
 		hp.serveExtensionHTTP(w, r)
 	})
 }
@@ -85,6 +87,12 @@ func (h *Manager) features() []string {
 	// Transport support is independent of installed pages or source activation.
 	// Client opt-in, native context and authorization remain separate gates.
 	out = append(out, extwire.FeatureUIStream)
+	if h.subscriptionsShown() {
+		out = append(out, subscriptionsFeature)     // /api/v1/subscriptions, once they deliver (subscriptions.go)
+		out = append(out, subscriptionPushFeature)  // and a device's own push source (#3848)
+		out = append(out, inboxSourcesFeature)      // and the pages as Inbox Sources (#5278)
+		out = append(out, inboxSourcesGraphFeature) // and their relationship view (#5741)
+	}
 	if len(h.extensions.messagingSources()) > 0 && !slices.Contains(out, messagingFeature) {
 		out = append(out, messagingFeature)
 	}
@@ -103,6 +111,10 @@ func (h *Manager) features() []string {
 		}
 		for _, a := range p.Manifest.APIs() {
 			for _, f := range a.Features {
+				if reservedModuleFeature(f) {
+					h.reservedFeatureDropped(p.Record.ID, f)
+					continue
+				}
 				if !slices.Contains(out, f) {
 					out = append(out, f)
 				}
@@ -110,6 +122,21 @@ func (h *Manager) features() []string {
 		}
 	}
 	return out
+}
+
+// reservedModuleFeature: f is the modules marker or a module's flag, which only the host announces (the built-in
+// modules in the hello, the approved installed ones through Report.Modules: module_providers.go). An extension's
+// api.features never carry them.
+func reservedModuleFeature(f string) bool {
+	return f == moduleswitch.Marker || strings.HasPrefix(f, moduleswitch.FlagPrefix)
+}
+
+// reservedFeatureDropped logs, once per extension and feature, that an extension's reserved feature was left out.
+func (h *Manager) reservedFeatureDropped(id, f string) {
+	if _, seen := h.reservedLogged.LoadOrStore(id+" "+f, true); seen {
+		return
+	}
+	h.logf("extensions: %s publishes the reserved feature %q in api.features; only the host announces module flags, so it is left out", id, f)
 }
 
 // apiBroadcast passes a plugin's event to the apps: only of a type its api contributions declare.

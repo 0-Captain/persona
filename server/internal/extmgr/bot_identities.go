@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extwire"
-	wechat "github.com/nwverse/persona/server/internal/wechat/spec"
 )
 
-// botIdentities reports only stable identifiers of enabled bots. The WeChat account label is localized and
+// botIdentities reports only stable identifiers of enabled bots, including an installed WeChat extension.
+// The WeChat account label is localized and
 // truncated, so it cannot identify conflicts; read only the bound user's ID from the sealed connector state.
 func (h *Manager) botIdentities() []extwire.BotIdentity {
 	if h.isMember() {
@@ -36,18 +36,18 @@ func (h *Manager) botIdentities() []extwire.BotIdentity {
 	if !h.wechatIdentityEnabled() {
 		return out
 	}
-	data, err := h.secretsFor(wechat.ID).Load(ctx)
+	data, err := h.secretsFor("wechat").Load(ctx)
 	if err != nil || len(data) == 0 {
 		return out
 	}
 	if id := wechatIdentity(data); id != "" {
-		out = append(out, extwire.BotIdentity{Kind: wechat.ID, ID: id})
+		out = append(out, extwire.BotIdentity{Kind: "wechat", ID: id})
 	}
 	return out
 }
 
 func (h *Manager) wechatIdentityEnabled() bool {
-	return !h.isMember() && h.connectors != nil && h.connectors.Get(wechat.ID) != nil && h.connectors.Enabled(wechat.ID)
+	return !h.isMember() && h.connectors != nil && h.connectors.Get("wechat") != nil && h.connectors.Enabled("wechat")
 }
 
 func wechatIdentity(data []byte) string {
@@ -64,7 +64,13 @@ func wechatIdentity(data []byte) string {
 
 // The WeChat program also saves its polling cursor and context token here. Only an identity change needs to
 // rebuild the full extension report, which may include look assets; never compare or report the secret fields.
-func (h *Manager) reportWeChatIdentity(data []byte) {
+func (h *Manager) reportWeChatIdentity(ctx context.Context, data []byte) error {
+	// Revocation also clears the credentials through connector.secrets, without connectorLogout. Do not wait
+	// for the cached connector status: the same account can bind again before its next refresh.
+	var err error
+	if wechatIdentity(data) == "" {
+		err = h.connectorChannelsUnbound(ctx, "wechat")
+	}
 	id := ""
 	if h.wechatIdentityEnabled() {
 		id = wechatIdentity(data)
@@ -72,7 +78,7 @@ func (h *Manager) reportWeChatIdentity(data []byte) {
 	h.reportMu.Lock()
 	previous := ""
 	for _, bot := range h.reportBotIdentities {
-		if bot.Kind == wechat.ID {
+		if bot.Kind == "wechat" {
 			previous = bot.ID
 			break
 		}
@@ -81,4 +87,5 @@ func (h *Manager) reportWeChatIdentity(data []byte) {
 	if id != previous {
 		h.sendReport()
 	}
+	return err
 }
