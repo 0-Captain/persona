@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -126,7 +127,10 @@ type Todo struct {
 	Audience string `json:"audience,omitempty"`
 	// DirectionID: optional organizational direction membership, decoupled from runtime supervision.supervisor and
 	// origin; omitted when unset (#14660).
-	DirectionID string `json:"direction_id,omitempty"`
+	DirectionID     string `json:"direction_id,omitempty"`
+	directionStored bool
+	SplitFrom       string `json:"split_from,omitempty"`
+	MergedInto      string `json:"merged_into,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
 	// Emitted only on listedTodo when todos_v2=true so legacy/mobile wire payloads remain byte-identical when off.
 	ItemType string `json:"-"`
@@ -709,6 +713,34 @@ func (s *Service) insertPiece(ctx context.Context, row db.TodoRow, bindings ...*
 		return Todo{}, err
 	}
 	row.PartOf, row.After = *e.PartOf, *e.After
+	var binding *repository.CreateBindings
+	if len(bindings) > 0 {
+		binding = bindings[0]
+	}
+	s.setCreatedDirection(ctx, &row)
+	if store, ok := s.store().(topology.Store); ok {
+		err := topology.TransactGraph(ctx, store, time.Now(), func(w topology.Write) error {
+			if _, err := w.Lock(ctx, append([]string{row.PartOf}, row.After...)); err != nil {
+				return err
+			}
+			if err := w.Create(ctx, row, binding); err != nil {
+				return err
+			}
+			return bindLegacyAfter(ctx, w, row.ID, row.After)
+		})
+		if err != nil {
+			return Todo{}, err
+		}
+		s.todos.mu.Lock()
+		out := s.addTodoRowLocked(row)
+		s.todos.mu.Unlock()
+		return out, nil
+	}
+	if edges, ok := s.store().(topology.Edges); ok {
+		if err := bindLegacyAfter(ctx, edges, row.ID, row.After); err != nil {
+			return Todo{}, err
+		}
+	}
 	return s.putNewTodo(ctx, row, bindings...)
 }
 
@@ -720,7 +752,7 @@ func (s *Service) putNewTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err := db.ValidateTodoItemType(row.ItemType); err != nil {
 		return Todo{}, err
 	}
-	row.DirectionID = strings.TrimSpace(row.DirectionID)
+	s.setCreatedDirection(ctx, &row)
 	if len(bindings) > 0 && bindings[0] != nil {
 		st, ok := s.store().(todoRepositoryStore)
 		if !ok {
