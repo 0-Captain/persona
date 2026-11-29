@@ -19,7 +19,7 @@ whether there's a pending interaction, and whether the user has looked at it in 
 
 A dispatched session with an unknown host status reads as `state unknown` in `dispatch_read`. Its last reply may be partial. A session marked `offline` on a connected computer is interrupted. When the computer itself is offline, the manager reports `computer offline` and leaves the transcript unread. A stopped session with `turn_error_code: "upstream_unavailable"` (#13372) keeps its wire `state` (`unread` or `idle`) and client badge counts unchanged, while server-side `agents_list` and the Assistant live snapshot group it under `Needs you` so stalled external `/loop` and coding Agent sessions remain visible.
 
-The Web Agents list uses `Session.view.rank` ("Five phases" below). Clients using the older list order (iOS / Mac `AgentListOrder.rank`, Android `agentRank`) show Needs you → Unread → Awaiting reply → Working → Just finished → Seen → Unknown → Not running.
+The Web and iOS / Mac Agents lists use `Session.view.rank` ("Five phases" below; iOS / Mac through `AgentListOrder.rank`, P5b). Clients using the older list order (Android `agentRank`) show Needs you → Unread → Awaiting reply → Working → Just finished → Seen → Unknown → Not running.
 
 Sort priority of a folded row or tab (which agent it speaks for and which pane it opens on; web `lib/herdr-tree.ts`, Android `tabUrgency`): Needs you → Working → Unread → Seen → Unknown → Not running, with Awaiting reply and then Just finished right after Unread on Android.
 iOS / Mac tab rows (`TabPanes.swift`) go by `AgentState.priority` instead: Needs you → Unread → Working → Seen → Unknown → Not running.
@@ -374,6 +374,20 @@ through it. HarmonyOS (P5d) reaches it through the NAPI `coreProjectAgentViews`,
 for the five-phase mode (`settings.agent_view`): By Status groups Needs you, Error, Working, Done and Idle, every list
 orders by `rank`, and Needs you, the Agents badge and the Projects search count `counted`. The sort's nine legacy
 sections stay for the native iOS and Android replays of `spec/fixtures/sort` until they move to `view`.
+
+The Apple core library (`persona-core-ffi`) does not export it yet, so the Apple clients (P5b) keep theirs in one
+place, `apple/Shared/AgentViewFallback.swift`, the same rules, whose rows come
+from the app's Needs you (`AgentsNeedsYou.fallbackRows`) and which `PersonaTests/AgentViewFallbackFixtureTests` replays
+against `spec/fixtures/agent-view`; it goes once that library exports the core's.
+
+**The Apple clients (P5b).** Every Apple screen reads `Session.agentView` (the hub's `view`, else the fallback): the
+Agents list's By Status has the five phases as its sections (muted rows last in their phase, Idle folded at first),
+each row says its reason under the phase (`AgentView.reasonText`: Unread, Awaiting Reply, Just finished, Model error,
+Usage limit reached, Couldn't start, Interrupted, Seen, Not Running, Status unknown…), rows sort by `rank`, and an
+error has its own red (`StatusPalette.error`). The Agents tab's Needs you counts a row exactly when its session's view
+is `counted` (a sessionless card, and a hub without views, keep `TabBadges.place`). Marking a row seen sends it and
+holds the row's place; the row keeps the hub's state until the hub's next list (no optimistic state). The legacy
+six-state `AgentState` is read off the view (`AgentView.legacyState`) by the screens not yet moved.
 
 ## Spaces / slots (multi-tab collaboration)
 
