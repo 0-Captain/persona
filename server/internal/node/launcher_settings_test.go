@@ -138,6 +138,19 @@ func TestWriteModelSettingsUsesKeyWhenItCannotPersistOne(t *testing.T) {
 	}
 }
 
+func TestDispatchClaudeEnvPreservesRelayClaudeModels(t *testing.T) {
+	env := map[string]any{
+		"ANTHROPIC_MODEL": "relay/alwaysday1_max/claude-opus-5-5",
+	}
+	got := dispatchClaudeEnv(env, nil, "relay/alwaysday1_max/claude-sonnet-5-5", nil)
+	if got != "relay/alwaysday1_max/claude-sonnet-5-5" {
+		t.Fatalf("got %q, want relay/alwaysday1_max/claude-sonnet-5-5", got)
+	}
+	if env["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "relay/alwaysday1_max/claude-sonnet-5-5" {
+		t.Fatalf("tier env fell back to %v", env["ANTHROPIC_DEFAULT_SONNET_MODEL"])
+	}
+}
+
 func TestDispatchClaudeEnvNeverInheritsNativeAliases(t *testing.T) {
 	env := map[string]any{
 		"ANTHROPIC_MODEL":                      "claude-opus-5-5",

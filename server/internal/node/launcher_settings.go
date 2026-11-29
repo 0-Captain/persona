@@ -37,6 +37,11 @@ func nonClaudeDispatchModel(models ...string) string {
 			return model
 		}
 	}
+	for _, model := range models {
+		if proto.ValidModelID(model) && !isTierAlias(model) {
+			return model
+		}
+	}
 	return "deepseek-chat"
 }
 
@@ -45,7 +50,7 @@ func dispatchClaudeEnv(env map[string]any, aliases proto.ModelAliases, model str
 		value, _ := env[key].(string)
 		return value
 	}
-	configured := nonClaudeDispatchModel(get("ANTHROPIC_MODEL"), model)
+	configured := nonClaudeDispatchModel(model, get("ANTHROPIC_MODEL"))
 	for _, key := range tierModelVars {
 		if _, inherits := defaults[key]; defaults != nil && !inherits && key != "ANTHROPIC_MODEL" {
 			continue
