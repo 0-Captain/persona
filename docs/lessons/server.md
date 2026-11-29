@@ -480,16 +480,17 @@ next and keep that order. Here `state.load`, a request rpc already serves on its
 load and save, the device and user locales did up to two of each, and every phone registration waited for
 `ReplacePhoneTools`. A slow store therefore delayed the hello ack and every later frame just as a slow node did for
 subscriptions. Record connection-local metadata in place, so the next reply and direct phone routing use the new
-language and tools at once, but move persistence to one ordered consumer per setting group. Client-app and locale
-changes are history-dependent: apply every change in message order and coalesce only the final snapshot writes. Phone
-registrations are complete replacements, so pending ones can coalesce to the newest per device. The consumers have
+language and tools at once, but move persistence to one ordered consumer per setting group. Client-app changes are
+history-dependent: apply every change in message order and coalesce only the final snapshot writes. Phone registrations
+are complete replacements, so pending ones can coalesce to the newest per device. Once the locale only seeds an unset
+account language (#18161), its worker holds the first candidate for the next attempt. The consumers have
 their own lifetime, not `deployCtx`'s: `runHub` stops them in a bounded shutdown step only after `serveHTTP` has closed
 and joined the app socket handlers, then joins `nodeWorkers`, and closes the database last. Deploy cancellation alone
 must not strand a report read while those connections are closing. Starting and stopping the consumers is serialized,
 so a stop racing the first report is safe. A report that arrives after the stop is not written; the app sends it again
 on reconnect.
 
-Each pending set is capped at 1,024 entries; phone capacity counts distinct pending devices, so replacing one already
+The client-app and phone pending sets are capped at 1,024 entries. Phone capacity counts distinct pending devices, so replacing one already
 queued takes no new slot. If two producers race for the same new device, the one that becomes a replacement returns
 its now-redundant admission token immediately. Normally admission is a nonblocking semaphore send. At the cap, only
 the producing read loop waits, for at most the existing Store timeout; it then drops that report and logs once for the
@@ -499,9 +500,8 @@ for the final save.
 
 A failed load is not an empty setting. `loadClientAppsLocked` used to clear the map and its caller still saved it, so
 one transient read error could drop every other device. Load into temporary state, publish it only after a complete
-successful read, and otherwise apply and save nothing; the next message retries. The same rule covers both locale
-settings together: in particular, an absent `user_locale` plus a failed `hub.device_locales` read must not publish or
-save a first device's language.
+successful read, and otherwise apply and save nothing. The next message retries. The locale seed follows the same
+rule for `user_locale`. Publish the account language only after its save succeeds, so a failed save can be retried.
 
 ## A Go file named after a platform builds only there (#5563)
 
@@ -532,9 +532,10 @@ still succeed. Online flags and successful retries alone do not prove uninterrup
 
 The user language was whatever full-role client sent `client_hello.locale` last. An English test simulator paired with
 a real hub, or simply an English Mac next to a Chinese iPhone, flipped it at every reconnect, and with it the Inbox
-summaries, folder names, the assistant's answers and pushes. Connecting is not choosing: remember what each device
-last reported and take only a device's own change (`server/internal/hub/locale.go`, `docs/protocol/i18n.md` "Protocol:
-telling hub the language"). Apply the same rule to any hub-wide value inferred from what several devices report.
+summaries, folder names, the assistant's answers and pushes. Tracking changes per device reduced reconnect churn, but an
+interface language change still silently rewrote the account language (#18161). Seed from the first valid full-role
+report, then use an explicit account setting. Keep passive reports scoped to the device or connection
+(`docs/protocol/i18n.md` "Protocol: telling hub the language").
 
 ## Extension feature strings are not transport authority (#5258)
 
