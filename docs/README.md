@@ -54,6 +54,7 @@ Issue and PR numbers in lines written up to 2026-11-07 (check `git blame`) refer
 | `deploy/docker/`, `Dockerfile` | Docker deployment of the hub (`docs/operations/docker.md`) |
 | `site/` | Website, privacy policy and terms (`docs/operations/site.md`) |
 | `docs/` | Design docs (`docs/README.md`) |
+| `docs/assets/readme/` | Generated README and store images; regenerate with `scripts/assets/make_readme_assets.py` |
 
 ## Keeping this tree small
 

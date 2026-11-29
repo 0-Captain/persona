@@ -6,7 +6,9 @@ Persona is an Agent product for everyone, not a tool built only for software dev
 - **Assistant** is for everyday people: plain language, simple defaults, no engineering jargon.
 - **Agents** is for people who collaborate directly with tools such as Claude Code; specialist workflows, engineering terminology, and advanced configuration belong here or in advanced settings.
 
-Every design names its intended audience and answers "who does this serve?". Public-facing experiences stay simple; complexity lives in Agents or advanced settings.
+Every design names its intended audience and answers "who does this serve?". Public-facing experiences stay simple; do not let
+developer terminology, engineering details or accumulating options make them harder to use. Put specialist workflows in Agents or
+advanced settings, and disclose details only when needed.
 For example, asking Assistant to organize a trip must not require choosing an Agent runtime or a repository.
 
 **Fast, local-first and stateful:** show local feedback immediately and Processing as soon as the hub receives a message,
