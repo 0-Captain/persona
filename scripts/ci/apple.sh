@@ -320,9 +320,11 @@ if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-
   IOS_UNIT_SELECTION=(-only-testing:PersonaTests/PageSearchableTests
     -only-testing:PersonaTests/StarredMessagesTests
     -only-testing:PersonaTests/LauncherModelChoiceTests
+    -only-testing:PersonaTests/MeetingAttendanceTests
     -only-testing:PersonaTests/OmpNewAgentTests
     -only-testing:PersonaTests/PaseoPermissionModesTests
     -only-testing:PersonaTests/PaseoProvidersTests
+    -only-testing:PersonaTests/ProviderScopeTests
     -only-testing:PersonaTests/AboutVersionCompactVisualTests)
 else
   IOS_UNIT_SELECTION=("${IOS_EXCLUSIONS[@]}" -only-testing:PersonaTests
@@ -512,7 +514,7 @@ fi
   test_batch ios-unit 'iOS offline unit and design/token tests' "$UNIT_SECONDS" "${IOS_TESTS[@]}" "${IOS_UNIT_SELECTION[@]}" \
     -resultBundlePath "$OUTPUT/ios-unit.xcresult" test-without-building
   if [ "$LANE" = ios-focused ] || [ "$LANE" = ios-ipad-diagnostic ]; then
-    result ios-unit "$SIM" PageSearchableTests StarredMessagesTests LauncherModelChoiceTests OmpNewAgentTests PaseoPermissionModesTests PaseoProvidersTests AboutVersionCompactVisualTests
+    result ios-unit "$SIM" PageSearchableTests StarredMessagesTests LauncherModelChoiceTests MeetingAttendanceTests OmpNewAgentTests PaseoPermissionModesTests PaseoProvidersTests ProviderScopeTests AboutVersionCompactVisualTests
   elif [ "$LANE" != ios-regressions ] && [ "$LANE" != ios-model-picker ]; then
     result ios-unit "$SIM" TypeScaleTests IconVocabularyTests TokenRatchetTests StyleSpecTests
   fi

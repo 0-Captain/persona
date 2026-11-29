@@ -109,10 +109,12 @@ FOCUSED_FILES = (
     "AboutVersionRefractTests.swift",   # Compact and regular visual suites share this file.
     "FakeHub.swift",                    # StarredMessagesTests constructs its real API client here.
     "LauncherModelChoiceTests.swift",
+    "MeetingAttendanceTests.swift",
     "OmpNewAgentTests.swift",
     "PageSearchableTests.swift",
     "PaseoPermissionModesTests.swift",
     "PaseoProvidersTests.swift",
+    "ProviderScopeTests.swift",
     "StarredMessagesTests.swift",
     "TypeScaleTests.swift",             # Both iPhone and iPad readiness probes.
 )
@@ -121,8 +123,8 @@ FOCUSED_SUITES = {
         "AboutVersionCompactVisualTests", "AboutVersionRegularVisualTests",
     ),
     **{name + "Tests.swift": (name + "Tests",) for name in (
-        "LauncherModelChoice", "OmpNewAgent", "PageSearchable",
-        "PaseoPermissionModes", "PaseoProviders", "StarredMessages", "TypeScale",
+        "LauncherModelChoice", "MeetingAttendance", "OmpNewAgent", "PageSearchable",
+        "PaseoPermissionModes", "PaseoProviders", "ProviderScope", "StarredMessages", "TypeScale",
     )},
 }
 IPAD_DIAGNOSTIC_SUITES = {

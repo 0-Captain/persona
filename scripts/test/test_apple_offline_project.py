@@ -149,9 +149,9 @@ class AppleOfflineProjectTests(unittest.TestCase):
         })
         self.assertEqual(set(sources[0]['includes']), {
             'AboutVersionRefractSupport.swift', 'AboutVersionRefractTests.swift', 'FakeHub.swift',
-            'LauncherModelChoiceTests.swift', 'OmpNewAgentTests.swift', 'PageSearchableTests.swift',
-            'PaseoPermissionModesTests.swift', 'PaseoProvidersTests.swift', 'StarredMessagesTests.swift',
-            'TypeScaleTests.swift',
+            'LauncherModelChoiceTests.swift', 'MeetingAttendanceTests.swift', 'OmpNewAgentTests.swift',
+            'PageSearchableTests.swift', 'PaseoPermissionModesTests.swift', 'PaseoProvidersTests.swift',
+            'ProviderScopeTests.swift', 'StarredMessagesTests.swift', 'TypeScaleTests.swift',
         })
         self.assertNotIn('AssistantHTMLCardTests.swift', sources[0]['includes'])
         self.assertNotIn('AssistantHTMLSecurityTests.swift', sources[0]['includes'])
