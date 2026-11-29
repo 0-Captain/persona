@@ -49,12 +49,24 @@ func normalizePRKey(u string) string {
 	return strings.ToLower(strings.TrimRight(u, "/"))
 }
 
+func nonDeliveryPRKeys(rows []repository.TaskRepository) map[string]bool {
+	keys := map[string]bool{}
+	for _, row := range rows {
+		for _, link := range row.Links {
+			if role, _ := repository.NormalizeLinkRole(link.Role); link.Kind == "pull_request" && role != repository.LinkRoleDelivery {
+				keys[normalizePRKey(link.CanonicalURL)] = true
+			}
+		}
+	}
+	return keys
+}
+
 // todoDeliveryPRs returns the deduplicated set of bound delivery PR URLs for to-do t using local state only (no
 // network calls). Saved repository links with role "reference" are excluded even if they also appeared in t.PRURL or
 // t.PRs. Any repository read error other than genuine not-found (including store_unavailable) is returned so callers
 // fail closed rather than falsely satisfying a merge prerequisite.
 func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error) {
-	refPRs := map[string]bool{}
+	var refPRs map[string]bool
 	seen := map[string]bool{}
 	var out []string
 	add := func(u string) {
@@ -67,8 +79,8 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 		out = append(out, u)
 	}
 
-	if _, hasRepoStore := s.store().(todoRepositoryStore); hasRepoStore {
-		set, err := s.savedTodoRepositories(ctx, t.ID)
+	if st, hasRepoStore := s.store().(todoRepositoryStore); hasRepoStore {
+		set, err := st.TodoRepositories(ctx, t.ID)
 		if err != nil {
 			var problem repository.Problem
 			if !errors.Is(err, db.ErrTodoNotFound) && (!errors.As(err, &problem) || problem != "not_found") {
@@ -76,24 +88,12 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 				return nil, err
 			}
 		} else {
+			refPRs = nonDeliveryPRKeys(set.Repositories)
 			for _, row := range set.Repositories {
 				for _, l := range row.Links {
-					if l.Kind != "pull_request" {
-						continue
+					if l.Kind == "pull_request" {
+						add(l.CanonicalURL)
 					}
-					u := strings.TrimSpace(l.CanonicalURL)
-					if u == "" {
-						continue
-					}
-					role := l.Role
-					if role == "" {
-						role = repository.LinkRoleDelivery
-					}
-					if role == repository.LinkRoleReference {
-						refPRs[normalizePRKey(u)] = true
-						continue
-					}
-					add(u)
 				}
 			}
 		}
@@ -486,10 +486,11 @@ func todoStageGateSatisfiedReason(dep Todo, delivery []string, node stagegate.No
 	return "stage_ready"
 }
 
-// checkTodoAfterReadyStageGate evaluates candidate's after prerequisites using the pure stagegate package when
+// evaluateTodoAfterStageGate evaluates candidate's after prerequisites using the pure stagegate package when
 // todos_v2=true. It captures the transitive after subgraph for cycle detection and fails closed on missing
 // prerequisites, cancelled prerequisites, dependency cycles, or transient repository-store read errors.
-func (s *Service) checkTodoAfterReadyStageGate(ctx context.Context, candidate Todo, afterIDs []string) ([]prompts.SupervisePrerequisite, bool, error) {
+func (s *Service) evaluateTodoAfterStageGate(ctx context.Context, candidate Todo, rule *todoStageUnlockRule) (todoReadiness, error) {
+	afterIDs := candidate.After
 	reachable := map[string]Todo{candidate.ID: candidate}
 	reqAcceptedByID := map[string]bool{}
 
@@ -525,7 +526,7 @@ func (s *Service) checkTodoAfterReadyStageGate(ctx context.Context, candidate To
 		}
 		delivery, deliveryErr := s.todoDeliveryPRs(ctx, dep)
 		if deliveryErr != nil && dep.DoneAt == nil && !dep.Cancelled() && dep.StartError == "" {
-			return nil, false, deliveryErr
+			return todoReadiness{}, deliveryErr
 		}
 		deliveryByID[id] = delivery
 	}
@@ -536,19 +537,12 @@ func (s *Service) checkTodoAfterReadyStageGate(ctx context.Context, candidate To
 	}
 	slices.Sort(ids)
 
-	var candidateUnlockRule *todoStageUnlockRule
-	if _, hasNotesRule := parseTodoStageUnlockRule(candidate); !hasNotesRule {
-		if rule, ok := s.todoStageUnlockRuleFromBlockers(ctx, candidate.ID); ok {
-			candidateUnlockRule = &rule
-		}
-	}
-
 	nodes := make([]stagegate.Node, 0, len(ids))
 	nodeByID := make(map[string]stagegate.Node, len(ids))
 	for _, id := range ids {
 		var ruleOverride *todoStageUnlockRule
 		if id == candidate.ID {
-			ruleOverride = candidateUnlockRule
+			ruleOverride = rule
 		}
 		n := todoStageGateNodeWithRule(reachable[id], reqAcceptedByID[id], deliveryByID[id], ruleOverride)
 		nodes = append(nodes, n)
@@ -556,22 +550,28 @@ func (s *Service) checkTodoAfterReadyStageGate(ctx context.Context, candidate To
 	}
 
 	ev := stagegate.Evaluate(nodes, candidate.ID, true)
-	if ev.Status != stagegate.StatusReady || !ev.Ready {
-		return nil, false, nil
+	if ev.Status == stagegate.StatusCycleDetected {
+		return todoReadiness{after: afterIDs}, nil
 	}
 
-	out := make([]prompts.SupervisePrerequisite, 0, len(afterIDs))
+	var result todoReadiness
+	for _, dep := range ev.Unsatisfied {
+		result.after = append(result.after, dep.PrereqID)
+	}
 	for _, id := range afterIDs {
+		if slices.Contains(result.after, id) {
+			continue
+		}
 		dep := reachable[id]
 		delivery := deliveryByID[id]
-		out = append(out, prompts.SupervisePrerequisite{
+		result.prerequisites = append(result.prerequisites, prompts.SupervisePrerequisite{
 			ID:        dep.ID,
 			Title:     dep.Title,
 			Reason:    todoStageGateSatisfiedReason(dep, delivery, nodeByID[id]),
 			MergedPRs: todoObservedMergedPRs(dep, delivery),
 		})
 	}
-	return out, true, nil
+	return result, nil
 }
 
 // checkTodoAfterReady checks whether candidate is an open, unstarted dependent to-do whose after prerequisites are
@@ -581,47 +581,18 @@ func (s *Service) checkTodoAfterReady(ctx context.Context, candidate Todo) ([]pr
 		candidate.isConcern() || isAskTodo(candidate.ID) {
 		return nil, false, nil
 	}
-	afterIDs := cleanIDs(candidate.After)
-	if len(afterIDs) == 0 {
+	if todoHasActiveAgent(candidate) || len(cleanIDs(candidate.After)) == 0 {
 		return nil, false, nil
 	}
-	if todoHasActiveAgent(candidate) || s.requestStartPending(ctx, candidate) || s.workspaceQueuePending(ctx, candidate) {
-		return nil, false, nil
+	task, err := s.readinessPlan(ctx, candidate)
+	if err != nil || task.Queue != nil && (task.RequestGate != "" || task.Queue.Workspace != nil) {
+		return nil, false, err
 	}
-
-	if s.settings(ctx).todosV2On() {
-		return s.checkTodoAfterReadyStageGate(ctx, candidate, afterIDs)
+	result, err := s.readTodoReadiness(ctx, candidate, task, false)
+	if err != nil || !result.ready() {
+		return nil, false, err
 	}
-
-	s.todos.mu.RLock()
-	requireAccepted := candidate.PartOf != "" && s.hasRequestGateLocked(candidate.PartOf)
-	deps := make([]Todo, 0, len(afterIDs))
-	missing := false
-	for _, id := range afterIDs {
-		dep, ok := s.todos.todos[id]
-		if !ok {
-			missing = true
-			break
-		}
-		deps = append(deps, copyTodoLocked(dep))
-	}
-	s.todos.mu.RUnlock()
-	if missing || len(deps) == 0 {
-		return nil, false, nil
-	}
-
-	out := make([]prompts.SupervisePrerequisite, 0, len(deps))
-	for _, dep := range deps {
-		p, ok, err := s.prerequisiteSatisfied(ctx, dep, requireAccepted)
-		if err != nil {
-			return nil, false, err
-		}
-		if !ok {
-			return nil, false, nil
-		}
-		out = append(out, p)
-	}
-	return out, true, nil
+	return result.prerequisites, true, nil
 }
 
 // todoAfterReadyState is checkTodoAfterReady when callers only need a boolean readiness verdict.

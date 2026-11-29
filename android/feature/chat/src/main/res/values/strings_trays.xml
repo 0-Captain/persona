@@ -39,6 +39,7 @@
     <string name="chat_tray_draft_changed">The draft changed. Review the latest version before sending.</string>
     <string name="chat_tray_caught_up">All caught up</string>
     <string name="chat_tray_accept">Accept</string>
+    <string name="chat_tray_pass">Pass</string>
     <string name="chat_tray_ready_to_verify">ready to verify</string>
     <string name="chat_tray_finish_now">Finish now</string>
     <string name="chat_tray_follow_recommendation">Follow recommendation</string>
@@ -48,6 +49,7 @@
     <string name="chat_tray_cancelled">Cancelled</string>
     <string name="chat_tray_stopped_state">Stopped</string>
     <string name="chat_tray_supervisor_review">Supervisor reviewing</string>
+    <string name="chat_tray_supervisor_handling">Supervisor handling</string>
     <string name="chat_tray_stopped">Stopped, not done yet</string>
     <string name="chat_tray_stopped_reason">Stopped, not done yet · %1$s</string>
     <string name="chat_tray_pr_number">PR #%1$s</string>

@@ -25,6 +25,9 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
 		for _, activity := range []string{"message", "view"} {
 			for _, boundary := range []string{"guard", "ledger", "closure"} {
+				if !worker && verdict == reviewCancelled && activity == "view" {
+					continue // an open page alone does not hold this cancellation (TestMainConversationCancelIgnoresAnOpenPage)
+				}
 				t.Run(verdict+"/"+activity+"/"+boundary, func(t *testing.T) {
 					shortTurnRetries(t, time.Nanosecond)
 					ctx := context.Background()
@@ -119,7 +122,7 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						markActive()
 					}
 					var lock *sync.Mutex
-					method := "updateSupervisionWithClose"
+					method := "updateSupervisionGuardedWithClose"
 					if boundary == "ledger" {
 						lock = &s.supervise.writeMu
 					} else if boundary == "closure" {

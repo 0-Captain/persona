@@ -37,6 +37,7 @@
     <string name="chat_tray_draft_changed">下書きが更新されました。最新の内容を確認してから送信してください。</string>
     <string name="chat_tray_caught_up">すべて対応済み</string>
     <string name="chat_tray_accept">受け入れる</string>
+    <string name="chat_tray_pass">OK</string>
     <string name="chat_tray_ready_to_verify">確認待ち</string>
     <string name="chat_tray_finish_now">ここで完了</string>
     <string name="chat_tray_follow_recommendation">推奨に従う</string>
@@ -46,6 +47,7 @@
     <string name="chat_tray_cancelled">キャンセル済み</string>
     <string name="chat_tray_stopped_state">停止中</string>
     <string name="chat_tray_supervisor_review">監督の確認待ち</string>
+    <string name="chat_tray_supervisor_handling">監督が対応中</string>
     <string name="chat_tray_stopped">止まったまま未完了</string>
     <string name="chat_tray_stopped_reason">止まったまま未完了 · %1$s</string>
     <string name="chat_tray_pr_number">PR #%1$s</string>

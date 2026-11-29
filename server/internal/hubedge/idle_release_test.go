@@ -114,10 +114,15 @@ func TestUpdateSwitchDoesNotReleaseABusySlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	deadline := time.Now().Add(20 * time.Second)
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	for time.Now().Before(deadline) && got == "" {
 		if b, err := os.ReadFile(out); err == nil {
 			got = string(b)
-			break
+		}
+		if got == "" {
+			<-poll.C
 		}
 	}
 	switch {

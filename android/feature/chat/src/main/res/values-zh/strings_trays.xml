@@ -37,6 +37,7 @@
     <string name="chat_tray_draft_changed">草稿已更新，请查看最新版本再发送。</string>
     <string name="chat_tray_caught_up">都处理完了</string>
     <string name="chat_tray_accept">接受</string>
+    <string name="chat_tray_pass">通过</string>
     <string name="chat_tray_ready_to_verify">待验收</string>
     <string name="chat_tray_finish_now">直接完成</string>
     <string name="chat_tray_follow_recommendation">按建议处理</string>
@@ -46,6 +47,7 @@
     <string name="chat_tray_cancelled">已取消</string>
     <string name="chat_tray_stopped_state">已停下</string>
     <string name="chat_tray_supervisor_review">督办验收中</string>
+    <string name="chat_tray_supervisor_handling">督办处理中</string>
     <string name="chat_tray_stopped">停下了，还没完成</string>
     <string name="chat_tray_stopped_reason">停下了，还没完成 · %1$s</string>
     <string name="chat_tray_pr_number">PR #%1$s</string>

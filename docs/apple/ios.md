@@ -6,6 +6,26 @@ XcodeGen source is `apple/project.yml`, generating `apple/Persona.xcodeproj` (ge
 Performance rules, budgets and how to measure: `docs/apple/performance.md` (read before changing `apple/` code).
 Bundle ID comes from configuration (`app.bundle_id`, watch `<id>.watchkitapp`, `docs/operations/config.md`). The UI supports English, Simplified Chinese and Japanese (`en` / `zh-Hans` / `ja`).
 
+
+## Native Agent console templates (#17129)
+
+Settings › **Templates** imports the shared `../schema/template.schema.json` link or JSON. The native preview separates
+changes from unsupported parts and never writes on import. Applying the Agent console stores the choice on this iPhone;
+**Default** restores it. The normal shell is unchanged until the owner applies a template.
+
+The console has three native tabs: **Main Chat**, **Agents**, and **Settings**. External conversations are the **External**
+segment inside Agents, not a fourth tab. The Running segment lists live terminal Agents by computer, with the herdr tab
+name above the Agent session name and no redundant terminal source chip. Settings keeps its common categories and
+**More Settings**, and search still finds every category. Main Chat keeps replies, live work and cards waiting on the
+owner while finished supervision rounds and briefing/day/inbox-suggestion feed lines stay out of its timeline.
+
+A shared `/settings?...&template=...` URL is claimed by the app and opens the same preview. Device looks do not sync to
+web or iPad. Hub navigation, extension and assistant-settings parts are explicitly marked Not applied in this native
+preview rather than being reported as successful. `NativeTemplateStore` persists the opt-in in `UserDefaults`.
+
+Checks: `PersonaTests/NativeTemplatesTests.swift`, `PersonaUITests/AgentConsoleUITests.swift`, and the Linux
+`apple-build check --include-tests` / Release build evidence in the change's PR.
+
 ## Side sessions (#7944)
 
 Who it serves: people who use Agents with the Claude desktop app. A desktop app's side chat, /btw question or spawned
@@ -137,7 +157,7 @@ conversation's id) last. The app neither groups to-dos by supervisor nor works o
 ## iPhone Agents 分组入口与长列表（#5766）
 
 - 快速筛选下方增加独立 List 单元中的分组菜单，始终显示当前分组名称，不与搜索输入框共用单元。菜单与原 ⋯ 菜单共用 `dev.grouping`，重启后保留选择。已有分组和默认值不变，平铺视图仍叫「最近使用」。
-- In the new shell a **Personal Agents ›** pill sits right of the grouping menu (`AgentsPersonalPill`, #140) and opens the personal agents page: on a phone the shell has no toolbar, so this is the only way there. When the two don't fit on one line (large text) they stack. The iPad and Mac keep the toolbar button and show no pill. UI test `PersonalAgentsEntryTests`.
+- In the new shell **Personal Agents** is a group of its own above the computers (`AgentsPersonalHeading`, #140, #16769): drawn as a computer's heading (its mark in a tile, the name, how many there are) with a forward chevron, it opens the personal agents page; on a phone the shell has no toolbar, so this is the only way there. It shows over the whole list only (All, no search). It used to be a lone pill under the quick filters, which read as left over once the grouping joined the filter bar. The iPad and Mac keep the toolbar button and the sidebar heading's. UI test `PersonalAgentsEntryTests`.
 - 分组折叠继续使用 `dev.folded`，搜索时展开匹配内容。
 - 长列表首次显示前 20 项并提供「显示全部 N 个」；不超过 25 项时全部显示。适用于最近使用、状态、待办、机器的活跃行，以及项目和工作树的活跃项；快速筛选或搜索时不截断。Mac 不截断，保留 ↑ / ↓ 导航行为。
 - 「显示全部」的展开状态与分组折叠分开，不跨重启保存。项目内一个多 Agent tab 仍作为一项，不拆散 tab。
@@ -190,9 +210,13 @@ Chat page:
     bottom: thumbnail strip for multiple images (current slightly wider, tracks paging centered); circular Share · capsule Save (add-only permission) / Annotate / Info · circular Copy. Icons only, fixed 44pt,
     text scaling capped at xxxLarge, fits iPhone SE. Bars and buttons use design-system `ViewerTopBar` / `ViewerBottomBar` / `ViewerIcon`
     (`DesignSystem/ViewerChrome.swift`), also used by message Share previews, keeping both identical (#4714).
-  - Background follows light/dark (`Theme.Viewer.canvas`); single tap hides bars and turns black (`immersive`); Mac single tap does not hide (Close and Esc are in the bars).
-  - Gestures: pinch / double-tap zoom, pan when zoomed, swipe to switch, drag down at fitted size to dismiss: image shrinks with finger, background fades, release closes or springs back by distance / velocity (`ZoomMath.pullProgress` / `pullCloses`);
+  - Background follows light/dark (`Theme.Viewer.canvas`); single tap hides bars and the status bar and turns black (`immersive`); Mac single tap does not hide (Close and Esc are in the bars).
+    The cover is presented over full screen, so the pager makes it capture the status bar, and the toast window above the app's decides the status bar as UIKit would in the app's window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their `childForStatusBar…`; before, it kept the status bar shown whatever a page asked); the windows are asked again once the cover's answer follows the bars (#18225: the status bar stayed over the picture).
+  - Gestures: pinch / double-tap zoom, pan when zoomed, swipe to switch, one-finger drag down at fitted size to dismiss (two fingers are a pinch, and a second finger ends a pull: `ZoomMath.pullBegins` / `pullGoesOn`, not checked on a device): image shrinks with finger, background fades, release closes or springs back by distance / velocity (`ZoomMath.pullProgress` / `pullCloses`);
     system zoom-transition drag dismissal disabled via `.interactiveDismissDisabled()` to avoid competing gestures. Thumbnail entry points use zoom transitions.
+  - Zoom (#18225): fitted, the picture fills the page under the bars (centered, as Photos). A double tap zooms just enough to fill the page (a long screenshot fills the width, a square on a phone the height; 2.5× when filling is under 1.5× or over 4×), the tapped point staying under the finger (`ZoomMath.doubleTapScale` / `doubleTapRect`).
+    Zoomed in, the picture scrolls clear of what covers the page's edges (`obscured`: the bars, measured, while shown, else the safe area), so each edge of it can be brought into view and no further (`ZoomMath.scrollInsets`); it used to stop at the screen's edges, its top under the status bar and the top bar.
+    The bars hidden or shown never move it: a side that narrows stays where the picture is until it is scrolled back (`ZoomMath.heldInsets`). UI test `ImageViewerZoomTests` (mock `MOCK_VIEWER_SHAPES=1`: a tall, a wide and a square picture, opened from the turn's strip) drags to every edge and checks the cover against the bars.
   - Paging on iOS is a UIKit paging scroll view (`ImagePager.swift`, `ImagePagerView` / `PagerScrollView`), not a page-style `TabView`: SwiftUI updates only hand pictures to existing pages,
     `index` changes once a swipe has come to rest, and the pages move to the nearest whole page whenever they come to rest off one (`PagerMath`, #5678). A page that leaves the screen goes back to fitted.
     `-showViewerDecodeDelay 0.35` makes pictures arrive late (UI test `ImageViewerTests.testSwipesAlwaysEndOnAWholePage`).
@@ -348,6 +372,7 @@ Chat page:
   Shows current and fitting neighbors, horizontal scroll all, and an end fades while there is more to scroll that way (`.edgeFade()`); at the end the space icon and the tab count (not ⋯, the page's menu) opens the full list (dot, name, state,
   current checkmark; blue top-right dot when another Agent needs you), first All Agents in space X opens space page; chat ⋯ › All Agents in space same.
   Swipe tab rows left for Close (no full-swipe execution); list rows and capsules also long-press Stop and close Agent. Confirm if working, awaiting interaction, unknown, or holding background / queued / loop tasks; idle and completed close directly.
+- **Auto Rename** (#7430) asks the hub to name a coding Agent from its conversation. Long-press its Agents row, its row in a worktree, or the session title. The same action is in the session’s More menu. It appears when the hub advertises `agent_autoname`. The row shows **Renaming…** until the request finishes. The session feed supplies the new name on success. A refusal shows the hub’s explanation and keeps the current name. Manual Rename remains available wherever the runtime supports it.
 - Delete chat (#1749, web #801): nonrunning sessions (`Session.canDelete`: Not running / Done / Seen (idle) / Unknown, not starting, not assistant) offer Delete chat… in Agents long-press / chat ⋯ (Mac also Agent › Delete Chat…); system confirmation explains removal from client lists only, computer records retained, reappears when reused (`DeleteSessionText`). `AppModel.deleteSession` calls `DELETE /api/v1/sessions/{mid}/{sid}`, removes locally on success (matches next hub sessions push), exits every open page (split details, separate Mac windows, `AppModel.deletedSession`); failure shows hub message.
 - Node menus (#3098, web #2329, `docs/integrations/terminal.md` ("Node menus")): running herdr Agent long-press adds Split pane ▸ Right / Down, Git ▸ Pull / Push / Fetch (pane cwd; Push asks first in a system confirmation, #1883), Close tab… (system confirms all panes and Agents close); space ⋯ adds Run Agent here… and Git ▸ (workspace cwd). Run Agent here… sheet loads `GET /machines/{mid}/panes`, lists workspace shell panes with no Agent/bound session and directly startable Claude Code launchers (Codex starts from New Session in a tab of its own; the footer says so only on a computer with a Codex launcher, `NodeMenu.runHereFooter`, #5275; screenshots: fake hub `MOCK_TERMINAL_PANES=1`, plus `MOCK_NO_CODEX=macbook` for a computer without Codex, and `-tab dev -showRunAgentHere macbook -showRunHereLauncher claude`), Run calls `panes/agent` and, once the list is refreshed, opens the started agent's chat (`NodeMenu.startedChat`, #3287); if no idle shell, create New terminal tab (`POST /panes`) then select. herdr only (not Orca, herdr-core or alternative hosts); rename retains Rename…. Logic `Views/Chats/NodeActions.swift` (`NodeMenu` pure + `NodeActions` execution/confirmation, `nodeActionPrompts()` on Agents list); menus stay Equatable, no changing push-data reads; the Git result is the node's `outcome` in the app's strings (`NodeMenu.GitOp.outcome`, else the node's message), a failure the hub's reason in the app's language in a red toast (#1888). `NodeMenuTests`.
 - New worktree… (#3099, web #2431, `docs/integrations/terminal.md` ("New worktree…")): herdr space ⋯ sheet `NewWorktreeSheet` calls `worktree/prepare` for repo ("persona · Current branch main"), branch and checkout path (tracks branch like herdr/web until manually edited, clears to resume; immediate `git check-ref-format` validation), Create calls `worktree/create`. Git refusal shown unchanged; old hub/node says "Persona on this computer is too old; update to create worktrees". No phone terminal page to navigate to; after creation sheet becomes New chat prefilled with workspace / checkout directory (`SpacePreset`), starting inside new worktree. Logic `WorktreeForm` (`Views/Chats/NodeActions.swift`), tests `WorktreeFormTests`, `NodeMenuUITests`.
@@ -760,6 +785,12 @@ Only at iPhone compact width; iPad, open iPhone Duo, Mac and watch remain unchan
 | Attach panel | On the iPhone the input's + opens a panel (`AttachSheet`, `AttachLayout`, tokens `Theme.Attach`, `Theme.Motion.attachTabFade` / `attachLens` / `attachBarSwap` / `attachPick…` / `attachUnpick`) in a system sheet, like the system's photo picker (#4312): it opens at half height (detent `.medium`) with the chat dimmed above it and drags to full (`.large`) with the system's grabber; scrolling the grid at half height grows it first, and a swipe down, a tap on the chat or × closes it. The composer's keyboard goes down as it opens. A header under the grabber has ×, the title (Recents, or the tab's name) and All Photos; the header and the tab pill stop growing at `Theme.Shell.topBarLargestTypeSize`, like the shell's top bars. The bar at its foot sits on the sheet's safe area (`safeAreaInset`), and the grid scrolls under it to its last row. Tabs float in a pill (62 pt tall; 160 / 240 / 300 pt for 2 / 3 / 4 tabs): Photos (recent photos and videos, three equal square columns 1 pt apart, thumbnails cropped to the center; the camera, where there is one, is the first cell, the same size as a photo; a mark in each cell's corner bounces as it fills with the pick's number (a cell takes taps only in its square: a landscape thumbnail filling it is laid out past it, and the cell to the right took the taps on the ring, #3702, `AttachGridTests`); the mark and a 45 pt corner round it pick, the rest of a photo opens it in the image editor below (a video's picks, #4963); photos up to the hub's pictures plus the files the rest go as, and 4 videos, as the composer takes; a full panel says "No room for more pictures in this message" or the videos' own limit), Files (Browse Files: the system's picker, uploaded as before) and More (what + offers besides photos and files, the same list as its touch-and-hold menu below: Voice Chat, Take Photo, Scan Document, Glasses Photo, Record in Persona's main conversation, Mention a File or Session, Add as Context, an Agent's quick commands, extension prompts). Switching tabs, the old page fades out over the new (0.23 s); the highlight slides under the tab (0.4 s); tapping the tab shown opens the sheet to full. Photos picked, the pill cross-fades into a caption field (the draft itself) and Send, typed at once at either height; Send sends the photos with the draft, closing in any way keeps them in the composer (nothing picked is lost; the picks live in `AttachPanel`, so the sheet's `onDismiss` hands them back after a swipe down too). Typing the caption, the keyboard pushes the bar up through the sheet's safe area and the sheet goes to full height, so the field and what is typed stay in sight; a drag of the grid puts the keyboard away and the caption back down (#3704, #3004; `AttachCaptionKeyboardTests`, `AttachGridTests`). A photo opened from the grid (#4963, `AttachPhotoEditor`) is decoded off the main thread at 1600 px (from iCloud if it has to be; a spinner and Cancel until then) and shown in the image editor with the panel's caption (the draft) and Send under its tools: Select (Done once it is picked) picks it as edited and goes back to the grid, which draws the edit in its cell with a pen mark (VoiceOver: "Photo, edited"); Send picks it and sends everything picked once the editor has gone; Cancel leaves the pick, the caption and the photo as they were. The edits go with the outcome (`AttachPicks`) into the composer's strip, where they can still be changed. VoiceOver's activation of a cell still picks; Edit is its action (`AttachPhotoEditTests`, `AttachGridTapTests`). Limited access shows a line with Manage (the system's limited picker); no access shows Open Settings and Choose Photos (the system's picker, which needs none); All Photos in the header always opens the system's picker. Why not the system's `PhotosPicker` inline: the panel also holds the camera cell, Files and More, numbered picks capped by the composer's room, the editor, and picks as library identifiers for the existing upload path; the sheet, its detents and grabber are the system's. Not taken: the live camera preview (the cell opens the system camera), albums under the title, a video's preview (a tap on it picks it), swipe to pick several, pinch to change the columns, Lottie icons, Location / Poll / Contact tabs. Touch and hold + opens a system menu instead (`Menu(primaryAction:)`, #3225; the tap stays the panel, as Safari's tabs button and Mail's compose button): the More tab's list (`attachMoreSections`, drawn by `AttachMenuItems`), the most used nearest the finger — Voice Chat, Take Photo, Scan Document (#3720: VisionKit's document camera, `DocumentScanner`, where the device can scan; the pages go as the message's photos while they fit in the room left, else as one PDF uploaded as a picked file is, `DocumentScanner.delivery`), Glasses Photo, and in Persona's main conversation Record (#3723, #5243: the Recordings page's button, by its words; it starts the meeting with Recordings open, or reads "Recording… Open" and opens the one running); Mention a File or Session; Add as Context › Knowledge Note… / To-do… / Inbox Item… (#3721: one searchable picker, `ContextPickerSheet` / `ContextPickerModel`, over `kb/<kind>` (the latest projects, people, documents and meetings before anything is typed), `kb-search` (once words are typed), `todos` (open first) and `inbox`; the pick goes over the box as a quote, a `ContextRef` sent as `<persona-context>`. A note carries its summary, latest timeline and path in the knowledge base (`KnowledgeDetailView.contextRef`), a to-do its title, notes and id, an Inbox item what Hand to AI sends (`InboxHandOffSheet.contextRef`); a note's and a to-do's block in the sent bubble open it (`persona://kb/…`, `persona://task/…`), an Inbox item's unfolds, as the app has no address for one); an Agent's Quick Commands folded into a submenu (`Theme.Icon.quickCommands`, a command's "/" word as its second line); Extension Prompts folded too. Rows a chat or device can never use are left out (no camera, Persona's conversation has no agent quick commands until Clear context is offered); the main chat adds Clear context /clear to the quick commands when the hub has `assistant_main_clear` (#5100), and /clear while an Agent works is dimmed; Voice Chat always shows and says why when no call can start. The iPad's + is that menu on a tap, with Photos and Files first. A new conversation's composer (`StarterComposer` in the shell) is a conversation's here (#3805): the same panel, menu and rows through the shared pieces (`AttachPanel.opener`, `ComposerAttachments.addPicked`, `AttachMoreSection.common`, `ComposerCaptureSheets`), less what needs a conversation (Voice Chat; an Agent's quick commands); its text, quotes and attachments stay in `StarterDraft` (#2626) until the first message starts the conversation. Health's new conversation has the same composer on iOS in every style (#3825): the panel, the menu and Persona's new conversation's model button (`StarterModesMenu` with `ShellModes.health`: the launcher defaulting to Health's, the effort and, a level down, the permission mode); its uploads still go to `reports/`. The Mac and visionOS keep their menus (`ComposerRow`, or BeautifulUI's `BeautifulStarterComposer`). `-showAttachCamera YES` shows the panel's camera cell and `-showCameraRows YES` lists Take Photo and Scan Document in the simulator for screenshots; `PersonaUITests/AttachMenuTests`. The photos are fetched off the main thread, and a chat (or a new conversation's composer) warms the Photos library once in the background when access is already given, so the first + doesn't wait for the Photos database (#4250). A video picked in the panel is copied off the main thread into a directory of its own and deleted however its upload ends; a slow-motion one goes as its original. `AttachLayoutTests` |
 | Chat | User bubbles share Agents-chat colors (`Theme.userBubble` from the interface style, #2647; previously shell-specific neutral gray) |
 | Slow network | Small pill below the top bar (Waiting for network / Connecting…), shared by both pages; the page switch occupies the original title area |
+
+**Clear context and routed attachments (#18013):** the main chat's `+` panel no longer duplicates **Clear context**;
+the `/` list and the avatar/top-bar and sidebar menus keep it. A running turn, waiting cards or unsent attachments first
+show the app's confirmation; success shows an eight-second **Open Chat** action for the archived conversation. The
+`RouteChip` × uses the 44 pt tap-target helper. An attachment with a route opens **Send to Persona** / **Open Chat**
+instead of silently falling back to Persona.
 
 Routing stays unchanged: all navigation still writes `AppModel.selectedTab` (notifications, Siri, hand to Persona, Inbox rows…); the shell treats `.assistant` / `.chats` as its pages,
 `.mail` as "push Inbox on Assistant", `.settings` as "open Settings sheet", then returns to the original page. Foreground page has one source, `ShellState.page`;
@@ -1521,6 +1552,58 @@ With Automatic translation enabled, content not in the target language (Simplifi
 - Screenshots / tests: `mock_hub.py` mail 504 is English; the Design review (f2) chat has English messages; `/api/v1/translate` returns "【译】原文" ("[Translated] original text");
   UI tests `TranslationTests`; DEBUG `-openTranslationSettings YES` opens Settings.
 
+## Word lookup (text_lookup)
+
+The iOS client of the `text_lookup` extension point (#10977, the contract in that issue; the server and web sides live in
+their own changes). Audience: everyday readers of English text in Persona. Nothing changes without an enabled extension
+that contributes `text_lookup` (Relingo is the first).
+
+- **Model** `TextLookupModel` (`apple/Persona/Features/TextLookup/TextLookupModel.swift`), one per app for the hub-level
+  group (`AppModel.textLookup`, deps: the hub client and the hello's features). Without the `text_lookup` feature it sends
+  nothing and is inert; otherwise `GET /api/v1/text-lookup` decides (`available: false`, a 404 from an older manager or
+  any failure: inert). Read again on every hello, `text_lookup_changed`, an extension operation that ended, an
+  `extension_ui` invalidate of the lookup extension, `managers`, a change of hub, and coming back to the front (at most
+  once a minute). Reads coalesce: changes while one is out make exactly one more. Lookups go to
+  `POST /api/v1/text-lookup/lookup {word, context?}` (the sentence around the word, at most 240 characters) and are cached
+  (200 words, cleared when lookup turns off); `text_lookup_unavailable` turns it off at once. Save / Saved
+  (`POST …/words {word, context?, source?}`, `DELETE …/words/{word}`) show at once and go back when the hub refuses. All
+  requests are `async` through `APIClient`; nothing runs on the main thread but publishing the answer (P1, P7).
+- **Which words** (`TextLookupWords`): a Latin word of 2–40 letters, an apostrophe or hyphen only between letters. A
+  token glued to code or an address (`_ / \ @ : #`, an inner full stop, digits) or with a capital inside (camelCase) is
+  never looked up.
+- **Hit testing** (`TextLookupViews.swift`): the persona Markdown theme's paragraphs and headings (`lookUpWords(_:)`
+  in `MarkdownUI.Theme.persona`, `.larkMessage`) and a few plain `Text`s (`lookUpWords(plain:)`) read where their own
+  `Text` laid out its glyphs (`Text.LayoutKey`, the real layout), map the tapped glyph's character index into the block's
+  plain text (`MarkdownContent.renderPlainText()`, worked out on the tap only) and open the card over the word. When the
+  layout and the plain text are not the same characters (a picture inside the line) no word is guessed. A character in a
+  link or inline code (from the block's Markdown) is never a lookup: the link's own tap stays the link's.
+- **Only on reading surfaces**: `.textLookupSurface(source)` puts the model in the environment; elsewhere (and always
+  while lookup is off) the blocks add no modifier at all. The surface changes only an environment value, never the
+  view's structure (a branch there rebuilt the whole chat page and dropped its subscription).
+- **The tap** is a `UITapGestureRecognizer` (`LookupTap`) that recognizes alongside every other recognizer, never
+  cancels or delays touches, and fails for a touch held past `Theme.TextLookup.tapLimit` (0.3 s): long-press lift and
+  selection, link taps, buttons and scrolling go on as before. The card is a popover on the iPhone too (a `UIHostingController`
+  presented as a UIKit popover over the word, `TextLookupMenu.present`, which follows the card's size as it loads;
+  SwiftUI's `.popover` kept the loading state's size): the word at once with "Looking up…", then pronunciation, senses (at most `Theme.TextLookup.senseLimit`),
+  Save / Saved and the extension's name; a failure says why with Retry; a tap outside closes it.
+- **Underline of saved words** only when the extension says `underline_saved` (off by default): a Canvas over the block
+  draws a hairline under each saved word, computed when the layout or the saved words change, never per frame.
+
+| Surface | Behavior |
+| --- | --- |
+| Persona conversation and an Agent's chat (`ChatView`, sources `chat` / `agent`) | tap a word of a reply (paragraphs, headings, list items, quotes, a plan); code blocks, tool output and terminals never; a long press still lifts the message, and its selected words' edit menu has **Look Up in <provider>** for one selected word (the way for VoiceOver, which selects rather than taps) |
+| Inbox (`InboxEventPage`, an item's page under `InboxActionBar`, source `inbox`) | the AI summary and the assistant row's Markdown body; Lark messages through `.larkMessage`; mail bodies are HTML in a web view and are not covered |
+| To-do detail (source `todo`) | the notes as shown; the notes field while editing never |
+| Knowledge base page (source `knowledge`) | the page's Markdown and a profile's summary |
+| Extension cards (`ExtensionMarkdown`, source `card`) | a card's Markdown, never in a picture of the card |
+| Rows and buttons (Inbox list, to-do list, Agents list) | never: a tap there opens the row |
+
+Tests: `TextLookupModelTests` and `TextLookupWordsTests` (PersonaTests, FakeHub); `TextLookupUITests` against
+`MOCK_TEXT_LOOKUP=1` (`scripts/mock/text_lookup_mock.py`; `docs/operations/testing.md` "Mock-data screenshots
+(README / promotional images)") taps a word in Persona's conversation, an Agent's chat and an Inbox item, saves it,
+checks that a long press still lifts and a code block opens nothing, and that nothing happens without the extension.
+Platforms: iOS and iPadOS; the Mac, visionOS and the watch compile the modifiers as no-ops.
+
 ## Interface language (internationalization, #2457)
 
 iOS, Mac, visionOS, watch and extensions support Simplified Chinese, English and 日本語 (shared rules in `docs/protocol/i18n.md`).
@@ -1903,6 +1986,20 @@ every platform are described from #13430; this section is the Apple side.
   shows the page's title and one line (`ModuleOffPage`) without asking the hub anything. This is not `LarkFeatures`:
   those are the installed Lark extension's (`lark`, `lark_moments`, …) and keep deciding Settings › Connectors › Lark,
   Messages, the Inbox's Lark chats and the readers, which use `/api/v1/lark/…` and stay as they are with the module off.
+- **`mail`, the same kind of flag** (#15995): `MailModule.access` (`apple/Persona/App/MailModule.swift`) answers the
+  closed `MailAccess` (`live`, `storedOnly`) from the registry's hub answer with the descriptor id `mail`. It is the
+  one decision between "the whole message" and "the stored text because mail is off"; pages take the type. Stored-only
+  (the hub's hello has `modules` and no `module.mail`): the Mail row leaves Settings › Connectors and its accounts are
+  not read, a link to its page lands on one line (`ModuleOffPage`), the Inbox's New Email is not offered, and nothing
+  that would send a mail is (AI Draft Reply, Draft Reply, the AI twin's draft card on a row, Send and Edit on a
+  suggested reply to a mail). A mail already in the Inbox still opens: `MailReaderView` shows `MailStoredView` in the
+  live reader's place, which reads the item's own page (`GET /api/v1/inbox/{id}`, a Core route) and shows the text
+  the hub stored (`context`, without the header lines the hub writes for its models), then one line saying the full
+  message and its attachments cannot be loaded and, from the hub's `mail_body_truncated` decoded as the closed
+  `MailStoredClipping` (`clipped`, `whole`, `unknown`), whether that text is cut short. It asks no route under
+  `/api/v1/mail`: no message, no flags (opening marks nothing read), no translation of the live body. Hand to AI, Done,
+  mute and folders are the Inbox's own and stay. The Inbox keeps naming its mail groups and filters from the accounts
+  it cached before.
 - **Adding a module.** Give its sources a directory of their own, classify that directory with the module id in
   `schema/module-classification.txt` (`docs/architecture/core-and-modules.md`, "Classification") and add the id to
   `GUARDED` in the ratchet; write a type
@@ -3529,10 +3626,11 @@ name, then the install code sheet of Settings › Assistants) and **Manage Assis
 installing opens its install code: the one this header made while it lasts, else a new one (`ManagersModel.showCode`; the hub
 keeps no code to show again). What the list presents (the name alert, the code sheet, Settings) waits until the popover is
 gone (its `onDisappear`), not for a fixed delay: UIKit refuses a presentation while the popover is still leaving. At the
-accessibility text sizes the header leaves out the face so the name fits, and the list gives way to the screen's width. The
-header and its list appear once a roster is known (read in this run, or kept from the last launch) and the current assistant
-can be shown, including with one installed assistant (an offline one counts, one still installing doesn't). A one-assistant
-roster has no Default chip, and **New Assistant** and **Manage Assistants…** stay below it. On a hub without a roster,
+accessibility text sizes the switcher leaves out the face so the name fits, and the list gives way to the screen's width.
+Once a roster is known (read in this run, or kept from the last launch) and the current assistant can be shown, exactly one
+installed assistant renders `AssistantStaticHeader` as a static title (an offline one counts, one still installing doesn't);
+two or more render the switcher and its list above. With one assistant the roster stays reachable from Settings' Switch,
+where **New Assistant** and **Manage Assistants…** remain available. On a hub without a roster,
 `AppModel.showsAssistantSwitcher` is false and the sidebar keeps the persona's name as its title.
 
 **Hubs in the switcher** (#12594, [multi-hub.md](../protocol/multi-hub.md)): with several groups of hubs the list starts with

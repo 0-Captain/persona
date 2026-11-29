@@ -164,6 +164,14 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
+	if t.DoneAt == nil {
+		task, err := s.readinessPlan(ctx, t)
+		if err != nil {
+			s.logf("todo %s: read placement wait: %v", t.ID, err)
+		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
+			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+		}
+	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
@@ -403,6 +411,18 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", err
 	}
 	plan.PartOf, plan.After = links.PartOf, links.After
+	if cfg := s.settings(ctx); cfg.todosV2On() && plan.DirectionID == nil {
+		if callerConv := strings.TrimSpace(self); callerConv != "" && callerConv != cfg.Main && slices.Contains(cfg.Leaders, callerConv) {
+			dir := callerConv
+			plan.DirectionID = &dir
+		} else if plan.PartOf != nil && *plan.PartOf != "" {
+			if parent, ok := s.todoNow(*plan.PartOf); ok {
+				if parentDir := strings.TrimSpace(parent.DirectionID); parentDir != "" {
+					plan.DirectionID = &parentDir
+				}
+			}
+		}
+	}
 	if t, ok := s.openTodoLike(title, kind, plan); ok {
 		if bindings != nil {
 			return "", fmt.Errorf("to-do %s already exists; associations were not changed: read todo_repositories_get and edit with todo_repositories_set", t.ID)
@@ -609,10 +629,12 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if err != nil {
 		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err))
 	}
-	if complete && s.settings(ctx).todosV2On() {
+	if complete && s.supervisedTaskRecoveryEnabled(ctx) {
 		if recErr := s.ResetSupervisedTaskRecovery(ctx, t.ID); recErr != nil {
-			s.logf("todo %s: reset todos_v2 restart recovery: %v", t.ID, recErr)
+			s.logf("todo %s: reset restart recovery: %v", t.ID, recErr)
 		}
+	}
+	if complete && s.settings(ctx).todosV2On() {
 		if _, blkErr := s.ReconcileTodoBlockers(ctx, t.ID); blkErr != nil {
 			s.logf("todo %s: reconcile todos_v2 blockers: %v", t.ID, blkErr)
 		}
