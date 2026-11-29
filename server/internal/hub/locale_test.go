@@ -2,16 +2,14 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,6 +23,12 @@ func TestClientHelloLocale(t *testing.T) {
 	if h.userLang() != i18n.ZhHans || full.lang() != i18n.ZhHans {
 		t.Fatal("nothing said yet should be zh-Hans")
 	}
+	watch := &client{out: make(chan []byte, 16), role: roleAnswer, hub: h}
+	h.onClientHello(watch, []byte(`{"locale":"ja"}`))
+	h.onClientHello(full, []byte(`{"locale":"fr"}`))
+	if watch.lang() != i18n.Ja || h.userLocale.Load() != nil {
+		t.Fatal("a watch or unsupported locale must not seed the account language")
+	}
 	h.onClientHello(full, []byte(`{"locale":"en"}`))
 	if full.lang() != i18n.En || h.userLang() != i18n.En {
 		t.Fatalf("full client: conn %s, user %s", full.lang(), h.userLang())
@@ -33,12 +37,6 @@ func TestClientHelloLocale(t *testing.T) {
 	if full.lang() != i18n.En {
 		t.Fatal("a hello without locale must keep the connection's")
 	}
-	h.onClientHello(full, []byte(`{"locale":"fr"}`))
-	if h.userLang() != i18n.En {
-		t.Fatal("an unsupported code must not change the user's language")
-	}
-	watch := &client{out: make(chan []byte, 16), role: roleAnswer, hub: h}
-	h.onClientHello(watch, []byte(`{"locale":"ja"}`))
 	if watch.lang() != i18n.Ja || h.userLang() != i18n.En {
 		t.Fatalf("watch: conn %s, user %s", watch.lang(), h.userLang())
 	}
@@ -56,154 +54,68 @@ func helloFrom(h *Hub, device, hello string) *client {
 	return c
 }
 
-// Devices in different languages connecting in turn leave the user's language alone; only a device changing its own
-// language changes it, on a new connection (the Apple apps take a new language at their next launch) or on the same
-// one (a hello sent again).
-func TestUserLangFollowsOnlyADevicesOwnChange(t *testing.T) {
-	h := newTestHub(t)
-	helloFrom(h, "dev_mac", `{"locale":"en"}`)
-	if h.userLang() != i18n.En {
-		t.Fatalf("the first device's language is the user's: %s", h.userLang())
-	}
-	for range 3 {
-		helloFrom(h, "dev_phone", `{"locale":"zh-Hans"}`)
-		helloFrom(h, "dev_mac", `{"locale":"en"}`)
-		helloFrom(h, "dev_sim", `{"locale":"ja"}`)
-		if h.userLang() != i18n.En {
-			t.Fatalf("another device connecting must not change it: %s", h.userLang())
+// A paired device can change its connection language without even scheduling a manager update.
+func TestSavedUserLangIgnoresClientHello(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		store := newHelloStore()
+		store.release()
+		store.vals[userLocaleSetting] = []byte(`"en"`)
+		h.store = store
+		c := helloFrom(h, "dev_phone", `{"locale":"en"}`)
+		h.onClientHello(c, []byte(`{"locale":"ja"}`))
+		h.waitHelloWrites()
+		if c.lang() != i18n.Ja || h.userLang() != i18n.En || store.putAttempts(userLocaleSetting) != 0 {
+			t.Fatalf("after hello: connection %s, account %s, %d save attempts", c.lang(), h.userLang(), store.putAttempts(userLocaleSetting))
 		}
-	}
-	helloFrom(h, "dev_phone", `{"locale":"ja"}`)
-	if h.userLang() != i18n.Ja {
-		t.Fatalf("the phone changed its language: %s", h.userLang())
-	}
-	helloFrom(h, "dev_mac", `{"locale":"en"}`)
-	helloFrom(h, "dev_sim", `{"locale":"ja"}`)
-	if h.userLang() != i18n.Ja {
-		t.Fatalf("devices saying what they said before must not change it: %s", h.userLang())
-	}
-	mac := helloFrom(h, "dev_mac", `{"locale":"en"}`)
-	h.onClientHello(mac, []byte(`{"platform":"web"}`))
-	if h.userLang() != i18n.Ja {
-		t.Fatal("a hello without a locale changes nothing")
-	}
-	h.onClientHello(mac, []byte(`{"locale":"zh-Hans"}`))
-	if h.userLang() != i18n.ZhHans {
-		t.Fatalf("the Mac changed its language on its open connection: %s", h.userLang())
-	}
-
-	// The main token names no device: its hello's device_id does, and one with neither only gives a first language.
-	helloFrom(h, "", `{"device_id":"web-1","locale":"en"}`)
-	helloFrom(h, "", `{"locale":"en"}`)
-	helloFrom(h, "pair_x", `{"locale":"en"}`)
-	if h.userLang() != i18n.ZhHans {
-		t.Fatalf("new or unnamed devices must not change it: %s", h.userLang())
-	}
-	helloFrom(h, "", `{"device_id":"web-1","locale":"ja"}`)
-	if h.userLang() != i18n.Ja {
-		t.Fatalf("a device named by its hello changed its language: %s", h.userLang())
-	}
-	watch := &client{out: make(chan []byte, 16), role: roleAnswer, hub: h, device: "dev_watch"}
-	h.onClientHello(watch, []byte(`{"locale":"en"}`))
-	h.onClientHello(watch, []byte(`{"locale":"zh-Hans"}`))
-	if h.userLang() != i18n.Ja {
-		t.Fatal("an answer-only device never changes it")
-	}
+		if h.assistantOf(assistantwire.AssistantID).updating.Load() {
+			t.Fatal("a connection locale report scheduled an account locale update for the assistant")
+		}
+	})
 }
 
-// Each device's language and the user's are kept, so a redeploy decides as before; the language saved before
-// devices were remembered stays until a device changes its own; nothing is decided while the saved one can't be read.
 func TestUserLangKeptAcrossRestarts(t *testing.T) {
-	ctx := context.Background()
-	store := &settingsStore{vals: map[string][]byte{}}
+	const legacyDeviceLocales = "hub.device_locales"
+	const legacyHistory = `{"dev_phone":{"locale":"zh-Hans","at":"2026-01-02T03:04:05Z"}}`
+	ctx := t.Context()
+	store := newHelloStore()
+	store.release()
+	store.vals[legacyDeviceLocales] = []byte(legacyHistory)
 	h := newTestHub(t)
 	h.store = store
-	h.loadUserLang(ctx)
 	helloFrom(h, "dev_phone", `{"locale":"zh-Hans"}`)
-	helloFrom(h, "dev_mac", `{"locale":"en"}`)
-	if got := string(store.vals[userLocaleSetting]); got != `"zh-Hans"` {
-		t.Fatalf("the first language is saved even when it is the default: %s", got)
+	var saved i18n.Lang
+	store.savedSetting(t, userLocaleSetting, &saved)
+	if saved != i18n.ZhHans || store.putCount(userLocaleSetting) != 1 {
+		t.Fatalf("the first language is saved even when it is the default: %q", saved)
 	}
 
 	again := newTestHub(t)
 	again.store = store
-	again.loadUserLang(ctx)
-	puts := store.puts
+	if err := again.loadUserLang(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := helloFrom(again, "dev_phone", `{"locale":"ja"}`)
 	helloFrom(again, "dev_mac", `{"locale":"en"}`)
-	helloFrom(again, "dev_phone", `{"locale":"zh-Hans"}`)
-	if again.userLang() != i18n.ZhHans || store.puts != puts {
-		t.Fatalf("after a restart the devices are known: user %s, %d writes", again.userLang(), store.puts-puts)
+	store.savedSetting(t, userLocaleSetting, &saved)
+	if c.lang() != i18n.Ja || again.userLang() != i18n.ZhHans || saved != i18n.ZhHans || store.putCount(userLocaleSetting) != 1 {
+		t.Fatalf("after restart: connection %s, account %s, persisted %s", c.lang(), again.userLang(), saved)
 	}
-	helloFrom(again, "dev_mac", `{"locale":"ja"}`)
-	if again.userLang() != i18n.Ja || string(store.vals[userLocaleSetting]) != `"ja"` {
-		t.Fatalf("a known device's change is the user's: %s / %s", again.userLang(), store.vals[userLocaleSetting])
-	}
-	var saved map[string]deviceLocale
-	if err := json.Unmarshal(store.vals[deviceLocalesSetting], &saved); err != nil || saved["dev_mac"].Locale != i18n.Ja ||
-		saved["dev_phone"].Locale != i18n.ZhHans {
-		t.Fatalf("saved %s (%v)", store.vals[deviceLocalesSetting], err)
-	}
-
-	// A hub that saved a language before it remembered devices: they are new to it, so it stays.
-	old := &settingsStore{vals: map[string][]byte{userLocaleSetting: []byte(`"en"`)}}
-	up := newTestHub(t)
-	up.store = old
-	up.loadUserLang(ctx)
-	helloFrom(up, "dev_phone", `{"locale":"zh-Hans"}`)
-	if up.userLang() != i18n.En {
-		t.Fatalf("the saved language stays until a device changes its own: %s", up.userLang())
-	}
-	helloFrom(up, "dev_phone", `{"locale":"ja"}`)
-	if up.userLang() != i18n.Ja {
-		t.Fatalf("%s", up.userLang())
-	}
-
-	// The saved language could not be read at start: a hello must not take its place until it can.
-	broken := &unreadableSettings{settingsStore: &settingsStore{vals: map[string][]byte{userLocaleSetting: []byte(`"ja"`)}}}
-	broken.fail.Store(true)
-	b := newTestHub(t)
-	b.store = broken
-	b.loadUserLang(ctx)
-	helloFrom(b, "dev_mac", `{"locale":"en"}`)
-	if b.userLang() != i18n.ZhHans || broken.puts != 0 {
-		t.Fatalf("nothing is decided without the saved language: %s, %d writes", b.userLang(), broken.puts)
-	}
-	broken.fail.Store(false)
-	helloFrom(b, "dev_mac", `{"locale":"en"}`)
-	if b.userLang() != i18n.Ja {
-		t.Fatalf("once read, the saved language is the user's: %s", b.userLang())
+	if got := string(store.vals[legacyDeviceLocales]); got != legacyHistory || store.putAttempts(legacyDeviceLocales) != 0 {
+		t.Fatalf("the old device history was changed: %s", got)
 	}
 }
 
-// unreadableSettings fails every read while fail is set.
-type unreadableSettings struct {
-	*settingsStore
-	fail atomic.Bool
-}
-
-func (s *unreadableSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if s.fail.Load() {
-		return false, errors.New("database unavailable")
-	}
-	return s.settingsStore.Setting(ctx, key, out)
-}
-
-// Only the devices whose language was said or changed last are kept.
-func TestPruneDeviceLocales(t *testing.T) {
-	m := map[string]deviceLocale{}
-	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i := range deviceLocalesMax + 6 {
-		m[fmt.Sprintf("dev_%02d", i)] = deviceLocale{Locale: i18n.En, At: start.Add(time.Duration(i) * time.Minute)}
-	}
-	pruneDeviceLocales(m)
-	if len(m) != deviceLocalesMax {
-		t.Fatalf("kept %d", len(m))
-	}
-	if _, ok := m["dev_05"]; ok {
-		t.Fatal("the oldest must go")
-	}
-	if _, ok := m[fmt.Sprintf("dev_%02d", deviceLocalesMax+5)]; !ok {
-		t.Fatal("the newest must stay")
+// A build that does not recognize a saved language still leaves it alone for a newer build.
+func TestUserLangPreservesAnUnknownSavedLanguage(t *testing.T) {
+	h := newTestHub(t)
+	store := newHelloStore()
+	store.release()
+	store.vals[userLocaleSetting] = []byte(`"ko"`)
+	h.store = store
+	c := helloFrom(h, "dev_phone", `{"locale":"ja"}`)
+	if c.lang() != i18n.Ja || h.userLang() != i18n.Default || store.putAttempts(userLocaleSetting) != 0 {
+		t.Fatalf("unknown stored locale: connection %s, account %s, %d save attempts", c.lang(), h.userLang(), store.putAttempts(userLocaleSetting))
 	}
 }
 
@@ -304,7 +216,9 @@ func TestUserLangStartsInTheInstallLanguage(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.InitialLocale = i18n.En
 	h.store = store
-	h.loadUserLang(ctx)
+	if err := h.loadUserLang(ctx); err != nil {
+		t.Fatal(err)
+	}
 	quiet := &client{out: make(chan []byte, 16), role: roleFull, hub: h}
 	if h.userLang() != i18n.En || quiet.lang() != i18n.En || h.contextLang(ctx) != i18n.En {
 		t.Fatalf("before any device: user %s, conn %s", h.userLang(), quiet.lang())
@@ -324,7 +238,9 @@ func TestUserLangStartsInTheInstallLanguage(t *testing.T) {
 	saved := newTestHub(t)
 	saved.cfg.InitialLocale = i18n.En
 	saved.store = &settingsStore{vals: map[string][]byte{userLocaleSetting: []byte(`"zh-Hans"`)}}
-	saved.loadUserLang(ctx)
+	if err := saved.loadUserLang(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if saved.userLang() != i18n.ZhHans {
 		t.Fatalf("a saved language wins over the install language: %s", saved.userLang())
 	}
@@ -332,7 +248,9 @@ func TestUserLangStartsInTheInstallLanguage(t *testing.T) {
 	for _, l := range []i18n.Lang{"", "fr"} {
 		none := newTestHub(t)
 		none.cfg.InitialLocale = l
-		none.loadUserLang(ctx)
+		if err := none.loadUserLang(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if none.userLang() != i18n.ZhHans {
 			t.Fatalf("initial_locale %q: %s", l, none.userLang())
 		}

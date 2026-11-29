@@ -43,6 +43,7 @@ GET /api/v1/endpoints
 GET /api/v1/fleet
 GET /api/v1/health
 GET /api/v1/hub/recovery # hub installation administration: read-only whole-install inventory
+GET /api/v1/hub/locale # the hub owns the account locale used for delivery and manager hello
 GET /api/v1/hub/update
 GET /api/v1/hub/update/backups # hub installation administration: owned local recovery snapshots
 GET /api/v1/hub/update/history
@@ -234,6 +235,7 @@ PUT /api/v1/admin/machines/{id}
 PUT /api/v1/admin/network/access
 PUT /api/v1/admin/network/public
 PUT /api/v1/devices/{id}/prefs
+PUT /api/v1/hub/locale # the hub owns the account locale used for delivery and manager hello
 PUT /api/v1/hub/update/settings
 PUT /api/v1/looks/current
 PUT /api/v1/machines/{id}/name

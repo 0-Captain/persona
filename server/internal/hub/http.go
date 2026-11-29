@@ -114,6 +114,7 @@ func (h *Hub) routes() http.Handler {
 	h.personaRoutes(api)
 	h.lookRoutes(api)
 	h.lookUploadRoutes(api)
+	h.localeRoutes(api)
 	// usage windows (#2432): the manager's (devices_routes.go)
 	h.usageRoutesRelayed(api)
 	h.transferRoutesRelayed(api) // computer to computer file transfers, the manager's (devices_routes.go)

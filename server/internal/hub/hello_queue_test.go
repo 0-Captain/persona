@@ -38,7 +38,7 @@ func TestHelloReportsAfterDeployCancelDrainOnStop(t *testing.T) {
 		waitClientMessage(t, c, "client_hello_ack")
 		h.stopHelloWriters()
 
-		for _, key := range []string{clientAppsSetting, deviceLocalesSetting, userLocaleSetting} {
+		for _, key := range []string{clientAppsSetting, userLocaleSetting} {
 			if got := store.putCount(key); got != 1 {
 				t.Errorf("the late report saved %s %d times, want once", key, got)
 			}
@@ -76,7 +76,7 @@ func TestHelloPendingQueuesBoundAndPreserveEarlierReports(t *testing.T) {
 		for len(seenLoads) != 2 {
 			select {
 			case key := <-store.loadStarted:
-				if key == clientAppsSetting || key == deviceLocalesSetting {
+				if key == clientAppsSetting || key == userLocaleSetting {
 					seenLoads[key] = true
 				}
 			case <-time.After(readLoopLimit):
@@ -99,20 +99,20 @@ func TestHelloPendingQueuesBoundAndPreserveEarlierReports(t *testing.T) {
 		}
 		floodPhone(fmt.Sprintf("flood-%d", helloPendingLimit-1))
 
-		pendingSizes := func() (int, int, int, int) {
+		pendingSizes := func() (int, i18n.Lang, int, int) {
 			h.apps.pendingMu.Lock()
 			apps := len(h.apps.pending)
 			h.apps.pendingMu.Unlock()
 			h.langs.pendingMu.Lock()
-			langs := len(h.langs.pending)
+			locale := h.langs.pending
 			h.langs.pendingMu.Unlock()
 			h.phoneToolUpdates.mu.Lock()
 			tools, order := len(h.phoneToolUpdates.pending), len(h.phoneToolUpdates.order)
 			h.phoneToolUpdates.mu.Unlock()
-			return apps, langs, tools, order
+			return apps, locale, tools, order
 		}
-		if apps, langs, tools, order := pendingSizes(); apps != helloPendingLimit || langs != helloPendingLimit || tools != helloPendingLimit || order != helloPendingLimit {
-			t.Fatalf("filled pending sizes = apps %d, locales %d, phones %d/%d, want exactly %d each", apps, langs, tools, order, helloPendingLimit)
+		if apps, locale, tools, order := pendingSizes(); apps != helloPendingLimit || locale != i18n.Ja || tools != helloPendingLimit || order != helloPendingLimit {
+			t.Fatalf("full queues: apps %d, next locale %q, phones %d/%d", apps, locale, tools, order)
 		}
 
 		// Replacing an already pending device takes no capacity and moves it behind every other pending device.
@@ -134,13 +134,13 @@ func TestHelloPendingQueuesBoundAndPreserveEarlierReports(t *testing.T) {
 			h.onClientMessage(context.Background(), flood, []byte(`{"type":"client_hello","platform":"ios","version":"2.0","locale":"ja"}`))
 			floodPhone(fmt.Sprintf("dropped-%d", i))
 		}
-		if apps, langs, tools, order := pendingSizes(); apps != helloPendingLimit || langs != helloPendingLimit || tools != helloPendingLimit || order != helloPendingLimit {
-			t.Fatalf("overflow pending sizes = apps %d, locales %d, phones %d/%d, want exactly %d each", apps, langs, tools, order, helloPendingLimit)
+		if apps, locale, tools, order := pendingSizes(); apps != helloPendingLimit || locale != i18n.Ja || tools != helloPendingLimit || order != helloPendingLimit {
+			t.Fatalf("after overflow: apps %d, next locale %q, phones %d/%d", apps, locale, tools, order)
 		}
 		logMu.Lock()
 		logText := logs.String()
 		logMu.Unlock()
-		for _, queue := range []string{clientAppsSetting, deviceLocalesSetting, "phone tools"} {
+		for _, queue := range []string{clientAppsSetting, "phone tools"} {
 			if got := strings.Count(logText, queue+" pending queue full; dropping reports"); got != 1 {
 				t.Errorf("overflow logged %q %d times, want once; log %q", queue, got, logText)
 			}
@@ -174,16 +174,13 @@ func TestHelloPendingQueuesBoundAndPreserveEarlierReports(t *testing.T) {
 		if len(apps) != 3 || apps["dev_honest"].Version != "1.0" || apps["dev_flood"].Version != "2.0" || apps["dev_waiting"].Version != "3.0" {
 			t.Errorf("saved apps lost an earlier or admitted report: %+v", apps)
 		}
-		var locales map[string]deviceLocale
-		store.savedSetting(t, deviceLocalesSetting, &locales)
-		if len(locales) != 3 || locales["dev_honest"].Locale != i18n.En || locales["dev_flood"].Locale != i18n.Ja || locales["dev_waiting"].Locale != i18n.En {
-			t.Errorf("saved locales lost an earlier or admitted report: %+v", locales)
-		}
 		if got := store.putCount(clientAppsSetting); got != 2 {
 			t.Errorf("client-app writes = %d, want the detached bound batch and the admitted report", got)
 		}
-		if got := store.putCount(deviceLocalesSetting); got != 2 {
-			t.Errorf("device-locale writes = %d, want the detached bound batch and the admitted report", got)
+		var userLocale i18n.Lang
+		store.savedSetting(t, userLocaleSetting, &userLocale)
+		if userLocale != i18n.En {
+			t.Errorf("the flood displaced the first locale report: %q", userLocale)
 		}
 		if got := store.putCount(userLocaleSetting); got != 1 {
 			t.Errorf("user-locale writes = %d, want one", got)
@@ -212,110 +209,55 @@ func TestHelloPendingQueuesBoundAndPreserveEarlierReports(t *testing.T) {
 				t.Errorf("a dropped registration was written: %+v", registration)
 			}
 		}
-		if apps, langs, tools, order := pendingSizes(); apps != 0 || langs != 0 || tools != 0 || order != 0 {
-			t.Errorf("after the drain pending sizes = apps %d, locales %d, phones %d/%d, want zero", apps, langs, tools, order)
+		if apps, locale, tools, order := pendingSizes(); apps != 0 || locale != "" || tools != 0 || order != 0 {
+			t.Errorf("after the drain: apps %d, next locale %q, phones %d/%d", apps, locale, tools, order)
 		}
-		if len(h.helloWrites.appsSlot) != 0 || len(h.helloWrites.langsSlot) != 0 || len(h.helloWrites.toolsSlot) != 0 {
-			t.Errorf("semaphore tokens remained after the drain: apps %d, locales %d, phones %d", len(h.helloWrites.appsSlot), len(h.helloWrites.langsSlot), len(h.helloWrites.toolsSlot))
+		if len(h.helloWrites.appsSlot) != 0 || len(h.helloWrites.toolsSlot) != 0 {
+			t.Errorf("semaphore tokens remained after the drain: apps %d, phones %d", len(h.helloWrites.appsSlot), len(h.helloWrites.toolsSlot))
 		}
 		logMu.Lock()
 		defer logMu.Unlock()
-		if got := strings.Count(logs.String(), "pending queue full; dropping reports"); got != 3 {
+		if got := strings.Count(logs.String(), "pending queue full; dropping reports"); got != 2 {
 			t.Errorf("the whole flood emitted %d overflow lines, want one per queue; log %q", got, logs.String())
 		}
 	})
 }
 
-// An unreadable existing user locale is not an absent one. Neither device history nor user language may be saved.
-func TestHelloUserLocaleLoadFailureAbortsAllLocaleWrites(t *testing.T) {
+// A failed read cannot authorize a seed. The next report retries the read and respects the saved choice.
+func TestHelloUserLocaleLoadFailureSkipsSeed(t *testing.T) {
 	h := newTestHub(t)
-	h.assistantOf(assistantwire.AssistantID).updating.Store(true)
 	store := newHelloStore()
 	store.release()
-	store.settingsStore.vals[userLocaleSetting] = []byte(`"ja"`)
+	store.vals[userLocaleSetting] = []byte(`"ja"`)
 	store.failUserLoad.Store(true)
 	h.store = store
 	helloFrom(h, "dev_mac", `{"locale":"en"}`)
-	for _, key := range []string{deviceLocalesSetting, userLocaleSetting} {
-		if got := store.putAttempts(key); got != 0 {
-			t.Errorf("an unreadable user locale caused %d writes to %s", got, key)
-		}
+	if stored := string(store.vals[userLocaleSetting]); stored != `"ja"` || h.userLang() != i18n.Default || store.putAttempts(userLocaleSetting) != 0 {
+		t.Fatalf("an unreadable locale was treated as absent: stored %s, effective %s, save attempts %d", stored, h.userLang(), store.putAttempts(userLocaleSetting))
 	}
-	store.settingsStore.mu.Lock()
-	stored := string(store.settingsStore.vals[userLocaleSetting])
-	store.settingsStore.mu.Unlock()
-	if stored != `"ja"` || h.userLang() != i18n.Default {
-		t.Fatalf("an unreadable user locale was treated as absent: stored %s, published %s", stored, h.userLang())
+	store.failUserLoad.Store(false)
+	helloFrom(h, "dev_mac", `{"locale":"en"}`)
+	if h.userLang() != i18n.Ja || store.putAttempts(userLocaleSetting) != 0 {
+		t.Fatalf("a retry did not load the saved language: %s, save attempts %d", h.userLang(), store.putAttempts(userLocaleSetting))
 	}
 }
 
-type helloKeyGateStore struct {
-	*helloStore
-	key         string
-	started     chan struct{}
-	released    chan struct{}
-	startOnce   sync.Once
-	releaseOnce sync.Once
-}
-
-func (s *helloKeyGateStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == s.key {
-		s.startOnce.Do(func() { close(s.started) })
-		<-s.released
-	}
-	return s.helloStore.Setting(ctx, key, out)
-}
-
-func (s *helloKeyGateStore) release() { s.releaseOnce.Do(func() { close(s.released) }) }
-
-// The batch detached behind a keyless report can contain a keyed one that the initial preparation did not cover.
-func TestHelloKeyedLocaleBehindKeylessBatchLoadsDeviceHistory(t *testing.T) {
+// The failed seed leaves both the account and its assistant untouched, and the next hello can save it.
+func TestHelloUserLocaleSaveFailureCanRetry(t *testing.T) {
 	h := newTestHub(t)
-	h.assistantOf(assistantwire.AssistantID).updating.Store(true)
-	base := newHelloStore()
-	base.release()
-	store := &helloKeyGateStore{helloStore: base, key: userLocaleSetting, started: make(chan struct{}), released: make(chan struct{})}
-	t.Cleanup(store.release)
-	h.store = store
-	h.noteUserLang("", i18n.En)
-	select {
-	case <-store.started:
-	case <-time.After(readLoopLimit):
-		t.Fatal("the user-locale load did not start")
-	}
-	h.noteUserLang("dev_a", i18n.Ja)
-	store.release()
-	waitHelloWrites(t, h)
-	var locales map[string]deviceLocale
-	base.savedSetting(t, deviceLocalesSetting, &locales)
-	if len(locales) != 1 || locales["dev_a"].Locale != i18n.Ja || h.userLang() != i18n.En {
-		t.Fatalf("the keyed report behind the keyless batch was not initialized and applied: locales %+v, user %s", locales, h.userLang())
-	}
-}
-
-// Persistence can happen much later than reception; every device locale carries the synchronous hello's time.
-func TestHelloDeviceLocaleUsesReceiptTime(t *testing.T) {
-	h := newTestHub(t)
-	h.assistantOf(assistantwire.AssistantID).updating.Store(true)
 	store := newHelloStore()
-	store.holdLoads = true
-	h.store = store
-	t.Cleanup(store.release)
-	c := &client{hub: h, device: "dev_receipt", role: roleFull, out: make(chan []byte, 16)}
-	before := time.Now().UTC().Truncate(time.Second)
-	h.onClientHello(c, []byte(`{"platform":"ios","version":"1.0","locale":"en"}`))
-	h.onClientHello(c, []byte(`{"platform":"ios","version":"1.0","locale":"ja"}`))
-	after := time.Now().UTC().Truncate(time.Second)
 	store.release()
-	waitHelloWrites(t, h)
-	var locales map[string]deviceLocale
-	store.savedSetting(t, deviceLocalesSetting, &locales)
-	receipt := locales["dev_receipt"].At
-	if locales["dev_receipt"].Locale != i18n.Ja || receipt.Before(before) || receipt.After(after) {
-		t.Fatalf("saved locale %+v has receipt time outside [%s, %s]", locales["dev_receipt"], before, after)
+	store.failUserPut.Store(true)
+	h.store = store
+	c := helloFrom(h, "dev_mac", `{"locale":"en"}`)
+	if c.lang() != i18n.En || h.userLocale.Load() != nil || store.putCount(userLocaleSetting) != 0 || h.assistant.updating.Load() {
+		t.Fatal("a failed seed changed the account locale or notified the assistant")
 	}
-	if got := store.putCount(deviceLocalesSetting); got != 1 {
-		t.Fatalf("the held burst saved device locales %d times, want one", got)
+	helloFrom(h, "dev_mac", `{"locale":"ja"}`)
+	var saved i18n.Lang
+	store.savedSetting(t, userLocaleSetting, &saved)
+	if saved != i18n.Ja || h.userLang() != i18n.Ja || store.putCount(userLocaleSetting) != 1 {
+		t.Fatalf("the next report did not seed the locale: %s, saved %s", h.userLang(), saved)
 	}
 }
 
@@ -371,10 +313,10 @@ func TestHelloOutsideHubCanBeWaitedInsideSynctest(t *testing.T) {
 		if attempts, saved := store.putAttempts(clientAppsSetting), store.putCount(clientAppsSetting); attempts != 1 || saved != 1 {
 			t.Fatalf("the outside hub did not finish the bubble's client-app write: attempts=%d saved=%d", attempts, saved)
 		}
-		var locales map[string]deviceLocale
-		store.savedSetting(t, deviceLocalesSetting, &locales)
-		if locales["dev_bubble"].Locale != i18n.En {
-			t.Fatalf("the outside hub did not save the bubble's locale: %+v", locales)
+		var userLocale i18n.Lang
+		store.savedSetting(t, userLocaleSetting, &userLocale)
+		if userLocale != i18n.En {
+			t.Fatalf("the outside hub did not seed the bubble's locale: %q", userLocale)
 		}
 		registrations := store.savedRegistrations()
 		if len(registrations) != 1 || registrations[0].DeviceID != "bubble" {

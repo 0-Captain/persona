@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,18 +21,18 @@ import (
 // response assertion. Test cleanup releases any handler still blocked after a failure.
 type helloStore struct {
 	*settingsStore
-	loadStarted    chan string
-	putStarted     chan string
-	toolsStarted   chan db.PhoneToolRegistration
-	loadRelease    chan struct{}
-	putRelease     chan struct{}
-	toolsRelease   chan struct{}
-	releaseOnce    sync.Once
-	holdLoads      bool
-	failAppsLoad   atomic.Bool
-	failDeviceLoad atomic.Bool
-	failUserLoad   atomic.Bool
-	failAppsPut    atomic.Bool
+	loadStarted  chan string
+	putStarted   chan string
+	toolsStarted chan db.PhoneToolRegistration
+	loadRelease  chan struct{}
+	putRelease   chan struct{}
+	toolsRelease chan struct{}
+	releaseOnce  sync.Once
+	holdLoads    bool
+	failAppsLoad atomic.Bool
+	failUserLoad atomic.Bool
+	failAppsPut  atomic.Bool
+	failUserPut  atomic.Bool
 
 	stateMu       sync.Mutex
 	toolCalls     int
@@ -65,7 +64,7 @@ func (s *helloStore) release() {
 }
 
 func (s *helloStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if s.holdLoads && (key == clientAppsSetting || key == deviceLocalesSetting) {
+	if s.holdLoads && (key == clientAppsSetting || key == userLocaleSetting) {
 		select {
 		case s.loadStarted <- key:
 		default:
@@ -75,9 +74,6 @@ func (s *helloStore) Setting(ctx context.Context, key string, out any) (bool, er
 	}
 	if key == clientAppsSetting && s.failAppsLoad.CompareAndSwap(true, false) {
 		return false, errors.New("client apps load failed")
-	}
-	if key == deviceLocalesSetting && s.failDeviceLoad.CompareAndSwap(true, false) {
-		return false, errors.New("device locales load failed")
 	}
 	if key == userLocaleSetting && s.failUserLoad.Load() {
 		return false, errors.New("user locale load failed")
@@ -96,6 +92,9 @@ func (s *helloStore) PutSetting(ctx context.Context, key string, value any) erro
 	<-s.putRelease
 	if key == clientAppsSetting && s.failAppsPut.CompareAndSwap(true, false) {
 		return errors.New("client apps save failed")
+	}
+	if key == userLocaleSetting && s.failUserPut.CompareAndSwap(true, false) {
+		return errors.New("user locale save failed")
 	}
 	if err := s.settingsStore.PutSetting(ctx, key, value); err != nil {
 		return err
@@ -251,8 +250,8 @@ func TestHelloAndRegisterPhoneLeaveReadLoopWhileStoreWritesAreHeld(t *testing.T)
 	waitHelloWrites(t, h)
 }
 
-// A load held at the start gives the burst a definite batch boundary. Every report is applied in order, including the
-// simulator registration between hellos, but each setting is saved once and the phone registry is saved once.
+// A held load gives the burst a definite batch boundary. The first valid locale seeds the account, the latest app
+// versions and simulator registration are kept, and each setting and phone registry are saved once.
 func TestHelloBurstCoalescesAndPersistsAfterRelease(t *testing.T) {
 	h := newTestHub(t)
 	store := newHelloStore()
@@ -290,7 +289,7 @@ func TestHelloBurstCoalescesAndPersistsAfterRelease(t *testing.T) {
 	waitHelloLoop(t, helloDone, "the hello burst")
 	waitHelloWrites(t, h)
 
-	for _, key := range []string{clientAppsSetting, deviceLocalesSetting, userLocaleSetting} {
+	for _, key := range []string{clientAppsSetting, userLocaleSetting} {
 		if got := store.putCount(key); got != 1 {
 			t.Fatalf("%s was written %d times for one held burst, want one coalesced snapshot", key, got)
 		}
@@ -302,11 +301,6 @@ func TestHelloBurstCoalescesAndPersistsAfterRelease(t *testing.T) {
 	}
 	if got := apps["dev_mac"]; got.Version != "2.2" {
 		t.Fatalf("the final Mac app version is %+v", got)
-	}
-	var locales map[string]deviceLocale
-	store.savedSetting(t, deviceLocalesSetting, &locales)
-	if locales["dev_phone"].Locale != i18n.En || locales["dev_mac"].Locale != i18n.Ja {
-		t.Fatalf("saved device locales: %+v", locales)
 	}
 	var savedUser string
 	store.savedSetting(t, userLocaleSetting, &savedUser)
@@ -362,136 +356,6 @@ func TestClientAppsLoadFailureSkipsSaveAndRetries(t *testing.T) {
 	}
 	if _, droppedReportRetried := saved["dev_dropped"]; droppedReportRetried {
 		t.Fatalf("the report whose load failed was not skipped: %+v", saved)
-	}
-}
-
-// A missing user_locale is not permission to save one when the device history needed to decide it could not be read.
-// The next hello retries, keeps the stored device history, and only then makes and saves the first-language decision.
-func TestDeviceLocaleLoadFailureSkipsUserSave(t *testing.T) {
-	h := newTestHub(t)
-	store := newHelloStore()
-	store.release()
-	existing := map[string]deviceLocale{"dev_keep": {Locale: i18n.Ja, At: time.Now().UTC()}}
-	raw, _ := json.Marshal(existing)
-	store.vals[deviceLocalesSetting] = raw
-	store.failDeviceLoad.Store(true)
-	h.store = store
-
-	first := &client{hub: h, device: "dev_dropped", role: roleFull, out: make(chan []byte, 8)}
-	h.onClientHello(first, []byte(`{"locale":"ja"}`))
-	waitHelloWrites(t, h)
-	if got := store.putCount(deviceLocalesSetting) + store.putCount(userLocaleSetting); got != 0 {
-		t.Fatalf("a failed device-locale load caused %d locale saves", got)
-	}
-	if h.userLang() != i18n.ZhHans {
-		t.Fatalf("the failed batch published a user language: %s", h.userLang())
-	}
-
-	next := &client{hub: h, device: "dev_new", role: roleFull, out: make(chan []byte, 8)}
-	h.onClientHello(next, []byte(`{"locale":"en"}`))
-	waitHelloWrites(t, h)
-	if got := store.putCount(deviceLocalesSetting); got != 1 {
-		t.Fatalf("the device-locale retry made %d saves, want one", got)
-	}
-	if got := store.putCount(userLocaleSetting); got != 1 {
-		t.Fatalf("the user-locale retry made %d saves, want one", got)
-	}
-	var saved map[string]deviceLocale
-	store.savedSetting(t, deviceLocalesSetting, &saved)
-	if len(saved) != 2 || saved["dev_keep"].Locale != i18n.Ja || saved["dev_new"].Locale != i18n.En {
-		t.Fatalf("the retry did not preserve old and new device locales: %+v", saved)
-	}
-	if _, retried := saved["dev_dropped"]; retried {
-		t.Fatalf("the report whose load failed was not skipped: %+v", saved)
-	}
-	if h.userLang() != i18n.En {
-		t.Fatalf("the successful first report did not set the user language: %s", h.userLang())
-	}
-}
-
-// Latest-per-device is not a valid locale coalescing rule. A changes to zh-Hans, B then changes to zh-Hans, and A
-// changes back to en. Applying all three in order finishes at en; dropping A's intermediate change would finish at zh.
-func TestLocaleBurstPreservesCrossDeviceOrder(t *testing.T) {
-	h := newTestHub(t)
-	store := newHelloStore()
-	store.holdLoads = true
-	h.store = store
-	t.Cleanup(store.release)
-	at := time.Now().UTC()
-	storedLocales := map[string]deviceLocale{"dev_a": {Locale: i18n.En, At: at}, "dev_b": {Locale: i18n.Ja, At: at}}
-	raw, _ := json.Marshal(storedLocales)
-	store.vals[deviceLocalesSetting] = raw
-	store.vals[userLocaleSetting] = []byte(`"en"`)
-	h.loadUserLang(context.Background())
-
-	a := &client{hub: h, device: "dev_a", role: roleFull, out: make(chan []byte, 8)}
-	b := &client{hub: h, device: "dev_b", role: roleFull, out: make(chan []byte, 8)}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for _, report := range []struct {
-			c      *client
-			locale string
-		}{{a, "zh-Hans"}, {b, "zh-Hans"}, {a, "en"}} {
-			h.onClientHello(report.c, []byte(`{"locale":"`+report.locale+`"}`))
-		}
-	}()
-	waitClientMessage(t, a, "client_hello_ack")
-	waitClientMessage(t, b, "client_hello_ack")
-	waitClientMessage(t, a, "client_hello_ack")
-	store.release()
-	waitHelloLoop(t, done, "the cross-device locale burst")
-	waitHelloWrites(t, h)
-	if h.userLang() != i18n.En {
-		t.Fatalf("the coalesced locale batch reordered or dropped intermediate changes: %s", h.userLang())
-	}
-	for _, key := range []string{deviceLocalesSetting, userLocaleSetting} {
-		if got := store.putCount(key); got != 1 {
-			t.Fatalf("%s was written %d times, want one final snapshot", key, got)
-		}
-	}
-	var saved map[string]deviceLocale
-	store.savedSetting(t, deviceLocalesSetting, &saved)
-	if saved["dev_a"].Locale != i18n.En || saved["dev_b"].Locale != i18n.ZhHans {
-		t.Fatalf("the final device locales are wrong: %+v", saved)
-	}
-	var savedUser string
-	store.savedSetting(t, userLocaleSetting, &savedUser)
-	if savedUser != string(i18n.En) {
-		t.Fatalf("the persisted user locale is %q, want en", savedUser)
-	}
-}
-
-// Delayed persistence must keep the receipt time, not stamp every report with the consumer's time and change which
-// device history is pruned. The older changed device is the one that falls out of this full snapshot.
-func TestLocaleBatchUsesReceiptTimesForPruning(t *testing.T) {
-	h := newTestHub(t)
-	store := newHelloStore()
-	store.release()
-	h.store = store
-	base := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-	stored := make(map[string]deviceLocale, deviceLocalesMax)
-	stored["dev_a"] = deviceLocale{Locale: i18n.En, At: base}
-	for i := 1; i < deviceLocalesMax; i++ {
-		stored[fmt.Sprintf("dev_%02d", i)] = deviceLocale{Locale: i18n.En, At: base.Add(time.Duration(i+1) * time.Second)}
-	}
-	raw, _ := json.Marshal(stored)
-	store.vals[deviceLocalesSetting] = raw
-	store.vals[userLocaleSetting] = []byte(`"en"`)
-	h.writeUserLangs([]userLangUpdate{
-		{key: "dev_a", lang: i18n.Ja, at: base.Add(time.Second)},
-		{key: "dev_b", lang: i18n.Ja, at: base.Add(100 * time.Second)},
-	})
-	var saved map[string]deviceLocale
-	store.savedSetting(t, deviceLocalesSetting, &saved)
-	if len(saved) != deviceLocalesMax {
-		t.Fatalf("saved %d device locales, want %d", len(saved), deviceLocalesMax)
-	}
-	if _, kept := saved["dev_a"]; kept {
-		t.Fatal("consumer-side timestamps kept the oldest report instead of pruning it")
-	}
-	if saved["dev_b"].At != base.Add(100*time.Second) || saved["dev_01"].Locale != i18n.En {
-		t.Fatalf("the batch did not preserve receipt times and newer history: %+v", saved)
 	}
 }
 
@@ -637,6 +501,9 @@ func TestHelloSettingsLifecycle(t *testing.T) {
 			t.Fatalf("the connection's reply used its old language while its save was held: %v", machines)
 		}
 		waitClientMessage(t, c, "client_hello_ack")
+		if h.userLocale.Load() != nil {
+			t.Fatal("the account locale was published before the seed was saved")
+		}
 		store.release()
 		waitHelloLoop(t, done, "the locale-changing hello")
 		waitHelloWrites(t, h)
@@ -698,10 +565,8 @@ func TestHelloSettingsLifecycle(t *testing.T) {
 			if got := store.putCount(clientAppsSetting); got != 2 {
 				t.Fatalf("shutdown saved %s %d times, want the held and queued snapshots", clientAppsSetting, got)
 			}
-			for _, key := range []string{deviceLocalesSetting, userLocaleSetting} {
-				if got := store.putCount(key); got != 1 {
-					t.Fatalf("shutdown saved %s %d times, want its last snapshot once", key, got)
-				}
+			if got := store.putCount(userLocaleSetting); got != 1 {
+				t.Fatalf("shutdown saved %s %d times, want one seed", userLocaleSetting, got)
 			}
 			var apps map[string]assistantwire.ClientApp
 			store.savedSetting(t, clientAppsSetting, &apps)

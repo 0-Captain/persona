@@ -7,7 +7,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const (
@@ -18,27 +17,21 @@ const (
 )
 
 // helloWriteWorkers keeps persistence off an app connection's read loop. There is one consumer for each setting
-// group; its queue applies reports in message order and coalesces everything waiting into one snapshot save. Phone
-// registrations additionally coalesce by device, so only the newest queued tool set for a device is written.
+// group. Client apps coalesce reports into ordered snapshots, phone registrations keep the newest tool set per
+// device, and the locale worker only needs the first valid candidate to seed an unset account language.
 type helloWriteWorkers struct {
 	mu                             sync.Mutex
 	started, stopped               bool
 	cancel                         context.CancelFunc
 	appsWake, langsWake, toolsWake chan struct{}
-	appsSlot, langsSlot, toolsSlot chan struct{}
-	appsDrop, langsDrop, toolsDrop sync.Once
+	appsSlot, toolsSlot            chan struct{}
+	appsDrop, toolsDrop            sync.Once
 	workers                        sync.WaitGroup
 }
 
 type clientAppUpdate struct {
 	cred   string
 	change func(assistantwire.ClientApp, bool) assistantwire.ClientApp
-}
-
-type userLangUpdate struct {
-	key  string
-	lang i18n.Lang
-	at   time.Time
 }
 
 // phoneToolUpdates has its own lock: phoneToolsMu covers the store write and must never be taken by the read loop.
@@ -66,7 +59,6 @@ func (h *Hub) startHelloWriters() {
 	w.cancel = cancel
 	w.appsWake, w.langsWake, w.toolsWake = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 	w.appsSlot = make(chan struct{}, helloPendingLimit)
-	w.langsSlot = make(chan struct{}, helloPendingLimit)
 	w.toolsSlot = make(chan struct{}, helloPendingLimit)
 	h.apps.changed = make(chan struct{})
 	h.langs.changed = make(chan struct{})
@@ -79,7 +71,7 @@ func (h *Hub) startHelloWriters() {
 		}()
 	}
 	start(w.appsWake, h.flushClientApps)
-	start(w.langsWake, h.flushUserLangs)
+	start(w.langsWake, h.flushUserLang)
 	start(w.toolsWake, h.flushPhoneTools)
 }
 
@@ -134,7 +126,7 @@ func (h *Hub) stopHelloWriters() {
 // Unlike a WaitGroup or Cond, an outside worker can safely notify a waiter inside a synctest bubble.
 func (h *Hub) waitHelloWrites() {
 	waitHelloIdle(&h.apps.pendingMu, &h.apps.changed, func() bool { return len(h.apps.pending) > 0 || h.apps.flushing })
-	waitHelloIdle(&h.langs.pendingMu, &h.langs.changed, func() bool { return len(h.langs.pending) > 0 || h.langs.flushing })
+	waitHelloIdle(&h.langs.pendingMu, &h.langs.changed, func() bool { return h.langs.pending != "" || h.langs.flushing })
 	waitHelloIdle(&h.phoneToolUpdates.mu, &h.phoneToolUpdates.changed, func() bool {
 		return len(h.phoneToolUpdates.order) > 0 || h.phoneToolUpdates.flushing
 	})
@@ -235,34 +227,27 @@ func (h *Hub) flushClientApps() bool {
 	return true
 }
 
-func (h *Hub) flushUserLangs() bool {
+func (h *Hub) flushUserLang() bool {
 	if !h.quiesce.begin() {
 		return false
 	}
 	defer h.quiesce.end()
 	g := &h.langs
 	g.pendingMu.Lock()
-	if len(g.pending) == 0 {
+	locale := g.pending
+	if locale == "" {
 		g.pendingMu.Unlock()
 		return false
 	}
 	g.flushing = true
-	pending := append([]userLangUpdate(nil), g.pending...)
+	g.pending = ""
 	g.pendingMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), helloStoreTimeout)
-	loaded := h.prepareUserLangs(ctx, pending)
-	g.pendingMu.Lock()
-	batch := g.pending
-	g.pending = nil
-	g.pendingMu.Unlock()
-	releaseHelloReports(h.helloWrites.langsSlot, len(batch))
-	// A keyed report may have arrived behind an initially keyless pending batch. Cover it before applying anything.
-	loaded = loaded && h.prepareUserLangs(ctx, batch)
-	if loaded && len(batch) > 0 {
-		h.writeUserLangsLoaded(ctx, batch)
+	if err := h.saveUserLang(ctx, locale, true); err != nil {
+		h.logf("seed %s: %v", userLocaleSetting, err)
 	}
 	cancel()
-	finishHelloFlush(&g.pendingMu, &g.flushing, &g.changed, func() bool { return len(g.pending) > 0 })
+	finishHelloFlush(&g.pendingMu, &g.flushing, &g.changed, func() bool { return g.pending != "" })
 	return true
 }
 

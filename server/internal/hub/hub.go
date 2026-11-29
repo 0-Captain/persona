@@ -181,9 +181,9 @@ type Hub struct {
 	owners    ownerCache    // the default manager, kept a moment (ownership.go)
 	others    managerStates // the other managers' (manager_state.go)
 	moving    moves         // who carries what changing (ownership_moves.go)
-	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
+	// userLocale holds the saved account language as an i18n.Lang. langs serializes its writes (locale.go).
 	userLocale atomic.Value
-	langs      userLangs
+	langs      userLangState
 	apps       clientApps  // the apps' versions as they last said (client_apps.go)
 	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
 
@@ -347,7 +347,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.loadEventLog(ctx)
 	// The interactions left pending are the manager's to take back (assistant/fleet_ix.go restoreInteractions).
 	h.importLegacy(ctx)
-	h.loadUserLang(ctx)
+	if err := h.loadUserLang(ctx); err != nil {
+		h.logf("load %s: %v", userLocaleSetting, err)
+	}
 	h.loadPhoneTools()
 	h.loadPhonePrimary(ctx)
 	if err := h.startPhoneWrites(ctx); err != nil {
