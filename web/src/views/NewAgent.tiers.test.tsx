@@ -26,7 +26,7 @@ vi.mock("../lib/new-agent", async (original) => ({ ...(await original<typeof imp
 
 import { NewAgent } from "./NewAgent";
 import { Toasts } from "../ui/atoms";
-import { resetModelListsForTests } from "../lib/session-models";
+import { readModels, resetModelListsForTests } from "../lib/session-models";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -39,6 +39,9 @@ let tiers: unknown = TIERS;
 let purpose: unknown = null;
 let claudeList: unknown = { agent: "claude", models: [{ id: "default", name: "Default", default: true }] };
 let codexList: unknown = { agent: "codex", models: [{ id: "gpt-5.5", name: "GPT-5.5", default: true }] };
+let codexCatalogGate: Promise<void> | null = null;
+let releaseCodexCatalog: (() => void) | null = null;
+let codexCatalogError = false;
 let launchers: unknown[] = [{ name: "claude", agent: "claude" }, { name: "fast", agent: "claude" }];
 let fastList: unknown = { agent: "claude", models: [{ id: "default", name: "Default", default: true }, { id: "m-review", name: "Review", efforts: ["low", "high"] }] };
 let host: HTMLDivElement;
@@ -51,6 +54,21 @@ const panel = () => document.body.querySelector<HTMLElement>("[data-model-panel]
 const rows = () => [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")];
 const row = (key: string) => rows().find((r) => r.dataset.panelRow === key);
 const preset = (name: string) => row(`preset:${name}`);
+const startButton = () => button("启动") as HTMLButtonElement;
+
+function deferCodexCatalog() {
+  codexCatalogGate = new Promise<void>((resolve) => { releaseCodexCatalog = resolve; });
+}
+
+function finishCodexCatalog() {
+  releaseCodexCatalog?.();
+  releaseCodexCatalog = null;
+  codexCatalogGate = null;
+}
+
+async function settleCodexCatalog() {
+  await act(async () => { await readModels("mac", "codex"); });
+}
 
 beforeEach(() => {
   resetModelListsForTests();
@@ -60,6 +78,9 @@ beforeEach(() => {
   purpose = null;
   claudeList = { agent: "claude", models: [{ id: "default", name: "Default", default: true }] };
   codexList = { agent: "codex", models: [{ id: "gpt-5.5", name: "GPT-5.5", default: true }] };
+  codexCatalogGate = null;
+  releaseCodexCatalog = null;
+  codexCatalogError = false;
   launchers = [{ name: "claude", agent: "claude" }, { name: "fast", agent: "claude" }];
   fastList = { agent: "claude", models: [{ id: "default", name: "Default", default: true }, { id: "m-review", name: "Review", efforts: ["low", "high"] }] };
   localStorage.clear();
@@ -69,7 +90,12 @@ beforeEach(() => {
     const url = String(input);
     if (url.includes("/model-config/purposes/")) return purpose ? json(purpose) : json({ error: "not found" }, 404);
     if (url.includes("/launchers/fast/models")) return json(fastList);
-    if (url.includes("/launchers/codex/models")) return json(codexList);
+    if (url.includes("/launchers/codex/models")) {
+      const gate = codexCatalogGate;
+      if (gate) await gate;
+      return codexCatalogError ? json({ error: "catalog unavailable" }, 503)
+        : codexList === null ? json({ error: "no catalog" }, 404) : json(codexList);
+    }
     if (url.includes("/launchers/grok/models")) return json({ agent: "grok", models: [{ id: "grok-4", name: "Grok 4", default: true }] });
     if (url.includes("/launchers/agy/models")) return json({ agent: "agy", models: [{ id: "gemini-3", name: "Gemini 3", default: true }] });
     if (url.includes("/launchers/") && url.includes("/models")) return json(claudeList);
@@ -147,6 +173,107 @@ describe("New agent: presets (#2225)", () => {
     expect(pill().title).toBe("Codex · GPT-6.2 Sol · Medium");
     act(() => button("启动").click());
     expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-6.2-sol", effort: "medium" });
+  });
+
+  it("keeps Start disabled while a preset's model catalog refresh is pending", async () => {
+    purpose = {
+      purpose: { id: "agent.new", effective: { provider: "launcher.codex", model: "gpt-6.2-sol", effort: "max" } },
+      providers: [{ id: "launcher.codex", name: "Codex", kind: "launcher", agent: "codex" }],
+    };
+    launchers = [{ name: "codex", agent: "codex", prompt_optional: true }];
+    codexList = {
+      agent: "codex",
+      models: [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", default: true, efforts: ["low", "medium", "high", "xhigh", "max"] }],
+    };
+    tiers = [{ name: "codex-official", launcher: "codex", model: "gpt-6.2-sol", effort: "medium" }];
+
+    await open();
+    await settleCodexCatalog();
+    await openPanel();
+    act(() => preset("codex-official")!.click());
+    await flush();
+
+    deferCodexCatalog();
+    let refreshing!: Promise<void>;
+    act(() => { refreshing = readModels("mac", "codex", { again: true }); });
+    await flush();
+    expect(document.body.querySelector('[data-testid="new-agent-preset-loading"]')).not.toBeNull();
+    expect(startButton().disabled).toBe(true);
+    act(() => startButton().click());
+    expect(launched).toHaveLength(0);
+
+    await act(async () => {
+      finishCodexCatalog();
+      await refreshing;
+    });
+    await flush();
+    expect(startButton().disabled).toBe(false);
+    act(() => startButton().click());
+    expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-6.2-sol", effort: "medium" });
+  });
+
+  it("keeps a preset fail-closed when its model catalog fails", async () => {
+    purpose = {
+      purpose: { id: "agent.new", effective: { provider: "launcher.codex", model: "gpt-6.2-sol", effort: "max" } },
+      providers: [{ id: "launcher.codex", name: "Codex", kind: "launcher", agent: "codex" }],
+    };
+    launchers = [{ name: "codex", agent: "codex", prompt_optional: true }];
+    codexList = {
+      agent: "codex",
+      models: [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", default: true, efforts: ["low", "medium", "high", "xhigh", "max"] }],
+    };
+    tiers = [{ name: "codex-official", launcher: "codex", model: "gpt-6.2-sol", effort: "medium" }];
+
+    await open();
+    await settleCodexCatalog();
+    await openPanel();
+    act(() => preset("codex-official")!.click());
+    await flush();
+    await settleCodexCatalog();
+    codexCatalogError = true;
+    let refreshing!: Promise<void>;
+    act(() => { refreshing = readModels("mac", "codex", { again: true, refresh: true }); });
+    await act(async () => { await refreshing; });
+    expect(document.body.querySelector('[data-testid="new-agent-preset-models-failed"]')).not.toBeNull();
+    expect(startButton().disabled).toBe(true);
+    act(() => startButton().click());
+    expect(launched).toHaveLength(0);
+  });
+
+  it("keeps a picked preset when a catalog refresh arrives late without a list", async () => {
+    purpose = {
+      purpose: { id: "agent.new", effective: { provider: "launcher.codex", model: "gpt-6.2-sol", effort: "max" } },
+      providers: [{ id: "launcher.codex", name: "Codex", kind: "launcher", agent: "codex" }],
+    };
+    launchers = [{ name: "codex", agent: "codex", prompt_optional: true }];
+    codexList = {
+      agent: "codex",
+      models: [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", default: true, efforts: ["low", "medium", "high", "xhigh", "max"] }],
+    };
+    tiers = [{ name: "codex-official", launcher: "codex", model: "gpt-6.2-sol", effort: "medium" }];
+
+    await settleCodexCatalog();
+    codexList = null;
+    deferCodexCatalog();
+    await open();
+    let refreshing!: Promise<void>;
+    act(() => { refreshing = readModels("mac", "codex", { again: true }); });
+    await openPanel();
+    act(() => preset("codex-official")!.click());
+    await flush();
+    expect(hint()?.textContent).toContain("codex-official");
+    expect(document.body.querySelector('[data-testid="new-agent-preset-loading"]')).not.toBeNull();
+    expect(startButton().disabled).toBe(true);
+
+    await act(async () => {
+      finishCodexCatalog();
+      await refreshing;
+    });
+    await flush();
+
+    expect(hint()?.textContent).toContain("codex-official");
+    expect(document.body.querySelector('[data-testid="new-agent-preset-models-failed"]')).not.toBeNull();
+    expect(startButton().disabled).toBe(true);
   });
 
   it("keeps DeepSeek standard and strong on flash at max", async () => {
