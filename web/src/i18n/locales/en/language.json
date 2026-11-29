@@ -1,8 +1,12 @@
 {
-  "label": "Language",
+  "label": "Interface language",
   "system": "Match system",
   "system_detail": "Match system ({language})",
-  "hint": "Match system uses your browser's first preferred language when a translation is available; otherwise it uses English. Switching reloads this page and changes the hub's notifications and assistant replies too.",
+  "hint": "Changes the interface in this browser. Match system uses your browser's preferred language when available, or English.",
+  "assistant_label": "Assistant language",
+  "assistant_hint": "Default language for assistant replies and notifications across your devices.",
+  "assistant_load_failed": "Couldn't load the assistant language.",
+  "assistant_save_failed": "Couldn't confirm the language change. Select the language again to retry.",
   "other_tab": "The language was changed in another tab",
   "other_tab_reload": "Reload"
 }

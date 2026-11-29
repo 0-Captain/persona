@@ -291,6 +291,7 @@ describe("settings search", () => {
     const { searchSettings } = await import("./search");
     const finds = (q: string, tab: string, anchor: string) => expect(searchSettings(q).groups).toContainEqual(expect.objectContaining({ tab, anchor }));
     finds(t("language.label"), "general", "language");
+    finds(t("language.assistant_label"), "general", "assistant-language");
     finds(t("ui-look.text_size"), "general", "text-size");
     finds(t("ui-look.accent"), "advanced", "theme-color");
     finds(t("ui-look.font"), "advanced", "font");
