@@ -446,7 +446,10 @@ and an upgrade that adds an origin asks for consent again. The node refuses an u
 returns the stable error code `browser_site_denied` with `{"origin":"https://…"}` in its data. Document requests are
 checked; images, scripts, stylesheets, XHR and other subresource fetches are not treated as navigation and remain the
 page's own business. The guard applies only inside the extension's own ego lite task spaces, never to the user's tabs
-elsewhere.
+elsewhere. Its lifetime is one `browser.run` call: it covers navigations that script or its pages start while the call
+runs, not page timers or redirects scheduled after the call returns. A popup can begin loading before
+`waitForEvent("popup")` returns it, so popups are outside this slice's site boundary; extensions should navigate with
+`task.newPage()` and `page.goto()` instead.
 
 **Compatibility:** a `browser.run` grant with no `permissions.browser.sites` keeps today's all-site behavior for one
 compatibility release. Its install and extension pages show a visible warning that the access is not limited to
