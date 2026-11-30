@@ -3,6 +3,7 @@ package proto
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // MethodLarkSent is the node's request that tells the manager of a write its gate proxy forwarded and the API accepted
@@ -48,6 +49,30 @@ func (s RoutineSend) Valid() bool {
 
 // Key is what a grant keeps s by: the same gate, account, chat and route.
 func (s RoutineSend) Key() string { return s.Gate + "|" + s.Account + "|" + s.Route }
+
+// RoutineSendGrant is a scheduled task's own send grant as the hub keeps it on the task (`send_grant`, #18642,
+// assistant/schedule_send_grant.go): the sends the owner let that task's clean rounds make without the card. Only the
+// hub writes it; the apps show it and remove sends.
+type RoutineSendGrant struct {
+	Sends []GrantedSend `json:"sends"`
+	// Basis is the task's grant basis when the owner gave it: another one drops it.
+	Basis     string    `json:"basis"`
+	GrantedAt time.Time `json:"granted_at"`
+}
+
+// GrantedSend is one send a RoutineSendGrant covers: a plain text message created in Chat through Gate as Account, by
+// Route (RoutineSend's fields), keyed by Key for Remove.
+type GrantedSend struct {
+	Key     string `json:"key"`
+	Gate    string `json:"gate"`
+	Account string `json:"account,omitempty"`
+	Chat    string `json:"chat"`
+	Route   string `json:"route"`
+	// ChatName and Title are for people: the chat's name and the gate's (the card's tool name), as the card had them.
+	ChatName  string    `json:"chat_name,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	GrantedAt time.Time `json:"granted_at"`
+}
 
 // agentAPIWriteGETRoutes are the GET/HEAD routes that mint or hand out
 // credentials, export the local database, or sign in as the user. The node gate

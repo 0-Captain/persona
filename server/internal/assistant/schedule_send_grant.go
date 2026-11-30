@@ -24,7 +24,7 @@ import (
 //     text message created in one exact chat through one gate (POST /conversations/<chat>/messages), nothing else;
 //   - on such a card in a round of the task (scheduledRoundOf, grantEligible, a Claude Code conversation) the card's
 //     Always allow is offered as this task's (noteSendOffer), and only the owner's own Always allow on it adds those
-//     sends to the task's SendGrant (keepRoutineSend): no tool, app body or someone else's answer does;
+//     sends to the task's SendGrant (proto.RoutineSendGrant, keepRoutineSend): no tool, app body or someone else's answer does;
 //   - a later card is answered by the manager itself (routineSendGrant) only when the task's live grant has every send it
 //     names and the round is clean up to this very call (cleanRoundTo: the hub started it fresh, no live snapshot, and
 //     nothing but the prompt and Persona's own safe tools before the send). The node lets the call through as it does a
@@ -34,30 +34,8 @@ import (
 //     after outside content, a space or health conversation and a guest still ask; the grant drops when the task's
 //     prompt or where it runs changes (grantBasis), and the task's page lists and removes it.
 
-// SendGrant is what the owner let one scheduled task's clean rounds send without the card.
-type SendGrant struct {
-	Sends []GrantedSend `json:"sends"`
-	// Basis is the schedule's grantBasis when the owner gave it: another one drops it.
-	Basis     string    `json:"basis"`
-	GrantedAt time.Time `json:"granted_at"`
-}
-
-// GrantedSend is one send a SendGrant covers: a plain text message created in Chat through Gate as Account, by Route.
-type GrantedSend struct {
-	// Key is proto.RoutineSend.Key: the page removes a send by it.
-	Key     string `json:"key"`
-	Gate    string `json:"gate"`
-	Account string `json:"account,omitempty"`
-	Chat    string `json:"chat"`
-	Route   string `json:"route"`
-	// ChatName and Title are for people: the chat's name and the gate's (the card's tool name), as the card had them.
-	ChatName  string    `json:"chat_name,omitempty"`
-	Title     string    `json:"title,omitempty"`
-	GrantedAt time.Time `json:"granted_at"`
-}
-
 // liveSendGrant is t's send grant while it still applies: given under t as it is now, with a send in it.
-func (t Task) liveSendGrant(basis ...string) *SendGrant {
+func (t Task) liveSendGrant(basis ...string) *proto.RoutineSendGrant {
 	want := t.grantBasis()
 	if len(basis) > 0 {
 		want = basis[0]
@@ -69,13 +47,13 @@ func (t Task) liveSendGrant(basis ...string) *SendGrant {
 	return g
 }
 
-// covers: g has every one of sends.
-func (g *SendGrant) covers(sends []proto.RoutineSend) bool {
+// sendGrantCovers: g has every one of sends.
+func sendGrantCovers(g *proto.RoutineSendGrant, sends []proto.RoutineSend) bool {
 	if g == nil || len(sends) == 0 {
 		return false
 	}
 	for _, want := range sends {
-		if !slices.ContainsFunc(g.Sends, func(have GrantedSend) bool { return have.Key == want.Key() && have.Route == want.Route }) {
+		if !slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Key == want.Key() && have.Route == want.Route }) {
 			return false
 		}
 	}
@@ -139,7 +117,7 @@ func (s *Service) routineSendGrant(ctx context.Context, ix proto.Interaction, ro
 		return false
 	}
 	basis, err := s.taskGrantBasis(ctx, current)
-	if err != nil || basis != round.runGrantBasis || !current.liveSendGrant(basis).covers(routineSends(ix)) {
+	if err != nil || basis != round.runGrantBasis || !sendGrantCovers(current.liveSendGrant(basis), routineSends(ix)) {
 		return false
 	}
 	command := bashCommand(ix.ToolInput)
@@ -223,17 +201,17 @@ func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer) {
 	now := time.Now().UTC()
 	g := tasks[i].liveSendGrant(basis)
 	if g == nil {
-		g = &SendGrant{Basis: basis, GrantedAt: now}
+		g = &proto.RoutineSendGrant{Basis: basis, GrantedAt: now}
 	} else {
 		cp := *g
 		cp.Sends = slices.Clone(g.Sends)
 		g = &cp
 	}
 	for _, send := range offer.sends {
-		if slices.ContainsFunc(g.Sends, func(have GrantedSend) bool { return have.Key == send.Key() }) {
+		if slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Key == send.Key() }) {
 			continue
 		}
-		g.Sends = append(g.Sends, GrantedSend{Key: send.Key(), Gate: send.Gate, Account: send.Account, Chat: send.Chat,
+		g.Sends = append(g.Sends, proto.GrantedSend{Key: send.Key(), Gate: send.Gate, Account: send.Account, Chat: send.Chat,
 			Route: send.Route, ChatName: send.ChatName, Title: offer.title, GrantedAt: now})
 	}
 	tasks[i].SendGrant = g
@@ -262,7 +240,7 @@ func (s *Service) revokeSendGrant(ctx context.Context, id, key string) (bool, er
 	tasks := slices.Clone(sc.tasks)
 	if g := tasks[i].SendGrant; g != nil && key != "" {
 		cp := *g
-		cp.Sends = slices.DeleteFunc(slices.Clone(g.Sends), func(have GrantedSend) bool { return have.Key == key })
+		cp.Sends = slices.DeleteFunc(slices.Clone(g.Sends), func(have proto.GrantedSend) bool { return have.Key == key })
 		tasks[i].SendGrant = &cp
 		if len(cp.Sends) == 0 {
 			tasks[i].SendGrant = nil

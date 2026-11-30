@@ -140,7 +140,7 @@ type Task struct {
 	// SendGrant: the owner let this schedule's own clean rounds send plain text messages into some exact chats without
 	// the card (#18642, schedule_send_grant.go). The hub's, as StartGrant: only the owner's Always allow on a send card of
 	// one of its rounds adds to it, and a change of the prompt or of where it runs drops it.
-	SendGrant *SendGrant `json:"send_grant,omitempty"`
+	SendGrant *proto.RoutineSendGrant `json:"send_grant,omitempty"`
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
 	CreatedBy string    `json:"created_by,omitempty"`
 	CreatedAt time.Time `json:"created_at,omitempty"`
