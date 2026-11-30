@@ -2,7 +2,10 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -74,7 +77,8 @@ func routineSendCardWith(t *testing.T, mode, command string, cfg proto.Assistant
 }
 
 // A bypassPermissions card names the sends a scheduled task's own send grant may cover (#18642) only when every call
-// it asks about is a plain text message into one exact chat, through a proxied gate or one with auth env; a reply, a file, an
+// it asks about is a plain text message into one exact chat, through a gate the node proxies (one with auth env names
+// none: its sender cannot be bound); a reply, a file, an
 // image, a mention, a query or anything mixed in names none.
 func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 	send := func(chat string) proto.RoutineSend {
@@ -111,10 +115,14 @@ func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 			if proxied {
 				name = tc.name + "/proxied"
 			}
+			want := tc.want
+			if !proxied {
+				want = nil // review 2, finding 3: the node cannot bind the sender of a gate it does not proxy
+			}
 			t.Run(name, func(t *testing.T) {
 				card := routineSendCard(t, proto.ModeBypass, tc.command, proxied)
-				if len(card.RoutineSends) != len(tc.want) {
-					t.Fatalf("routine sends = %+v, want %+v", card.RoutineSends, tc.want)
+				if len(card.RoutineSends) != len(want) {
+					t.Fatalf("routine sends = %+v, want %+v", card.RoutineSends, want)
 				}
 				for i, s := range card.RoutineSends {
 					if s.Plugin != tc.want[i].Plugin || s.Gate != tc.want[i].Gate || s.Chat != tc.want[i].Chat || s.Route != tc.want[i].Route ||
@@ -175,42 +183,6 @@ func TestDefaultModeCardNamesNoRoutineSends(t *testing.T) {
 	}
 }
 
-// A gate with auth env is not proxied: the manager's answer from a scheduled task's send grant lets the call run
-// through the hook alone, and there is nothing for the ledger (no gate proxy grant).
-func TestRoutineGrantedAnswerAllowsAnUnproxiedGate(t *testing.T) {
-	command := `ex POST /conversations/oc_team/messages '{"text":"hi"}'`
-	needsLarkGateForCommand(t, command)
-	n := codexTestNode(t)
-	fh := withFakeHub(t, n)
-	const sid = "11111111-1111-4111-8111-111111111111"
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = envAuthGate(t), time.Now().Add(time.Hour)
-	n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
-	n.mu.Unlock()
-	n.persistModes(sid, proto.ModeBypass, "")
-	fh.mu.Lock()
-	fh.answer = func(ix proto.Interaction) proto.Resolution {
-		if len(ix.RoutineSends) != 1 {
-			t.Errorf("the card names %+v", ix.RoutineSends)
-		}
-		yes := true
-		return proto.Resolution{Allow: &yes, Always: true, Remembered: true, RoutineGranted: true}
-	}
-	fh.mu.Unlock()
-	out, err := n.larkCheckOutcome(context.Background(), sid, t.TempDir(), command,
-		proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
-	if err != nil || out.decision != "allow" || out.card != (proto.LarkLetThrough{Kind: proto.LarkThroughRoutine}) {
-		t.Fatalf("outcome = %+v, %v", out, err)
-	}
-	p := n.gates()
-	p.mu.Lock()
-	grants := len(p.grants)
-	p.mu.Unlock()
-	if grants != 0 {
-		t.Fatalf("an unproxied gate's call left %d proxy grant(s)", grants)
-	}
-}
-
 // A write the manager let through from a scheduled task's own send grant (remembered, routine_granted) is recorded
 // in the ledger as routine_grant, through a proxied gate.
 func TestGateReportRoutineGrantIsItsOwnKind(t *testing.T) {
@@ -244,5 +216,47 @@ func TestGateReportRoutineGrantIsItsOwnKind(t *testing.T) {
 	defer h.mu.Unlock()
 	if r := h.larkSent[0]; r.SessionID != "s1" || r.LetThrough != (proto.LarkLetThrough{Kind: proto.LarkThroughRoutine}) {
 		t.Fatalf("told %+v", r)
+	}
+}
+
+// Review 2, finding 5 (#18642): a strict read paged by turns says it read the transcript afresh, as a page by rows
+// does; an ordinary read by turns says nothing. The manager's send grant needs the acknowledgment.
+func TestStrictTurnsReadIsAcknowledged(t *testing.T) {
+	n, home := testNode(t)
+	const id = "11111111-2222-3333-4444-555555555556"
+	path := filepath.Join(home, "turns.jsonl")
+	var lines []byte
+	for _, m := range []map[string]any{
+		{"type": "user", "uuid": "u1", "timestamp": "2020-01-01T00:00:00Z", "message": map[string]any{"role": "user", "content": "post it"}},
+		{"type": "assistant", "uuid": "a1", "timestamp": "2020-01-01T00:00:01Z", "message": map[string]any{"role": "assistant",
+			"content": []map[string]any{{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "true"}}}}},
+	} {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(append(lines, raw...), '\n')
+	}
+	if err := os.WriteFile(path, lines, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n.setPath(id, path)
+	for _, strict := range []bool{true, false} {
+		params, _ := json.Marshal(map[string]any{"session_id": id, "turns": 10, "strict_read": strict})
+		result, err := n.handle(context.Background(), "session.items", params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(result)
+		var page struct {
+			Items  []proto.Item `json:"items"`
+			Strict bool         `json:"strict_read"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Strict != strict || len(page.Items) == 0 || page.Items[len(page.Items)-1].ToolUseID != "toolu_1" {
+			t.Fatalf("strict %v: acknowledged %v, items %+v", strict, page.Strict, page.Items)
+		}
 	}
 }

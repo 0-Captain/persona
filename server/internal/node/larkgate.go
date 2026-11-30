@@ -325,9 +325,14 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 			return nil
 		}
 		g := gates[c.Gate]
-		// The sender must be known: a gate the proxy authenticates as the Agent API reads the account off the call
-		// (larkgate_parse.go); any other gate that lets a call pick an account (an *_ACCOUNT variable or an
-		// *-account header) may send as one this node cannot tell, so it keeps the card.
+		// The sender must be one the node can bind: only a gate it proxies (its credentials stay in the node, which
+		// sends the call itself). A gate the node does not proxy runs with its credentials in the process, where a
+		// script may pick any account it likes, so it keeps the per-send card with Allow once only. Of the proxied
+		// gates, one the proxy authenticates as the Agent API reads the account off the call (larkgate_parse.go);
+		// another that lets a call pick an account (an *_ACCOUNT variable or an *-account header) keeps the card too.
+		if g.Auth == nil {
+			return nil
+		}
 		if _, agent := gateAgentToken(g); !agent && (gateAgentAccountEnv(g) != "" || gateAgentAccountHeader(g) != "") {
 			return nil
 		}
