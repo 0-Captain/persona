@@ -1606,6 +1606,39 @@ writable task it hands out used to wait on its card however much the owner wante
   to), space, `facts` and `report` are the ones it was given under; editing any of them drops it, and so does deleting
   the task. The scheduled task's page lists the kinds with Remove (`DELETE /api/v1/assistant/tasks/{id}/start-grant`).
 
+### A scheduled task's own send grant
+
+A routine whose whole job is to post a message into a chat runs in `bypassPermissions`, yet a message sent as the owner
+is a hard boundary of the command gate, so every round raised a send card and waited on the phone, and the card's
+Always allow was dropped (#18642). The start grant's model above now covers that send too
+(`assistant/schedule_send_grant.go`):
+
+- **What a card can name**: on a bypass card the node names the sends a grant could cover
+  (`proto.Interaction.routine_sends`) only when every call it asks about creates one plain text message in one exact
+  chat through one gate: `POST /conversations/<chat>/messages` with a static JSON body of text and nothing that changes
+  where or how it goes (no reply, thread, mention, file, image or card, no query, no `@file` body). Replies, forwards,
+  files, images, mail, deletion and lark-cli never qualify.
+- **Set**: only by the owner, with Always allow on such a card from one of that task's own rounds (the round the hub
+  noted, whose latest turn began with that task's prompt; a task whose rounds can be clean, as above; a Claude Code
+  conversation). The card says so in its Always label, and the gate, the account it acts as, the chat and the route are
+  added to the task's `send_grant`, with the chat's and the service's names for people. The assistant's answer, someone
+  else's, an Allow without Always, a tool call and an app body never set or widen it. The offer is held in memory: a
+  card answered after a hub restart allows once.
+- **Used only in a clean round, up to that send**: the manager answers a later send card itself (`remembered` and
+  `routine_granted` on the resolution) when the task's live grant has every send the card names and the round is clean
+  as above, its conversation being the prompt, Persona's safe tools and then this very Bash call (the same command).
+  The node lets the call through as it does a kept Always, so it works whether or not the gate proxy is in the path; a
+  send the proxy forwards is recorded in the Sent ledger as `routine_grant`. A gate the node does not proxy
+  (`auth: {"env": true}`, or no `base_env` / several secrets) gets no Sent ledger rows, and so no "Allow this chat"
+  rule either; the send grant still covers it. A second send in the same round asks (the first send's Bash call is not
+  one of the safe tools).
+- **Still asks**: another chat, a reply, a file or image, mail, deletion, a conversation that is not the task's round, a
+  round after outside content (mail, Inbox, web pages, shell commands, files, a message written into it), a task that
+  gets facts or a report, runs in its source conversation or in a space (the health space included), and a guest.
+- **Lifetime**: as the start grant's: editing the task's prompt or where it runs drops it, and so does deleting the
+  task. The scheduled task's page lists the chats with Remove (`DELETE /api/v1/assistant/tasks/{id}/send-grant`, body
+  `{"key"}` for one, none for all) on the web and iOS; Android is left to its owners.
+
 ### Chat activity
 
 Hub-inserted chat entries do not enter Claude's transcript (that would trigger another turn and later be compacted away). Store separately in `assistant_feed`:

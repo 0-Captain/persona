@@ -380,6 +380,16 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	confirms := s.ixPolicy(ctx, ix).ConfirmOutbound || inboxWholeBash ||
 		(strings.EqualFold(ix.ToolName, "Bash") && len(ix.AlwaysKeys) == 0 && s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false))
 	ix = nodeCard(ix, s.fleetStore() != nil, confirms, inAssistant)
+	// A send card of a scheduled task's own round: its Always allow is that task's send grant (schedule_send_grant.go).
+	sendRound, inSendRound := Task{}, false
+	if !confirms {
+		sendRound, inSendRound = s.sendRound(ctx, ix)
+	} else {
+		ix.RoutineSends = nil
+	}
+	if inSendRound {
+		s.offerSendGrant(ctx, &ix, sendRound)
+	}
 	if ix.Kind == proto.IxPermission {
 		l := s.lang(ctx)
 		ix.ToolTitle = personaToolTitle(l, ix.ToolName, ix.ToolInput)
@@ -419,6 +429,19 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 		} else if ok {
 			return r, nil
 		}
+	}
+	if inSendRound && s.routineSendGrant(ctx, ix, sendRound) {
+		yes := true
+		r := proto.Resolution{Allow: &yes, Always: true, Remembered: true, RoutineGranted: true}
+		s.takeSendOffer(ix.ID) // answered here: nothing to keep
+		s.logf("[%s] %s allowed: task %s's send grant", ix.MachineID, ix.ToolName, sendRound.ID)
+		if ix.Resumable {
+			if err := s.checkRememberedInteractionOccurrence(ctx, ix); err != nil {
+				return proto.Resolution{}, err
+			}
+			_ = s.resolveRememberedOccurrence(ix, r)
+		}
+		return r, nil
 	}
 	if !confirms {
 		if r, ok := s.alwaysAllowed(ctx, ix); ok {
@@ -1309,6 +1332,9 @@ func (s *Service) resolveAnswerAt(ctx context.Context, id string, r proto.Resolu
 func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
 	approver *assistantwire.HandoffApprover, expected *interactionExpectation) error {
 	r.ModeActor = nil // provenance is never taken from an answer body
+	if !r.Remembered {
+		r.RoutineGranted = false // only the manager's own answer from a send grant says so (schedule_send_grant.go)
+	}
 	// Who answered, for the history (interactions.ended_by): the route the apps answer through says it came from a
 	// device (db.WithEndedBy); someone answering for the user, or a kept "Always", says so in the answer itself.
 	by := cmpOr(endedByOf("", &r), db.EndedBy(ctx))
@@ -2108,7 +2134,10 @@ const maxAlwaysKeys = 32
 // card for one of Persona's own MCP tools (personaToolTitle).
 func nodeCard(ix proto.Interaction, remembers, confirms, assistant bool) proto.Interaction {
 	ix.AlwaysHonored, ix.ToolTitle, ix.ToolNameTitle = nil, "", ""
-	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && !confirms && !assistant) {
+	// A node's command-gate card (Detachable: it asks only on an assistant conversation) names AlwaysKeys whenever its
+	// Always is kept; one with none (a bypassPermissions hard boundary, a command confirmed whole) keeps nothing, so the
+	// apps must not offer it even where the manager does not take the conversation for an assistant's (#18642).
+	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && !confirms && !assistant && !ix.Detachable) {
 		return ix
 	}
 	kept := remembers && !confirms && alwaysCard(ix)
@@ -2353,6 +2382,7 @@ func (s *Service) alwaysAllowed(ctx context.Context, ix proto.Interaction) (prot
 // waiting meanwhile that it covers now (parallel tool calls ask at once). It runs before the hook hears the answer,
 // so each database call is bounded by historyTimeout: a grant that cannot be kept is only logged.
 func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
+	s.keepRoutineSend(ix, r) // a scheduled task's send grant, when the card offered one (schedule_send_grant.go)
 	st := s.fleetStore()
 	if st == nil || !alwaysCard(ix) || r.Allow == nil || !*r.Allow || !r.Always {
 		return

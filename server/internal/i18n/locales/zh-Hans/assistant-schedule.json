@@ -31,6 +31,7 @@
   "run_recovered": "定时任务已恢复：{name}",
   "run_recovered_body": "连续失败 {count} 次后，这次已成功完成。",
   "gone": "这个定时任务已经不在了",
+  "send_grant_always": "以后「{task}」自己运行时往这个会话发消息不再询问",
   "not_ready_skipped": "还没接好电脑或模型，这次跳过",
   "ready_again": "电脑和模型接好了，定时任务恢复运行，这次是「{name}」",
   "ready_again_unnamed": "电脑和模型接好了，定时任务恢复运行",

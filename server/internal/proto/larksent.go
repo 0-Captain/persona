@@ -15,7 +15,39 @@ const (
 	LarkThroughAlways = "conversation_always" // "Always allow in this conversation" covered it, no card was shown
 	LarkThroughCard   = "card"                // the user (or the assistant for them) allowed it on a card
 	LarkThroughBypass = "permission_mode"     // the assistant conversation runs in bypassPermissions
+	// LarkThroughRoutine: a scheduled task's own send grant covered it in a clean round of that task (#18642), no card
+	// was shown.
+	LarkThroughRoutine = "routine_grant"
 )
+
+// RoutineSend is one send a scheduled task's own send grant covers or could cover (Interaction.RoutineSends): one
+// gated command, the account it acts as, the exact chat and the create-message route into it.
+type RoutineSend struct {
+	// Gate is the gated command the call goes through (proto.CommandGate.Command).
+	Gate string `json:"gate"`
+	// Account is the Agent API's routed account the call acts as ("" the primary one).
+	Account string `json:"account,omitempty"`
+	// Chat is the exact conversation id the message goes into.
+	Chat string `json:"chat"`
+	// Route is the call's method and path, always "POST /conversations/<Chat>/messages" (RoutineSendRoute).
+	Route string `json:"route"`
+	// ChatName is the chat's name as the gate read it for the card, for people only; "" when it could not be read.
+	ChatName string `json:"chat_name,omitempty"`
+}
+
+// RoutineSendRoute is the only route a scheduled task's send grant covers: one new message in chat.
+func RoutineSendRoute(chat string) string { return "POST /conversations/" + chat + "/messages" }
+
+// Valid: s names a gate and one exact chat, and its route is the create-message route into that chat.
+func (s RoutineSend) Valid() bool {
+	chat := s.Chat
+	return strings.TrimSpace(s.Gate) == s.Gate && s.Gate != "" && !strings.ContainsAny(s.Gate, "|\r\n") && chat != "" && len(chat) <= 128 &&
+		!strings.ContainsAny(chat, "/*$?#%\\ \t\r\n") && chat != "." && chat != ".." && s.Route == RoutineSendRoute(chat) &&
+		!strings.ContainsAny(s.Account, "|\r\n")
+}
+
+// Key is what a grant keeps s by: the same gate, account, chat and route.
+func (s RoutineSend) Key() string { return s.Gate + "|" + s.Account + "|" + s.Route }
 
 // agentAPIWriteGETRoutes are the GET/HEAD routes that mint or hand out
 // credentials, export the local database, or sign in as the user. The node gate

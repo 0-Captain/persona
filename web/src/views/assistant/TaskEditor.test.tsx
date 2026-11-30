@@ -233,3 +233,49 @@ describe("the scheduled task editor's start grant", () => {
     expect(rows().map((r) => r.textContent)).toEqual(["old|id|/srv/app可编辑文件移除"]);
   });
 });
+
+// A scheduled task's own send grant (#18642): the editor lists the chats its runs send text messages into without
+// asking, each removable (DELETE …/send-grant with that key), shows nothing while there are none, and the full-access
+// hint says that messages sent as the owner still ask.
+describe("the scheduled task editor's send grant", () => {
+  const send = (chat: string, name?: string) => ({ key: `ex||POST /conversations/${chat}/messages`, gate: "ex", chat,
+    route: `POST /conversations/${chat}/messages`, chat_name: name, title: "飞书" }); // i18n-ignore
+  const granted = (sends: ReturnType<typeof send>[]): Task => ({
+    ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
+    id: "t1",
+    title: "周会提醒",
+    prompt: "往团队群里发周会提醒",
+    time: "09:00",
+    permission_mode: "bypassPermissions",
+    send_grant: { sends, granted_at: "2026-11-01T09:00:00Z" },
+  });
+  const rows = () => [...dialog().querySelectorAll<HTMLElement>("[data-send-grant-chat]")];
+
+  it("shows nothing for a task without one, and says sends as you still ask in full access", async () => {
+    await open(granted([]));
+    expect(dialog().querySelector("[data-send-grant]")).toBeNull();
+    expect(dialog().textContent).toContain("以你的身份发出的消息");
+  });
+
+  it("lists each chat by its name and Remove takes out only that one", async () => {
+    const deletes: { url: string; body: unknown }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        deletes.push({ url: String(input), body: JSON.parse(String(init.body)) });
+        return json({ task: granted([send("oc_b")]) });
+      }
+      return json({ error: "not found" }, 404);
+    }));
+    await open(granted([send("oc_a", "团队群"), send("oc_b")]));
+    expect(dialog().textContent).toContain("无需确认即可发送");
+    expect(rows().map((r) => r.textContent)).toEqual(["团队群通过飞书发送文字消息移除", "oc_b通过飞书发送文字消息移除"]);
+    const remove = rows()[0].querySelector("button")!;
+    expect(remove.getAttribute("aria-label")).toBe("移除 团队群");
+    await act(async () => remove.click());
+    for (let i = 0; i < 4; i++) await act(async () => { await Promise.resolve(); });
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].url).toContain("/assistant/tasks/t1/send-grant");
+    expect(deletes[0].body).toEqual({ key: "ex||POST /conversations/oc_a/messages" });
+    expect(rows().map((r) => r.textContent)).toEqual(["oc_b通过飞书发送文字消息移除"]);
+  });
+});

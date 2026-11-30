@@ -57,6 +57,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		}
 		res.AnsweredBy, res.Reason = "", "" // only the assistant's interaction_answer says it answered
 		res.Remembered = false              // only the manager's own "Always allow" answers say so
+		res.RoutineGranted = false          // nor a scheduled task's send grant (schedule_send_grant.go)
 		res.Late = false                    // only the history's record of an answer after expiry says so
 		id := r.PathValue("id")
 		expected, err := requestedInteractionOccurrence(r)

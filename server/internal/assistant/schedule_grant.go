@@ -95,13 +95,14 @@ func (t Task) liveGrant(basis ...string) *StartGrant {
 func dropEditedTaskGrants(previous, tasks []Task) {
 	bases := make(map[string]string)
 	for _, task := range previous {
-		if task.StartGrant != nil {
+		if task.StartGrant != nil || task.SendGrant != nil {
 			bases[task.ID] = task.grantBasis()
 		}
 	}
 	for i := range tasks {
-		if old, ok := bases[tasks[i].ID]; ok && tasks[i].StartGrant != nil && old != tasks[i].grantBasis() {
+		if old, ok := bases[tasks[i].ID]; ok && old != tasks[i].grantBasis() {
 			tasks[i].StartGrant = nil
+			tasks[i].SendGrant = nil // schedule_send_grant.go: the same basis
 		}
 	}
 }
@@ -450,6 +451,12 @@ func grantSafeAfterPrompt(it proto.Item) bool {
 // the id it chose, with no live snapshot (cleanRoundSession), and the whole conversation, as its machine reads it now,
 // is that round's prompt and the agent's own safe work. Anything the hub cannot read or tell is not clean.
 func (s *Service) cleanRound(ctx context.Context, t Task, machine, session string) bool {
+	return s.cleanRoundTo(ctx, t, machine, session, planCall)
+}
+
+// cleanRoundTo is cleanRound up to the call being answered, the conversation's last item: one call reaches says it is
+// (the task_plan call, planCall; a send's Bash call, schedule_send_grant.go).
+func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session string, reaches func(proto.Item) bool) bool {
 	if !t.grantEligible() || !s.cleanRoundSession(session) {
 		return false
 	}
@@ -475,10 +482,10 @@ func (s *Service) cleanRound(ctx context.Context, t Task, machine, session strin
 	if first < 0 || !scheduledPrompt(res.Items[first], t.label()) || res.Items[first].Queued {
 		return false
 	}
-	// The read reaches this very call: its last item is the task_plan call being answered, the round's only one (an
-	// earlier one's answer names other work, which may come from outside: its duplicates).
+	// The read reaches this very call: its last item is the call being answered (task_plan's, the round's only one: an
+	// earlier one's answer names other work, which may come from outside, its duplicates; or the send's).
 	last := len(res.Items) - 1
-	if last <= first || !planCall(res.Items[last]) {
+	if last <= first || !reaches(res.Items[last]) {
 		return false
 	}
 	for i, it := range res.Items {

@@ -115,6 +115,32 @@ export interface Task {
    *  ("machine|folder|read" or "…|edit", as Settings › Assistant's remembered rules). Only the owner adds to it, by
    *  ticking it on one of its runs' cards; the editor shows it and removes kinds (DELETE …/start-grant), never saves it. */
   start_grant?: StartGrant | null;
+  /** Read-only (#18642): the chats this task's own runs may send plain text messages into without the card. Only the
+   *  owner adds to it, by choosing Always allow on one of its runs' send cards; the editor shows it and removes sends
+   *  (DELETE …/send-grant), never saves it. */
+  send_grant?: SendGrant | null;
+}
+
+export interface SendGrant {
+  sends: GrantedSend[];
+  granted_at?: string;
+}
+
+/** One send a send grant covers: a plain text message into one exact chat through one gate (`title` its name for
+ *  people, as the card had it), keyed by `key` for Remove. */
+export interface GrantedSend {
+  key: string;
+  gate: string;
+  account?: string;
+  chat: string;
+  route: string;
+  chat_name?: string;
+  title?: string;
+  granted_at?: string;
+}
+
+export function grantedSends(task: Pick<Task, "send_grant">): GrantedSend[] {
+  return (task.send_grant?.sends ?? []).filter((s) => s && typeof s.key === "string" && s.key && typeof s.chat === "string" && s.chat);
 }
 
 export interface StartGrant {

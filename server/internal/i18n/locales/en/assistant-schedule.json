@@ -31,6 +31,7 @@
   "run_recovered": "Scheduled task is running again: {name}",
   "run_recovered_body": "It completed successfully after {count} failed run(s) in a row.",
   "gone": "This scheduled task no longer exists",
+  "send_grant_always": "from now on, “{task}” sends messages to this chat in its own runs without asking",
   "not_ready_skipped": "Your computer or model isn’t set up yet, so this one was skipped",
   "ready_again": "Your computer and model are set up, so scheduled tasks run again, starting with “{name}”",
   "ready_again_unnamed": "Your computer and model are set up, so scheduled tasks run again",
