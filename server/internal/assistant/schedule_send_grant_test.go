@@ -34,34 +34,61 @@ func bashUse(id, command string) proto.Item {
 
 // sendRound is round for a send: the round's conversation ends with the Bash call (toolu_<chat>) of the send into chat
 // instead of a task_plan call, and the computer lists the conversation as Claude Code's.
-func (g *grantFixture) sendRound(id, chat string, extra ...proto.Item) (string, string) {
+func (g *sendFixture) sendRound(id, chat string, extra ...proto.Item) (string, string) {
 	g.t.Helper()
 	machine, session := g.round(id, nil, extra...)
-	g.mu.Lock()
+	g.grantFixture.mu.Lock()
 	g.items[len(g.items)-1] = bashUse("toolu_"+chat, sendCommand(chat))
 	numberItems(g.items)
-	g.mu.Unlock()
+	g.grantFixture.mu.Unlock()
 	g.f.setSessions(machine, proto.Session{MachineID: machine, SessionID: session, Agent: "claude"})
 	return machine, session
 }
 
-// strictReads records whether each read of a round's conversation asked for a strict (fresh) read.
-func (g *grantFixture) strictReads() func() []bool {
-	var mu sync.Mutex
-	var reads []bool
+// sendFixture is a grantFixture behind a hub that relays the grant's removal (Hello.SendGrantRevoke), whose node
+// acknowledges a strict read as one (strict_read), as the native node does; it records whether each read was strict.
+type sendFixture struct {
+	*grantFixture
+	mu     sync.Mutex
+	reads  []bool
+	noAck  bool                     // the node does not acknowledge strict reads (a runtime's page)
+	before func(n int) []proto.Item // what the n-th read sees instead of the fixture's items (nil: them)
+}
+
+func newSendFixture(t *testing.T, tasks ...Task) *sendFixture {
+	t.Helper()
+	g := &sendFixture{grantFixture: newGrantFixture(t, tasks...)}
+	g.f.setHello(func(h *Hello) { h.SendGrantRevoke = true })
 	g.f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Strict bool `json:"strict_read"`
 		}
 		_ = json.Unmarshal(raw, &p)
-		mu.Lock()
-		reads = append(reads, p.Strict)
-		mu.Unlock()
 		g.mu.Lock()
-		defer g.mu.Unlock()
-		return map[string]any{"items": slices.Clone(g.items), "has_more": false}, nil
+		g.reads = append(g.reads, p.Strict)
+		n, noAck, before := len(g.reads), g.noAck, g.before
+		g.mu.Unlock()
+		g.grantFixture.mu.Lock()
+		items := slices.Clone(g.items)
+		g.grantFixture.mu.Unlock()
+		if before != nil {
+			if early := before(n); early != nil {
+				items = early
+			}
+		}
+		out := map[string]any{"items": items, "has_more": false}
+		if p.Strict && !noAck {
+			out["strict_read"] = true
+		}
+		return out, nil
 	})
-	return func() []bool { mu.Lock(); defer mu.Unlock(); return slices.Clone(reads) }
+	return g
+}
+
+func (g *sendFixture) strictReads() []bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.reads)
 }
 
 // sendCard is the node's bypass card for the send into chat from session: one plain text message, as the gate names
@@ -150,7 +177,7 @@ func answeredAtOnce(t *testing.T, s *Service, ix proto.Interaction) proto.Resolu
 var yes, no = true, false
 
 // grantOnce runs the first round of post, whose send card offers the grant, and answers it Always allow as the owner.
-func grantOnce(t *testing.T, g *grantFixture) {
+func grantOnce(t *testing.T, g *sendFixture) {
 	t.Helper()
 	machine, session := g.sendRound("post", "oc_team")
 	card := shown(t, g.s, sendCard("ix_first", machine, session, "oc_team"))
@@ -174,10 +201,9 @@ func grantOnce(t *testing.T, g *grantFixture) {
 // The owner answers Always allow on the send card of a routine's round; its next round, a clean one, sends into that
 // chat with no card (#18642), after a strict read of the round. On main every round asked and the Always was dropped.
 func TestRoutineSendsWhereItsOwnerGranted(t *testing.T) {
-	g := newGrantFixture(t, postTask())
+	g := newSendFixture(t, postTask())
 	grantOnce(t, g)
 
-	reads := g.strictReads()
 	machine, session := g.sendRound("post", "oc_team", toolUse("ToolSearch"), toolResult())
 	if !g.s.cleanRoundSession(session) {
 		t.Fatal("a routine with a send grant did not start a clean round")
@@ -189,7 +215,7 @@ func TestRoutineSendsWhereItsOwnerGranted(t *testing.T) {
 	if n := len(g.s.pendingInteractions()); n != 0 {
 		t.Fatalf("%d cards pending for a granted send", n)
 	}
-	if r := reads(); len(r) == 0 || !r[len(r)-1] {
+	if r := g.strictReads(); len(r) == 0 || !r[len(r)-1] {
 		t.Fatalf("the round's conversation was not read strictly: %v", r)
 	}
 }
@@ -198,13 +224,13 @@ func TestRoutineSendsWhereItsOwnerGranted(t *testing.T) {
 // is not the routine's.
 func TestRoutineSendGrantStillAsks(t *testing.T) {
 	t.Run("another chat", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_other")
 		shown(t, g.s, sendCard("ix_other", machine, session, "oc_other")).answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("not the routine's conversation", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		card := shown(t, g.s, sendCard("ix_ordinary", "box", "ordinary-chat", "oc_team"))
 		if card.ix.AlwaysLabel != "" {
@@ -214,20 +240,20 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 	})
 	t.Run("after outside content", func(t *testing.T) {
 		for _, tool := range []string{"Read", "WebFetch", "Bash", "mcp__persona__inbox_list"} {
-			g := newGrantFixture(t, postTask())
+			g := newSendFixture(t, postTask())
 			grantOnce(t, g)
 			machine, session := g.sendRound("post", "oc_team", toolUse(tool), toolResult())
 			shown(t, g.s, sendCard("ix_outside", machine, session, "oc_team")).answer(proto.Resolution{Allow: &no})
 		}
 	})
 	t.Run("a message in the round", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team", proto.Item{Role: "user", Kind: proto.KindText, Text: "also say hi"})
 		shown(t, g.s, sendCard("ix_msg", machine, session, "oc_team")).answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("another command than the transcript's", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_cmd", machine, session, "oc_team")
@@ -237,7 +263,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 	// Review finding 6: a read that has not caught up with the hook ends with an earlier identical Bash call; its
 	// tool-use id is not the hook's, so it is not this call.
 	t.Run("an earlier identical call in a stale read", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_stale", machine, session, "oc_team")
@@ -245,7 +271,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 		shown(t, g.s, ix).answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("a card without the hook's tool-use id", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_noid", machine, session, "oc_team")
@@ -253,7 +279,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 		shown(t, g.s, ix).answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("a route the grant does not name", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_route", machine, session, "oc_team")
@@ -266,7 +292,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 	})
 	// Review finding 7: a grant is the computer's its round ran on; the same routine running elsewhere asks.
 	t.Run("another computer", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		task, _ := taskByID(g.s, "post")
 		moved := *task.SendGrant
@@ -279,7 +305,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 		shown(t, g.s, sendCard("ix_elsewhere", machine, session, "oc_team")).answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("another account", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_account", machine, session, "oc_team")
@@ -291,7 +317,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 		card.answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("another extension's gate of the same name", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		machine, session := g.sendRound("post", "oc_team")
 		ix := sendCard("ix_plugin", machine, session, "oc_team")
@@ -300,7 +326,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 	})
 	// Review finding 4: a conversation the machine does not list as Claude Code's is not offered a grant.
 	t.Run("a conversation not listed as Claude Code's", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		machine, session := g.sendRound("post", "oc_team")
 		g.f.setSessions(machine)
 		card := shown(t, g.s, sendCard("ix_unlisted", machine, session, "oc_team"))
@@ -310,7 +336,7 @@ func TestRoutineSendGrantStillAsks(t *testing.T) {
 		card.answer(proto.Resolution{Allow: &no})
 	})
 	t.Run("the prompt changed", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
 		body := `{"title":"Weekly reminder","prompt":"Post the weekly reminder and the agenda","repeat":"daily","time":"09:00","enabled":true,"permission_mode":"bypassPermissions"}`
 		if w := scheduleRequest(g.s, "PUT", "tasks/post", body); w.Code != http.StatusOK {
@@ -333,20 +359,24 @@ func TestRoutineSendGrantIsTheOwnersOnly(t *testing.T) {
 		"a space's task": func() Task { t := postTask(); t.Space = "health"; return t }(),
 	} {
 		t.Run(name, func(t *testing.T) {
-			g := newGrantFixture(t, task)
+			g := newSendFixture(t, task)
 			machine, session := g.sendRound("post", "oc_team")
 			card := shown(t, g.s, sendCard("ix_1", machine, session, "oc_team"))
 			if card.ix.AlwaysLabel != "" {
 				t.Fatalf("a round that may read outside content offers the grant: %q", card.ix.AlwaysLabel)
 			}
-			card.answer(proto.Resolution{Allow: &yes, Always: true})
+			// An Always sent anyway (an older app) is refused, not taken as a one-time allow.
+			if err := card.try(ownerAnswer(), proto.Resolution{Allow: &yes, Always: true}); !errors.Is(err, errRoutineSendStale) || !card.pending() {
+				t.Fatalf("an Always on a card that offers none: %v (pending %v)", err, card.pending())
+			}
+			card.answer(proto.Resolution{Allow: &yes})
 			if task, _ := taskByID(g.s, "post"); task.SendGrant != nil {
 				t.Fatalf("granted: %+v", task.SendGrant)
 			}
 		})
 	}
 	t.Run("allow once and the assistant", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		machine, session := g.sendRound("post", "oc_team")
 		card := shown(t, g.s, sendCard("ix_once", machine, session, "oc_team"))
 		card.answer(proto.Resolution{Allow: &yes})
@@ -358,7 +388,7 @@ func TestRoutineSendGrantIsTheOwnersOnly(t *testing.T) {
 		}
 	})
 	t.Run("an extension's answer", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		machine, session := g.sendRound("post", "oc_team")
 		card := shown(t, g.s, sendCard("ix_ext", machine, session, "oc_team"))
 		ext := db.WithEndedBy(context.Background(), db.EndedByExtension)
@@ -371,7 +401,7 @@ func TestRoutineSendGrantIsTheOwnersOnly(t *testing.T) {
 		card.answer(proto.Resolution{Allow: &yes}) // the owner can still allow it once
 	})
 	t.Run("the task changed before the answer", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		machine, session := g.sendRound("post", "oc_team")
 		card := shown(t, g.s, sendCard("ix_edit", machine, session, "oc_team"))
 		body := `{"title":"Weekly reminder","prompt":"Post the agenda instead","repeat":"daily","time":"09:00","enabled":true,"permission_mode":"bypassPermissions"}`
@@ -384,7 +414,7 @@ func TestRoutineSendGrantIsTheOwnersOnly(t *testing.T) {
 		card.answer(proto.Resolution{Allow: &yes})
 	})
 	t.Run("an app cannot claim the manager's answer", func(t *testing.T) {
-		g := newGrantFixture(t, postTask())
+		g := newSendFixture(t, postTask())
 		machine, session := g.sendRound("post", "oc_team")
 		card := shown(t, g.s, sendCard("ix_forged", machine, session, "oc_team"))
 		if got := card.answer(proto.Resolution{Allow: &yes, RoutineGranted: true}); got.RoutineGranted {
@@ -396,7 +426,7 @@ func TestRoutineSendGrantIsTheOwnersOnly(t *testing.T) {
 // Review finding 5: the offer is the occurrence the apps were shown. Another occurrence under the same id (one that
 // admission refused after it displaced the offer) cannot make the owner's Always grant a chat they never saw.
 func TestRoutineSendOfferIsTheShownOccurrence(t *testing.T) {
-	g := newGrantFixture(t, postTask())
+	g := newSendFixture(t, postTask())
 	machine, session := g.sendRound("post", "oc_team")
 	card := shown(t, g.s, sendCard("ix_twice", machine, session, "oc_team"))
 	other := sendCard("ix_twice", machine, session, "oc_other")
@@ -414,7 +444,7 @@ func TestRoutineSendOfferIsTheShownOccurrence(t *testing.T) {
 
 // Review finding 8: the offer lives in memory, so a card restored after a restart no longer offers its Always.
 func TestRestoredRoutineSendCardOffersNoAlways(t *testing.T) {
-	g := newGrantFixture(t, postTask())
+	g := newSendFixture(t, postTask())
 	kept := true
 	ix := sendCard("ix_restored", "server", "s1", "oc_team")
 	ix.AlwaysHonored, ix.AlwaysLabel = &kept, "from now on…"
@@ -426,7 +456,7 @@ func TestRestoredRoutineSendCardOffersNoAlways(t *testing.T) {
 
 // The routine's page lists the grant and removes one send or all of it; no app body sets it.
 func TestRoutineSendGrantRemoveAndNoAppBody(t *testing.T) {
-	g := newGrantFixture(t, postTask())
+	g := newSendFixture(t, postTask())
 	grantOnce(t, g)
 	w := scheduleRequest(g.s, "DELETE", "tasks/post/send-grant", `{"key":"server|chat-ext|ex||POST /conversations/oc_other/messages"}`)
 	if w.Code != http.StatusOK {
@@ -482,5 +512,205 @@ func TestBypassGateCardOffersNoDroppedAlways(t *testing.T) {
 	}
 	if got := nodeCard(alwaysIx("ix_agents", "agent"), true, false, false); honored(got) != "absent" {
 		t.Fatalf("an Agents session's card: always_honored %s", honored(got))
+	}
+}
+
+// Review 2, blocker 1: the grant is written only by the claim that wins the card, after every check that can still
+// refuse the answer. An invalid answer writes nothing; a failed write releases the card for another answer.
+func TestRoutineSendGrantIsWrittenOnlyByTheWinningClaim(t *testing.T) {
+	t.Run("an invalid answer", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		machine, session := g.sendRound("post", "oc_team")
+		card := shown(t, g.s, sendCard("ix_invalid", machine, session, "oc_team"))
+		if err := card.try(ownerAnswer(), proto.Resolution{Allow: &yes, Always: true, EditedText: "edited"}); err == nil {
+			t.Fatal("an Always with edited text on a card without editable text was taken")
+		}
+		if task, _ := taskByID(g.s, "post"); task.SendGrant != nil || !card.pending() {
+			t.Fatalf("an invalid answer wrote a grant (%+v) or took the card (pending %v)", task.SendGrant, card.pending())
+		}
+		card.answer(proto.Resolution{Allow: &yes, Always: true}) // the same card still takes a valid Always
+		if task, _ := taskByID(g.s, "post"); task.liveSendGrant() == nil {
+			t.Fatal("the valid Always after an invalid one granted nothing")
+		}
+	})
+	t.Run("a write that fails", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		machine, session := g.sendRound("post", "oc_team")
+		card := shown(t, g.s, sendCard("ix_write", machine, session, "oc_team"))
+		g.f.setHello(func(h *Hello) { h.SendGrantRevoke = false }) // the write refuses: the hub can no longer revoke
+		if err := card.try(ownerAnswer(), proto.Resolution{Allow: &yes, Always: true}); !errors.Is(err, errRoutineSendStale) {
+			t.Fatalf("a failed write: %v", err)
+		}
+		if task, _ := taskByID(g.s, "post"); task.SendGrant != nil || !card.pending() {
+			t.Fatalf("a failed write left a grant (%+v) or took the card (pending %v)", task.SendGrant, card.pending())
+		}
+		if got := card.answer(proto.Resolution{Allow: &yes}); got.Allow == nil || !*got.Allow {
+			t.Fatalf("Allow once after a failed write: %+v", got)
+		}
+	})
+}
+
+// Review 2, rows 8 and 9: a manager behind a hub that cannot relay the grant's removal neither offers nor uses one,
+// and a late Always on a card whose offer is gone (restored after a restart) is refused, the card staying.
+func TestRoutineSendGrantNeedsRevokeAndALiveOffer(t *testing.T) {
+	t.Run("an older hub", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		grantOnce(t, g)
+		g.f.setHello(func(h *Hello) { h.SendGrantRevoke = false })
+		machine, session := g.sendRound("post", "oc_team")
+		card := shown(t, g.s, sendCard("ix_old_hub", machine, session, "oc_team"))
+		if card.ix.AlwaysLabel != "" || card.ix.AlwaysHonored == nil || *card.ix.AlwaysHonored {
+			t.Fatalf("a card behind an older hub offers a grant: %v %q", card.ix.AlwaysHonored, card.ix.AlwaysLabel)
+		}
+		card.answer(proto.Resolution{Allow: &no})
+	})
+	t.Run("a late Always on a restored card", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		machine, session := g.sendRound("post", "oc_team")
+		card := shown(t, g.s, sendCard("ix_late", machine, session, "oc_team"))
+		// As restoreInteractionPolicy leaves it after a restart: no offer in memory, no Always shown.
+		g.s.dropSendOffer(card.ix.ID)
+		g.s.fleet.mu.Lock()
+		notKept := false
+		g.s.fleet.interactions[card.ix.ID].ix.AlwaysHonored, g.s.fleet.interactions[card.ix.ID].ix.AlwaysLabel = &notKept, ""
+		g.s.fleet.mu.Unlock()
+		if err := card.try(ownerAnswer(), proto.Resolution{Allow: &yes, Always: true}); !errors.Is(err, errRoutineSendStale) || !card.pending() {
+			t.Fatalf("a late Always on a restored card: %v (pending %v)", err, card.pending())
+		}
+		card.answer(proto.Resolution{Allow: &yes})
+	})
+}
+
+// Review 2, finding 5 (should-fix 4 and 5): the card waits a moment for its own call to reach the transcript, and
+// only a read the node acknowledges as strict counts; past the wait, or without the acknowledgment, it asks.
+func TestRoutineSendWaitsBrieflyForItsOwnCall(t *testing.T) {
+	t.Run("published a moment later", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		grantOnce(t, g)
+		machine, session := g.sendRound("post", "oc_team")
+		start := len(g.strictReads())
+		g.mu.Lock()
+		g.before = func(n int) []proto.Item {
+			if n-start <= 2 { // the first two reads come before Claude Code wrote the call
+				g.grantFixture.mu.Lock()
+				defer g.grantFixture.mu.Unlock()
+				return slices.Clone(g.items[:len(g.items)-1])
+			}
+			return nil
+		}
+		g.mu.Unlock()
+		if got := answeredAtOnce(t, g.s, sendCard("ix_late_write", machine, session, "oc_team")); !got.RoutineGranted {
+			t.Fatalf("a call written a moment after the hook: %+v", got)
+		}
+	})
+	t.Run("never published", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		grantOnce(t, g)
+		machine, session := g.sendRound("post", "oc_team")
+		g.mu.Lock()
+		g.before = func(int) []proto.Item {
+			g.grantFixture.mu.Lock()
+			defer g.grantFixture.mu.Unlock()
+			return slices.Clone(g.items[:len(g.items)-1])
+		}
+		g.mu.Unlock()
+		started := time.Now()
+		shown(t, g.s, sendCard("ix_never", machine, session, "oc_team")).answer(proto.Resolution{Allow: &no})
+		if waited := time.Since(started); waited > 3*time.Second {
+			t.Fatalf("the card waited %v for a call that never came", waited)
+		}
+	})
+	t.Run("a read not acknowledged as strict", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		grantOnce(t, g)
+		machine, session := g.sendRound("post", "oc_team")
+		g.mu.Lock()
+		g.noAck = true
+		g.mu.Unlock()
+		shown(t, g.s, sendCard("ix_noack", machine, session, "oc_team")).answer(proto.Resolution{Allow: &no})
+	})
+	t.Run("a runtime's conversation", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		machine, session := g.sendRound("post", "oc_team")
+		g.f.setSessions(machine, proto.Session{MachineID: machine, SessionID: session, Agent: "claude", SourceKind: proto.SourceRuntime})
+		card := shown(t, g.s, sendCard("ix_runtime", machine, session, "oc_team"))
+		if card.ix.AlwaysLabel != "" {
+			t.Fatalf("a runtime's conversation is offered a grant: %q", card.ix.AlwaysLabel)
+		}
+		card.answer(proto.Resolution{Allow: &no})
+	})
+}
+
+// Review 2, item 7: the offer is noted only for the occurrence admitted under its id, so a second occurrence that
+// admission refuses cannot take Always away from the card that was shown.
+func TestRoutineSendOfferIsNotedOnAdmission(t *testing.T) {
+	g := newSendFixture(t, postTask())
+	machine, session := g.sendRound("post", "oc_team")
+	card := shown(t, g.s, sendCard("ix_dup", machine, session, "oc_team"))
+	dup := sendCard("ix_dup", machine, session, "oc_other")
+	dup.ToolInput = card.ix.ToolInput // the same call, so that it too is in its round
+	dup.ToolUseID = card.ix.ToolUseID
+	dup.CreatedAt = card.ix.CreatedAt.Add(time.Second)
+	if _, err := g.s.nodeInteraction(context.Background(), dup); err == nil {
+		t.Fatal("a second occurrence under the same id was admitted")
+	}
+	card.answer(proto.Resolution{Allow: &yes, Always: true})
+	task, _ := taskByID(g.s, "post")
+	if g2 := task.liveSendGrant(); g2 == nil || len(g2.Sends) != 1 || g2.Sends[0].Chat != "oc_team" {
+		t.Fatalf("the shown card's Always after a refused duplicate: %+v", task.SendGrant)
+	}
+}
+
+// Review 2, blocker 1 on a prepared (detached) card, the shape a real gate card takes: while its caller waits, the
+// owner's Always is written with the claim and the call is allowed; when the caller went away before the owner's
+// Always, the answer ends without an allow (caller_gone) and no grant is left behind.
+func TestRoutineSendGrantOnAPreparedCard(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		name := "the caller waits"
+		if gone {
+			name = "the caller is gone"
+		}
+		t.Run(name, func(t *testing.T) {
+			ft := newFleetTest(t)
+			preparedTestConversation(ft)
+			ft.f.setHello(func(h *Hello) { h.SendGrantRevoke = true })
+			setTasks(ft.s, postTask())
+			ix := detachedTestCard("ix_routine_detached")
+			ix.ToolUseID = "toolu_oc_team"
+			ix.RoutineSends = []proto.RoutineSend{{Plugin: "chat-ext", Gate: "ex", Chat: "oc_team", Route: proto.RoutineSendRoute("oc_team")}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan proto.Resolution, 1)
+			go func() { res, _ := ft.s.nodeInteraction(ctx, ix); done <- res }()
+			ft.waitPending(1)
+			// The card as a routine's round offers it.
+			task, _ := taskByID(ft.s, "post")
+			kept := true
+			ft.s.fleet.mu.Lock()
+			p := ft.s.fleet.interactions[ix.ID]
+			p.ix.AlwaysHonored, p.ix.AlwaysLabel = &kept, "from now on…"
+			shownIx := p.ix
+			ft.s.fleet.mu.Unlock()
+			ft.s.noteSendOffer(ix.ID, sendOffer{task: "post", basis: task.grantBasis(), ix: shownIx, at: time.Now()})
+
+			if gone {
+				cancel() // the original caller goes away before the owner decides
+			}
+			_ = ft.s.resolveApproved(ownerAnswer(), ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
+			var got proto.Resolution
+			select {
+			case got = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the call did not return")
+			}
+			allowed := got.Allow != nil && *got.Allow
+			task, _ = taskByID(ft.s, "post")
+			if gone && (allowed || task.SendGrant != nil) {
+				t.Fatalf("a gone caller: allowed %v, grant %+v", allowed, task.SendGrant)
+			}
+			if !gone && (!allowed || task.liveSendGrant() == nil) {
+				t.Fatalf("a waiting caller: %+v, grant %+v", got, task.SendGrant)
+			}
+		})
 	}
 }

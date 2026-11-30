@@ -470,6 +470,7 @@ func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session str
 	var res struct {
 		Items   []proto.Item `json:"items"`
 		HasMore *bool        `json:"has_more"`
+		Strict  bool         `json:"strict_read"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -479,6 +480,9 @@ func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session str
 	}
 	if err := s.call(cctx, machine, DeviceSessionItems, params, &res); err != nil {
 		return false
+	}
+	if strict && !res.Strict {
+		return false // asked to read afresh, and the node did not say it did: nothing from a cache may grant
 	}
 	if res.HasMore == nil || *res.HasMore || len(res.Items) == 0 {
 		return false // more than the page: not one round's alone, or a node that does not say

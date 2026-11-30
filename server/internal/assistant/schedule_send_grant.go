@@ -20,27 +20,22 @@ import (
 //
 // A routine whose job is to post one message into one chat runs in bypassPermissions, yet a message sent as the owner
 // is a hard boundary of the command gate (node/larkgate.go): every round raised a send card and waited on the phone,
-// and its Always allow was dropped. The start grant's model (schedule_grant.go) now covers that send too:
+// and its Always allow was dropped. The start grant's model (schedule_grant.go) now covers that send too, leaning the
+// safe way wherever something cannot be proven:
 //
-//   - only the node's command gate names, on a bypass card, the sends a grant could cover
-//     (proto.Interaction.RoutineSends): each a plain text message created in one exact chat through one gate of one
-//     extension, as one known account (POST /conversations/<chat>/messages), nothing else;
-//   - on such a card in a round of the task (scheduledRoundOf, grantEligible, a conversation known to be Claude Code's)
-//     the card's Always allow is offered as this task's (offerSendGrant, its label naming the chats), and the owner's
-//     own Always on that very card (an answer the hub vouches came from a full-access device of theirs:
-//     devicewire.IsOwnerAnswer) adds those sends, on the computer the round ran on, to the task's SendGrant before the
-//     answer is taken (claimRoutineSend). An answer that cannot be kept (not the owner's, the task changed, the offer
-//     was lost to a restart, the save failed) is refused with its reason, so the card stays and nothing silently
-//     becomes a one-time allow;
-//   - a later card is answered by the manager itself (routineSendGrant) only when the task's live grant has every send
-//     it names on that computer and the round is clean up to this very call (cleanRoundTo with a strict read: the hub
-//     started it fresh, no live snapshot, nothing but the prompt and Persona's own safe tools before the send, whose
-//     tool-use id is the hook's). The node lets the call through as it does a kept Always (res.Remembered), so a gate
-//     the node does not proxy is covered too; a proxied gate's send is recorded in the Sent ledger as routine_grant;
-//   - another chat, account, extension or computer, a reply, a file or image, Markdown, mail, deletion, a conversation
-//     that is not the task's round, a round after outside content, a space or health conversation and a guest still
-//     ask; the grant drops when the task's prompt or where it runs changes (grantBasis), and the task's page lists and
-//     removes it.
+//   - only the node's command gate names, on a bypass card of a gate it proxies, the sends a grant could cover
+//     (proto.Interaction.RoutineSends): plain text messages into exact chats, as a known account, through one gate of
+//     one extension. A gate the node does not proxy keeps the per-send card with Allow once only;
+//   - only behind a hub that can relay the grant's removal (Hello.SendGrantRevoke) is one offered, created or used;
+//   - on such a card in a round of the task (sendRound: its own round, eligible, a Claude Code conversation of the
+//     node's own, and the hook's call already in the transcript within hookCallWait) the card's Always is offered as
+//     this task's (offerSendGrant), noted once this occurrence is admitted (noteSendOfferOn);
+//   - the owner's own Always (devicewire.IsOwnerAnswer) is checked before any claim (routineSendIntent) and written by
+//     the claim that wins the card (persistRoutineGrant): under p.persisting on an ordinary card, under a reservation on
+//     a prepared one, taken back out when that claim does not end in an applied allow. A person's Always that cannot be
+//     kept is refused with its reason (403 / 409) and the card stays;
+//   - a later card is answered by the manager itself (routineSendGrant) only when the grant has every send it names on
+//     this computer and the round is clean up to this very call, read strictly and acknowledged (cleanRoundTo).
 
 var (
 	errRoutineSendOwner = i18n.Err("assistant-schedule.send_grant_owner")
@@ -101,16 +96,21 @@ type sendOffer struct {
 }
 
 // sendRound is the scheduled task whose round raised ix, a card naming routine sends, when that round may be offered
-// a send grant: the task's own round as the hub and the conversation say (scheduledRoundOf), a task whose rounds can
-// be clean (grantEligible), in a conversation the machine lists as Claude Code's (the only one whose rounds can be).
+// a send grant: the hub can relay the grant's removal (Hello.SendGrantRevoke), the task's own round as the hub and the
+// conversation say (scheduledRoundOf), a task whose rounds can be clean (grantEligible), in a conversation the machine
+// lists as Claude Code's own (the only one whose rounds can be clean; not a runtime's, whose transcript page the node
+// cannot vouch for), and the hook's call already in its transcript (awaitHookCall).
 func (s *Service) sendRound(ctx context.Context, ix proto.Interaction) (Task, bool) {
-	if routineSends(ix) == nil {
+	if routineSends(ix) == nil || !s.hello(ctx).SendGrantRevoke {
 		return Task{}, false
 	}
 	if _, live := s.liveRound(ix.MachineID, ix.SessionID, time.Now()); !live {
 		return Task{}, false // not a round the hub has under way: no read of the conversation
 	}
-	if c, ok := s.session(ctx, ix.MachineID, ix.SessionID); !ok || c.Agent != "" && c.Agent != "claude" {
+	if c, ok := s.session(ctx, ix.MachineID, ix.SessionID); !ok || c.Agent != "" && c.Agent != "claude" || c.SourceKind == proto.SourceRuntime {
+		return Task{}, false
+	}
+	if !s.awaitHookCall(ctx, ix) {
 		return Task{}, false
 	}
 	t, ok := s.scheduledRoundOf(ctx, ix.MachineID, ix.SessionID)
@@ -118,6 +118,59 @@ func (s *Service) sendRound(ctx context.Context, ix proto.Interaction) (Task, bo
 		return Task{}, false
 	}
 	return t, true
+}
+
+// hookCallWait bounds how long a send card waits for its own Bash call to reach the transcript: Claude Code may run
+// the hook a little before it writes the call (#18642 review). Past it the card asks; an earlier call never stands in.
+var hookCallWait = []time.Duration{0, 60 * time.Millisecond, 120 * time.Millisecond, 200 * time.Millisecond, 250 * time.Millisecond}
+
+// awaitHookCall: a strict read of ix's conversation, acknowledged as one, ends with ix's own Bash call (by the hook's
+// tool-use id), within hookCallWait. A read that fails or is not acknowledged ends the wait.
+func (s *Service) awaitHookCall(ctx context.Context, ix proto.Interaction) bool {
+	if ix.ToolUseID == "" || bashCommand(ix.ToolInput) == "" {
+		return false
+	}
+	for _, d := range hookCallWait {
+		if d > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(d):
+			}
+		}
+		items, acknowledged := s.strictRoundItems(ctx, ix.MachineID, ix.SessionID)
+		if !acknowledged {
+			return false
+		}
+		if len(items) > 0 && hookCall(ix)(items[len(items)-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// strictRoundItems reads the last turns of session afresh: acknowledged only when the node says it read the transcript
+// itself (strict_read), not a cache or a page someone else served.
+func (s *Service) strictRoundItems(ctx context.Context, machine, session string) ([]proto.Item, bool) {
+	var res struct {
+		Items  []proto.Item `json:"items"`
+		Strict bool         `json:"strict_read"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 10, "strict_read": true}, &res); err != nil {
+		return nil, false
+	}
+	return res.Items, res.Strict
+}
+
+// hookCall says whether an item is ix's own Bash call: the hook's tool-use id and the same command.
+func hookCall(ix proto.Interaction) func(proto.Item) bool {
+	command := bashCommand(ix.ToolInput)
+	return func(it proto.Item) bool {
+		return ix.ToolUseID != "" && command != "" && it.Role == "assistant" && it.Kind == proto.KindToolUse && it.ToolName == "Bash" &&
+			it.ToolUseID == ix.ToolUseID && bashCommand(it.ToolInput) == command
+	}
 }
 
 // sendGrantChats names the chats sends go into for the card's label: each by its name when the gate read one.
@@ -137,8 +190,9 @@ func sendGrantChats(l i18n.Lang, sends []proto.RoutineSend) string {
 }
 
 // offerSendGrant makes ix's Always allow the round's task's send grant (round, sendRound's): the card says so, naming
-// the chats, and the owner's answer is kept by claimRoutineSend before the card is answered.
-func (s *Service) offerSendGrant(ctx context.Context, ix *proto.Interaction, round Task) {
+// the chats. The offer it returns is noted only once this very occurrence of the card is admitted (noteSendOfferOn), and
+// the owner's answer is kept with the claim that wins the card (routineSendIntent, persistRoutineGrant).
+func (s *Service) offerSendGrant(ctx context.Context, ix *proto.Interaction, round Task) sendOffer {
 	kept := true
 	l := s.lang(ctx)
 	ix.AlwaysHonored = &kept
@@ -146,13 +200,33 @@ func (s *Service) offerSendGrant(ctx context.Context, ix *proto.Interaction, rou
 		i18n.Args{"task": round.labelIn(l), "chats": sendGrantChats(l, routineSends(*ix))})
 	offered := *ix
 	offered.RoutineSends = slices.Clone(ix.RoutineSends)
-	s.noteSendOffer(ix.ID, sendOffer{task: round.ID, basis: round.runGrantBasis, ix: offered, at: time.Now()})
+	return sendOffer{task: round.ID, basis: round.runGrantBasis, ix: offered, at: time.Now()}
+}
+
+type registeredHookKey struct{}
+
+// noteSendOfferOn returns ctx with offer noted when the card it was made for is the one admitted under its id: a
+// duplicate occurrence admission refuses (or one that resumes another) notes nothing (waitRegisteredInteraction).
+func (s *Service) noteSendOfferOn(ctx context.Context, offer sendOffer) context.Context {
+	return context.WithValue(ctx, registeredHookKey{}, func(p *pending) {
+		s.fleet.mu.Lock()
+		admitted := !p.claimed && sameSendCard(p.ix, offer.ix)
+		s.fleet.mu.Unlock()
+		if admitted {
+			s.noteSendOffer(offer.ix.ID, offer)
+		}
+	})
+}
+
+func registeredHook(ctx context.Context) func(*pending) {
+	h, _ := ctx.Value(registeredHookKey{}).(func(*pending))
+	return h
 }
 
 // routineSendGrant answers ix itself when the live send grant of round's task has every send it names on this
 // computer and the round is clean up to this very call: the hub started it fresh and its conversation, read afresh
-// from the transcript, is the prompt, the agent's own safe work and then this Bash call, by the hook's tool-use id.
-// False keeps the card.
+// from the transcript and acknowledged as such, is the prompt, the agent's own safe work and then this Bash call, by
+// the hook's tool-use id. False keeps the card.
 func (s *Service) routineSendGrant(ctx context.Context, ix proto.Interaction, round Task) bool {
 	current, ok := s.scheduledTask(ctx, round.ID)
 	if !ok {
@@ -162,14 +236,7 @@ func (s *Service) routineSendGrant(ctx context.Context, ix proto.Interaction, ro
 	if err != nil || basis != round.runGrantBasis || !sendGrantCovers(current.liveSendGrant(basis), ix.MachineID, routineSends(ix)) {
 		return false
 	}
-	command := bashCommand(ix.ToolInput)
-	if command == "" || ix.ToolUseID == "" {
-		return false
-	}
-	return s.cleanRoundTo(ctx, round, ix.MachineID, ix.SessionID, true, func(it proto.Item) bool {
-		return it.Role == "assistant" && it.Kind == proto.KindToolUse && it.ToolName == "Bash" && it.ToolUseID == ix.ToolUseID &&
-			bashCommand(it.ToolInput) == command
-	})
+	return s.cleanRoundTo(ctx, round, ix.MachineID, ix.SessionID, true, hookCall(ix))
 }
 
 // bashCommand is a Bash call's command, "" when its input has none.
@@ -183,7 +250,7 @@ func bashCommand(input json.RawMessage) string {
 	return a.Command
 }
 
-// noteSendOffer keeps offer for card id until it is answered (claimRoutineSend) or a round's time is over.
+// noteSendOffer keeps offer for card id until it is answered (persistRoutineGrant) or a round's time is over.
 func (s *Service) noteSendOffer(id string, offer sendOffer) {
 	if id == "" {
 		return
@@ -202,7 +269,7 @@ func (s *Service) noteSendOffer(id string, offer sendOffer) {
 }
 
 // sendOfferFor is the offer made for ix as the apps were shown it: the same occurrence of the card naming the same
-// sends. Another occurrence under the same id (one admission refused after it displaced the offer) has none.
+// sends.
 func (s *Service) sendOfferFor(ix proto.Interaction) (sendOffer, bool) {
 	s.sched.mu.Lock()
 	o, ok := s.sched.sendOffers[ix.ID]
@@ -227,60 +294,123 @@ func (s *Service) dropSendOffer(id string) {
 	s.sched.mu.Unlock()
 }
 
-// claimRoutineSend keeps the owner's Always on a card that offers a scheduled task's send grant before the card takes
-// the answer (resolveActiveAnswer): only an answer the hub vouches is the owner's own on a full-access device, for the
-// occurrence that was offered, while the task is what its round ran under. A person's Always that cannot be kept (an
-// extension's or a chat's answer, a changed task, an offer lost or displaced, a failed save) refuses the answer with
-// the reason, and the card stays for an Allow (once) or a Deny: it is never taken as a one-time allow. An answer someone
-// gave for the owner (the assistant, a default) is taken without its Always.
-func (s *Service) claimRoutineSend(ctx context.Context, id string, r proto.Resolution, expected *interactionExpectation) (proto.Resolution, error) {
+// routineGrant is the owner's Always on a card that offers a scheduled task's send grant, checked before the card is
+// claimed (routineSendIntent) and written only by the claim that wins it (persistRoutineGrant): ordinary cards persist
+// it under the claim (p.persisting), prepared ones under a reservation (approval_resolve.go). added are the keys it put
+// into the grant, for rollback when the claim does not end in an allow.
+type routineGrant struct {
+	offer sendOffer
+	ix    proto.Interaction
+	added []string
+	// written: the grant was saved for this answer; committed: the claim ended in the allow it was given with.
+	written, committed bool
+}
+
+// routineSendIntent checks an answer to card id before any claim: a person's Always on a card naming routine sends is
+// kept only when it is the owner's own (the hub vouches for a full-access device: devicewire.IsOwnerAnswer) and the
+// card still carries a valid offer (this occurrence, an offer not lost to a restart, the task unchanged); otherwise
+// the answer is refused with its reason and the card stays for Allow (once) or Deny. Nothing is written here. An answer
+// someone gave for the owner (the assistant, a default) is taken without its Always.
+func (s *Service) routineSendIntent(ctx context.Context, id string, r proto.Resolution, expected *interactionExpectation) (proto.Resolution, *routineGrant, error) {
 	ix, ok := s.pendingIx(id)
-	if !ok || len(ix.RoutineSends) == 0 || !r.Always || r.Allow == nil || !*r.Allow || ix.AlwaysHonored == nil || !*ix.AlwaysHonored ||
-		!expected.matches(ix) {
-		return r, nil
+	if !ok || len(ix.RoutineSends) == 0 || !r.Always || r.Allow == nil || !*r.Allow || !expected.matches(ix) {
+		return r, nil, nil
 	}
 	if r.AnsweredBy != "" {
 		r.Always = false // not the owner's own answer: allowed once at most
-		return r, nil
+		return r, nil, nil
+	}
+	offer, offered := s.sendOfferFor(ix)
+	if !offered || ix.AlwaysHonored == nil || !*ix.AlwaysHonored {
+		return r, nil, errRoutineSendStale // a card restored after a restart, or one whose offer is gone: say so
 	}
 	if !r.UserAllowed() || !devicewire.IsOwnerAnswer(ctx) {
-		return r, errRoutineSendOwner
+		return r, nil, errRoutineSendOwner
 	}
-	offer, ok := s.sendOfferFor(ix)
-	if !ok {
-		return r, errRoutineSendStale
+	current, ok := s.scheduledTask(ctx, offer.task)
+	if !ok || !current.grantEligible() {
+		return r, nil, errRoutineSendStale
 	}
-	gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
+	if basis, err := s.taskGrantBasis(ctx, current); err != nil || basis != offer.basis {
+		return r, nil, errRoutineSendStale
+	}
+	return r, &routineGrant{offer: offer, ix: ix}, nil
+}
+
+// persistRoutineGrant writes g, for the claim that won its card. Its error leaves nothing written.
+func (s *Service) persistRoutineGrant(ctx context.Context, g *routineGrant) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
 	defer cancel()
-	if err := s.grantRoutineSends(gctx, offer, ix); err != nil {
-		return r, err
+	added, err := s.grantRoutineSends(ctx, g.offer, g.ix)
+	if err != nil {
+		return err
 	}
-	s.dropSendOffer(id)
-	return r, nil
+	g.added, g.written = added, true
+	return nil
+}
+
+// commitRoutineGrant ends g's offer once its claim ended in the allow it was given with.
+func (s *Service) commitRoutineGrant(g *routineGrant) {
+	g.committed = true
+	s.dropSendOffer(g.ix.ID)
+}
+
+// rollbackRoutineGrant takes out what g added when the claim it was written for did not end in an allow (the caller
+// went away, the card expired meanwhile, the operation was not applied).
+func (s *Service) rollbackRoutineGrant(g *routineGrant) {
+	if g == nil || len(g.added) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
+	defer cancel()
+	for _, key := range g.added {
+		if _, err := s.revokeSendGrant(ctx, g.offer.task, key); err != nil {
+			s.logf("send grant: task %s: roll back %s: %v", g.offer.task, key, err)
+		}
+	}
+	g.added = nil
+}
+
+// finishRoutineGrantClaim ends an ordinary card's claim held while g was written: a failed write releases the claim,
+// so the card stays answerable and the waiter arbitrates again (questionPersistence.retry).
+func (s *Service) finishRoutineGrantClaim(p *pending, err error) error {
+	s.fleet.mu.Lock()
+	attempt := p.persisting
+	if err != nil {
+		p.claimed, p.resolution = false, nil
+		p.answeredBy, p.answeredReason, p.answeredWith = "", "", nil
+		attempt.retry = true
+	}
+	attempt.err = err
+	p.persisting = nil
+	close(attempt.done)
+	s.fleet.mu.Unlock()
+	return err
 }
 
 // grantRoutineSends adds the sends ix names, on its computer, to offer's task's send grant, while the task is still what
-// the round ran under. errRoutineSendStale when it is not (gone, changed, no longer eligible).
-func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix proto.Interaction) error {
+// the round ran under and the hub can relay the grant's removal. It returns the keys it added; errRoutineSendStale when
+// it cannot (gone, changed, no longer eligible, the save failed).
+func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix proto.Interaction) ([]string, error) {
 	sends := routineSends(ix)
-	if len(sends) == 0 {
-		return errRoutineSendStale
+	if len(sends) == 0 || !s.hello(ctx).SendGrantRevoke {
+		return nil, errRoutineSendStale
 	}
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errRoutineSendStale, err)
+		return nil, fmt.Errorf("%w: %v", errRoutineSendStale, err)
 	}
 	i := sc.indexLocked(offer.task)
 	if i < 0 || !sc.tasks[i].grantEligible() {
 		sc.mu.Unlock() // gone, or no longer the schedule whose round the owner saw: nothing granted
-		return errRoutineSendStale
+		return nil, errRoutineSendStale
 	}
 	basis, err := s.taskGrantBasis(ctx, sc.tasks[i])
 	if err != nil || basis != offer.basis {
 		sc.mu.Unlock()
-		return errRoutineSendStale
+		return nil, errRoutineSendStale
 	}
 	tasks := slices.Clone(sc.tasks)
 	now := time.Now().UTC()
@@ -292,6 +422,7 @@ func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix pro
 		cp.Sends = slices.Clone(g.Sends)
 		g = &cp
 	}
+	var added []string
 	for _, send := range sends {
 		key := grantedSendKey(ix.MachineID, send)
 		if slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Key == key }) {
@@ -299,17 +430,18 @@ func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix pro
 		}
 		g.Sends = append(g.Sends, proto.GrantedSend{Key: key, Machine: ix.MachineID, Plugin: send.Plugin, Gate: send.Gate,
 			Account: send.Account, Chat: send.Chat, Route: send.Route, ChatName: send.ChatName, Title: ix.ToolName, GrantedAt: now})
+		added = append(added, key)
 	}
 	tasks[i].SendGrant = g
 	err = s.saveLocked(sc, tasks)
 	sc.mu.Unlock()
 	if err != nil {
 		s.logf("send grant: task %s: %v", offer.task, err)
-		return fmt.Errorf("%w: %v", errRoutineSendStale, err)
+		return nil, fmt.Errorf("%w: %v", errRoutineSendStale, err)
 	}
 	s.logf("send grant: task %s may send %d message route(s) in its clean rounds", offer.task, len(g.Sends))
 	s.broadcastSchedule()
-	return nil
+	return added, nil
 }
 
 // revokeSendGrant removes the send keyed key from schedule id's send grant, or the whole grant when key is "". False

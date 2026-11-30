@@ -35,7 +35,7 @@
   "send_grant_chat_account": "{chat}（账号 {account}）",
   "send_grant_chat_separator": "、",
   "send_grant_owner": "只有你本人在自己有完整权限的设备上（Persona App 里）才能让定时任务发消息不再询问。选「允许」只发这一条。",
-  "send_grant_stale": "这张卡片出现后定时任务有了改动，或者这次的授权已经失效，「总是允许」无法保存。选「允许」只发这一条。",
+  "send_grant_stale": "现在无法为这次发送保存「总是允许」：定时任务有了改动，或者这张卡片的授权已经失效（例如 Persona 重启过）。选「允许」只发这一条。",
   "not_ready_skipped": "还没接好电脑或模型，这次跳过",
   "ready_again": "电脑和模型接好了，定时任务恢复运行，这次是「{name}」",
   "ready_again_unnamed": "电脑和模型接好了，定时任务恢复运行",

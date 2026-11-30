@@ -21,6 +21,22 @@ func (s *Service) resolvePreparedAnswer(ctx context.Context, p *pending, r proto
 }
 
 func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation) error {
+	return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, nil)
+}
+
+// resolvePreparedGrantAt is resolvePreparedAnswerAt with the owner's Always on a card that offers a scheduled task's
+// send grant (routineSendIntent): the grant is written under a reservation of the card (no other answer, expiry or
+// clarification acts meanwhile) after the checks that can still refuse the answer, before it is claimed; a failed write
+// leaves the card as it was. Once written, the claim ends it: an answer that does not end in an applied allow (the
+// caller went away, the card ended meanwhile, the operation was not applied) takes the grant back out.
+func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation, grant *routineGrant) error {
+	if g := grant; g != nil {
+		defer func() {
+			if g.written && !g.committed {
+				s.rollbackRoutineGrant(g)
+			}
+		}()
+	}
 	if authorization != nil || r.Remembered {
 		// Other prepared operations still require a fresh owner decision. A
 		// detachable command is the narrow exception: before release its original
@@ -59,7 +75,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		a := p.prepared.attempt
 		s.fleet.mu.Unlock()
 		<-a.done
-		return s.resolvePreparedAnswerAt(ctx, p, r, remember, authorization, expected)
+		return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, grant)
 	}
 	if detachedWaitElapsedLocked(p) {
 		// The original deadline can elapse while a stored row is being read.
@@ -68,6 +84,28 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		s.fleet.mu.Unlock()
 		s.expirePreparedGen(p, gen)
 		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
+	if grant != nil && !grant.written {
+		if !sameSendCard(grant.ix, p.ix) {
+			s.fleet.mu.Unlock()
+			return errRoutineSendStale // another occurrence under this id
+		}
+		if p.prepared.clarified || p.prepared.caller.Err() == nil {
+			reservation := &clarifyAttempt{done: make(chan struct{})}
+			p.prepared.attempt = reservation
+			s.fleet.mu.Unlock()
+			err := s.persistRoutineGrant(ctx, grant)
+			s.fleet.mu.Lock()
+			p.prepared.attempt = nil
+			close(reservation.done)
+			s.fleet.mu.Unlock()
+			if err != nil {
+				return err // nothing written, the card as it was
+			}
+			grant.written = true
+			return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, grant) // the checks again, then the claim
+		}
+		grant = nil // its caller is gone: the answer ends without an allow, so there is nothing to write
 	}
 	p.claimed = true
 	p.resolution = &r
@@ -171,6 +209,10 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	p.expired = false
 	s.fleet.mu.Unlock()
 	s.finishPrepared(p, status)
+	if grant != nil && grant.written && applyErr == nil && r.UserAllowed() && a.reportStatus != "cancelled" {
+		grant.committed = true
+		s.commitRoutineGrant(grant)
+	}
 	if remember && applyErr == nil && r.UserAllowed() {
 		s.keepAlways(p.ix, r)
 	}
