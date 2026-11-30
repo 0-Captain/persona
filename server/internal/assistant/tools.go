@@ -840,7 +840,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
 		}
-		if a.Pool = strings.TrimSpace(a.Pool); a.Pool != "" {
+		a.Pool = strings.TrimSpace(a.Pool)
+		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
+			return "", i18n.Err("assistant-execution.err_start_destination")
+		}
+		if a.Pool != "" {
 			tmp := PlanTask{
 				Pool:       a.Pool,
 				Machine:    strings.TrimSpace(a.Machine),
@@ -922,6 +926,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		run := map[string]any{"launcher": a.Launcher, "model": a.Model, "effort": a.Effort, "speed": a.Speed, "permission_mode": a.PermissionMode}
 		if a.Host != "" {
 			run["host"] = a.Host // an engine host's runtime runs its own launchers (#8140)
+		}
+		if a.Pool != "" {
+			run["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
 		}
 		if err := s.applyModel(ctx, "agent.new", run); err != nil {
 			return "", err
@@ -1028,6 +1035,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if a.Host != "" {
 			params["host"] = a.Host
+		}
+		if a.Pool != "" {
+			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
 		}
 		prompt := a.Prompt
 		if a.Ultracode {
