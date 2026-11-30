@@ -1,4 +1,4 @@
-accepted closes after delivery_gate (default merged: park verified open PRs; linked issues must close). user_check keeps the task and Agent open until owner Pass; the acceptance guards still apply. If opted in at Start, accepted done cleans the idle tab unless user_check; report closed/skipped/pending, never close tabs yourself. Rework caps stalled/low-ROI churn at 2 rounds (external_input/substantive_new: 10 total). Replace stopped Agents via agent_start. Park external waits with evidence.
+accepted closes after delivery_gate (default merged: park verified open PRs and issues). user_check keeps the task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt in to idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework: stalled/low-ROI cap 2; external_input/substantive_new cap 10 total. Replace stopped Agents with agent_start. Park external waits with evidence.
 
 For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. Before acceptance, including user_check, confirm each finding disposition with verdict=findings.
 
@@ -138,7 +138,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
     },
     "user_check": {
       "type": "boolean",
-      "description": "accepted only: user must inspect result (e.g. UI change); shows \"Please verify\" card awaiting \"Pass\" instead of auto-passing; default false"
+      "description": "accepted only: owner verifies the result or active-work closure; shows \"Please verify\" until \"Pass\"; default false"
     },
     "deferred_scope": {
       "type": "string",
@@ -165,12 +165,22 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
         "target": {"type": "string", "maxLength": 200, "description": "The person or external object"},
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change that ends the wait"},
         "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party, system or time, without a prior owner step. owner: use needs_user"},
-        "url": {"type": "string", "maxLength": 2000, "description": "Required for merge_review (ready PR/MR) and external_event"},
+        "url": {"type": "string", "maxLength": 2000, "description": "Required for merge_review (ready PR/MR) and external_event unless deploy_contains is given"},
         "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only. This worker's exact pending owner request ID from agents_list. Shows the existing request"},
         "pr_event": {
           "type": "string",
-          "enum": ["terminal", "terminal_or_review"],
-          "description": "GitHub PR waits only. terminal for merge or close. terminal_or_review adds new submitted reviews"
+          "enum": ["merged", "terminal", "terminal_or_review"],
+          "description": "GitHub PR waits only. merged waits for this exact PR to merge, independent of other deliveries. external_event can also use terminal for merge or close, or terminal_or_review to include new submitted reviews"
+        },
+        "deploy_contains": {
+          "type": "object",
+          "description": "external_event only, in place of url. The hub wakes you when its serving build is proven to contain this commit.",
+          "required": ["environment", "repository", "commit"],
+          "properties": {
+            "environment": {"type": "string", "enum": ["local_hub"]},
+            "repository": {"type": "string", "enum": ["nwverse/persona"]},
+            "commit": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$"}
+          }
         },
         "contact": {
           "type": "object",

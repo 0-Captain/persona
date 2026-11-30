@@ -372,13 +372,18 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 
 // routeTo is the conversation signal g goes to: where digestTo sends it, the main conversation instead of one that
 // cannot be told now (there), and while no main conversation is set, the conversation that dispatched its task
-// (dispatcherOf, #10126). "" when none of them can be told: it waits for a main conversation (#5420). With a main
-// conversation set it is never "", and nothing goes anywhere else than before.
+// (dispatcherOf, #10126). "" when none of them can be told, or when an Inbox/archived/deleted side assignment waits
+// for handover (#5420). An unavailable assigned leader likewise keeps its queue instead of moving work to main.
 func (s *Service) routeTo(ctx context.Context, here Settings, g superviseSignal, there func(string) bool) string {
 	to := s.digestTarget(ctx, here, g)
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
 		(to == t.Supervision.Supervisor || to == "") {
 		return to // an unavailable explicit recipient keeps its queue; it never silently falls back to main
+	}
+	if to == "" {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && s.sideDigestWaits(ctx, here, t.Supervision.Supervisor) {
+			return "" // the same guard covers an unmarked legacy side assignment before its handover
+		}
 	}
 	if to != here.Main && !there(to) {
 		to = here.Main
@@ -742,7 +747,7 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
 // revalidation rather than being persisted into a rendered queued relay.
 func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
-	return g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
+	return g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
 		g.Kind == sigNeedsUserExternalInfo && g.PREventID != "" ||
 		g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
 }
@@ -886,14 +891,26 @@ func (s *Service) replaceQueuedSupervise(to string, msg relayMsg) bool {
 	return false
 }
 
-// digestEntryChecked is digestEntry, additionally reporting retry=true when delivery-time revalidation hit a
-// transient store failure so callers restore the signal instead of treating it as permanently moot.
+// digestEntryChecked revalidates a signal before delivery. A paused follow-up can leave the digest because
+// its durable outbox retains it for replay.
 func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	if s.externalRunFollowUpPaused(ctx, g) {
+		return prompts.SuperviseEntry{}, false, false
+	}
+	return s.digestEntryForCurrentSignal(ctx, g, web)
+}
+
+// digestEntryForCurrentSignal checks whether a signal still applies independently of a delivery pause.
+// A transient store failure returns retry=true so the signal is retained.
+func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	if live, err := s.todoSignalLive(ctx, g); !live || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
 	if g.todoV2Wake() {
 		return s.todoV2WakeDigestEntry(ctx, g, web)
+	}
+	if g.inboxForwardFailed() {
+		return s.inboxForwardWakeEntry(ctx, g, web)
 	}
 	switch g.Kind {
 	case sigTodoReady:
@@ -985,6 +1002,10 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e, ok, _ := s.todoV2WakeDigestEntry(ctx, g, web)
 		return e, ok
 	}
+	if g.inboxForwardFailed() {
+		e, ok, _ := s.inboxForwardWakeEntry(ctx, g, web)
+		return e, ok
+	}
 	switch g.Kind {
 	case sigTopicFollowup:
 		e, ok, _ := s.topicFollowupDigestEntry(ctx, g, web)
@@ -1018,6 +1039,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	st := v.state(t)
 	var replyAsk acceptAsk
 	var draft *TodoPRStatus
+	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
+		return prompts.SuperviseEntry{}, false
+	}
 	var estimateBrief *TaskBrief
 	var outageRecoveryText string
 	switch g.Kind {
@@ -1100,6 +1124,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if st != reviewPending || v.handoffResult() != nil || g.Recipient != "" && g.Recipient != v.Supervisor {
 			return prompts.SuperviseEntry{}, false
 		}
+		if detail := v.parkDeploymentDetail(); detail != "" {
+			g.Detail = detail
+		}
 		if g.externalPRReview() {
 			r := v.externalPRWake()
 			if r == nil || g.Key != reviewKey(v) {
@@ -1157,6 +1184,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // progress came, or it was parked or reviewed, meanwhile
 		}
 	case sigIdle, sigUnjudged, sigStalled:
+		if g.reportedBlock() {
+			if b := t.currentRuntimeBlock(); b == nil || b.key() != g.Key {
+				return prompts.SuperviseEntry{}, false
+			}
+		}
 		if st == reviewParked || st == reviewClosing || st == reviewTimedOut || v.handoffResult() != nil {
 			return prompts.SuperviseEntry{}, false // a hold or its handoff result superseded the old stop
 		}
@@ -1170,6 +1202,13 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if g.Report == checkNoProgressReport && st == reviewParked {
 			return prompts.SuperviseEntry{}, false // parked meanwhile: it waits on purpose (parked.go)
 		}
+	case sigParkContactDue, sigParkPRReviewDue:
+		current := parkFollowUpSignals(t, time.Now())
+		idx := slices.IndexFunc(current, func(fresh superviseSignal) bool { return fresh.Kind == g.Kind && fresh.Key == g.Key })
+		if idx < 0 {
+			return prompts.SuperviseEntry{}, false
+		}
+		g.Detail = current[idx].Detail
 	case sigParkedDue:
 		if r := v.parking(); st != reviewParked || r == nil || parkDueKey(r) != g.Key {
 			return prompts.SuperviseEntry{}, false // its agent works again, or it was reviewed again, meanwhile

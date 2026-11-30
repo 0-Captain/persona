@@ -13,12 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
-	"github.com/nwverse/persona/server/internal/compat"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -93,6 +92,7 @@ type Todo struct {
 	WaitState           *assistantwire.TaskWaitState `json:"wait_state,omitempty"`
 	runtimeAt           time.Time
 	runtimeObservedWait bool
+	runtimeBlock        *taskRuntimeBlock
 	// Stage is how far its work got (plan, develop, review, merge, deploy, verify; "" not known) and PRURL the PR it
 	// named, read off its agents' replies (reports.go, #2768); the apps draw the stage bar from them.
 	Stage    string        `json:"stage,omitempty"`
@@ -217,6 +217,8 @@ type todoStore interface {
 	SetTodoThread(ctx context.Context, todoID string, th db.TodoThread, at time.Time) error
 	ClearTodoThread(ctx context.Context, todoID string, at time.Time) (bool, error)
 	SetTodoExternalRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, at time.Time) (*db.TodoRow, error)
+	CompareAndSetTodoExternalRun(ctx context.Context, id string, run db.TodoExternalRunReview, at time.Time, wake *db.TodoExternalRunFollowUp) (*db.TodoRow, error)
+	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
 	ClearTodoExternalRun(ctx context.Context, id string, at time.Time) (*db.TodoRow, error)
 	ListTodoSources(ctx context.Context) (map[string]db.TodoSource, error)
 	SetTodoSource(ctx context.Context, todoID string, src db.TodoSource) error
@@ -251,6 +253,8 @@ type todoBook struct {
 	writing             sync.Mutex
 	loaded              bool
 	todos               map[string]*Todo
+	childrenByTodo      todoMembership
+	closedByRelation    todoMembership
 	deletedRequestGates map[string]bool
 	activeBySession     map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
 	refusedResumes      map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
@@ -489,6 +493,10 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	}
 
 	b.todos = tmap
+	b.childrenByTodo, b.closedByRelation = nil, nil
+	for _, todo := range tmap {
+		b.indexTodoLocked(todo, true)
+	}
 	b.activeBySession = active
 	b.spacesByKey = spaces
 	b.loaded = true
@@ -626,6 +634,7 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 			delete(s.todos.spacesByKey, sp.MachineID+"/"+sp.Space)
 		}
 		s.todoGone(cur)
+		s.todos.indexTodoLocked(cur, false)
 		delete(s.todos.todos, id)
 	}
 	s.todos.mu.Unlock()
@@ -787,6 +796,7 @@ func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
 		ExternalRun: cloneExternalRun(row.ExternalRun)}
 	t.setPlan(row)
 	s.todos.todos[id] = t
+	s.todos.indexTodoLocked(t, true)
 	return formatTodo(copyTodoLocked(t))
 }
 
@@ -1182,8 +1192,11 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		var sharedBlockers []assistantwire.TodoSharedBlocker
-		var board *todoBoardProjection
+		var board *assistantwire.TodoBoardProjection
+		var metadata assistantwire.TodoReadMetadata
+		var countRevision string
 		if !isExtension {
+			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
 			prefs := todoRevisionPrefsOf(cfg)
 			var directions map[string]string
@@ -1197,6 +1210,11 @@ func (s *Service) todoRoutes() {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
 					board = buildTodoBoardProjectionWithOptions(list, directions, prefs.FoldChildren, counts)
+					board.ProjectGroups = boardProjectGroups(list, p.repos, s.todoProjectTitles(ctx, p.facts))
+					board.PendingDecisions = s.pendingBoardDecisions(ctx, list)
+					if writes == s.trevision.writes.Load() {
+						countRevision = s.todoCountRevision(writes, cfg)
+					}
 				}
 			}
 			if !paged {
@@ -1213,12 +1231,13 @@ func (s *Service) todoRoutes() {
 			return
 		}
 		apierr.WriteJSON(w, todosList{
+			TodoReadMetadata: metadata,
+			TodoBoardRead: assistantwire.TodoBoardRead{
+				CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
+			},
+			TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
 			Todos:            list,
 			Counts:           counts,
-			SharedBlockers:   sharedBlockers,
-			Board:            board,
-			ClosedNextCursor: closedNext,
-			ClosedHasMore:    closedHasMore,
 			Partial:          partial,
 		})
 	})
@@ -1435,6 +1454,14 @@ func (s *Service) todoRoutes() {
 				}
 			}
 		}
+		var observation *todoWriteObservation
+		if !ext {
+			newParent := ""
+			if e.PartOf != nil {
+				newParent = *e.PartOf
+			}
+			observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
+		}
 		resTodo, err := s.editTodo(ctx, id, e)
 		if err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -1464,7 +1491,7 @@ func (s *Service) todoRoutes() {
 		if ext && !s.extensionTodoAllowed(ctx, w, id, &resTodo, nil) {
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
 	})
 
 	// DELETE /api/v1/todos/{id}: delete todo
@@ -1482,7 +1509,9 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 			return
 		}
-		if err := s.deleteTodo(r.Context(), id); err != nil {
+		ctx := r.Context()
+		observation := s.observeTodoWrite(ctx, id, "", true)
+		if err := s.deleteTodo(ctx, id); err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
 				apierr.Write(w, http.StatusNotFound, err)
 			} else if errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err) {
@@ -1492,7 +1521,7 @@ func (s *Service) todoRoutes() {
 			}
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, nil))
 	})
 
 	// PUT /api/v1/todos/{id}/spaces/{mid}/{space...}: link whole space to todo
@@ -1863,6 +1892,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		// A concern closes only by its report (concerns.go): no other writer's row closes it in memory either.
 		return Todo{}, nil, nil, false
 	}
+	s.todos.indexTodoLocked(t, false)
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
@@ -1890,6 +1920,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		t.Check = nil // the work it judged is over (task_check.go)
 	}
 	t.setPlan(row)
+	s.todos.indexTodoLocked(t, true)
 	t.UpdatedAt = row.UpdatedAt
 	var doneKeys [][2]string
 	for _, a := range t.Agents {
@@ -2317,7 +2348,9 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	if t != nil {
 		before = copyTodoLocked(t)
 		closing = threadClosing(t.DoneAt == nil, reason, "")
+		s.todos.indexTodoLocked(t, false)
 		t.DoneAt, t.StartError, t.UpdatedAt = row.DoneAt, row.StartError, row.UpdatedAt
+		s.todos.indexTodoLocked(t, true)
 		for _, a := range t.Agents {
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {
@@ -2348,6 +2381,9 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 // began; false when the user got there first (done it, reopened it), it is gone, or it is a concern (never closed on
 // its own, concerns.go).
 func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
+	if err := s.outboundCompletionError(ctx, id); err != nil {
+		return false, err
+	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
@@ -2365,15 +2401,16 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 		}
 	}
 	defer unlock()
+	s.refreshLogicalIndex()
+	if t, ok := s.todoNow(id); ok && t.DoneAt == nil {
+		if err := s.investigationCloseError(ctx, t); err != nil {
+			return false, err
+		}
+	}
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if err := s.taskCloseSnapshotError(t, time.Now()); err != nil {
 				return err
-			}
-			if t.DoneAt == nil {
-				if err := s.investigationCloseError(ctx, t); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
@@ -2579,7 +2616,9 @@ var (
 // context block (<persona-context>, as older ones were, #3182).
 func cleanPromptTitle(prompt string) string {
 	s := strings.TrimSpace(prompt)
-	if contextLeadRe.MatchString(s) {
+	if _, end := compat.FindLeadingContextBlocks(s); end > 0 {
+		s = s[end:]
+	} else if contextLeadRe.MatchString(s) {
 		if loc := contextCloseRe.FindStringIndex(s); loc != nil {
 			s = s[loc[1]:]
 		} else if endTagIdx := strings.Index(s, ">"); endTagIdx != -1 {
@@ -2590,7 +2629,7 @@ func cleanPromptTitle(prompt string) string {
 	}
 	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && !contextOpenRe.MatchString(trimmed) {
+		if trimmed != "" && !contextLeadRe.MatchString(trimmed) {
 			return trimmed
 		}
 	}

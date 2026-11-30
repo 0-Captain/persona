@@ -55,6 +55,8 @@ func (h *Hub) nodeOutdated(w http.ResponseWriter, r *http.Request, err error, ke
 func (h *Hub) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", h.health)
+	mux.HandleFunc("GET /api/v1/ready", h.ready)
+	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
 	h.passwordLoginRoutes(mux)
 	h.browserLoginRoutes(mux)
 	h.extensionLoopbackAuthRoutes(mux)
@@ -114,6 +116,7 @@ func (h *Hub) routes() http.Handler {
 	h.pinRoutes(api)
 	h.notifyRoutes(api)
 	h.pushGradingRoutes(api)
+	h.accountLanguageRoutes(api)
 	h.personaRoutes(api)
 	h.lookRoutes(api)
 	h.lookUploadRoutes(api)
@@ -363,6 +366,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 				msg = "a peer credential only opens the mesh link"
 			}
 			writeErr(w, http.StatusForbidden, errors.New(msg))
+			return
+		}
+		// A message, reply, attachment, reaction or comment to other people: the user's own device only
+		// (messaging_write_gate.go), never the hub's token on loopback or an extension's whatever it was granted.
+		if refuseMessagingWrite(w, r, p) {
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
@@ -663,10 +671,14 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	userInputs := q.Get("user_inputs") == "1"
 	metaOnly := q.Get("meta_only") == "1"
+	highlights := q.Get("highlights") == "1"
 	if userInputs {
 		params["user_inputs"] = true // the index carries positions and bounded excerpts
 		if metaOnly {
 			params["meta_only"] = true
+		}
+		if highlights {
+			params["highlights"] = true
 		}
 	}
 	// Only the paging the app gave: one it left out or sent empty (iOS's latest page has before_seq=) is not 0 to a
@@ -714,12 +726,13 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	var res struct {
-		Items      []proto.Item `json:"items"`
-		HasMore    bool         `json:"has_more"`
-		MoreAfter  bool         `json:"more_after,omitempty"`
-		More       bool         `json:"more,omitempty"` // a fold's lines go on after these
-		StrictRead bool         `json:"strict_read,omitempty"`
-		Partial    bool         `json:"partial,omitempty"`
+		Items          []proto.Item `json:"items"`
+		HasMore        bool         `json:"has_more"`
+		MoreAfter      bool         `json:"more_after,omitempty"`
+		More           bool         `json:"more,omitempty"` // a fold's lines go on after these
+		StrictRead     bool         `json:"strict_read,omitempty"`
+		Partial        bool         `json:"partial,omitempty"`
+		CommittedToSeq *int         `json:"committed_to_seq,omitempty"`
 		itemSpan
 	}
 	if err := m.call(ctx, "session.items", params, &res); err != nil {
@@ -969,6 +982,9 @@ func writeSessionLists(w http.ResponseWriter, lists []stampedList) {
 }
 
 type sessionStartRequest struct {
+	// Runtime and Channel are the requested execution dimensions; the manager resolves their legacy launcher.
+	Runtime          string             `json:"runtime,omitempty"`
+	Channel          string             `json:"channel,omitempty"`
 	ModelAliases     proto.ModelAliases `json:"model_aliases,omitempty"`
 	MachineID        string             `json:"machine_id"`
 	Cwd              string             `json:"cwd"`
@@ -1081,6 +1097,13 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	requirePoolLauncher := false
 	var poolOwner string
+	var poolReservation assistantwire.ExecutionPoolReservationID
+	releasePoolNow := true
+	defer func() {
+		if releasePoolNow && poolReservation != "" {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+		}
+	}()
 	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
 	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
 		explicitMachine := strings.TrimSpace(p.MachineID)
@@ -1107,16 +1130,19 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		if !h.requireStartCapability(w, r.Context(), poolOwner, assistantwire.CapabilityExecutionPools) {
 			return
 		}
-		resolved, rerr := h.resolveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
+		resolved, reservationID, rerr := h.reserveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
 			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
 			AllowedMachines: allowed,
 			MachineDirs:     p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{
-				Model:  strings.TrimSpace(p.Model),
-				Effort: strings.TrimSpace(p.Effort),
+				Runtime: strings.TrimSpace(p.Runtime),
+				Channel: strings.TrimSpace(p.Channel),
+				Model:   strings.TrimSpace(p.Model),
+				Effort:  strings.TrimSpace(p.Effort),
 			},
 		})
+		poolReservation = reservationID
 		if rerr != nil {
 			var refused *startRefused
 			if errors.As(rerr, &refused) {
@@ -1148,8 +1174,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 		p.MachineID = resolved.Machine
 		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
-		requirePoolLauncher = strings.TrimSpace(p.Launcher) == "" && resolved.Launcher != ""
-		p.Launcher = cmp.Or(strings.TrimSpace(p.Launcher), resolved.Launcher)
+		explicitLauncher := strings.TrimSpace(p.Launcher)
+		explicitRuntime := strings.TrimSpace(p.Runtime)
+		explicitChannel := strings.TrimSpace(p.Channel)
+		requirePoolLauncher = explicitLauncher == "" && resolved.Launcher != ""
+		p.Launcher = cmp.Or(explicitLauncher, resolved.Launcher)
+		if explicitLauncher == "" || explicitRuntime != "" || explicitChannel != "" {
+			p.Runtime = cmp.Or(explicitRuntime, resolved.Spec.Runtime)
+			p.Channel = cmp.Or(explicitChannel, resolved.Spec.Channel)
+		}
 		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
 		p.Effort = cmp.Or(strings.TrimSpace(p.Effort), resolved.Spec.Effort)
 		p.Speed = cmp.Or(strings.TrimSpace(p.Speed), resolved.Speed)
@@ -1448,9 +1481,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 	}
 	namingSession := res.Session
+	listed := false
 	if shown, ok := h.awaitListed(ctx, m, res.Session.SessionID); ok {
 		res.Session.State = shown.State // as the manager works it out (fleet_link.go)
 		namingSession = shown
+		listed = true
 	}
 	if p.TodoID != "" && p.ResumeSessionID == "" && strings.TrimSpace(p.Prompt) == "" && len(p.Images) == 0 {
 		cwd := res.Session.Cwd
@@ -1471,6 +1506,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		if firstInput {
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
+		}
+	}
+	if poolReservation != "" {
+		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
+			releasePoolNow = false
+			go h.releasePoolSlotOnceSettled(poolOwner, m.cfg.ID, res.Session.SessionID, poolReservation)
+		} else {
+			h.releaseExecutionPoolSlot(poolOwner, poolReservation)
+			releasePoolNow = false
 		}
 	}
 	m.mu.Lock()
@@ -1840,14 +1884,15 @@ func (h *Hub) phoneClient(tool ...string) *client {
 	if len(tool) > 0 {
 		name = tool[0]
 	}
+	hints := h.phoneDeviceHints()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if primary, offers := h.primaryPhoneLocked(name); offers {
-		if c := h.phoneClientLocked(name, primary); c != nil {
+	if primary, offers := h.primaryPhoneLocked(name, hints); offers {
+		if c := h.phoneClientLocked(name, primary, hints); c != nil {
 			return c
 		}
 	}
-	return h.phoneClientLocked(name, "")
+	return h.phoneClientLocked(name, "", hints)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2248,11 +2293,14 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	c.mu.Unlock()
 	after := since
 	for page := 0; ; page++ {
-		params := map[string]any{"session_id": sid, "turns": 2, "lazy_images": lazy} // the last two exchanges, however many rows they are
+		params := map[string]any{"session_id": sid, "lazy_images": lazy}
 		if since > 0 {
 			params["after_seq"] = after
-		} else if fold {
-			params["fold_work"] = true
+		} else {
+			params["turns"] = 2 // the last two exchanges, however many rows they are
+			if fold {
+				params["fold_work"] = true
+			}
 		}
 		var res struct {
 			Items     []proto.Item `json:"items"`

@@ -391,6 +391,23 @@ pair), and `CombinationVerdict.launcher` and `LastGoodSpec.launcher` are gone; t
 hub, and the apps never read them. Segments written before carry an empty `runtime` and `channel` and are read through
 their launcher.
 
+### Read-only execution aliases during P7
+
+`POST /api/v1/sessions` now accepts `runtime` and `channel`: the Hub relays them to the manager, which validates
+them and supplies the legacy launcher and `exec` for the node. An older client still submits only a launcher.
+
+The Web no longer reads `ExecutionCatalog.aliases` or a channel's read-only `aliases` to choose an execution spec.
+The Hub retains these two output projections during the rolling-upgrade window: the shipped Android
+`ExecutionRules.aliasSpec` and `aliasFor` still read the catalog projection, and older clients and
+`personad launch <alias>` need the managed channel aliases described above. They are not writable configuration or
+a second routing authority. Remove the projections after those clients migrate and one compatibility version has
+elapsed; P7 alone provides no evidence that the window has elapsed. Apple does not declare `ExecutionCatalog`.
+
+An unlisted literal `default` in an execution spec is read as an empty model, so the target launcher/runtime chooses
+its own default. A channel explicitly listing that model ID keeps its declared meaning at validation. Codex launch
+arguments discard placeholder `--model default`, including legacy launcher arguments; display labels never become
+model routing IDs.
+
 ### New omp sessions in herdr and Orca (#11964)
 
 Both old and new nodes can return an empty model list for `omp`. New clients request the launcher models for the
@@ -547,6 +564,18 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
+
+## Outbound sender selection and `outbound_send`
+
+`sender_options`, `default_sender`, and `selected_sender` on `Interaction` / `Resolution` and the connector capability `outbound_send` (`connector.outbound.prepare` / `connector.outbound.send`) are additive and do not raise any protocol version floor.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub/manager and older client | Older clients ignore `sender_options` and `default_sender`, and resolve Allow without `selected_sender`. The manager defaults empty `selected_sender` to `default_sender` (matching the owner's configured channel identity): if that configured default is enabled it sends through it; if the default is disabled or empty (for example a bot not in a group), the manager never auto-promotes from `bot` to `user` or to another connector's personal option and rejects the resolve with HTTP 400 while keeping the card pending. |
+| New client and older hub/manager | Older cards omit `sender_options` and `default_sender`; new clients hide any sender picker and omit `selected_sender` on resolution. |
+| New hub and older extension without `outbound_send` | The hub calls `outbound.prepare` only on connectors that declare `outbound_send`; older extensions are skipped without error and keep existing `inbox` / `actions` behavior. |
+| New extension declaring `outbound_send` and older hub | Hubs built since `#1680` drop the unknown extension capability once with a log while keeping the extension's other capabilities running; extensions that depend on `outbound_send` should pin `engines.persona` to a build that includes it. |
+| New hub and older manager | An older manager does not invoke `inbox.outbound_prepare` / `inbox.outbound_send` and continues using its existing single-connector outbound send path. |
 
 ## Apple 端交接
 

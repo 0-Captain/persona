@@ -229,6 +229,8 @@ func (g superviseSignal) userLevel() bool {
 		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo,
 		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped:
 		return true
+	case sigStalled:
+		return g.reportedBlock()
 	case sigReport:
 		return g.Report == upReportQuestion || g.Report == upReportBlocked || g.Report == upReportDone
 	case sigCheck:
@@ -252,6 +254,9 @@ func (g superviseSignal) prConflictURL() string {
 // id names what a newer signal replaces while it waits: the task's signal of that kind (a report: of that kind of
 // report, so a progress report does not push out a question).
 func (g superviseSignal) id() string {
+	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") {
+		return g.Todo + "|" + g.Key
+	}
 	if g.Kind == sigMergeTrainTurn && g.MergeTrainTurn != nil {
 		return g.Todo + "|" + g.Kind + "@" + g.MergeTrainTurn.RepoKey
 	}
@@ -296,11 +301,18 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" {
 		return g.Todo + "|" + g.Kind + ":unhandled@" + g.Key
 	}
+	if g.inboxForwardFailed() {
+		return g.Todo + "|" + g.Kind + ":forward-failed@" + g.Key
+	}
 	if g.Kind == sigNeedsUserExternalInfo {
 		// The key includes the source event ID and the decision round, so feedback can share a digest.
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	return g.Todo + "|" + g.Kind
+}
+
+func (g superviseSignal) inboxForwardFailed() bool {
+	return g.Kind == sigInbox && g.Report == inboxForwardFailure && g.Inbox != nil
 }
 
 func (g superviseSignal) todoV2Wake() bool {
@@ -1127,7 +1139,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	b.init()
 	// Source-backed events need a durable receipt. Their fingerprints deduplicate delivery even
 	// after the digest has dequeued the signal and the source retries its cursor write.
-	sourceBacked := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != ""
+	sourceBacked := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
 	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
 		return false // told, or being told by the digest that took it (#17838)
@@ -1179,8 +1191,8 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 				g.Inbox = cur.Inbox // the same message again: counted once
 			}
 		}
-		if g.Kind == sigReport && !cur.NotBefore.IsZero() && (g.NotBefore.IsZero() || cur.NotBefore.Before(g.NotBefore)) {
-			g.NotBefore = cur.NotBefore // a second report does not hold the first one longer (reportStopHold)
+		if g.Kind == sigReport && cur.NotBefore.Before(g.NotBefore) {
+			g.NotBefore = cur.NotBefore // either report can release the batch
 		}
 		g.batchTo, g.batchUntil = cur.batchTo, cur.batchUntil
 	} else if g.Kind == sigOutageRecovery && g.Outage != nil {
@@ -1338,11 +1350,20 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 			return nil
 		}
 		return []superviseSignal{{Todo: t.ID, Kind: sigReview, Key: reviewKey(v)}}
-	case reviewParked: // nothing until its time, then that it came (parked.go)
+	case reviewParked:
+		signals := parkFollowUpSignals(t, now)
 		if g, ok := parkedDueSignal(t, now); ok {
-			return []superviseSignal{g}
+			signals = append(signals, g)
 		}
-		return nil
+		return signals
+	}
+	if b := t.stoppedRuntimeBlock(agents); b != nil && !b.Due.IsZero() && v.state(t) != reviewNeedsUser {
+		if !now.Before(b.Due) {
+			return []superviseSignal{b.stalledSignal(t, now)}
+		}
+		if len(currentTaskAgents(agents, supersededAgents(t, agents))) == 1 {
+			return nil // this worker has a bounded recheck already
+		}
 	}
 	group := superviseGroup{tasks: []Todo{t}, sessions: agents}
 	if len(groups) > 0 {
@@ -1446,6 +1467,8 @@ func (s *Service) superviseLoop(ctx context.Context) {
 // main conversation's pushes that outlived superviseHoldMax.
 func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.syncAutoSupervision(ctx) // a switch left off, also across a restart, empties what automatic supervision holds
+	s.watchOutboundCommitments(ctx, now)
+	s.checkInboxReplyApprovals(ctx, now)
 	s.autoReviewTick(ctx, now)
 	s.sessionReviewTick(ctx, now)
 	s.recheckOutageHolds(ctx, now)
@@ -1549,7 +1572,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		allStopped := false
 		stalled := map[string]bool{}
 		for _, g := range watchSignals(t, agents, now, group) {
-			s.projectReviewStall(ctx, g, agents)
+			if !g.reportedBlock() {
+				s.projectReviewStall(ctx, g, agents)
+			}
 			allStopped = allStopped || g.Kind == sigAllStopped
 			stalled[g.Session] = stalled[g.Session] || g.Kind == sigStalled
 			if g.Kind == sigStalled {

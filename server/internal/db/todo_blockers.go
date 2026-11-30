@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,6 +97,16 @@ func (d *DB) ListTodoReadinessBlockers(ctx context.Context, todoIDs []string) ([
 	return scanTodoBlockerRows(rows)
 }
 
+// TodoBlockerDependents reads the direct dependents whose stored edges can change when a to-do closes or reopens.
+func (d *DB) TodoBlockerDependents(ctx context.Context, todoID string) ([]string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT todo_id FROM todo_blockers
+		WHERE target_ref = $1 AND kind IN ('todo_done', 'todo_stage') AND state <> $2`, todoID, TodoBlockerStateCancelled)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // ListTodoBlockersByTodo returns all blocker edges (any state) attached to todoID.
 func (d *DB) ListTodoBlockersByTodo(ctx context.Context, todoID string) ([]TodoBlockerRow, error) {
 	return listTodoBlockersByTodo(ctx, d.pool, todoID, false)
@@ -161,4 +172,52 @@ func (d *DB) AckTodoBlockerWake(ctx context.Context, row TodoBlockerRow) error {
 		WHERE todo_id = $1 AND wake_pending AND (resolved_at, id) <= ($2, $3) AND (id <> $3 OR edge_epoch = $4)`,
 		row.TodoID, row.ResolvedAt, row.ID, row.EdgeEpoch)
 	return err
+}
+
+// ReopenSatisfiedTodoDoneDependentsTx starts a new epoch for satisfied legacy-after edges whose prerequisite is still
+// open. The dependent lifecycle predicates match explicit prerequisite reopening; only actually reopened IDs return.
+func ReopenSatisfiedTodoDoneDependentsTx(ctx context.Context, tx pgx.Tx, prerequisiteID string, dependents []string, at time.Time) ([]string, error) {
+	if len(dependents) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `UPDATE todo_blockers AS b
+		SET state = $4, edge_epoch = b.edge_epoch + 1, updated_at = $2,
+		    observed_at = NULL, resolved_at = NULL, wake_pending = false
+		FROM todos AS t
+		WHERE b.todo_id = t.id AND b.target_ref = $1 AND b.kind = 'todo_done' AND b.state = $3
+		  AND b.todo_id = ANY($5)
+		  AND t.done_at IS NULL AND COALESCE(t.execution_state, 'idle') IN ('idle', 'queued', 'start_failed')
+		  AND NOT EXISTS (SELECT 1 FROM todo_agents a WHERE a.todo_id = t.id AND a.start_error = '')
+		RETURNING b.todo_id`, prerequisiteID, at, TodoBlockerStateSatisfied, TodoBlockerStateActive, dependents)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// ReopenSatisfiedTodoDoneDependents locks the affected to-dos in order, refuses a completed prerequisite, and reopens
+// only eligible satisfied dependents. Callers reset readiness markers only for the IDs returned by this transaction.
+func (d *DB) ReopenSatisfiedTodoDoneDependents(ctx context.Context, prerequisiteID string, dependents []string, at time.Time) ([]string, error) {
+	if len(dependents) == 0 {
+		return nil, nil
+	}
+	var reopened []string
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		ids := append(slices.Clone(dependents), prerequisiteID)
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+		for _, id := range ids {
+			row, err := LockTodoTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if id == prerequisiteID && row.DoneAt != nil {
+				return nil
+			}
+		}
+		var err error
+		reopened, err = ReopenSatisfiedTodoDoneDependentsTx(ctx, tx, prerequisiteID, dependents, at.UTC().Truncate(time.Microsecond))
+		return err
+	})
+	return reopened, err
 }
