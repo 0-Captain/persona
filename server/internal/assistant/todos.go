@@ -217,6 +217,8 @@ type todoStore interface {
 	SetTodoThread(ctx context.Context, todoID string, th db.TodoThread, at time.Time) error
 	ClearTodoThread(ctx context.Context, todoID string, at time.Time) (bool, error)
 	SetTodoExternalRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, at time.Time) (*db.TodoRow, error)
+	CompareAndSetTodoExternalRun(ctx context.Context, id string, run db.TodoExternalRunReview, at time.Time) (*db.TodoRow, error)
+	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
 	ClearTodoExternalRun(ctx context.Context, id string, at time.Time) (*db.TodoRow, error)
 	ListTodoSources(ctx context.Context) (map[string]db.TodoSource, error)
 	SetTodoSource(ctx context.Context, todoID string, src db.TodoSource) error
