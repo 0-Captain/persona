@@ -817,7 +817,7 @@ func parseProcEnv(env string) procEnv {
 
 // scanClaudeProcesses maps this user's running claude processes to the variables procEnv keeps from their
 // environment and command line. Linux reads the environ of the claudes in the shared walk of this user's /proc entries
-// (userProcesses); macOS asks ps once for all; Windows reads the process table (scanClaudeProcessesOS). Windows keeps
+// (userProcesses); macOS asks ps once for all; Windows reads the process table (scanClaudeProcessesOSChecked). Windows keeps
 // no command line, and so leaves out the processes that set none of the variables (default directory and endpoint):
 // how the start's --mcp-config path reaches claude through PowerShell and Git Bash is not verified, and a different
 // spelling would list every Agent off its launcher (offlauncher.go).

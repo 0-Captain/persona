@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/qrtext"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -383,7 +384,7 @@ func withQR(p *connector.Prompt) error {
 	if p.URL == "" {
 		return errors.New("a QR sign-in step without a URL")
 	}
-	rows, size, err := qrRows(p.URL)
+	rows, size, err := qrtext.Rows(p.URL)
 	if err != nil {
 		return err
 	}

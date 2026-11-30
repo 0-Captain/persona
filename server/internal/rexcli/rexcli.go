@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lineproc"
 )
 
 // ErrNotInstalled: no rex binary on this machine.
@@ -622,25 +624,11 @@ type stream struct {
 }
 
 func startStream(ctx context.Context, bin string, args ...string) (stream, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.StdoutPipe()
+	sc, wait, err := lineproc.Start(ctx, bin, args...)
 	if err != nil {
 		return stream{}, err
 	}
-	if err := cmd.Start(); err != nil {
-		return stream{}, err
-	}
-	sc := bufio.NewScanner(out)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	return stream{out: sc, wait: func() error {
-		err := cmd.Wait()
-		if msg := strings.TrimSpace(stderr.String()); err != nil && msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
-		}
-		return err
-	}}, nil
+	return stream{out: sc, wait: wait}, nil
 }
 
 // Events streams server events as JSON lines until ctx ends or rex stops. live is called once the stream has started.
