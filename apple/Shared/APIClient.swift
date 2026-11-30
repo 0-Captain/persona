@@ -2552,7 +2552,7 @@ nonisolated struct APIClient: Sendable {
     func resolve(_ id: String, _ r: Resolution, opID: UUID = UUID(), occurrence: String? = nil, handoffCard: Bool = false, secretRunEnv: Bool = false) async throws -> ResolveResult {
         var headers = occurrence.map { ["X-Persona-Interaction-Created-At": $0] } ?? [:]
         if handoffCard { headers["X-Persona-Features"] = secretRunEnv ? "secret_run_env" : SecretHandoff.feature }
-        return try JSON.decoder.decode(ResolveResult.self, from: try await post("/api/v1/interactions/\(Self.pathPart(id))/resolve", body: r, opID: opID,
+        return try JSON.decoder.decode(ResolveResult.self, from: try await post("/api/v1/interactions/\(Self.pathPart(id))/resolve", body: r.outbound, opID: opID,
                                                                                  extraHeaders: headers))
     }
 

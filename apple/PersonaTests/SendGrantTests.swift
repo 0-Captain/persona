@@ -74,6 +74,21 @@ struct SendGrantTests {
         #expect(Answered.answerLines(ix, r).first?.answer == String(localized: "Approved once; this routine’s standing permission could not be saved"))
         let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Resolution(allow: true, always: true))) as? [String: Any]
         #expect(sent?["standing_permission"] == nil)
+        // The decoded receipt itself, encoded again for a request: the field stays out.
+        let again = try JSONSerialization.jsonObject(with: JSONEncoder().encode(r.outbound)) as? [String: Any]
+        #expect(again?["standing_permission"] == nil && again?["allow"] as? Bool == true)
+    }
+
+    /// #18642 review 6: `resolve` posts a receipt the hub sent back without the hub's standing-permission word.
+    @Test func resolveNeverSendsTheStandingPermission() async throws {
+        let receipt = try JSONDecoder().decode(Resolution.self, from: Data(#"{"allow":true,"standing_permission":"saved","always":true}"#.utf8))
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/interactions/ix_r/resolve", json: #"{"ok":true}"#)
+        _ = try await hub.client.resolve("ix_r", receipt)
+        let sent = hub.sent("POST", "/api/v1/interactions/ix_r/resolve")
+        #expect(sent.count == 1)
+        let body = try object(sent[0].body)
+        #expect(body["standing_permission"] == nil && body["always"] as? Bool == true)
     }
 
     @Test func theLedgerNamesASendGrantsSend() {

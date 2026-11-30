@@ -3481,6 +3481,14 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     /// The routine's standing permission asked for with Always was not saved: the send was allowed once (#18642).
     var standingPermissionNotSaved: Bool { standingPermission == "not_saved" }
 
+    /// What an answer sends to the hub: never the hub's own word on a standing permission, even when it is built from a
+    /// receipt the hub sent back (`APIClient.resolve` posts this). Local copies keep the field.
+    var outbound: Resolution {
+        var r = self
+        r.standingPermission = nil
+        return r
+    }
+
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
 }
