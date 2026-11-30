@@ -182,6 +182,31 @@ func TestGenericProxiedGateNamesSendsOnlyForOneSender(t *testing.T) {
 	}
 }
 
+// Review 4, blocker 2 (#18642): the allowlist holds on every gate. A gate shaped like the Agent API (its path prefix and
+// bearer auth) keeps only the routed account selector the node binds into the grant; a custom sender header or a
+// second account-like header beside it keeps the per-send card with Allow once.
+func TestAgentAPIShapedGateStillHoldsTheAllowlist(t *testing.T) {
+	command := `ex POST /conversations/oc_team/messages '{"text":"hi"}'`
+	for name, tc := range map[string]struct {
+		headers []string
+		names   bool
+	}{
+		"the routed account header only":         {[]string{"content-type", "accept", "x-example-account"}, true},
+		"a custom sender header":                 {[]string{"content-type", "x-example-account", "x-sender"}, false},
+		"a second account-like header":           {[]string{"x-bot-account", "x-example-account"}, false},
+		"a custom sender header, no account one": {[]string{"x-sender"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := agentGate()
+			cfg.Gates[0].Headers = tc.headers
+			card := routineSendCardWith(t, proto.ModeBypass, command, cfg)
+			if (len(card.RoutineSends) > 0) != tc.names {
+				t.Fatalf("routine sends %+v, want named %v", card.RoutineSends, tc.names)
+			}
+		})
+	}
+}
+
 // Only the command gate names routine sends: a card that reaches ask any other way (a runtime's, a hook's) loses them.
 func TestAskDropsRoutineSendsTheGateDidNotName(t *testing.T) {
 	n := codexTestNode(t)

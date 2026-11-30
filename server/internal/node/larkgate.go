@@ -326,14 +326,10 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 		}
 		g := gates[c.Gate]
 		// The sender must be one the node can bind: only a gate it proxies (its credentials stay in the node, which
-		// sends the call itself). A gate the node does not proxy runs with its credentials in the process, where a
-		// script may pick any account it likes, so it keeps the per-send card with Allow once only. Of the proxied
-		// gates, the Agent API's reads the routed account off the call (larkgate_parse.go); any other must be one no
-		// call can point at another sender (singleSenderGate), else it keeps the card too.
-		if g.Auth == nil {
-			return nil
-		}
-		if _, agent := gateAgentToken(g); !agent && !singleSenderGate(g) {
+		// sends the call itself), and one no call can point at a sender the grant does not name (singleSenderGate).
+		// A gate the node does not proxy runs with its credentials in the process, where a script may pick any
+		// account it likes: like any other gate that fails here, it keeps the per-send card with Allow once only.
+		if g.Auth == nil || !singleSenderGate(g) {
 			return nil
 		}
 		parts := strings.Split(strings.Trim(c.Path, "/"), "/")
@@ -366,17 +362,27 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 // one sender: none of them can pick who sends.
 var singleSenderHeaders = []string{"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
 
-// singleSenderGate: a proxied gate that is not the Agent API declares nothing a call could use to pick its sender:
-// only singleSenderHeaders among the headers it forwards, and only *_TIMEOUT among the variables a call may set. Any
-// other (a custom sender header, a profile variable) may route one credential to several senders (#18642 review).
+// singleSenderGate: a proxied gate declares nothing a call could use to pick a sender the grant does not name: only
+// singleSenderHeaders among the headers it forwards and only *_TIMEOUT among the variables a call may set, every gate
+// alike. The one exception is the account selector the Agent API's authenticated protocol binds, the routed account
+// header and variable the node itself reads into the call's account and so into the grant's key (gateAgentToken,
+// gateAgentAccountHeader, gateAgentAccountEnv). Any other (a custom sender header, a profile variable, a second
+// account-like header) may route one credential to several senders, even on a gate shaped like the Agent API
+// (#18642 review).
 func singleSenderGate(g proto.CommandGate) bool {
+	_, agent := gateAgentToken(g)
+	boundHeader, boundEnv := "", ""
+	if agent {
+		boundHeader, boundEnv = gateAgentAccountHeader(g), gateAgentAccountEnv(g)
+	}
 	for _, h := range g.Headers {
-		if !slices.Contains(singleSenderHeaders, strings.ToLower(strings.TrimSpace(h))) {
+		name := strings.ToLower(strings.TrimSpace(h))
+		if !slices.Contains(singleSenderHeaders, name) && (boundHeader == "" || name != strings.ToLower(boundHeader)) {
 			return false
 		}
 	}
 	for _, name := range g.AllowedEnv {
-		if !strings.HasSuffix(strings.ToUpper(name), "_TIMEOUT") {
+		if !strings.HasSuffix(strings.ToUpper(name), "_TIMEOUT") && (boundEnv == "" || name != boundEnv) {
 			return false
 		}
 	}
