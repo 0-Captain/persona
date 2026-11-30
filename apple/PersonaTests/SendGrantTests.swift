@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import BeautifulUI
 
 /// A scheduled task's own send grant (#18642): a task's `send_grant` is read into sends (chat, its name, the service) and
 /// never sent back; Remove sends DELETE …/send-grant with that send's key.
@@ -39,6 +40,29 @@ struct SendGrantTests {
         let sent = hub.sent("DELETE", "/api/v1/assistant/tasks/t1/send-grant")
         #expect(sent.count == 1)
         #expect(try object(sent[0].body)["key"] as? String == "ex||POST /conversations/oc_a/messages")
+    }
+
+    /// #18642 review 2: on the BeautifulUI card, each choice answers as what it says, whatever its words: "Always Allow"
+    /// on a card whose Always names its own scope (a routine's send grant) is an Always, not a Deny.
+    @Test func everyPermissionChoiceAnswersAsItSays() throws {
+        let raw = #"{"id":"ix_r","machine_id":"computer","session_id":"chat","kind":"permission","tool_name":"Lark","always_honored":true,"always_label":"from now on, “Weekly reminder” sends messages to Team in its own runs on this computer without asking"}"#
+        let routine = try JSONDecoder().decode(Interaction.self, from: Data(raw.utf8))
+        let session = try JSONDecoder().decode(Interaction.self, from: Data(#"{"id":"ix_s","machine_id":"computer","session_id":"chat","kind":"permission","tool_name":"Bash"}"#.utf8))
+        for ix in [routine, session] {
+            let options = BUIPermissionForm.options(ix)
+            #expect(options.contains { $0.action == .always })
+            for (i, option) in options.enumerated() {
+                let r = BUIPermissionForm.resolution(ApprovalAnswers(picks: [0: [i]], custom: [:]), interaction: ix)
+                switch option.action {
+                case .allow: #expect(r.allow == true && r.always != true)
+                case .always: #expect(r.allow == true && r.always == true)
+                case .deny: #expect(r.allow == false)
+                case .ownerReply: #expect(r.allow == true)
+                }
+            }
+        }
+        #expect(BUIPermissionForm.choices(routine).contains { $0.label == String(localized: "Always Allow") })
+        #expect(BUIPermissionForm.choices(session).contains { $0.label == String(localized: "Always Allow in Session") })
     }
 
     @Test func theLedgerNamesASendGrantsSend() {

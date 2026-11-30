@@ -248226,28 +248226,6 @@
         }
       }
     },
-    "Runs of this scheduled task post text messages to these chats without your OK, unless that run read mail, Inbox, web pages or other outside content. Replies, files and other chats still ask. Changing its instructions or where it runs clears this list.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Runs of this scheduled task post text messages to these chats without your OK, unless that run read mail, Inbox, web pages or other outside content. Replies, files and other chats still ask. Changing its instructions or where it runs clears this list."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この定期タスクの実行では、これらのチャットへのテキストメッセージを確認なしで送信します。ただし、その回でメール・受信箱・Web ページなど外部の内容を読んだ場合は除きます。返信、ファイル、ほかのチャットは引き続き確認します。指示や実行場所を変更するとこの一覧はクリアされます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此定时任务运行时向以下会话发送文字消息将不再请你确认（若当次运行读取过邮件、收件箱、网页或其他外部内容则除外）。回复、文件和其他会话仍会询问。修改任务指令或运行位置将清空此列表。"
-          }
-        }
-      }
-    },
     "Messages it sends as you (to a chat or by mail) still ask for your OK, unless you chose “Always Allow” for that chat on one of its runs.": {
       "localizations": {
         "en": {
@@ -248354,6 +248332,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新 hub 后才能在这里移除；修改任务指令也会清空此列表。"
+          }
+        }
+      }
+    },
+    "Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この定期タスクの実行では、これらのチャットへのテキストメッセージを確認なしで送信します。安全のため、実行ごとに新しい会話を始めます。メール・受信箱・Web ページなど外部の内容を読んだ実行、同じ実行での 2 通目のメッセージ、返信、ファイル、ほかのチャットは引き続き確認します。指示や実行場所を変更するとこの一覧はクリアされます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此定时任务运行时向以下会话发送文字消息将不再请你确认。为保证安全，每次运行都会开一个新对话；读取过邮件、收件箱、网页或其他外部内容的运行、同一次运行里的第二条消息、回复、文件和其他会话仍会询问。修改任务指令或运行位置将清空此列表。"
           }
         }
       }

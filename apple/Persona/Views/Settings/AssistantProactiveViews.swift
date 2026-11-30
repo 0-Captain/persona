@@ -745,7 +745,7 @@ struct AssistantTaskEditor: View {
             Text("Sends without asking")
         } footer: {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text("Runs of this scheduled task post text messages to these chats without your OK, unless that run read mail, Inbox, web pages or other outside content. Replies, files and other chats still ask. Changing its instructions or where it runs clears this list.")
+                Text("Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list.")
                 if !canRemoveSendGrant {
                     Text("Update the hub to remove one here; changing the instructions also clears the list.")
                 }
