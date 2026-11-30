@@ -39,6 +39,12 @@ type RoutineSend struct {
 	ChatName string `json:"chat_name,omitempty"`
 }
 
+// Resolution.StandingPermission values (#18642).
+const (
+	StandingPermissionSaved    = "saved"
+	StandingPermissionNotSaved = "not_saved"
+)
+
 // RoutineSendRoute is the only route a scheduled task's send grant covers: one new message in chat.
 func RoutineSendRoute(chat string) string { return "POST /conversations/" + chat + "/messages" }
 

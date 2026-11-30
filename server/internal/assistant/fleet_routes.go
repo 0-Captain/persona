@@ -58,6 +58,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		res.AnsweredBy, res.Reason = "", ""     // only the assistant's interaction_answer says it answered
 		res.Remembered = false                  // only the manager's own "Always allow" answers say so
 		res.RoutineGranted = false              // nor a scheduled task's send grant (schedule_send_grant.go)
+		res.StandingPermission = ""             // nor whether its standing permission was saved
 		res.Late = false                        // only the history's record of an answer after expiry says so
 		res.Pending, res.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
 		id := r.PathValue("id")
@@ -77,7 +78,8 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		if r.Header.Get(RoleHeader) == roleExtension {
 			by = db.EndedByExtension
 		}
-		if err := s.resolveApprovedAt(db.WithEndedBy(r.Context(), by), id, res, approver, expected); err != nil {
+		rctx, receipt := withResolveReceipt(db.WithEndedBy(r.Context(), by))
+		if err := s.resolveApprovedAt(rctx, id, res, approver, expected); err != nil {
 			switch {
 			case errors.Is(err, errCodexAnswerQueued):
 				if r.Header.Get("Prefer") == "respond-async" {
@@ -125,7 +127,13 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			}
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		out := map[string]any{"ok": true}
+		// A routine's send grant answered with Always: the answer that took effect, saying whether its standing
+		// permission was saved, so the device shows "allowed once, not saved" rather than the Always it sent (#18642).
+		if eff := receipt.resolution(); eff != nil && eff.StandingPermission != "" && r.Header.Get(RoleHeader) != roleExtension {
+			out["resolution"] = eff
+		}
+		apierr.WriteJSON(w, out)
 	})
 	mux.HandleFunc("POST /api/v1/interactions/{id}/clarify", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -879,7 +880,7 @@ func TestPendingRoutineSendGrantIsDroppedByOccurrence(t *testing.T) {
 	if err := g.s.grantRoutineSends(context.Background(), offer, second, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.s.settlePendingSendGrant(first, false); err != nil {
+	if err := g.s.settlePendingSendGrant(first, false, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	tk, _ := taskByID(g.s, "post")
@@ -1043,7 +1044,7 @@ func TestLosingContenderLeavesTheStagedGrant(t *testing.T) {
 	if err := x.s.resolvePreparedGrantAt(ownerAnswer(), p, proto.Resolution{Allow: &yes, Always: true}, true, nil, nil, loser); err == nil {
 		t.Fatal("the losing contender's answer was taken")
 	}
-	if err := x.s.settleRoutineOccurrence(x.ix, true); err != nil {
+	if err := x.s.settleRoutineOccurrence(x.ix, true, "post", task.grantBasis()); err != nil {
 		t.Fatalf("the winner found nothing to put in force: %v", err)
 	}
 	if tk, _ := taskByID(x.s, "post"); !sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
@@ -1054,27 +1055,130 @@ func TestLosingContenderLeavesTheStagedGrant(t *testing.T) {
 	x.s.fleet.mu.Unlock()
 }
 
-// Review 4: the caller of a resumable prepared send card goes away while the owner's Always is being staged. The
-// waiter waits for the reservation and hears the claim's outcome (the caller was gone: nothing allowed), not an
-// orphaned card; nothing is in force. Run with -race: the waiter reads the outcome under the lock its writer holds.
+// Review 4 and 5: the caller of a resumable prepared send card goes away while the owner's Always is being staged.
+// The waiter waits for the reservation, which is held until the claim is published, and hears the claim's outcome
+// (the caller was gone: nothing allowed), never a bare dismissal of an orphaned card; nothing is in force. Repeated,
+// and run with -race: the handoff once lost about one run in a hundred.
 func TestStagingOutlastsACallerThatLeaves(t *testing.T) {
-	st := &failingTasksStore{fleetMem: newFleetMem()}
-	x := newPreparedSendFixture(t, st)
-	st.mu.Lock()
-	st.after = func() {
-		x.cancel()
-		time.Sleep(50 * time.Millisecond) // the waiter sees its caller gone while the reservation is held
+	for i := range 20 {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		st.mu.Lock()
+		st.after = func() {
+			x.cancel()
+			time.Sleep(10 * time.Millisecond) // the waiter sees its caller gone while the reservation is held
+		}
+		st.mu.Unlock()
+		_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
+		got := x.wait(t)
+		if got.Allow != nil && *got.Allow || got.Reason != "caller_gone" {
+			t.Fatalf("run %d: the waiter heard %+v, want the claim's caller_gone outcome", i, got)
+		}
+		if slices.ContainsFunc(x.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == x.ix.ID }) {
+			t.Fatalf("run %d: the card was left pending as an orphan", i)
+		}
+		if tk, _ := taskByID(x.s, "post"); sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
+			t.Fatalf("run %d: in force for a caller that left: %+v", i, tk.SendGrant)
+		}
 	}
-	st.mu.Unlock()
-	_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
-	got := x.wait(t)
-	if got.Allow != nil && *got.Allow || got.Reason != "caller_gone" {
-		t.Fatalf("the waiter heard %+v, want the claim's caller_gone outcome", got)
+}
+
+// Review 5: between the staging write and the claim, a waiter whose caller left keeps waiting (the reservation is
+// held until the claim is published), so it hears the claim's outcome; a gap there is widened on purpose.
+func TestReservationHeldUntilTheClaim(t *testing.T) {
+	stagedGrantHook = func() { time.Sleep(30 * time.Millisecond) }
+	t.Cleanup(func() { stagedGrantHook = nil })
+	for i := range 5 {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		st.mu.Lock()
+		st.after = func() { x.cancel(); time.Sleep(5 * time.Millisecond) }
+		st.mu.Unlock()
+		_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
+		if got := x.wait(t); got.Reason != "caller_gone" {
+			t.Fatalf("run %d: the waiter heard %+v before the claim was published", i, got)
+		}
 	}
-	if slices.ContainsFunc(x.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == x.ix.ID }) {
-		t.Fatal("the card was left pending as an orphan")
+}
+
+// postResolve answers the card through the manager's resolve route as the owner's full-access device and returns the
+// response's status and body.
+func postResolve(t *testing.T, s *Service, ix proto.Interaction, body string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(body))
+	req = req.WithContext(devicewire.WithOwnerAnswer(req.Context()))
+	w := httptest.NewRecorder()
+	s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, req)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+// Review 5, blocker: the device that answered Always on a routine's send card is told what took effect. A saved
+// standing permission comes back with the Always; one that could not be saved comes back as an allow once with
+// standing_permission "not_saved", and so does a replay of the same answer.
+func TestRoutineSendReceiptToTheAnsweringDevice(t *testing.T) {
+	resolution := func(t *testing.T, out map[string]any) map[string]any {
+		t.Helper()
+		r, ok := out["resolution"].(map[string]any)
+		if !ok {
+			t.Fatalf("no effective resolution in %v", out)
+		}
+		return r
 	}
-	if tk, _ := taskByID(x.s, "post"); sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
-		t.Fatalf("in force for a caller that left: %+v", tk.SendGrant)
+	t.Run("saved", func(t *testing.T) {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		code, out := postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
+		if r := resolution(t, out); code != http.StatusOK || r["always"] != true || r["standing_permission"] != "saved" {
+			t.Fatalf("%d %v", code, out)
+		}
+		x.wait(t)
+	})
+	t.Run("not saved", func(t *testing.T) {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		st.mu.Lock()
+		st.after = func() { st.setFailing(true) }
+		st.mu.Unlock()
+		code, out := postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
+		r := resolution(t, out)
+		if code != http.StatusOK || r["allow"] != true || r["always"] == true || r["standing_permission"] != "not_saved" {
+			t.Fatalf("%d %v", code, out)
+		}
+		x.wait(t)
+		// The same answer again (a retry through a gap): the same receipt, from what took effect, nothing sent again.
+		waitFor(t, "the recorded answer", func() bool { status, _, ended := x.s.outcome(x.ix.ID); return ended && status == "resolved" })
+		code, out = postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
+		if r := resolution(t, out); code != http.StatusOK || out["already"] != true || r["always"] == true || r["standing_permission"] != "not_saved" {
+			t.Fatalf("replay: %d %v", code, out)
+		}
+	})
+	t.Run("a body cannot claim it", func(t *testing.T) {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		code, out := postResolve(t, x.s, x.ix, `{"allow":true,"standing_permission":"saved"}`)
+		if code != http.StatusOK || out["resolution"] != nil {
+			t.Fatalf("an allow once claimed a standing permission: %d %v", code, out)
+		}
+		x.wait(t)
+	})
+}
+
+// Review 5: putting a routine's grant in force counts only that routine's own grant: another routine's grant of the
+// same chat never makes this one's receipt say its standing permission was saved.
+func TestSettlementCountsOnlyTheRoutinesOwnGrant(t *testing.T) {
+	g := newSendFixture(t, postTask(), func() Task { t := postTask(); t.ID, t.Prompt = "post2", "Another reminder"; return t }())
+	other, _ := taskByID(g.s, "post2")
+	ix := sendCard("ix_scope", "server", "s9", "oc_team")
+	if err := g.s.grantRoutineSends(context.Background(), sendOffer{task: "post2", basis: other.grantBasis()}, ix, ""); err != nil {
+		t.Fatal(err)
+	}
+	post, _ := taskByID(g.s, "post")
+	if err := g.s.settleRoutineOccurrence(ix, true, "post", post.grantBasis()); err == nil {
+		t.Fatal("another routine's grant of the same chat counted as this routine's saved permission")
+	}
+	if err := g.s.settleRoutineOccurrence(ix, true, "post2", other.grantBasis()); err != nil {
+		t.Fatalf("the routine's own grant in force: %v", err)
 	}
 }

@@ -351,6 +351,11 @@ type Resolution struct {
 	// (Interaction.RoutineSends), not a conversation's "Always allow": the node's sent-as-user ledger records such a write
 	// as routine_grant (LarkThroughRoutine). Only the manager sets it.
 	RoutineGranted bool `json:"routine_granted,omitempty"`
+	// StandingPermission says, on the owner's Always answered on a card that offers a scheduled task's own send grant
+	// (#18642), whether that standing permission was saved: StandingPermissionSaved, or StandingPermissionNotSaved when
+	// the send was allowed once and the permission could not be saved (the answer then has no Always). Only the manager
+	// sets it; it comes back to the device that answered and stays in the history, so a replay says it too.
+	StandingPermission string `json:"standing_permission,omitempty"`
 	// PreKeys go in before Text (Keys after it): pick "Type something." by its number, type the answer, enter.
 	PreKeys []string `json:"pre_keys,omitempty"`
 	Dismiss bool     `json:"dismiss,omitempty"`

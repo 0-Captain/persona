@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -314,6 +315,38 @@ type routineGrant struct {
 	// saved for this answer; committed: the claim ended in the allow it was given with.
 	pending            bool
 	written, committed bool
+	// reservation is the prepared card's reservation this answer holds from its staging write until it claims the
+	// card or gives up (approval_resolve.go); nil when it holds none.
+	reservation *clarifyAttempt
+}
+
+type resolveReceiptKey struct{}
+
+// resolveReceipt is where an answer's effective resolution is left for the route that took it, so the device that
+// answered is told what took effect (an Always kept, or an allow once with its standing permission not saved).
+type resolveReceipt struct {
+	mu sync.Mutex
+	r  *proto.Resolution
+}
+
+func withResolveReceipt(ctx context.Context) (context.Context, *resolveReceipt) {
+	rc := &resolveReceipt{}
+	return context.WithValue(ctx, resolveReceiptKey{}, rc), rc
+}
+
+// noteResolveReceipt leaves r, redacted as the history keeps it, for the route that took the answer.
+func noteResolveReceipt(ctx context.Context, r proto.Resolution) {
+	if rc, ok := ctx.Value(resolveReceiptKey{}).(*resolveReceipt); ok {
+		rc.mu.Lock()
+		rc.r = &r
+		rc.mu.Unlock()
+	}
+}
+
+func (rc *resolveReceipt) resolution() *proto.Resolution {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.r
 }
 
 // occurrenceRef names one occurrence of a send card: what a pending grant entry is bound to (GrantedSend.Pending).
@@ -381,17 +414,19 @@ const routineSendNotKeptText = "The owner allowed this send once; the standing p
 // settleRoutineOccurrence settles what was staged for ix's occurrence in any task's send grant (GrantedSend.Pending),
 // called only by the answer that won ix's card: puts it in force (activate; tried twice) or drops it. An answer that
 // lost the card never calls it, so it can never drop what the winner is about to put in force.
-func (s *Service) settleRoutineOccurrence(ix proto.Interaction, activate bool) error {
-	err := s.settlePendingSendGrant(ix, activate)
+func (s *Service) settleRoutineOccurrence(ix proto.Interaction, activate bool, task, basis string) error {
+	err := s.settlePendingSendGrant(ix, activate, task, basis)
 	if err != nil && activate {
-		err = s.settlePendingSendGrant(ix, activate)
+		err = s.settlePendingSendGrant(ix, activate, task, basis)
 	}
 	return err
 }
 
 // settlePendingSendGrant puts every task's entries pending for ix's occurrence in force (activate) or drops them. An
-// activation that finds nothing staged succeeds only when ix's sends are in force already (its staging found them so).
-func (s *Service) settlePendingSendGrant(ix proto.Interaction, activate bool) error {
+// activation that finds nothing staged succeeds only when ix's sends are in force already in the winning answer's own
+// task, under the basis its offer was made with (its staging found them so); another routine's grant of the same chat
+// never counts.
+func (s *Service) settlePendingSendGrant(ix proto.Interaction, activate bool, task, basis string) error {
 	ref := occurrenceRef(ix)
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
 	defer cancel()
@@ -427,7 +462,9 @@ func (s *Service) settlePendingSendGrant(ix proto.Interaction, activate bool) er
 		changed = true
 	}
 	if !changed {
-		covered := slices.ContainsFunc(tasks, func(t Task) bool { return sendGrantCovers(t.SendGrant, ix.MachineID, routineSends(ix)) })
+		covered := task != "" && slices.ContainsFunc(tasks, func(t Task) bool {
+			return t.ID == task && sendGrantCovers(t.liveSendGrant(basis), ix.MachineID, routineSends(ix))
+		})
 		sc.mu.Unlock()
 		if activate && !covered {
 			return errRoutineSendStale // nothing staged for this occurrence, nothing in force: nothing put in force

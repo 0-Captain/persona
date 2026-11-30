@@ -1349,6 +1349,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if !r.Remembered {
 		r.RoutineGranted = false // only the manager's own answer from a send grant says so (schedule_send_grant.go)
 	}
+	r.StandingPermission = "" // only the manager says whether a standing permission was saved
 	// The owner's Always on a card that offers a scheduled task's send grant is checked before any claim, and written by
 	// the claim that wins the card; one that cannot be kept refuses the answer, the card staying (schedule_send_grant.go).
 	r, grant, err := s.routineSendIntent(ctx, id, r, expected)
@@ -1498,6 +1499,9 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		p.claimed = true
 		p.resolution = &r
 		p.endedBy = by
+		if grant != nil {
+			r.StandingPermission = proto.StandingPermissionSaved // written by this claim below, or the claim is released
+		}
 		if durableQuestion(p.ix) || authorization != nil || grant != nil {
 			p.persisting = &questionPersistence{done: make(chan struct{})}
 			p.persistenceErr = nil
@@ -1528,6 +1532,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			return err
 		}
 		s.commitRoutineGrant(grant)
+		noteResolveReceipt(ctx, redacted(p.ix, r))
 	}
 	status := endStatus(r)
 	// Everyone told of the answer (the channels, the task feeds) gets its secret fields masked, as the history keeps them;
