@@ -90,6 +90,9 @@ internal fun answeredCalls(items: List<Item>): Set<String> = items.mapNotNullTo(
     if (item.kind == "tool_result") item.toolUseId ?: item.task?.toolUseId else null
 }
 
+@Composable
+internal fun chatAnsweredCalls(items: List<Item>): Set<String> = remember(items) { answeredCalls(items) }
+
 /** The running foreground calls still unanswered, matching the live work line's `agentsWorking` context on iOS. */
 internal fun agentsWorking(agents: Collection<Subagent>, answered: Set<String>, tasks: TaskIndex): Int = agents.count { agent ->
     agent.running && !agent.background && agent.toolUseId?.let { it !in answered && it !in tasks.started } == true

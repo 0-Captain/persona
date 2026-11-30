@@ -149,6 +149,13 @@ fun ChatScreen(
 
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
+private fun ChatLatestItemEffect(items: List<Item>, onLatestItemChanged: ((Item?) -> Unit)?) {
+    val latestItemChanged by rememberUpdatedState(onLatestItemChanged)
+    LaunchedEffect(items) { latestItemChanged?.invoke(items.lastOrNull()) }
+    DisposableEffect(Unit) { onDispose { latestItemChanged?.invoke(null) } }
+}
+
+@Composable
 private fun ChatPage(
     key: SessionKey, repository: ChatRepository, sender: MessageSender,
     interactions: InteractionCenter, sessions: SessionsRepository, onBack: () -> Unit,
@@ -196,9 +203,7 @@ private fun ChatPage(
         else emptyList()
     }
     val snapshot = remember(sourceSnapshot, windows) { currentEngineSnapshot(sourceSnapshot, windows) }
-    val latestItemChanged by rememberUpdatedState(onLatestItemChanged)
-    LaunchedEffect(snapshot.items) { latestItemChanged?.invoke(snapshot.items.lastOrNull()) }
-    DisposableEffect(Unit) { onDispose { latestItemChanged?.invoke(null) } }
+    ChatLatestItemEffect(snapshot.items, onLatestItemChanged)
     val liveItems = rememberChatLiveItems(snapshot.items, snapshot.liveText, snapshot.streamingItemIds)
     val codexThread = session?.takeIf { it.awaitingFirstMessage && !historyOnly }?.let {
         startedThreads[key] ?: codexThreadOf(sessionList, it)
@@ -446,13 +451,7 @@ private fun ChatPage(
     val status = chatStatusState(res, snapshot, session, machine, messages, requests, taps.busy || controls.busy,
         operationUnknown = taps.uncertain.isNotEmpty() || controls.pending != null, awaiting = awaitingStatus,
         submittingId = sendingId.takeIf { sending } ?: submittedDraft?.first, receipts = sendReceipts)
-    // Brief / Board omit an empty compact work summary, so its receipt stays until the row actually takes over.
-    val liveWorkShown = lines.any { line ->
-        line is ChatLine.Work && line.live &&
-            (!renderStyle.compactToolSummary || glass || line.hasVisibleCompactSteps(renderStyle.hideThoughts && !glass))
-    }
-    val assistantStatus = if (renderStyle == ChatRenderStyle.Assistant) assistantChatFooterStatus(
-        status, messages, composerDeliveries, sendReceipts, keptMessages, glass, workStarted = liveWorkShown) else null
+    val assistantStatus = assistantListTailStatus(status, renderStyle, lines, glass, messages, composerDeliveries, sendReceipts, keptMessages)
     val tailRows = listOfNotNull(ERROR_ROW.takeIf { errorLine != null }, READY_ROW.takeIf { readyLine != null },
         STATUS_ROW.takeIf { assistantStatus != null })
     // Rows before the lines in the list: the tail rows and the unsent messages.
@@ -717,7 +716,7 @@ private fun ChatPage(
     } else null
     val replyUsage = rememberReplyUsage(snapshot.items, projection.lines,
         persona = renderStyle == ChatRenderStyle.Assistant, hideAnswerId = liveAnswerId, catalog = actionsService)
-    val answeredCallIds = remember(snapshot.items) { answeredCalls(snapshot.items) }
+    val answeredCallIds = chatAnsweredCalls(snapshot.items)
     val starredChat = rememberStarredChat(key, renderStyle, session, personaName)
     CompositionLocalProvider(LocalChatMarkdownCache provides markdownCache, LocalChatRowActions provides rowActions,
         LocalContentColor provides PersonaTheme.palette.ink, LocalChatPorts provides chatPorts,

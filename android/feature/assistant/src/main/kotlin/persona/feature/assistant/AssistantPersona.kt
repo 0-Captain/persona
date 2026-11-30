@@ -1,9 +1,15 @@
 package persona.feature.assistant
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import persona.core.contracts.AgentState
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.designsystem.PersonaState
 
 /**
@@ -21,4 +27,11 @@ internal fun personaState(session: Session?, hubOnline: Boolean, machines: List<
     session.agentState == AgentState.Working ->
         if (latest == null || latest.role == "user" || latest.kind == "thinking") PersonaState.Thinking else PersonaState.Working
     else -> PersonaState.Idle
+}
+
+@Composable
+internal fun assistantFaceState(active: SessionKey?, session: Session?, hubOnline: Boolean, machines: List<Machine>,
+    assistantMachine: String): Pair<PersonaState, (Item?) -> Unit> {
+    var latestItem by remember(active) { mutableStateOf<Item?>(null) }
+    return personaState(session, hubOnline, machines, assistantMachine, latestItem) to { latestItem = it }
 }

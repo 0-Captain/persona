@@ -15,6 +15,7 @@ import persona.core.contracts.api.MessageSendReceipt
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.resultUnknown
 import persona.core.designsystem.*
+import persona.core.domain.lines.ChatLine
 
 /**
  * Whether an outbox bubble in [ChatPageReaderContent] already renders its own sending indicator: Glass's [OutboxBubble]
@@ -56,6 +57,26 @@ internal fun assistantChatFooterStatus(
         (effective.processing && !workStarted && keptMessages.none { it.hasDeliveryReason }) ||
         (effective.unconfirmed && sendReceipts.isNotEmpty())
     return effective.takeIf { show }
+}
+
+internal fun assistantListTailStatus(
+    status: StatusLineState,
+    renderStyle: ChatRenderStyle,
+    lines: List<ChatLine>,
+    glass: Boolean,
+    messages: List<OutboxMessage>,
+    composerDeliveries: Map<String, ComposerDelivery>,
+    sendReceipts: List<MessageSendReceipt>,
+    keptMessages: List<UndeliveredMessage>,
+): StatusLineState? {
+    if (renderStyle != ChatRenderStyle.Assistant) return null
+    // Brief / Board omit an empty compact work summary, so its receipt stays until the row actually takes over.
+    val liveWorkShown = lines.any { line ->
+        line is ChatLine.Work && line.live &&
+            (!renderStyle.compactToolSummary || glass || line.hasVisibleCompactSteps(renderStyle.hideThoughts && !glass))
+    }
+    return assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass,
+        workStarted = liveWorkShown)
 }
 
 @Composable
