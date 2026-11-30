@@ -389,6 +389,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	}
 	if inSendRound {
 		s.offerSendGrant(ctx, &ix, sendRound)
+	} else if len(ix.RoutineSends) > 0 {
+		notKept := false // a send card outside a routine's own round: its Always would not be kept
+		ix.AlwaysHonored, ix.AlwaysLabel = &notKept, ""
 	}
 	if ix.Kind == proto.IxPermission {
 		l := s.lang(ctx)
@@ -433,7 +436,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if inSendRound && s.routineSendGrant(ctx, ix, sendRound) {
 		yes := true
 		r := proto.Resolution{Allow: &yes, Always: true, Remembered: true, RoutineGranted: true}
-		s.takeSendOffer(ix.ID) // answered here: nothing to keep
+		s.dropSendOffer(ix.ID) // answered here: nothing to keep
 		s.logf("[%s] %s allowed: task %s's send grant", ix.MachineID, ix.ToolName, sendRound.ID)
 		if ix.Resumable {
 			if err := s.checkRememberedInteractionOccurrence(ctx, ix); err != nil {
@@ -1334,6 +1337,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	r.ModeActor = nil // provenance is never taken from an answer body
 	if !r.Remembered {
 		r.RoutineGranted = false // only the manager's own answer from a send grant says so (schedule_send_grant.go)
+	}
+	// The owner's Always on a card that offers a scheduled task's send grant is kept before the card takes the answer;
+	// one that cannot be kept refuses it, the card staying (schedule_send_grant.go).
+	r, err := s.claimRoutineSend(ctx, id, r, expected)
+	if err != nil {
+		return err
 	}
 	// Who answered, for the history (interactions.ended_by): the route the apps answer through says it came from a
 	// device (db.WithEndedBy); someone answering for the user, or a kept "Always", says so in the answer itself.
@@ -2382,7 +2391,6 @@ func (s *Service) alwaysAllowed(ctx context.Context, ix proto.Interaction) (prot
 // waiting meanwhile that it covers now (parallel tool calls ask at once). It runs before the hook hears the answer,
 // so each database call is bounded by historyTimeout: a grant that cannot be kept is only logged.
 func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
-	s.keepRoutineSend(ix, r) // a scheduled task's send grant, when the card offered one (schedule_send_grant.go)
 	st := s.fleetStore()
 	if st == nil || !alwaysCard(ix) || r.Allow == nil || !*r.Allow || !r.Always {
 		return
@@ -2549,6 +2557,14 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 }
 
 func (s *Service) restoreInteractionPolicy(ctx context.Context, ix *proto.Interaction) {
+	if len(ix.RoutineSends) > 0 {
+		if _, ok := s.sendOfferFor(*ix); !ok {
+			// The offer of a scheduled task's send grant lives in memory: a restored card no longer offers an Always
+			// that nothing would keep (schedule_send_grant.go).
+			notKept := false
+			ix.AlwaysHonored, ix.AlwaysLabel = &notKept, ""
+		}
+	}
 	if s.isInboxWholeBashAlways(ctx, *ix) {
 		ix.AlwaysKeys = nil
 		notKept := false

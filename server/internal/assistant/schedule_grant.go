@@ -451,12 +451,13 @@ func grantSafeAfterPrompt(it proto.Item) bool {
 // the id it chose, with no live snapshot (cleanRoundSession), and the whole conversation, as its machine reads it now,
 // is that round's prompt and the agent's own safe work. Anything the hub cannot read or tell is not clean.
 func (s *Service) cleanRound(ctx context.Context, t Task, machine, session string) bool {
-	return s.cleanRoundTo(ctx, t, machine, session, planCall)
+	return s.cleanRoundTo(ctx, t, machine, session, false, planCall)
 }
 
 // cleanRoundTo is cleanRound up to the call being answered, the conversation's last item: one call reaches says it is
-// (the task_plan call, planCall; a send's Bash call, schedule_send_grant.go).
-func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session string, reaches func(proto.Item) bool) bool {
+// (the task_plan call, planCall; a send's Bash call, schedule_send_grant.go). strict reads the transcript afresh
+// (strict_read: a node that cannot refresh it fails the read rather than answer from what it had).
+func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session string, strict bool, reaches func(proto.Item) bool) bool {
 	if !t.grantEligible() || !s.cleanRoundSession(session) {
 		return false
 	}
@@ -472,7 +473,11 @@ func (s *Service) cleanRoundTo(ctx context.Context, t Task, machine, session str
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 10}, &res); err != nil {
+	params := map[string]any{"session_id": session, "turns": 10}
+	if strict {
+		params["strict_read"] = true
+	}
+	if err := s.call(cctx, machine, DeviceSessionItems, params, &res); err != nil {
 		return false
 	}
 	if res.HasMore == nil || *res.HasMore || len(res.Items) == 0 {

@@ -95,6 +95,10 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
 			case errors.Is(err, errOutboundOwnerAnswer):
 				apierr.Write(w, http.StatusForbidden, err)
+			case errors.Is(err, errRoutineSendOwner): // schedule_send_grant.go: the card stays
+				apierr.WriteCode(w, http.StatusForbidden, "routine_send_owner", err)
+			case errors.Is(err, errRoutineSendStale):
+				apierr.WriteCode(w, http.StatusConflict, "routine_send_stale", err)
 			case errors.Is(err, errHandoffElsewhere):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere, err)
 			case errors.Is(err, errSecretRunEnv):
