@@ -133,7 +133,7 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 	case r.UserDenied():
 		a.reportStatus = "denied"
 		text = cmpOr(a.op.Denied, "The user declined the change: nothing changed.")
-		if note := strings.TrimSpace(r.Message); note != "" {
+		if note := sanitizeOwnerDenyNote(r.Message); note != "" {
 			text += " Owner note: " + note
 		}
 	case r.UserAllowed():
