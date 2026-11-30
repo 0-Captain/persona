@@ -157,6 +157,31 @@ func TestRoutineSendsNameTheSender(t *testing.T) {
 	}
 }
 
+// Review 3, blocker 2 (#18642): a proxied gate that is not the Agent API names sends only when nothing it forwards or
+// lets a call set could pick the sender; a custom sender header or a profile variable keeps the card.
+func TestGenericProxiedGateNamesSendsOnlyForOneSender(t *testing.T) {
+	command := `ex POST /conversations/oc_team/messages '{"text":"hi"}'`
+	for name, tc := range map[string]struct {
+		headers, env []string
+		names        bool
+	}{
+		"fixed safe headers":   {[]string{"content-type", "accept"}, []string{"EX_TIMEOUT"}, true},
+		"a sender header":      {[]string{"content-type", "x-sender"}, nil, false},
+		"a sender header case": {[]string{"X-Bot-Identity"}, nil, false},
+		"a profile variable":   {[]string{"content-type"}, []string{"EXAMPLE_PROFILE"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := envAuthGate(t)
+			cfg.Gates[0].Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
+			cfg.Gates[0].Headers, cfg.Gates[0].AllowedEnv = tc.headers, tc.env
+			card := routineSendCardWith(t, proto.ModeBypass, command, cfg)
+			if (len(card.RoutineSends) > 0) != tc.names {
+				t.Fatalf("routine sends %+v, want named %v", card.RoutineSends, tc.names)
+			}
+		})
+	}
+}
+
 // Only the command gate names routine sends: a card that reaches ask any other way (a runtime's, a hook's) loses them.
 func TestAskDropsRoutineSendsTheGateDidNotName(t *testing.T) {
 	n := codexTestNode(t)

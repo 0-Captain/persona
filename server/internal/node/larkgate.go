@@ -328,12 +328,12 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 		// The sender must be one the node can bind: only a gate it proxies (its credentials stay in the node, which
 		// sends the call itself). A gate the node does not proxy runs with its credentials in the process, where a
 		// script may pick any account it likes, so it keeps the per-send card with Allow once only. Of the proxied
-		// gates, one the proxy authenticates as the Agent API reads the account off the call (larkgate_parse.go);
-		// another that lets a call pick an account (an *_ACCOUNT variable or an *-account header) keeps the card too.
+		// gates, the Agent API's reads the routed account off the call (larkgate_parse.go); any other must be one no
+		// call can point at another sender (singleSenderGate), else it keeps the card too.
 		if g.Auth == nil {
 			return nil
 		}
-		if _, agent := gateAgentToken(g); !agent && (gateAgentAccountEnv(g) != "" || gateAgentAccountHeader(g) != "") {
+		if _, agent := gateAgentToken(g); !agent && !singleSenderGate(g) {
 			return nil
 		}
 		parts := strings.Split(strings.Trim(c.Path, "/"), "/")
@@ -360,6 +360,27 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 		}
 	}
 	return out
+}
+
+// singleSenderHeaders are the only headers a generic proxied gate may let a call set and still be taken for a gate of
+// one sender: none of them can pick who sends.
+var singleSenderHeaders = []string{"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
+
+// singleSenderGate: a proxied gate that is not the Agent API declares nothing a call could use to pick its sender:
+// only singleSenderHeaders among the headers it forwards, and only *_TIMEOUT among the variables a call may set. Any
+// other (a custom sender header, a profile variable) may route one credential to several senders (#18642 review).
+func singleSenderGate(g proto.CommandGate) bool {
+	for _, h := range g.Headers {
+		if !slices.Contains(singleSenderHeaders, strings.ToLower(strings.TrimSpace(h))) {
+			return false
+		}
+	}
+	for _, name := range g.AllowedEnv {
+		if !strings.HasSuffix(strings.ToUpper(name), "_TIMEOUT") {
+			return false
+		}
+	}
+	return true
 }
 
 // plainTextBody: body is a JSON object that asks for a plain text message and nothing else: its text, a text message
