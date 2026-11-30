@@ -32,9 +32,9 @@ internal fun outboxShowsSendingIndicator(
 }
 
 /**
- * Status line shown above an Assistant conversation's composer: suppresses [StatusLineState.submitting] once a visible
- * outbox bubble already renders a sending indicator, while keeping [StatusLineState.processing],
- * [StatusLineState.unconfirmed] receipts, and the no-bubble fallback before the message enters the outbox.
+ * Status line at an Assistant conversation's message-list tail: suppresses [StatusLineState.submitting] once a visible
+ * outbox bubble already renders a sending indicator, while keeping [StatusLineState.processing] until a visible work
+ * row takes over, [StatusLineState.unconfirmed] receipts, and the no-bubble fallback before the message enters the outbox.
  */
 internal fun assistantChatFooterStatus(
     status: StatusLineState,
@@ -43,6 +43,7 @@ internal fun assistantChatFooterStatus(
     sendReceipts: List<MessageSendReceipt>,
     keptMessages: List<UndeliveredMessage>,
     glass: Boolean,
+    workStarted: Boolean = false,
 ): StatusLineState? {
     val hasSendingBubble = messages.any { message ->
         val deliveryState = effectiveOutboxState(message.state, composerDeliveries[message.clientMessageId]?.state)
@@ -51,7 +52,7 @@ internal fun assistantChatFooterStatus(
     }
     val effective = if (hasSendingBubble) status.copy(submitting = false) else status
     val show = effective.submitting ||
-        (effective.processing && keptMessages.none { it.hasDeliveryReason }) ||
+        (effective.processing && !workStarted && keptMessages.none { it.hasDeliveryReason }) ||
         (effective.unconfirmed && sendReceipts.isNotEmpty())
     return effective.takeIf { show }
 }
