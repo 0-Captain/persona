@@ -1651,7 +1651,12 @@ asks.
   Only the answer that wins the card settles it, before its outcome is recorded or anyone (the caller, the apps, the
   history) is told: an owner's Always whose operation applied puts it in force; if that write fails (tried twice), the
   answer is recorded as what the owner then got, an allow once, with no Always in its receipt and a note to the agent
-  that the standing permission was not saved. Any other end (the original caller went away, the card ended meanwhile,
+  that the standing permission was not saved. The answer says which (`standing_permission`: `saved` / `not_saved`) and
+  goes back to the device that answered, on a replay too: the web and iOS show "Approved once; this routine's standing
+  permission could not be saved" rather than the Always that was sent, and nothing is sent again. Only the winning
+  routine's own grant (its task, under its offer's basis) counts as saved; another routine's grant of the same chat
+  never does. The reservation is held from the staging write until the claim is published, so a waiter whose caller
+  left hears the claim's outcome. Any other end (the original caller went away, the card ended meanwhile,
   the operation was not applied) drops it by occurrence, never by key, so a later approval of the same chat stays. An
   answer that loses the card never touches what was staged, so it cannot drop the winner's entry. A caller that leaves
   while an Always is being staged waits for the claim's outcome rather than leaving an orphaned card. A failed drop or a
