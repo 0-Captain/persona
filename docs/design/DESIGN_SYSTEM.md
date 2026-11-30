@@ -1468,7 +1468,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   semibold `--ink`), account count and newest sample age (11 px `--ink-3`); every account inside, soonest 7d reset first,
   each with a `5h` and a `7d` row: a bar filled left to right to `r%`, `r%` in the bar's colour, and the reset text. The
   colour comes from the headroom over the protection reserve, `h = r − R` (`R = 100 − protect_percent`, 0 without one;
-  `remainingTone`): `--green` from 20, `--orange` from 5, `--red` under 5. A protected window draws a hatched `--orange`
+  `remainingTone`): `--green` from the alert level (20 by default; Settings › General, browser-local), `--orange` from 5, `--red`
+  under 5. A protected window draws a hatched `--orange`
   zone on the left `[0, R]`, a 2 px `--orange` line at `R` and a "Keep R%" flag; at `r ≤ R` scheduling is paused: the
   bar is red and the reset reads "Paused · …". The pace tick sits at `100 − expected used`; a bar shorter than it is
   "Ahead of pace". The collapsed strip shows the two accounts with the least headroom as "N% left". Under the cards,
