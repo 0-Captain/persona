@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,6 +24,13 @@ func (s *Service) resolvePreparedAnswer(ctx context.Context, p *pending, r proto
 func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation) error {
 	return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, nil)
 }
+
+// routineReceiptWait bounds how long an answer to a routine's send card that another answer won waits for that
+// answer's final resolution (resolvePreparedGrantAt).
+var routineReceiptWait = 10 * time.Second
+
+// errAnswerSettling: another answer won the card and its outcome is not final yet; ask again in a moment.
+var errAnswerSettling = errors.New("another answer to this card is still being settled; check again in a moment")
 
 // stagedGrantHook is a test seam: run after an owner's Always was staged on a prepared card, before its claim.
 var stagedGrantHook func()
@@ -71,6 +79,22 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 		release()
 		s.fleet.mu.Unlock()
 		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
+	if p.claimed && len(p.ix.RoutineSends) > 0 && !p.prepared.finished && p.resolved != nil {
+		// Another answer won a routine's send card and is still settling its standing permission: its resolution so
+		// far is the request, not what took effect. Wait for the final one before answering "already answered"
+		// (#18642), so two devices never get contradictory receipts; past the wait, say it is still settling.
+		resolved := p.resolved
+		release()
+		s.fleet.mu.Unlock()
+		select {
+		case <-resolved:
+		case <-time.After(routineReceiptWait):
+			return errAnswerSettling
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.fleet.mu.Lock()
 	}
 	if s.fleet.interactions[p.ix.ID] != p || p.prepared.terminal || p.claimed {
 		kept := r

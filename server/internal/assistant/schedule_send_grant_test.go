@@ -756,9 +756,21 @@ type failingTasksStore struct {
 	after   func()
 	fired   bool
 	failing bool
+	writes  int
+	// before runs before the n-th task-list write (from 1), outside the store's lock.
+	before func(n int)
 }
 
 func (f *failingTasksStore) PutSetting(ctx context.Context, key string, v any) error {
+	f.mu.Lock()
+	if key == tasksKey {
+		f.writes++
+	}
+	n, before := f.writes, f.before
+	f.mu.Unlock()
+	if key == tasksKey && before != nil {
+		before(n)
+	}
 	f.mu.Lock()
 	failing := f.failing && key == tasksKey
 	f.mu.Unlock()
@@ -1026,6 +1038,9 @@ func TestPreparedRoutineSendAlwaysIsKeptOrHonestlyNotKept(t *testing.T) {
 // Review 4, blocker 1: two Always answers to one occurrence both stage it; the one that loses the card (it finds the
 // card claimed) leaves the staged entry alone, so the winner puts it in force.
 func TestLosingContenderLeavesTheStagedGrant(t *testing.T) {
+	wait := routineReceiptWait
+	routineReceiptWait = 50 * time.Millisecond // the "winner" here never finishes: the loser stops waiting soon
+	t.Cleanup(func() { routineReceiptWait = wait })
 	st := &failingTasksStore{fleetMem: newFleetMem()}
 	x := newPreparedSendFixture(t, st)
 	task, _ := taskByID(x.s, "post")
@@ -1180,5 +1195,57 @@ func TestSettlementCountsOnlyTheRoutinesOwnGrant(t *testing.T) {
 	}
 	if err := g.s.settleRoutineOccurrence(ix, true, "post2", other.grantBasis()); err != nil {
 		t.Fatalf("the routine's own grant in force: %v", err)
+	}
+}
+
+// Review 6, blocker: a second owner device answers Always while the first answer, which won the card, is still putting
+// the standing permission in force. Its "already answered" receipt is the winner's final one (standing_permission
+// included), never the winner's request: both devices say the same, saved or not saved.
+func TestOverlappingDeviceGetsTheFinalReceipt(t *testing.T) {
+	for _, saved := range []bool{true, false} {
+		name := "saved"
+		if !saved {
+			name = "not saved"
+		}
+		t.Run(name, func(t *testing.T) {
+			st := &failingTasksStore{fleetMem: newFleetMem()}
+			x := newPreparedSendFixture(t, st)
+			var second struct {
+				code int
+				out  map[string]any
+			}
+			done := make(chan struct{})
+			st.mu.Lock()
+			if !saved {
+				st.after = func() { st.setFailing(true) } // staged fine; putting it in force fails, twice
+			}
+			st.before = func(n int) {
+				if n != 2 { // the first write of putting it in force: the winner has claimed the card
+					return
+				}
+				go func() {
+					second.code, second.out = postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
+					close(done)
+				}()
+				time.Sleep(100 * time.Millisecond) // the second device's answer arrives while the winner settles
+			}
+			st.mu.Unlock()
+			code, first := postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
+			<-done
+			x.wait(t)
+			want := "saved"
+			if !saved {
+				want = "not_saved"
+			}
+			r1, _ := first["resolution"].(map[string]any)
+			r2, _ := second.out["resolution"].(map[string]any)
+			if code != http.StatusOK || r1["standing_permission"] != want {
+				t.Fatalf("the winning device: %d %v", code, first)
+			}
+			if second.code != http.StatusOK || second.out["already"] != true || r2["standing_permission"] != want ||
+				(r2["always"] == true) != saved {
+				t.Fatalf("the second device got %d %v while the winner's receipt is %v", second.code, second.out, first)
+			}
+		})
 	}
 }

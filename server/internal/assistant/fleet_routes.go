@@ -102,6 +102,8 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusForbidden, "routine_send_owner", err)
 			case errors.Is(err, errRoutineSendStale):
 				apierr.WriteCode(w, http.StatusConflict, "routine_send_stale", err)
+			case errors.Is(err, errAnswerSettling): // another answer won and is still settling: nothing taken here
+				apierr.WriteCode(w, http.StatusConflict, "answer_settling", err)
 			case errors.Is(err, errHandoffElsewhere):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere, err)
 			case errors.Is(err, errSecretRunEnv):
