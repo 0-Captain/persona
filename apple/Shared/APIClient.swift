@@ -2196,15 +2196,20 @@ nonisolated struct APIClient: Sendable {
             var chat: String
             var chatName: String?
             var title: String?
-            enum CodingKeys: String, CodingKey { case key, gate, chat, chatName = "chat_name", title }
-            init(key: String, gate: String, chat: String, chatName: String? = nil, title: String? = nil) {
+            /// The account it sends as when not the primary one, and the computer the round that granted it ran on: the
+            /// grant covers that computer's runs only.
+            var account: String?
+            var machine: String?
+            enum CodingKeys: String, CodingKey { case key, gate, chat, chatName = "chat_name", title, account, machine }
+            init(key: String, gate: String, chat: String, chatName: String? = nil, title: String? = nil, account: String? = nil, machine: String? = nil) {
                 self.key = key; self.gate = gate; self.chat = chat; self.chatName = chatName; self.title = title
+                self.account = account; self.machine = machine
             }
             init(from d: Decoder) throws {
                 let c = try d.container(keyedBy: CodingKeys.self)
                 func text(_ k: CodingKeys) -> String? { (try? c.decodeIfPresent(String.self, forKey: k)).flatMap { $0?.isEmpty == false ? $0 : nil } }
                 key = text(.key) ?? ""; gate = text(.gate) ?? ""; chat = text(.chat) ?? ""
-                chatName = text(.chatName); title = text(.title)
+                chatName = text(.chatName); title = text(.title); account = text(.account); machine = text(.machine)
             }
             /// The chat as the page names it: its name when the card had one, else its id.
             var place: String { chatName ?? chat }
@@ -2243,6 +2248,8 @@ nonisolated struct APIClient: Sendable {
         let data = try await request("DELETE", "/api/v1/assistant/tasks/\(TodosLogic.pathComponent(id))/start-grant", body: ["kind": kind])
         return try JSON.decoder.decode(TaskBody.self, from: data).task
     }
+    /// The hub relays `revokeSendGrant` (#18642): the editor offers Remove on a routine's send grant only with it.
+    static let sendGrantFeature = "task_send_grant"
     /// Stops one chat (a send's key) from receiving task `id`'s messages without asking (#18642); returns the task as the
     /// hub then has it.
     func revokeSendGrant(task id: String, key: String) async throws -> ScheduledTask {

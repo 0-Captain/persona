@@ -248313,6 +248313,50 @@
           }
         }
       }
+    },
+    "account %@ [Send Grant]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "account %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アカウント %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账号 %@"
+          }
+        }
+      }
+    },
+    "Update the hub to remove one here; changing the instructions also clears the list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update the hub to remove one here; changing the instructions also clears the list."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここで削除するには hub を更新してください。指示を変更しても一覧はクリアされます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 hub 后才能在这里移除；修改任务指令也会清空此列表。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

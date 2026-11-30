@@ -13,11 +13,13 @@ struct SendGrantTests {
     }
 
     @Test func aTaskReadsItsSendGrantAndNeverSendsIt() throws {
-        let json = #"{"id":"t1","title":"Weekly reminder","prompt":"p","repeat":"daily","time":"09:00","enabled":true,"send_grant":{"basis":"x","granted_at":"2026-11-10T09:00:00Z","sends":[{"key":"ex||POST /conversations/oc_a/messages","gate":"ex","chat":"oc_a","route":"POST /conversations/oc_a/messages","chat_name":"Team","title":"Lark"},{"key":"ex||POST /conversations/oc_b/messages","gate":"ex","chat":"oc_b","route":"POST /conversations/oc_b/messages"},{"key":"","chat":"oc_c"}]}}"#
+        let json = #"{"id":"t1","title":"Weekly reminder","prompt":"p","repeat":"daily","time":"09:00","enabled":true,"send_grant":{"basis":"x","granted_at":"2026-11-10T09:00:00Z","sends":[{"key":"ex||POST /conversations/oc_a/messages","gate":"ex","chat":"oc_a","route":"POST /conversations/oc_a/messages","chat_name":"Team","title":"Lark","account":"2","machine":"m1"},{"key":"ex||POST /conversations/oc_b/messages","gate":"ex","chat":"oc_b","route":"POST /conversations/oc_b/messages"},{"key":"","chat":"oc_c"}]}}"#
         let task = try JSON.decoder.decode(APIClient.ScheduledTask.self, from: Data(json.utf8))
         let sends = try #require(task.sendGrant?.sends)
         #expect(sends.map(\.key) == ["ex||POST /conversations/oc_a/messages", "ex||POST /conversations/oc_b/messages"])
         #expect(sends[0].place == "Team" && sends[0].service == "Lark")
+        #expect(sends[0].account == "2" && sends[0].machine == "m1")
+        #expect(sends[1].account == nil && sends[1].machine == nil)
         #expect(sends[1].place == "oc_b" && sends[1].service == "ex")
         #expect(task.sendGrant?.grantedAt != nil)
 

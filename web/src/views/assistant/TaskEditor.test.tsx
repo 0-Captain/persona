@@ -250,6 +250,10 @@ describe("the scheduled task editor's send grant", () => {
     send_grant: { sends, granted_at: "2026-11-01T09:00:00Z" },
   });
   const rows = () => [...dialog().querySelectorAll<HTMLElement>("[data-send-grant-chat]")];
+  const featuresBefore = getState().features;
+  const machinesBefore = getState().machines;
+  beforeEach(() => Object.assign(getState(), { features: ["task_send_grant"] }));
+  afterEach(() => Object.assign(getState(), { features: featuresBefore, machines: machinesBefore }));
 
   it("shows nothing for a task without one, and says sends as you still ask in full access", async () => {
     await open(granted([]));
@@ -277,5 +281,28 @@ describe("the scheduled task editor's send grant", () => {
     expect(deletes[0].url).toContain("/assistant/tasks/t1/send-grant");
     expect(deletes[0].body).toEqual({ key: "ex||POST /conversations/oc_a/messages" });
     expect(rows().map((r) => r.textContent)).toEqual(["oc_b通过飞书发送文字消息移除"]);
+  });
+});
+
+// Review findings 9 and 10 (#18642): the computer and a non-primary account are shown, and a hub that does not relay
+// DELETE …/send-grant (no task_send_grant) gets the list without Remove, saying why.
+describe("the send grant on an older hub, with an account and a computer", () => {
+  const featuresBefore = getState().features;
+  const machinesBefore = getState().machines;
+  afterEach(() => Object.assign(getState(), { features: featuresBefore, machines: machinesBefore }));
+  const task: Task = {
+    ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
+    id: "t1", title: "周会提醒", prompt: "往团队群里发周会提醒", time: "09:00", permission_mode: "bypassPermissions",
+    send_grant: { sends: [{ key: "m1|ext|ex|2|POST /conversations/oc_a/messages", machine: "m1", plugin: "ext", gate: "ex", account: "2",
+      chat: "oc_a", route: "POST /conversations/oc_a/messages", chat_name: "团队群", title: "飞书" }] }, // i18n-ignore
+  };
+
+  it("names the account and the computer, and offers no Remove the hub cannot relay", async () => {
+    Object.assign(getState(), { features: ["task_cron"], machines: [{ id: "m1", name: "工作机" }] });
+    await open(task);
+    const row = dialog().querySelector<HTMLElement>("[data-send-grant-chat]")!;
+    expect(row.textContent).toBe("团队群通过飞书发送文字消息 · 账号 2 · 工作机");
+    expect(row.querySelector("button")).toBeNull();
+    expect(dialog().textContent).toContain("更新 hub 后才能在这里移除");
   });
 });

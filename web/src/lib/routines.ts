@@ -22,6 +22,8 @@ export const TASK_PUSH_FEATURE = "task_push";
 
 /** The hub feature that says it runs cron tasks (repeat "cron", Task.cron, GET /assistant/tasks/cron). */
 export const TASK_CRON_FEATURE = "task_cron";
+/** The hub relays DELETE …/send-grant (#18642): the editor offers Remove on a routine's send grant only with it. */
+export const TASK_SEND_GRANT_FEATURE = "task_send_grant";
 
 /** A new cron task's expression: 09:00 on weekdays. */
 export const DEFAULT_CRON = "0 9 * * 1-5";
@@ -130,6 +132,9 @@ export interface SendGrant {
  *  people, as the card had it), keyed by `key` for Remove. */
 export interface GrantedSend {
   key: string;
+  /** The computer the round that showed the card ran on: the grant covers that computer's runs only. */
+  machine?: string;
+  plugin?: string;
   gate: string;
   account?: string;
   chat: string;

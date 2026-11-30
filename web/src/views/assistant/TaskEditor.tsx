@@ -11,7 +11,7 @@ import { navigate } from "../../lib/router";
 import {
   BYPASS, CRON_EXAMPLES, DAY_NAMES, everyLabel, fromLocalInput, grantedSends, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
   parseTime, PERMISSION_MODES, repeatsLabel, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
-  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type CronPreview, type GrantedSend, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
+  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_SEND_GRANT_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type CronPreview, type GrantedSend, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
 } from "../../lib/routines";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
@@ -559,11 +559,20 @@ function StartGrantSection({ task, removing, onRemove }: { task: Task; removing:
 }
 
 /** "Sends without asking" (#18642): the chats this task's own runs send text messages into without the card, each
- *  with Remove. Nothing when there are none: only Always allow on one of its runs' send cards adds one. */
+ *  with the service, the account when it is not the primary one and the computer its runs went to, and Remove where the
+ *  hub relays it (task_send_grant; an older hub has no route for it). Nothing when there are none: only Always allow on
+ *  one of its runs' send cards adds one. */
 function SendGrantSection({ task, removing, onRemove }: { task: Task; removing: string; onRemove: (key: string) => void }) {
+  const machines = useStore((s) => s.machines);
+  const canRemove = useStore((s) => hubHas(s.features, TASK_SEND_GRANT_FEATURE));
   const sends = grantedSends(task);
   if (!sends.length) return null;
   const chat = (s: GrantedSend) => s.chat_name || s.chat;
+  const detail = (s: GrantedSend) => [
+    t("assistant-taskeditor.send_grant_detail", { service: s.title || s.gate }),
+    s.account && t("assistant-taskeditor.send_grant_account", { account: s.account }),
+    s.machine && (machines.find((m) => m.id === s.machine)?.name ?? s.machine),
+  ].filter(Boolean).join(" · ");
   return (
     <section data-send-grant>
       <SectionTitle>{t("assistant-taskeditor.section_send_grant")}</SectionTitle>
@@ -573,23 +582,25 @@ function SendGrantSection({ task, removing, onRemove }: { task: Task; removing: 
             <Icon name="chat" size={14} className="shrink-0 text-ink-3" />
             <div className="min-w-0 flex-1">
               <div className="truncate text-meta text-ink" title={chat(s)}>{chat(s)}</div>
-              <div className="text-submeta text-ink-3">{t("assistant-taskeditor.send_grant_detail", { service: s.title || s.gate })}</div>
+              <div className="text-submeta text-ink-3">{detail(s)}</div>
             </div>
-            <Button
-              tone="quiet"
-              size="sm"
-              className="text-red enabled:hover:text-red pointer-coarse:min-h-11"
-              busy={removing === s.key}
-              disabled={!!removing}
-              aria-label={t("assistant-taskeditor.start_grant_remove_label", { place: chat(s) })}
-              onClick={() => onRemove(s.key)}
-            >
-              {t("assistant-taskeditor.start_grant_remove")}
-            </Button>
+            {canRemove && (
+              <Button
+                tone="quiet"
+                size="sm"
+                className="text-red enabled:hover:text-red pointer-coarse:min-h-11"
+                busy={removing === s.key}
+                disabled={!!removing}
+                aria-label={t("assistant-taskeditor.start_grant_remove_label", { place: chat(s) })}
+                onClick={() => onRemove(s.key)}
+              >
+                {t("assistant-taskeditor.start_grant_remove")}
+              </Button>
+            )}
           </div>
         ))}
       </div>
-      <p className={HINT}>{t("assistant-taskeditor.send_grant_note")}</p>
+      <p className={HINT}>{t("assistant-taskeditor.send_grant_note")}{canRemove ? "" : ` ${t("assistant-taskeditor.send_grant_update_hub")}`}</p>
     </section>
   );
 }

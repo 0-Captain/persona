@@ -65,6 +65,12 @@ extension Interaction {
         return sessionID != ""
     }
 
+    /// The manager names what Always keeps (`alwaysLabel`) on a card of Claude Code's or its own: that is not the
+    /// conversation's session rule (a routine's send grant, #18642; a computer's apps), so the choice is not "in Session".
+    var alwaysNamesItsScope: Bool {
+        agentName == nil && !(alwaysLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// The card's symbol: its kind's, a link for an MCP link.
     var symbol: String { kind == .elicitation && elicitation?.isURL == true ? Theme.Icon.link : kind.symbol }
 
@@ -1337,7 +1343,9 @@ struct PermissionForm: View {
             .accessibilityIdentifier("owner-approval-exact-reply")
         }
         if interaction.offersAlways {
-            Button("Always Allow in Session") {
+            // A card whose Always is not the conversation's (its manager names what it keeps: a routine's send grant,
+            // #18642, a computer's apps) is not "in Session".
+            Button(interaction.alwaysNamesItsScope ? String(localized: "Always Allow") : String(localized: "Always Allow in Session")) {
                 Task { await model.resolve(interaction, Resolution(allow: true, always: true)) }
             }
             // One line on every platform (button labels never wrap): large text or a narrow card shrinks it.
@@ -2453,7 +2461,10 @@ struct BUIPermissionForm: View {
         if let phrase = interaction.ownerApprovalPhrase {
             c.append(ApprovalQuestion.Choice(ownerApprovalReplyLabel(phrase)))
         }
-        if interaction.offersAlways { c.append(ApprovalQuestion.Choice(String(localized: "Always Allow in Session"), detail: interaction.alwaysScopeDetail)) }
+        if interaction.offersAlways {
+            let label = interaction.alwaysNamesItsScope ? String(localized: "Always Allow") : String(localized: "Always Allow in Session")
+            c.append(ApprovalQuestion.Choice(label, detail: interaction.alwaysScopeDetail))
+        }
         c.append(ApprovalQuestion.Choice(String(localized: "Deny")))
         return c
     }

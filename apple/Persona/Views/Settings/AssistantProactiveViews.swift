@@ -706,18 +706,30 @@ struct AssistantTaskEditor: View {
     }
 
     /// Sends without asking (#18642): the chats this task's own runs send text messages into without the card, each with
-    /// Remove. Not drawn while there are none: only Always Allow on one of its runs' send cards adds one.
+    /// the service, a non-primary account and the computer, and Remove where the hub relays it (`sendGrantFeature`: an
+    /// older hub has no route for it). Not drawn while there are none: only Always Allow on one of its runs' send cards
+    /// adds one.
+    private var canRemoveSendGrant: Bool { model.hubFeatures.contains(APIClient.sendGrantFeature) }
+
+    private func sendGrantDetail(_ send: APIClient.SendGrant.Send) -> String {
+        [String(localized: "Text messages through \(send.service)"),
+         send.account.map { String(localized: "account \($0) [Send Grant]") },
+         send.machine.map { TaskPlace.machineName($0) }].compactMap { $0 }.joined(separator: " · ")
+    }
+
     private func sendGrantSection(_ grant: APIClient.SendGrant) -> some View {
         Section {
             ForEach(grant.sends, id: \.key) { send in
                 HStack(spacing: Theme.Space.m) {
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         Text(send.place).font(Theme.Font.body).lineLimit(2).truncationMode(.middle)
-                        Text("Text messages through \(send.service)")
-                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(sendGrantDetail(send))
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                     Spacer(minLength: Theme.Space.s)
-                    if unsending == send.key {
+                    if !canRemoveSendGrant {
+                        EmptyView()
+                    } else if unsending == send.key {
                         ProgressView()
                     } else {
                         Button(role: .destructive) { Task { await removeSendGrant(send.key) } } label: {
@@ -732,7 +744,12 @@ struct AssistantTaskEditor: View {
         } header: {
             Text("Sends without asking")
         } footer: {
-            Text("Runs of this scheduled task post text messages to these chats without your OK, unless that run read mail, Inbox, web pages or other outside content. Replies, files and other chats still ask. Changing its instructions or where it runs clears this list.")
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text("Runs of this scheduled task post text messages to these chats without your OK, unless that run read mail, Inbox, web pages or other outside content. Replies, files and other chats still ask. Changing its instructions or where it runs clears this list.")
+                if !canRemoveSendGrant {
+                    Text("Update the hub to remove one here; changing the instructions also clears the list.")
+                }
+            }
         }
     }
 

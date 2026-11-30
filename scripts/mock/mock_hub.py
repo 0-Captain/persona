@@ -65,6 +65,7 @@ def features():
                 ["sessions_side_fold"] if SIDE_FOLD else []) + (
                 mock_preview.features() if globals().get("preview_route") else (["preview"] if os.environ.get("MOCK_PREVIEW") else [])) + (
                 ["task_cron"] if os.environ.get("MOCK_CRON") == "1" else []) + (
+                ["task_send_grant"] if os.environ.get("MOCK_SEND_GRANT") == "1" else []) + (
                 [] if os.environ.get("MOCK_TODO_SEEN") == "off" else ["todo_seen"]) + (
                 ([] if os.environ.get("MOCK_LOOK_UPLOADS") == "off" else
                  ["look_uploads"] if os.environ.get("MOCK_LOOK_UPLOADS") == "basic" else
@@ -2628,16 +2629,19 @@ if os.environ.get("MOCK_CRON") == "1":
 
 # MOCK_SEND_GRANT=1 (#18642, docs/assistant/unified-entry.md "A scheduled task's own send grant"): the weekly report runs
 # in full access and may send text messages into two chats without the card (one named, one by its id only); the
-# routine page lists them with Remove (DELETE …/send-grant, body {"key"} or none for all).
+# routine page lists them (the second as account 2) with Remove (DELETE …/send-grant, body {"key"} or none for all, feature
+# task_send_grant).
 if os.environ.get("MOCK_SEND_GRANT") == "1":
     for _t in SCHEDULE:
         if _t["id"] == "rt_weekly":
             _t["permission_mode"] = "bypassPermissions"
             _t["send_grant"] = {"basis": "mock", "granted_at": ago(days=3), "sends": [
-                {"key": "ol||POST /conversations/oc_team/messages", "gate": "ol", "chat": "oc_team",
-                 "route": "POST /conversations/oc_team/messages", "chat_name": "产品周会群", "title": "飞书", "granted_at": ago(days=3)},
-                {"key": "ol||POST /conversations/oc_7f3a91/messages", "gate": "ol", "chat": "oc_7f3a91",
-                 "route": "POST /conversations/oc_7f3a91/messages", "title": "飞书", "granted_at": ago(days=1)}]}
+                {"key": "server|lark-ext|ol||POST /conversations/oc_team/messages", "machine": "server", "plugin": "lark-ext",
+                 "gate": "ol", "chat": "oc_team", "route": "POST /conversations/oc_team/messages", "chat_name": "产品周会群",
+                 "title": "飞书", "granted_at": ago(days=3)},
+                {"key": "server|lark-ext|ol|2|POST /conversations/oc_7f3a91/messages", "machine": "server", "plugin": "lark-ext",
+                 "gate": "ol", "account": "2", "chat": "oc_7f3a91", "route": "POST /conversations/oc_7f3a91/messages",
+                 "title": "飞书", "granted_at": ago(days=1)}]}
 
 
 def save_task(old, new):
