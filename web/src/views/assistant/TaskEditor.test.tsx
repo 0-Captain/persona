@@ -294,12 +294,16 @@ describe("the send grant on an older hub, with an account and a computer", () =>
     ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
     id: "t1", title: "周会提醒", prompt: "往团队群里发周会提醒", time: "09:00", permission_mode: "bypassPermissions",
     send_grant: { sends: [{ key: "m1|ext|ex|2|POST /conversations/oc_a/messages", machine: "m1", plugin: "ext", gate: "ex", account: "2",
-      chat: "oc_a", route: "POST /conversations/oc_a/messages", chat_name: "团队群", title: "飞书" }] }, // i18n-ignore
+      chat: "oc_a", route: "POST /conversations/oc_a/messages", chat_name: "团队群", title: "飞书" }, // i18n-ignore
+    // written for a card whose answer has not ended: not in force, never listed (#18642 review 3)
+    { key: "m1|ext|ex||POST /conversations/oc_p/messages", machine: "m1", gate: "ex", chat: "oc_p",
+      route: "POST /conversations/oc_p/messages", pending: "m1|s|ix|1|toolu" }] },
   };
 
   it("names the account and the computer, and offers no Remove the hub cannot relay", async () => {
     Object.assign(getState(), { features: ["task_cron"], machines: [{ id: "m1", name: "工作机" }] });
     await open(task);
+    expect(dialog().querySelectorAll("[data-send-grant-chat]")).toHaveLength(1);
     const row = dialog().querySelector<HTMLElement>("[data-send-grant-chat]")!;
     expect(row.textContent).toBe("团队群通过飞书发送文字消息 · 账号 2 · 工作机");
     expect(row.querySelector("button")).toBeNull();

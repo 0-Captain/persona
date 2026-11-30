@@ -91,6 +91,7 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 			return errRoutineSendStale // another occurrence under this id
 		}
 		if p.prepared.clarified || p.prepared.caller.Err() == nil {
+			grant.pending = true // not in force until this claim ends in an applied allow (commitRoutineGrant)
 			reservation := &clarifyAttempt{done: make(chan struct{})}
 			p.prepared.attempt = reservation
 			s.fleet.mu.Unlock()

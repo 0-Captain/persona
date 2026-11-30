@@ -142,10 +142,12 @@ export interface GrantedSend {
   chat_name?: string;
   title?: string;
   granted_at?: string;
+  /** Written for a card occurrence whose answer has not ended yet: not in force, never listed. */
+  pending?: string;
 }
 
 export function grantedSends(task: Pick<Task, "send_grant">): GrantedSend[] {
-  return (task.send_grant?.sends ?? []).filter((s) => s && typeof s.key === "string" && s.key && typeof s.chat === "string" && s.chat);
+  return (task.send_grant?.sends ?? []).filter((s) => s && !s.pending && typeof s.key === "string" && s.key && typeof s.chat === "string" && s.chat);
 }
 
 export interface StartGrant {

@@ -437,7 +437,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if inSendRound && s.routineSendGrant(ctx, ix, sendRound) {
 		yes := true
 		r := proto.Resolution{Allow: &yes, Always: true, Remembered: true, RoutineGranted: true}
-		s.dropSendOffer(ix.ID) // answered here: nothing to keep
+		s.dropSendOfferFor(ix) // answered here: this occurrence's offer, if any, has nothing to keep
 		s.logf("[%s] %s allowed: task %s's send grant", ix.MachineID, ix.ToolName, sendRound.ID)
 		if ix.Resumable {
 			if err := s.checkRememberedInteractionOccurrence(ctx, ix); err != nil {
@@ -547,15 +547,6 @@ func (s *Service) waitInteractionReadyResult(ctx context.Context, ix proto.Inter
 }
 
 func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Interaction, prepared *preparedApproval, registered func(*pending)) (proto.Resolution, error) {
-	if hook := registeredHook(ctx); hook != nil { // a send card's offer, noted only for the occurrence admitted
-		ready := registered
-		registered = func(p *pending) {
-			hook(p)
-			if ready != nil {
-				ready(p)
-			}
-		}
-	}
 	// The node may send its first request while FleetUp is still restoring the last manager's cards.
 	// Do not let that recovery cancel a card this process is about to persist.
 	if s.fleetOn() {
@@ -784,6 +775,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			}
 		}
 		m[ix.ID] = p
+		if admit := admittedHook(ctx); admit != nil {
+			admit(p) // a send card's offer, installed with the occurrence admitted, before anyone can answer it
+		}
 		s.fleet.mu.Unlock()
 		releaseAdmission()
 		break

@@ -2200,7 +2200,9 @@ nonisolated struct APIClient: Sendable {
             /// grant covers that computer's runs only.
             var account: String?
             var machine: String?
-            enum CodingKeys: String, CodingKey { case key, gate, chat, chatName = "chat_name", title, account, machine }
+            /// Written for a card whose answer has not ended yet: not in force, never listed (dropped as decoded).
+            var pending: String?
+            enum CodingKeys: String, CodingKey { case key, gate, chat, chatName = "chat_name", title, account, machine, pending }
             init(key: String, gate: String, chat: String, chatName: String? = nil, title: String? = nil, account: String? = nil, machine: String? = nil) {
                 self.key = key; self.gate = gate; self.chat = chat; self.chatName = chatName; self.title = title
                 self.account = account; self.machine = machine
@@ -2210,6 +2212,7 @@ nonisolated struct APIClient: Sendable {
                 func text(_ k: CodingKeys) -> String? { (try? c.decodeIfPresent(String.self, forKey: k)).flatMap { $0?.isEmpty == false ? $0 : nil } }
                 key = text(.key) ?? ""; gate = text(.gate) ?? ""; chat = text(.chat) ?? ""
                 chatName = text(.chatName); title = text(.title); account = text(.account); machine = text(.machine)
+                pending = text(.pending)
             }
             /// The chat as the page names it: its name when the card had one, else its id.
             var place: String { chatName ?? chat }
@@ -2221,7 +2224,7 @@ nonisolated struct APIClient: Sendable {
         enum CodingKeys: String, CodingKey { case sends, grantedAt = "granted_at" }
 
         init(sends: [Send], grantedAt: Date? = nil) {
-            self.sends = sends.filter { !$0.key.isEmpty && !$0.chat.isEmpty }
+            self.sends = sends.filter { !$0.key.isEmpty && !$0.chat.isEmpty && $0.pending == nil }
             self.grantedAt = grantedAt
         }
         init(from d: Decoder) throws {

@@ -411,6 +411,8 @@ type schedule struct {
 	// sendOffers: by card, the scheduled task whose round raised a send card that offers its send grant
 	// (schedule_send_grant.go noteSendOffer); in memory only: after a hub restart such a card's Always allows once.
 	sendOffers map[string]sendOffer
+	// offersMu guards sendOffers alone: a leaf lock, taken also under fleet.mu when a card is admitted.
+	offersMu sync.Mutex
 	// deletedBy: by deleted task, the conversation whose cancel_followup / delete_routine deleted it, and when
 	// (deleteTaskFrom). That conversation's run asking for the task again is its own call, not the run bringing back
 	// what the user or another conversation deleted (scheduleOwn, #9090). Kept for runWatchTimeout, in memory only:
@@ -550,7 +552,15 @@ func (s *Service) loadSchedule(ctx context.Context) *schedule {
 		s.logf("load schedule failure notices: %v", err)
 	}
 	failureNotices.init()
+	// A send grant's pending entries were written for card occurrences of an earlier process: none can be answered now,
+	// so none ever comes into force (schedule_send_grant.go). Dropped here; saved with the next write if not now.
+	pendingDropped := dropPendingSendGrants(tasks)
 	sc.tasks, sc.runs, sc.briefFallbacks, sc.failureNotices, sc.loaded = tasks, runs, briefFallbacks, failureNotices, true
+	if pendingDropped {
+		if err := s.saveLocked(sc, slices.Clone(sc.tasks)); err != nil {
+			s.logf("schedule: drop pending send grants: %v", err)
+		}
+	}
 	upgraded := slices.Clone(sc.tasks)
 	if upgradeDefaultRoutines(upgraded) {
 		if err := s.saveLocked(sc, upgraded); err == nil {

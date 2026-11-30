@@ -620,6 +620,38 @@ func TestRoutineSendWaitsBrieflyForItsOwnCall(t *testing.T) {
 			t.Fatalf("the card waited %v for a call that never came", waited)
 		}
 	})
+	// Review 3: one wall-clock deadline holds the whole wait, reads included: slow reads that never show the call
+	// still give the card within about the deadline (it took about 1.9 s with 250 ms reads before).
+	t.Run("slow reads", func(t *testing.T) {
+		g := newSendFixture(t, postTask())
+		grantOnce(t, g)
+		machine, session := g.sendRound("post", "oc_team")
+		g.mu.Lock()
+		g.before = func(int) []proto.Item {
+			time.Sleep(250 * time.Millisecond)
+			g.grantFixture.mu.Lock()
+			defer g.grantFixture.mu.Unlock()
+			return slices.Clone(g.items[:len(g.items)-1])
+		}
+		g.mu.Unlock()
+		started := time.Now()
+		ix := sendCard("ix_slow", machine, session, "oc_team")
+		out := make(chan proto.Resolution, 1)
+		go func() { res, _ := g.s.nodeInteraction(context.Background(), ix); out <- res }()
+		for !slices.ContainsFunc(g.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == ix.ID }) {
+			if time.Since(started) > 5*time.Second {
+				t.Fatal("the card never showed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if waited := time.Since(started); waited > 1100*time.Millisecond {
+			t.Fatalf("the card showed after %v: the wait is not bounded as a whole", waited)
+		}
+		if err := g.s.resolveApproved(ownerAnswer(), ix.ID, proto.Resolution{Allow: &no}, nil); err != nil {
+			t.Fatal(err)
+		}
+		<-out
+	})
 	t.Run("a read not acknowledged as strict", func(t *testing.T) {
 		g := newSendFixture(t, postTask())
 		grantOnce(t, g)
@@ -712,5 +744,179 @@ func TestRoutineSendGrantOnAPreparedCard(t *testing.T) {
 				t.Fatalf("a waiting caller: %+v, grant %+v", got, task.SendGrant)
 			}
 		})
+	}
+}
+
+// failingTasksStore is the fleet harness's store that runs after on the first saved task list (an owner's pending
+// grant written under its prepared card's reservation), and then fails every later task-list write while failing.
+type failingTasksStore struct {
+	*fleetMem
+	mu      sync.Mutex
+	after   func()
+	fired   bool
+	failing bool
+}
+
+func (f *failingTasksStore) PutSetting(ctx context.Context, key string, v any) error {
+	f.mu.Lock()
+	failing := f.failing && key == tasksKey
+	f.mu.Unlock()
+	if failing {
+		return errors.New("synthetic task store outage")
+	}
+	err := f.fleetMem.PutSetting(ctx, key, v)
+	f.mu.Lock()
+	run := err == nil && key == tasksKey && !f.fired && f.after != nil
+	if run {
+		f.fired = true
+	}
+	f.mu.Unlock()
+	if run {
+		f.after()
+	}
+	return err
+}
+
+func (f *failingTasksStore) setFailing(on bool) {
+	f.mu.Lock()
+	f.failing = on
+	f.mu.Unlock()
+}
+
+// storedTasks reads the task list as the store has it.
+func storedTasks(t *testing.T, st Store) []Task {
+	t.Helper()
+	var tasks []Task
+	if _, err := st.Setting(context.Background(), tasksKey, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	return tasks
+}
+
+// Review 3, blocker 1: on a prepared card the owner's Always is written pending, bound to the card's occurrence, and
+// is never in force until that occurrence's claim ends in an applied allow. Here the original caller goes away right
+// after the pending write and the store then fails, so the rollback cannot drop it: what is left is still not in force,
+// and a manager started again on the same store drops it.
+func TestPendingRoutineSendGrantIsNeverInForce(t *testing.T) {
+	f := newFakeHub()
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	st := &failingTasksStore{fleetMem: newFleetMem()}
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+	ft := &fleetTest{t: t, s: s, d: d, f: f, st: st.fleetMem}
+	preparedTestConversation(ft)
+	f.setHello(func(h *Hello) { h.SendGrantRevoke = true })
+	setTasks(s, postTask())
+	sends := []proto.RoutineSend{{Plugin: "chat-ext", Gate: "ex", Chat: "oc_team", Route: proto.RoutineSendRoute("oc_team")}}
+	ix := detachedTestCard("ix_pending")
+	ix.ToolUseID, ix.RoutineSends = "toolu_oc_team", sends
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan proto.Resolution, 1)
+	go func() { res, _ := s.nodeInteraction(ctx, ix); done <- res }()
+	ft.waitPending(1)
+	task, _ := taskByID(s, "post")
+	kept := true
+	s.fleet.mu.Lock()
+	p := s.fleet.interactions[ix.ID]
+	p.ix.AlwaysHonored, p.ix.AlwaysLabel = &kept, "from now on…"
+	shownIx := p.ix
+	s.fleet.mu.Unlock()
+	s.noteSendOffer(ix.ID, sendOffer{task: "post", basis: task.grantBasis(), ix: shownIx, at: time.Now()})
+	st.mu.Lock()
+	st.after = func() {
+		cancel()            // the caller goes away between the write and the claim
+		st.setFailing(true) // and the store is down for the rollback
+	}
+	st.mu.Unlock()
+
+	_ = s.resolveApproved(ownerAnswer(), ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
+	select {
+	case got := <-done:
+		if got.Allow != nil && *got.Allow {
+			t.Fatalf("the gone caller was allowed: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not return")
+	}
+	for _, tk := range storedTasks(t, st) {
+		if tk.ID == "post" && sendGrantCovers(tk.SendGrant, "mac", sends) {
+			t.Fatalf("a grant whose claim ended without an allow is in force in the store: %+v", tk.SendGrant)
+		}
+	}
+	if live, _ := taskByID(s, "post"); sendGrantCovers(live.liveSendGrant(), "mac", sends) {
+		t.Fatalf("a grant whose claim ended without an allow is in force: %+v", live.SendGrant)
+	}
+
+	// Started again on the same store: the pending entry is dropped, as after a crash between write and claim.
+	st.setFailing(false)
+	again := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+	if tk, _ := taskByID(again, "post"); tk.SendGrant != nil {
+		t.Fatalf("a restarted manager kept a pending grant: %+v", tk.SendGrant)
+	}
+	for _, tk := range storedTasks(t, st) {
+		if tk.ID == "post" && tk.SendGrant != nil {
+			t.Fatalf("the pending grant was not dropped from the store: %+v", tk.SendGrant)
+		}
+	}
+}
+
+// Review 3, blocker 1: a pending entry written for one occurrence is dropped by that occurrence, never by key, so a
+// grant of the same chat put in force by another answer meanwhile stays. And a pending entry left by a crashed
+// occurrence is never in force and goes when a manager loads the schedule again.
+func TestPendingRoutineSendGrantIsDroppedByOccurrence(t *testing.T) {
+	g := newSendFixture(t, postTask())
+	task, _ := taskByID(g.s, "post")
+	offer := sendOffer{task: "post", basis: task.grantBasis()}
+	first := sendCard("ix_first_occurrence", "server", "s9", "oc_team")
+	if err := g.s.grantRoutineSends(context.Background(), offer, first, occurrenceRef(first)); err != nil {
+		t.Fatal(err)
+	}
+	if tk, _ := taskByID(g.s, "post"); sendGrantCovers(tk.liveSendGrant(), "server", first.RoutineSends) {
+		t.Fatalf("a pending entry is in force: %+v", tk.SendGrant)
+	}
+	second := sendCard("ix_second_occurrence", "server", "s9", "oc_team") // another answer's, in force at once
+	if err := g.s.grantRoutineSends(context.Background(), offer, second, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.s.settlePendingSendGrant("post", occurrenceRef(first), false); err != nil {
+		t.Fatal(err)
+	}
+	tk, _ := taskByID(g.s, "post")
+	if !sendGrantCovers(tk.liveSendGrant(), "server", second.RoutineSends) || len(tk.SendGrant.Sends) != 1 || tk.SendGrant.Sends[0].Pending != "" {
+		t.Fatalf("dropping one occurrence's pending entry touched the grant in force: %+v", tk.SendGrant)
+	}
+	// A pending entry of a new chat, written for an occurrence that crashed before its claim.
+	crashed := sendCard("ix_crashed", "server", "s9", "oc_new")
+	if err := g.s.grantRoutineSends(context.Background(), offer, crashed, occurrenceRef(crashed)); err != nil {
+		t.Fatal(err)
+	}
+	if tk, _ := taskByID(g.s, "post"); sendGrantCovers(tk.liveSendGrant(), "server", crashed.RoutineSends) {
+		t.Fatalf("a pending entry is in force: %+v", tk.SendGrant)
+	}
+	again := newServiceOn(t, g.f, g.s.store())
+	if tk, _ := taskByID(again, "post"); tk.SendGrant == nil || len(tk.SendGrant.Sends) != 1 || tk.SendGrant.Sends[0].Chat != "oc_team" {
+		t.Fatalf("after a restart: %+v", tk.SendGrant)
+	}
+}
+
+// Review 3: the auto-granted path drops only its own occurrence's offer. Another occurrence under the shown card's id
+// that the grant covers is let through without touching the shown card's offer, whose Always still works.
+func TestAutoGrantKeepsAnotherOccurrencesOffer(t *testing.T) {
+	g := newSendFixture(t, postTask())
+	grantOnce(t, g) // oc_team in force
+	machine, session := g.sendRound("post", "oc_other")
+	card := shown(t, g.s, sendCard("ix_shared", machine, session, "oc_other"))
+	g.grantFixture.mu.Lock()
+	g.items[len(g.items)-1] = bashUse("toolu_oc_team", sendCommand("oc_team"))
+	g.grantFixture.mu.Unlock()
+	covered := sendCard("ix_shared", machine, session, "oc_team")
+	covered.CreatedAt = card.ix.CreatedAt.Add(time.Second)
+	if got := answeredAtOnce(t, g.s, covered); !got.RoutineGranted {
+		t.Fatalf("the covered occurrence: %+v", got)
+	}
+	card.answer(proto.Resolution{Allow: &yes, Always: true})
+	if task, _ := taskByID(g.s, "post"); !sendGrantCovers(task.liveSendGrant(), machine, card.ix.RoutineSends) {
+		t.Fatalf("the shown card's Always after another occurrence was let through: %+v", task.SendGrant)
 	}
 }

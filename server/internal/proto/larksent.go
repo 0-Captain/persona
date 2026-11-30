@@ -79,6 +79,10 @@ type GrantedSend struct {
 	ChatName  string    `json:"chat_name,omitempty"`
 	Title     string    `json:"title,omitempty"`
 	GrantedAt time.Time `json:"granted_at"`
+	// Pending names the card occurrence a not-yet-final entry was written for (an owner's Always on a prepared card,
+	// before its claim ended): such an entry is never in force, is turned into a real one only with that occurrence's
+	// applied allow, and is dropped otherwise or when the manager starts again. The apps do not list it.
+	Pending string `json:"pending,omitempty"`
 }
 
 // agentAPIWriteGETRoutes are the GET/HEAD routes that mint or hand out

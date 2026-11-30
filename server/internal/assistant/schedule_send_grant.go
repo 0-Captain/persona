@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,12 +29,14 @@ import (
 //     one extension. A gate the node does not proxy keeps the per-send card with Allow once only;
 //   - only behind a hub that can relay the grant's removal (Hello.SendGrantRevoke) is one offered, created or used;
 //   - on such a card in a round of the task (sendRound: its own round, eligible, a Claude Code conversation of the
-//     node's own, and the hook's call already in the transcript within hookCallWait) the card's Always is offered as
-//     this task's (offerSendGrant), noted once this occurrence is admitted (noteSendOfferOn);
+//     node's own, and the hook's call already in the transcript within hookCallDeadline) the card's Always is offered
+//     as this task's (offerSendGrant), installed as this occurrence is admitted (noteSendOfferOn);
 //   - the owner's own Always (devicewire.IsOwnerAnswer) is checked before any claim (routineSendIntent) and written by
-//     the claim that wins the card (persistRoutineGrant): under p.persisting on an ordinary card, under a reservation on
-//     a prepared one, taken back out when that claim does not end in an applied allow. A person's Always that cannot be
-//     kept is refused with its reason (403 / 409) and the card stays;
+//     the claim that wins the card (persistRoutineGrant): under p.persisting on an ordinary card; on a prepared one,
+//     under a reservation and pending (GrantedSend.Pending: bound to the occurrence, never in force), put in force only
+//     with that claim's applied allow and dropped by occurrence otherwise; pending entries left by a failed drop or a
+//     crash are never in force and go when the schedule is loaded. A person's Always that cannot be kept is refused with
+//     its reason (403 / 409) and the card stays;
 //   - a later card is answered by the manager itself (routineSendGrant) only when the grant has every send it names on
 //     this computer and the round is clean up to this very call, read strictly and acknowledged (cleanRoundTo).
 
@@ -65,7 +68,7 @@ func sendGrantCovers(g *proto.RoutineSendGrant, machine string, sends []proto.Ro
 	}
 	for _, want := range sends {
 		if !slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool {
-			return have.Key == grantedSendKey(machine, want) && have.Machine == machine && have.Route == want.Route
+			return have.Pending == "" && have.Key == grantedSendKey(machine, want) && have.Machine == machine && have.Route == want.Route
 		}) {
 			return false
 		}
@@ -120,45 +123,43 @@ func (s *Service) sendRound(ctx context.Context, ix proto.Interaction) (Task, bo
 	return t, true
 }
 
-// hookCallWait bounds how long a send card waits for its own Bash call to reach the transcript: Claude Code may run
-// the hook a little before it writes the call (#18642 review). Past it the card asks; an earlier call never stands in.
-var hookCallWait = []time.Duration{0, 60 * time.Millisecond, 120 * time.Millisecond, 200 * time.Millisecond, 250 * time.Millisecond}
+// hookCallDeadline bounds, in wall-clock time, the whole wait of a send card for its own Bash call to reach the
+// transcript, reads included: Claude Code may run the hook a little before it writes the call (#18642 review). Past
+// it the card asks; an earlier call never stands in.
+var hookCallDeadline = 600 * time.Millisecond
 
-// awaitHookCall: a strict read of ix's conversation, acknowledged as one, ends with ix's own Bash call (by the hook's
-// tool-use id), within hookCallWait. A read that fails or is not acknowledged ends the wait.
+// hookCallPoll is the pause between reads while waiting.
+const hookCallPoll = 60 * time.Millisecond
+
+// awaitHookCall: within hookCallDeadline, a strict read of ix's conversation, acknowledged as one, ends with ix's own
+// Bash call (by the hook's tool-use id). A read that fails or is not acknowledged is tried again until the deadline.
 func (s *Service) awaitHookCall(ctx context.Context, ix proto.Interaction) bool {
 	if ix.ToolUseID == "" || bashCommand(ix.ToolInput) == "" {
 		return false
 	}
-	for _, d := range hookCallWait {
-		if d > 0 {
-			select {
-			case <-ctx.Done():
-				return false
-			case <-time.After(d):
-			}
-		}
-		items, acknowledged := s.strictRoundItems(ctx, ix.MachineID, ix.SessionID)
-		if !acknowledged {
-			return false
-		}
-		if len(items) > 0 && hookCall(ix)(items[len(items)-1]) {
+	ctx, cancel := context.WithTimeout(ctx, hookCallDeadline)
+	defer cancel()
+	for {
+		if items, acknowledged := s.strictRoundItems(ctx, ix.MachineID, ix.SessionID); acknowledged &&
+			len(items) > 0 && hookCall(ix)(items[len(items)-1]) {
 			return true
 		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(hookCallPoll):
+		}
 	}
-	return false
 }
 
-// strictRoundItems reads the last turns of session afresh: acknowledged only when the node says it read the transcript
-// itself (strict_read), not a cache or a page someone else served.
+// strictRoundItems reads the last turns of session afresh, within ctx: acknowledged only when the node says it read
+// the transcript itself (strict_read), not a cache or a page someone else served.
 func (s *Service) strictRoundItems(ctx context.Context, machine, session string) ([]proto.Item, bool) {
 	var res struct {
 		Items  []proto.Item `json:"items"`
 		Strict bool         `json:"strict_read"`
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 10, "strict_read": true}, &res); err != nil {
+	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 10, "strict_read": true}, &res); err != nil {
 		return nil, false
 	}
 	return res.Items, res.Strict
@@ -203,23 +204,22 @@ func (s *Service) offerSendGrant(ctx context.Context, ix *proto.Interaction, rou
 	return sendOffer{task: round.ID, basis: round.runGrantBasis, ix: offered, at: time.Now()}
 }
 
-type registeredHookKey struct{}
+type admittedHookKey struct{}
 
-// noteSendOfferOn returns ctx with offer noted when the card it was made for is the one admitted under its id: a
-// duplicate occurrence admission refuses (or one that resumes another) notes nothing (waitRegisteredInteraction).
+// noteSendOfferOn returns ctx with offer noted as part of admitting the card it was made for (waitRegisteredInteraction
+// calls it under fleet.mu as the card enters the pending map, before anyone can read or answer it): a duplicate
+// occurrence admission refuses, or one that resumes another, notes nothing.
 func (s *Service) noteSendOfferOn(ctx context.Context, offer sendOffer) context.Context {
-	return context.WithValue(ctx, registeredHookKey{}, func(p *pending) {
-		s.fleet.mu.Lock()
-		admitted := !p.claimed && sameSendCard(p.ix, offer.ix)
-		s.fleet.mu.Unlock()
-		if admitted {
-			s.noteSendOffer(offer.ix.ID, offer)
+	return context.WithValue(ctx, admittedHookKey{}, func(p *pending) {
+		if !p.claimed && sameSendCard(p.ix, offer.ix) {
+			s.noteSendOffer(offer.ix.ID, offer) // offersMu only: a leaf lock under fleet.mu
 		}
 	})
 }
 
-func registeredHook(ctx context.Context) func(*pending) {
-	h, _ := ctx.Value(registeredHookKey{}).(func(*pending))
+// admittedHook is the hook to run, under fleet.mu, on the pending entry admitted for ctx's card.
+func admittedHook(ctx context.Context) func(*pending) {
+	h, _ := ctx.Value(admittedHookKey{}).(func(*pending))
 	return h
 }
 
@@ -255,8 +255,8 @@ func (s *Service) noteSendOffer(id string, offer sendOffer) {
 	if id == "" {
 		return
 	}
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
+	s.sched.offersMu.Lock()
+	defer s.sched.offersMu.Unlock()
 	if s.sched.sendOffers == nil {
 		s.sched.sendOffers = map[string]sendOffer{}
 	}
@@ -271,9 +271,9 @@ func (s *Service) noteSendOffer(id string, offer sendOffer) {
 // sendOfferFor is the offer made for ix as the apps were shown it: the same occurrence of the card naming the same
 // sends.
 func (s *Service) sendOfferFor(ix proto.Interaction) (sendOffer, bool) {
-	s.sched.mu.Lock()
+	s.sched.offersMu.Lock()
 	o, ok := s.sched.sendOffers[ix.ID]
-	s.sched.mu.Unlock()
+	s.sched.offersMu.Unlock()
 	if !ok || time.Since(o.at) > roundTTL || !sameSendCard(o.ix, ix) {
 		return sendOffer{}, false
 	}
@@ -289,9 +289,18 @@ func sameSendCard(a, b proto.Interaction) bool {
 }
 
 func (s *Service) dropSendOffer(id string) {
-	s.sched.mu.Lock()
+	s.sched.offersMu.Lock()
 	delete(s.sched.sendOffers, id)
-	s.sched.mu.Unlock()
+	s.sched.offersMu.Unlock()
+}
+
+// dropSendOfferFor drops the offer kept under ix's id only when it is ix's own occurrence's.
+func (s *Service) dropSendOfferFor(ix proto.Interaction) {
+	s.sched.offersMu.Lock()
+	if o, ok := s.sched.sendOffers[ix.ID]; ok && sameSendCard(o.ix, ix) {
+		delete(s.sched.sendOffers, ix.ID)
+	}
+	s.sched.offersMu.Unlock()
 }
 
 // routineGrant is the owner's Always on a card that offers a scheduled task's send grant, checked before the card is
@@ -301,9 +310,15 @@ func (s *Service) dropSendOffer(id string) {
 type routineGrant struct {
 	offer sendOffer
 	ix    proto.Interaction
-	added []string
-	// written: the grant was saved for this answer; committed: the claim ended in the allow it was given with.
+	// pending: written not yet in force, under the occurrence's ref (a prepared card, approval_resolve.go); written:
+	// saved for this answer; committed: the claim ended in the allow it was given with.
+	pending            bool
 	written, committed bool
+}
+
+// occurrenceRef names one occurrence of a send card: what a pending grant entry is bound to (GrantedSend.Pending).
+func occurrenceRef(ix proto.Interaction) string {
+	return ix.MachineID + "|" + ix.SessionID + "|" + ix.ID + "|" + strconv.FormatInt(ix.CreatedAt.UnixNano(), 10) + "|" + ix.ToolUseID
 }
 
 // routineSendIntent checks an answer to card id before any claim: a person's Always on a card naming routine sends is
@@ -337,38 +352,113 @@ func (s *Service) routineSendIntent(ctx context.Context, id string, r proto.Reso
 	return r, &routineGrant{offer: offer, ix: ix}, nil
 }
 
-// persistRoutineGrant writes g, for the claim that won its card. Its error leaves nothing written.
+// persistRoutineGrant writes g, for the claim that won its card (ordinary) or, pending, for the claim about to be
+// made (prepared). Its error leaves nothing written.
 func (s *Service) persistRoutineGrant(ctx context.Context, g *routineGrant) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
 	defer cancel()
-	added, err := s.grantRoutineSends(ctx, g.offer, g.ix)
-	if err != nil {
+	pending := ""
+	if g.pending {
+		pending = occurrenceRef(g.ix)
+	}
+	if err := s.grantRoutineSends(ctx, g.offer, g.ix, pending); err != nil {
 		return err
 	}
-	g.added, g.written = added, true
+	g.written = true
 	return nil
 }
 
-// commitRoutineGrant ends g's offer once its claim ended in the allow it was given with.
+// commitRoutineGrant ends g's offer once its claim ended in the allow it was given with; a pending grant is put in
+// force then. A failed activation leaves it pending, never in force (the next run asks again).
 func (s *Service) commitRoutineGrant(g *routineGrant) {
 	g.committed = true
-	s.dropSendOffer(g.ix.ID)
-}
-
-// rollbackRoutineGrant takes out what g added when the claim it was written for did not end in an allow (the caller
-// went away, the card expired meanwhile, the operation was not applied).
-func (s *Service) rollbackRoutineGrant(g *routineGrant) {
-	if g == nil || len(g.added) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
-	defer cancel()
-	for _, key := range g.added {
-		if _, err := s.revokeSendGrant(ctx, g.offer.task, key); err != nil {
-			s.logf("send grant: task %s: roll back %s: %v", g.offer.task, key, err)
+	s.dropSendOfferFor(g.ix)
+	if g.pending && g.written {
+		if err := s.settlePendingSendGrant(g.offer.task, occurrenceRef(g.ix), true); err != nil {
+			s.logf("send grant: task %s: put in force: %v", g.offer.task, err)
 		}
 	}
-	g.added = nil
+}
+
+// rollbackRoutineGrant drops what g wrote pending when the claim it was written for did not end in an allow (the
+// caller went away, the card ended meanwhile, the operation was not applied): by its occurrence, never by key, so a
+// later approval of the same chat stays. A failed drop leaves the entries pending: never in force, and dropped when
+// the manager next loads the schedule.
+func (s *Service) rollbackRoutineGrant(g *routineGrant) {
+	if g == nil || !g.written || !g.pending {
+		return
+	}
+	if err := s.settlePendingSendGrant(g.offer.task, occurrenceRef(g.ix), false); err != nil {
+		s.logf("send grant: task %s: drop the pending entries of %s: %v", g.offer.task, g.ix.ID, err)
+	}
+	g.written = false
+}
+
+// settlePendingSendGrant puts task's entries pending for occurrence ref in force (activate) or drops them.
+func (s *Service) settlePendingSendGrant(task, ref string, activate bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
+	defer cancel()
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		return err
+	}
+	i := sc.indexLocked(task)
+	if i < 0 || sc.tasks[i].SendGrant == nil {
+		sc.mu.Unlock()
+		return nil
+	}
+	tasks := slices.Clone(sc.tasks)
+	cp := *tasks[i].SendGrant
+	var sends []proto.GrantedSend
+	changed := false
+	for _, have := range cp.Sends {
+		if have.Pending != ref {
+			sends = append(sends, have)
+			continue
+		}
+		changed = true
+		if !activate || slices.ContainsFunc(cp.Sends, func(o proto.GrantedSend) bool { return o.Pending == "" && o.Key == have.Key }) {
+			continue // dropped, or already in force from another answer
+		}
+		have.Pending = ""
+		sends = append(sends, have)
+	}
+	if !changed {
+		sc.mu.Unlock()
+		return nil
+	}
+	cp.Sends = sends
+	tasks[i].SendGrant = &cp
+	if len(sends) == 0 {
+		tasks[i].SendGrant = nil
+	}
+	err = s.saveLocked(sc, tasks)
+	sc.mu.Unlock() // before broadcastSchedule, which reads the schedule
+	if err != nil {
+		return err
+	}
+	s.broadcastSchedule()
+	return nil
+}
+
+// dropPendingSendGrants takes every pending entry out of tasks (in place): run when the schedule is loaded, where no
+// occurrence they were written for can still be answered. True when it changed anything.
+func dropPendingSendGrants(tasks []Task) bool {
+	changed := false
+	for i := range tasks {
+		g := tasks[i].SendGrant
+		if g == nil || !slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Pending != "" }) {
+			continue
+		}
+		cp := *g
+		cp.Sends = slices.DeleteFunc(slices.Clone(g.Sends), func(have proto.GrantedSend) bool { return have.Pending != "" })
+		tasks[i].SendGrant = &cp
+		if len(cp.Sends) == 0 {
+			tasks[i].SendGrant = nil
+		}
+		changed = true
+	}
+	return changed
 }
 
 // finishRoutineGrantClaim ends an ordinary card's claim held while g was written: a failed write releases the claim,
@@ -391,26 +481,26 @@ func (s *Service) finishRoutineGrantClaim(p *pending, err error) error {
 // grantRoutineSends adds the sends ix names, on its computer, to offer's task's send grant, while the task is still what
 // the round ran under and the hub can relay the grant's removal. It returns the keys it added; errRoutineSendStale when
 // it cannot (gone, changed, no longer eligible, the save failed).
-func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix proto.Interaction) ([]string, error) {
+func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix proto.Interaction, pending string) error {
 	sends := routineSends(ix)
 	if len(sends) == 0 || !s.hello(ctx).SendGrantRevoke {
-		return nil, errRoutineSendStale
+		return errRoutineSendStale
 	}
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errRoutineSendStale, err)
+		return fmt.Errorf("%w: %v", errRoutineSendStale, err)
 	}
 	i := sc.indexLocked(offer.task)
 	if i < 0 || !sc.tasks[i].grantEligible() {
 		sc.mu.Unlock() // gone, or no longer the schedule whose round the owner saw: nothing granted
-		return nil, errRoutineSendStale
+		return errRoutineSendStale
 	}
 	basis, err := s.taskGrantBasis(ctx, sc.tasks[i])
 	if err != nil || basis != offer.basis {
 		sc.mu.Unlock()
-		return nil, errRoutineSendStale
+		return errRoutineSendStale
 	}
 	tasks := slices.Clone(sc.tasks)
 	now := time.Now().UTC()
@@ -422,26 +512,29 @@ func (s *Service) grantRoutineSends(ctx context.Context, offer sendOffer, ix pro
 		cp.Sends = slices.Clone(g.Sends)
 		g = &cp
 	}
-	var added []string
 	for _, send := range sends {
 		key := grantedSendKey(ix.MachineID, send)
-		if slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Key == key }) {
-			continue
+		if slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool {
+			return have.Key == key && (have.Pending == "" || have.Pending == pending)
+		}) {
+			continue // in force already, or written for this very occurrence
 		}
 		g.Sends = append(g.Sends, proto.GrantedSend{Key: key, Machine: ix.MachineID, Plugin: send.Plugin, Gate: send.Gate,
-			Account: send.Account, Chat: send.Chat, Route: send.Route, ChatName: send.ChatName, Title: ix.ToolName, GrantedAt: now})
-		added = append(added, key)
+			Account: send.Account, Chat: send.Chat, Route: send.Route, ChatName: send.ChatName, Title: ix.ToolName, GrantedAt: now,
+			Pending: pending})
 	}
 	tasks[i].SendGrant = g
 	err = s.saveLocked(sc, tasks)
 	sc.mu.Unlock()
 	if err != nil {
 		s.logf("send grant: task %s: %v", offer.task, err)
-		return nil, fmt.Errorf("%w: %v", errRoutineSendStale, err)
+		return fmt.Errorf("%w: %v", errRoutineSendStale, err)
 	}
-	s.logf("send grant: task %s may send %d message route(s) in its clean rounds", offer.task, len(g.Sends))
+	if pending == "" {
+		s.logf("send grant: task %s may send %d message route(s) in its clean rounds", offer.task, len(g.Sends))
+	}
 	s.broadcastSchedule()
-	return added, nil
+	return nil
 }
 
 // revokeSendGrant removes the send keyed key from schedule id's send grant, or the whole grant when key is "". False
