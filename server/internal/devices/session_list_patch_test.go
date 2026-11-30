@@ -72,7 +72,7 @@ func (w *noteRec) resyncs(t *testing.T, want int) {
 			}
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond) // sleep-ok: bounded 5ms poll interval while waiting for the note writer; the loop enforces an explicit 5s deadline
 	}
 }
 
