@@ -248403,6 +248403,28 @@
           }
         }
       }
+    },
+    "Approved once; this routine’s standing permission could not be saved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approved once; this routine’s standing permission could not be saved"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 回だけ承認しました。この定期タスクの常時許可は保存できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已批准一次；这个定时任务的长期授权未能保存"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

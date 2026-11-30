@@ -65,6 +65,17 @@ struct SendGrantTests {
         #expect(BUIPermissionForm.choices(session).contains { $0.label == String(localized: "Always Allow in Session") })
     }
 
+    /// #18642 review 5: the hub's effective answer for a routine's Always whose standing permission was not saved is an
+    /// allow once; its receipt says so, and the app never sends the field.
+    @Test func aStandingPermissionNotSavedReadsAsAllowedOnce() throws {
+        let r = try JSONDecoder().decode(Resolution.self, from: Data(#"{"allow":true,"standing_permission":"not_saved"}"#.utf8))
+        #expect(r.standingPermissionNotSaved && r.always == nil)
+        let ix = Interaction(id: "ix_r", machineID: "computer", sessionID: "chat", kind: .permission, toolName: "Lark")
+        #expect(Answered.answerLines(ix, r).first?.answer == String(localized: "Approved once; this routine’s standing permission could not be saved"))
+        let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Resolution(allow: true, always: true))) as? [String: Any]
+        #expect(sent?["standing_permission"] == nil)
+    }
+
     @Test func theLedgerNamesASendGrantsSend() {
         let a = SentText.allowedBy(SentLetThrough(kind: "routine_grant"))
         #expect(a.label == "此定时任务已获允许" && a.tone == .neutral) // i18n-ignore
