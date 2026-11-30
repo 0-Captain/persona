@@ -88,9 +88,10 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     if (!body) return;
     void go(body, "allow");
   };
-  // An outward card under confirmation offers Always only where the manager says what it keeps (always_label: a
-  // routine's send grant, #18642), and the confirmation step then sends that Always, not a plain Allow.
-  const alwaysOffered = offersAlways(ix) && !editable.changed && (!review.impact || (ix.always_honored === true && !!ix.always_label?.trim()));
+  // An outward card under confirmation offers no Always, except a routine's own send grant (#18642: routine_sends with
+  // the manager keeping it), whose confirmation step then sends that Always, not a plain Allow.
+  const routineGrant = ix.always_honored === true && (ix.routine_sends?.length ?? 0) > 0;
+  const alwaysOffered = offersAlways(ix) && !editable.changed && (!review.impact || routineGrant);
   const allowAlways = () => {
     if (anyBusy || sending.current || !editable.canAllow || editable.changed) return;
     if (review.request("always")) return;
