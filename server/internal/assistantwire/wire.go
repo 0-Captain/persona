@@ -281,6 +281,11 @@ type ModelBinding struct {
 	// own profile (the default); "legacy" is this computer's existing Claude Code setup. Kept across a provider change;
 	// an existing conversation keeps the profile it was started in.
 	ConfigDir string `json:"config_dir,omitempty"`
+	// Pool is the execution pool the purpose runs on (#18453), by id: the pool's first candidate the purpose takes is
+	// its provider, model and effort, read when it runs, so editing the pool reaches it. A record names a pool or a
+	// provider, model and effort, never both: one that names any of those runs on them and its pool is not in use.
+	// On a resolved binding it is the pool the provider, model and effort came from.
+	Pool string `json:"pool,omitempty"`
 }
 
 // NotifyRequest is notify.request's params.

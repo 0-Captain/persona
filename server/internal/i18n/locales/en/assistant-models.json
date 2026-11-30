@@ -160,5 +160,13 @@
   "err_permission_mode_launcher_only": "Permission mode can only be set on launcher-backed model uses",
   "err_permission_mode_unsupported": "This launcher does not support the selected permission mode",
   "name_assistant_main": "Main chat",
-  "desc_assistant_main": "Talks with you and hands out tasks. These settings apply only to the main conversation; new conversations keep their defaults."
+  "desc_assistant_main": "Talks with you and hands out tasks. These settings apply only to the main conversation; new conversations keep their defaults.",
+  "err_pool_missing": "Execution pool \"{pool}\" no longer exists. Choose another pool for this use.",
+  "err_pool_machine": "Execution pool \"{pool}\" does not include {machine}, the computer this use runs on.",
+  "err_pool_no_fit": "Nothing in execution pool \"{pool}\" can run this use: {error}",
+  "err_pool_plugin": "A voice plugin's use picks one of its plugin's models, not an execution pool.",
+  "err_pool_not_saved": "Save execution pool \"{pool}\" before a use runs on it.",
+  "err_pool_use_unfit": "\"{use}\" runs on this pool and could no longer run: {error}",
+  "err_pool_and_provider": "Choose either an execution pool or a provider, not both.",
+  "err_pool_only": "This use runs on an execution pool or follows its category: choose a pool."
 }

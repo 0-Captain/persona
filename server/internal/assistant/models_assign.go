@@ -62,7 +62,7 @@ func (s *Service) assignOne(ctx context.Context, id, provider string, providers 
 	if err != nil {
 		return "", err
 	}
-	if p.Override.Provider != "" || p.Override.Model != "" {
+	if p.Override.Provider != "" || p.Override.Model != "" || bindingPool(p.Override) != "" {
 		return keptCustomized, nil
 	}
 	base, _, err := s.modelBaseline(ctx, p)

@@ -712,6 +712,13 @@ func (s *Service) saveExecutionPool(ctx context.Context, in proto.ExecutionPoolC
 	if err != nil {
 		return proto.ExecutionPoolConfig{}, err
 	}
+	namers, err := s.poolNamers(ctx)
+	if err != nil {
+		return proto.ExecutionPoolConfig{}, err
+	}
+	if err := s.checkPoolUses(ctx, checked, namers[checked.ID]); err != nil {
+		return proto.ExecutionPoolConfig{}, err
+	}
 
 	now := time.Now().UTC()
 	idx := slices.IndexFunc(r.catalog, func(item storedExecutionPool) bool { return item.ID == checked.ID })
@@ -773,6 +780,13 @@ func (s *Service) deleteExecutionPool(ctx context.Context, id string, revision *
 	if idx < 0 {
 		return errPoolNotFound
 	}
+	namers, err := s.poolNamers(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.poolInUse(ctx, poolID, namers[poolID]); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	r.point(now, "delete", poolID)
 	r.catalog = slices.Delete(r.catalog, idx, idx+1)
@@ -800,6 +814,20 @@ func (s *Service) rollbackExecutionPools(ctx context.Context, revision *int64) e
 	}
 	now := time.Now().UTC()
 	restored := r.restore(idx, now)
+	// A pool a use names stays, and stays one it can run on.
+	namers, err := s.poolNamers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(namers)) {
+		i := slices.IndexFunc(restored, func(item storedExecutionPool) bool { return item.ID == id })
+		if i < 0 {
+			return s.poolInUse(ctx, id, namers[id])
+		}
+		if err := s.checkPoolUses(ctx, normalizePoolConfig(restored[i].ExecutionPoolConfig), namers[id]); err != nil {
+			return err
+		}
+	}
 	r.point(now, "rollback", "")
 	r.catalog = restored
 	return s.storePoolRecords(ctx, r)
@@ -986,6 +1014,9 @@ func (s *Service) poolSlotRecords(ctx context.Context, p proto.ExecutionPoolConf
 		rec, err := s.modelRecord(ctx, id)
 		if err != nil {
 			return err
+		}
+		if bindingPool(rec.Binding) != "" {
+			continue // a purpose that names its own pool keeps it (#18453)
 		}
 		b := rec.Binding
 		b.Model, b.Effort = strings.TrimSpace(c0.Spec.Model), strings.TrimSpace(c0.Spec.Effort)

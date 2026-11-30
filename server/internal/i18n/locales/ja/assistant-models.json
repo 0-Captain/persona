@@ -160,5 +160,13 @@
   "err_permission_mode_launcher_only": "権限モードはランチャー型のモデル用途でのみ設定できます",
   "err_permission_mode_unsupported": "このランチャーは選択した権限モードに対応していません",
   "name_assistant_main": "メインチャット",
-  "desc_assistant_main": "あなたと話し、タスクを任せます。この設定はメインチャットだけに適用され、新しい会話の既定値は変えません。"
+  "desc_assistant_main": "あなたと話し、タスクを任せます。この設定はメインチャットだけに適用され、新しい会話の既定値は変えません。",
+  "err_pool_missing": "実行プール「{pool}」はもうありません。この用途に別のプールを選んでください。",
+  "err_pool_machine": "実行プール「{pool}」には、この用途が動くコンピュータ {machine} が含まれていません。",
+  "err_pool_no_fit": "実行プール「{pool}」には、この用途を実行できる候補がありません：{error}",
+  "err_pool_plugin": "音声プラグインの用途はプラグイン自身のモデルを選びます。実行プールは選べません。",
+  "err_pool_not_saved": "用途で使う前に、実行プール「{pool}」を保存してください。",
+  "err_pool_use_unfit": "「{use}」はこのプールで動いており、変更後は実行できなくなります：{error}",
+  "err_pool_and_provider": "実行プールとプロバイダのどちらか一方を選んでください。",
+  "err_pool_only": "この用途は実行プールを使うか、カテゴリに従います。プールを選んでください。"
 }

@@ -224,6 +224,9 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 	if over.Provider != "" && over.Provider != base.Provider {
 		base = ModelBinding{Provider: over.Provider, ConfigDir: base.ConfigDir}
 	}
+	if over.Provider != "" || over.Model != "" || over.Effort != "" {
+		base.Pool = "" // a pick of its own: what it runs on is no longer the pool's
+	}
 	if over.Model != "" {
 		base.Model = over.Model
 	}
@@ -241,7 +244,11 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 
 // effectiveModel applies purpose defaults after merging, so choosing another provider cannot clear triage's default.
 func effectiveModel(p ModelPurpose, base, over ModelBinding) ModelBinding {
-	b := mergeModel(base, over)
+	return purposeDefaults(p, mergeModel(base, over))
+}
+
+// purposeDefaults is b with what p takes when b leaves it out: triage thinks not at all.
+func purposeDefaults(p ModelPurpose, b ModelBinding) ModelBinding {
 	if p.ID == "inbox.triage" && b.Effort == "" {
 		b.Effort = "off"
 	}
@@ -273,6 +280,9 @@ func (s *Service) resolveModelRecord(ctx context.Context, id string, r *modelRec
 			return base, i18n.Err("assistant-models.err_read_config", i18n.Args{"error": err.Error()})
 		}
 		r = &read
+	}
+	if pool := bindingPool(r.Binding); pool != "" {
+		return s.runPoolModel(ctx, p, base, r.Binding, pool)
 	}
 	b := effectiveModel(p, base, r.Binding)
 	if err := checkExternalPurpose(b); err != nil {

@@ -74,7 +74,7 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 		id, kind, launch, parent, group, machine string
 		fields                                   []string
 	}{
-		{purposeMeetingRoom, "launcher", "headless", "assistant", "group_assistant", "server", []string{"provider", "model", "effort", "permission_mode"}},
+		{purposeMeetingRoom, "launcher", "headless", "assistant", "group_assistant", "server", []string{"provider", "model", "effort", "permission_mode", "pool"}},
 		{purposeMeetingMinutes, "api", "", "kb", "group_processing", "server", purposeOf(t, s, "kb").Fields},
 	} {
 		p, own := rows[c.id], purposeOf(t, s, c.id)
@@ -108,8 +108,8 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 	if got := usesOf("assistant"); !slices.Contains(got, mc(l, "use_meeting_room")) {
 		t.Fatalf("Main chat's uses: %v", got)
 	}
-	if answer := purposeOf(t, s, purposeMeetingAnswer); answer.CategoryID != "kb" || len(answer.Fields) != 0 || answer.InheritedFrom != purposeName(l, "kb") {
-		t.Fatalf("meeting.answer is no longer a read-only use of Information processing: %+v", answer)
+	if answer := purposeOf(t, s, purposeMeetingAnswer); answer.CategoryID != "kb" || !slices.Equal(answer.Fields, []string{"pool"}) || answer.InheritedFrom != purposeName(l, "kb") {
+		t.Fatalf("meeting.answer is no longer a pool-only use of Information processing: %+v", answer)
 	}
 }
 

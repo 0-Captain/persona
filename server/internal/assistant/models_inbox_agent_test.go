@@ -110,7 +110,7 @@ func TestInboxAgentModelOverrideAndReset(t *testing.T) {
 		t.Helper()
 		p := purposeOf(t, s, purposeAgent)
 		if p.Effective != want || p.Revision != revision || p.CategoryID != "agent.new" || p.Parent != "agent.new" ||
-			!slices.Equal(p.Fields, []string{"provider", "model", "effort", "permission_mode"}) {
+			!slices.Equal(p.Fields, []string{"provider", "model", "effort", "permission_mode", "pool"}) {
 			t.Fatalf("purpose: %+v; want binding %+v at revision %d", p, want, revision)
 		}
 		if overridden {

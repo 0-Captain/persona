@@ -313,6 +313,37 @@ For API purposes (triage, assessment, drafting, translation, knowledge processin
 
 Launchers such as “Claude Code default” are only CLIs on computers, without an API address or key, so automatic selection never picks them. Chosen explicitly, they run each request headless on the main chat's computer (“Running API purposes on a launcher”); `off` / `none` effort then leaves the launcher's own.
 
+## Uses on pools (#18453)
+
+Every use (a place Persona needs a model) can run on an execution pool ([execution-pools.md](execution-pools.md))
+instead of a provider, model and effort picked by hand. A record names one or the other, never both:
+`model_config.<id>.binding.pool` holds the pool's ID. The uses are grouped under their categories (`assistant`,
+`agent.new`, `kb`, `inbox.triage`, `agent.delegate`, `translate`), and a use that names nothing follows its category,
+pool or not. Resolution runs use → category → default slot → built-in default.
+
+- **Pools only below a category.** A use that had no record of its own before pools (`kb.compress`,
+  `assistant.title`, `inbox.judge`, `schedule`, …) is pool-only: its `fields` are `["pool"]`, and a PATCH naming a
+  provider, model, effort, permission mode or Claude profile for it is a 400. Its record lives at
+  `model_config.overrides.v1.<id>`, so whatever an older hub left at `model_config.<id>` stays inert. The categories
+  and the uses that already had their own record (`assistant`, `assistant.supervise`, `meeting.room`,
+  `meeting.minutes`, `inbox.agent`, `lark.agent`, a task's) keep their direct fields and add `pool`.
+- **Read at run time.** The pool is resolved each time the use runs: its first candidate the use may run on, on the
+  first provider of it the use takes. `effective` on `GET /api/v1/model-config` is that resolution, and
+  `effective.pool` names the pool it came from, so an older app keeps showing what runs.
+- **What a use may run on** is checked in one place (`poolFits` in `server/internal/assistant/models_pools.go`)
+  when a use picks a pool, when a pool a use names is saved, and when the use runs: an external adapter never serves
+  a use, Claude's desktop app starts Agents' sessions only, the in-meeting conversation runs on Claude Code only, a
+  use the hub calls itself must be callable, and a pool of chosen computers that leaves out the use's own computer
+  cannot serve it. A pool says what runs, never how a use runs it: the permission mode and Claude profile stay the
+  use's, so the AI twin never takes a candidate's bypass mode. A pool with nothing the use may run on is the use's
+  status, and the use does not run rather than run on something else.
+- **Editing.** `PATCH /api/v1/model-config/purposes/{id}` takes `pool`: an ID or alias of a saved pool (a pool
+  synthesized from legacy settings must be saved first), stored by ID; `null` follows the category again. `pool`
+  beside a provider, model or effort is a 400. An older app's PATCH with a provider, model or effort replaces the
+  pool with that direct pick.
+- Feature `model_use_pools` says the hub takes `pool` ([protocol.md](../protocol/protocol.md) "Health check and
+  feature flags"); clients offer a use's pool picker only when it is listed.
+
 ## Background model groups in persona_settings
 
 The assistant can read and change the four independently stored background API categories through `persona_settings`: `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate`, and `model_config.translate`. Uses that merely inherit from one of these categories are not separate settings. `list` exposes all four; `get` returns the category's override, effective provider/model/effort, revision, compatible `purpose.provider_ids`, and credential-free provider metadata.

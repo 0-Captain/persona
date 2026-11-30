@@ -37,6 +37,12 @@ func (s *Service) executionPoolRoutes() {
 		switch {
 		case errors.Is(err, errPoolRevision):
 			apierr.Write(w, http.StatusConflict, poolErr(err))
+		case errors.As(err, new(poolInUseError)):
+			var used poolInUseError
+			errors.As(err, &used)
+			l := s.requestCtxLang(r.Context())
+			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "pool_in_use", "pool": used.pool, "uses": used.uses,
+				"error": i18n.T(l, "assistant-execution.err_pool_in_use", i18n.Args{"pool": used.pool.String(), "uses": strings.Join(used.uses, i18n.T(l, "assistant-models.list_separator"))})})
 		case errors.Is(err, errPoolNotFound), errors.Is(err, errPoolNoRollback):
 			apierr.Write(w, http.StatusNotFound, poolErr(err))
 		case err != nil:

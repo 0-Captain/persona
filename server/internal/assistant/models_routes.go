@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // modelPurpose is purpose id as Settings › Model configuration shows it: what it is set to, what it runs on, and how that stands.
@@ -31,12 +33,22 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 	if readOnly {
 		p.Override = ModelBinding{}
 	}
+	// A pool it cannot run on (#18453) is its status: one use's pool does not fail Settings.
+	poolStatus := ""
+	unusable := func(err error) bool {
+		var e poolUnusableError
+		if errors.As(err, &e) {
+			poolStatus = cmp.Or(poolStatus, i18n.Localize(e.err, s.requestCtxLang(ctx)))
+			return true
+		}
+		return false
+	}
 	p.Effective, err = s.resolveModel(ctx, id)
-	if err != nil {
+	if err != nil && !unusable(err) {
 		return p, err
 	}
 	base, from, err := s.modelBaseline(ctx, p)
-	if err != nil {
+	if err != nil && !unusable(err) {
 		return p, err
 	}
 	p.InheritedFrom = inheritedLabel(s.requestCtxLang(ctx), p, base, from, providers)
@@ -133,6 +145,15 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 				p.Status = mc(l, "status_node_outdated")
 			}
 		}
+	}
+	if poolStatus != "" {
+		p.Status = poolStatus
+	}
+	if p.Kind != "plugin" {
+		p.Fields = append(p.Fields, "pool")
+	}
+	if poolOnlyUse(id) {
+		p.Fields = []string{"pool"}
 	}
 	if readOnly {
 		p.Fields = []string{}
@@ -231,10 +252,30 @@ func (s *Service) modelConfigRoutes() {
 			apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_launcher_only"))
 			return
 		}
-		b, err := patchModel(p.Override, in)
+		if poolOnlyUse(id) && (in.direct() || in.PermissionMode != nil || in.ConfigDir != nil) {
+			apierr.Write(w, 400, i18n.Err("assistant-models.err_pool_only"))
+			return
+		}
+		own := p.Override
+		if bindingPool(own) != "" && in.Pool == nil && in.direct() {
+			// An older app edits the model or effort it shows: what the pool runs it on becomes the use's own pick,
+			// the change made on it.
+			if current, err := s.resolveModel(ctx, id); err == nil {
+				own.Provider, own.Model, own.Effort, own.Pool = current.Provider, current.Model, current.Effort, ""
+			}
+		}
+		b, err := patchModel(own, in)
 		if err != nil {
 			apierr.Write(w, 400, err)
 			return
+		}
+		var pool proto.ExecutionPoolConfig
+		if b.Pool != "" {
+			if pool, err = s.pickPool(ctx, p, b.Pool); err != nil {
+				apierr.Write(w, 400, err)
+				return
+			}
+			b.Pool = pool.ID.String()
 		}
 		var candidates *candidateSetting
 		if in.Candidates != nil {
@@ -255,6 +296,12 @@ func (s *Service) modelConfigRoutes() {
 			return
 		}
 		effective := effectiveModel(p, base, b)
+		if b.Pool != "" {
+			if effective, err = s.poolModel(ctx, p, base, b, pool, providers); err != nil {
+				apierr.Write(w, 400, err)
+				return
+			}
+		}
 		if body, err := s.triageInUse(ctx, id, effective); err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
@@ -273,7 +320,7 @@ func (s *Service) modelConfigRoutes() {
 				return
 			}
 		}
-		if b != (ModelBinding{}) {
+		if b != (ModelBinding{}) && b.Pool == "" { // a pool's candidate passed the same check in poolModel
 			if err = s.validateModel(ctx, p, effective, providers); err != nil {
 				apierr.Write(w, 400, err)
 				return

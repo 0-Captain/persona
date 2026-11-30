@@ -195,8 +195,14 @@ var modelPurposes = []ModelPurpose{
 
 // ownModelRecord: a use under a category that keeps a record of its own, so it can be set apart from the category:
 // the opt-in overrides of Agents, a scheduled task's own use, the background supervisor's, the In-meeting
-// conversation's and Meeting minutes' (#7980). With nothing saved it follows its category.
+// conversation's and Meeting minutes' (#7980), and every other built-in use, which names a pool or nothing
+// (poolOnlyUse, #18453). With nothing saved it follows its category.
 func ownModelRecord(id string) bool {
+	return directModelRecord(id) || poolOnlyUse(id)
+}
+
+// directModelRecord: a use set apart before pools, whose record may also name a provider, model and effort.
+func directModelRecord(id string) bool {
 	return agentsOverride(id) || isTaskPurpose(id) || id == purposeMain || id == purposeSupervise || id == purposeMeetingRoom || id == purposeMeetingMinutes
 }
 
@@ -262,9 +268,10 @@ func modelKey(id string) string { return modelKeyPrefix + id }
 
 // The AI twin, Lark /agent and a task's own use were retired with category-only settings. A fresh namespace keeps
 // dormant records (model_config.inbox.agent, model_config.lark.agent, model_config.task.<id>) inert, including their
-// revisions. Only a new user save creates such a record.
+// revisions. Only a new user save creates such a record. A pool-only use's record (#18453) is new there too, so
+// one an older hub left under model_config.<id> stays inert.
 func modelRecordKey(id string) string {
-	if agentsOverride(id) || isTaskPurpose(id) {
+	if agentsOverride(id) || isTaskPurpose(id) || poolOnlyUse(id) {
 		return modelOverrideKeyPrefix + id
 	}
 	return modelKey(id)

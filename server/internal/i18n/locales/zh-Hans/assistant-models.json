@@ -160,5 +160,13 @@
   "err_permission_mode_launcher_only": "只有启动器类型的模型用途才能设置权限模式",
   "err_permission_mode_unsupported": "该启动器不支持所选的权限模式",
   "name_assistant_main": "主对话",
-  "desc_assistant_main": "和你对话并派发任务。这些设置只用于主对话，不改变新对话的默认值。"
+  "desc_assistant_main": "和你对话并派发任务。这些设置只用于主对话，不改变新对话的默认值。",
+  "err_pool_missing": "执行能力池「{pool}」已不存在。请为这个用途另选一个池。",
+  "err_pool_machine": "执行能力池「{pool}」不包含这个用途运行的电脑 {machine}。",
+  "err_pool_no_fit": "执行能力池「{pool}」里没有能运行这个用途的选项：{error}",
+  "err_pool_plugin": "语音插件的用途只能选它插件自己的模型，不能选执行能力池。",
+  "err_pool_not_saved": "请先保存执行能力池「{pool}」，再让用途使用它。",
+  "err_pool_use_unfit": "「{use}」正在使用这个池，改动后它将无法运行：{error}",
+  "err_pool_and_provider": "请在执行能力池和供应商之间选一个，不能同时指定。",
+  "err_pool_only": "这个用途只能使用执行能力池，或跟随所属分类：请选择一个池。"
 }

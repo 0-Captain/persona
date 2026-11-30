@@ -28,6 +28,14 @@ type modelPatch struct {
 	ConfigDir json.RawMessage `json:"config_dir"`
 	// Candidates: an extension's purpose only (#10398): {mode, custom}, or null for the extension's own lists.
 	Candidates json.RawMessage `json:"candidates"`
+	// Pool: the execution pool the purpose runs on, an id or an alias (#18453); null follows the category again. A
+	// pool replaces the provider, model and effort, and a provider replaces the pool: never both in one change.
+	Pool json.RawMessage `json:"pool"`
+}
+
+// direct: the change names a provider, model or effort.
+func (in modelPatch) direct() bool {
+	return in.Provider != nil || in.Model != nil || in.Effort != nil
 }
 
 func patchModel(b ModelBinding, in modelPatch) (ModelBinding, error) {
@@ -61,6 +69,23 @@ func patchModel(b ModelBinding, in modelPatch) (ModelBinding, error) {
 			return b, i18n.Err("assistant-models.err_field_invalid")
 		}
 		*f.dst = v
+	}
+	if in.Pool != nil {
+		if in.direct() {
+			return b, i18n.Err("assistant-models.err_pool_and_provider")
+		}
+		b.Pool = ""
+		if string(in.Pool) != "null" {
+			if err := json.Unmarshal(in.Pool, &b.Pool); err != nil {
+				return b, i18n.Err("assistant-models.err_field_type")
+			}
+			if b.Pool == "" || strings.TrimSpace(b.Pool) != b.Pool || len(b.Pool) > 64 {
+				return b, i18n.Err("assistant-models.err_field_invalid")
+			}
+			b.Provider, b.Model, b.Effort = "", "", ""
+		}
+	} else if in.direct() {
+		b.Pool = "" // a pick of its own replaces the pool
 	}
 	if err := checkExternalPurpose(b); err != nil {
 		return b, err

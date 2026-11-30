@@ -86,6 +86,17 @@ slots and the records are written together or not at all. A purpose that cannot 
 Editing a pool afterwards does not rewrite the purposes of a slot that names it: choose the slot again (another pool,
 then back) to apply the pool's new first candidate.
 
+A purpose whose record names a pool of its own (`model_config.<id>.binding.pool`, [model-config.md](model-config.md)
+"Uses on pools") keeps it when a slot changes: the slot writes only the records that name none.
+
+## Pools that uses name
+
+A use that names a pool reads it each time it runs, so editing the pool reaches it at once. Saving a pool
+(`PUT /api/v1/execution/pools/{id}`) is refused with a 400 when a use that names it would have nothing left on it to
+run on. Deleting such a pool, or restoring a rollback point without it, answers 409
+`{"code":"pool_in_use","pool","uses","error"}`, `uses` being the uses' names in the request's language; a rollback
+point that keeps the pool but leaves a use nothing to run on is refused like a save.
+
 ## Network device topology and extensions
 
 - **Device Topology (`GET / PUT /api/v1/execution/topology`)** models pure infrastructure: network zones/groups
@@ -127,7 +138,7 @@ then back) to apply the pool's new first candidate.
 | `GET /api/v1/execution/pools/{id}` | One pool by ID or alias |
 | `PUT /api/v1/execution/pools/slots` | Set the default pool slots the body names (`chat`, `background`, `agent`; full role) and put each changed slot's `model_config.*` purposes on its pool |
 | `PUT /api/v1/execution/pools/{id}` | Create, update, or materialize a pool (full role, optional `revision` check returning 409 on conflict); `slots`, `rollback` and `resolve` are no pool's ID |
-| `DELETE /api/v1/execution/pools/{id}?revision=` | Delete a materialized pool (full role, 409 on stale revision) |
+| `DELETE /api/v1/execution/pools/{id}?revision=` | Delete a materialized pool (full role, 409 on stale revision, 409 `pool_in_use` while a use names it) |
 | `POST /api/v1/execution/pools/rollback` | Restore a rollback point (`{revision?}`, newest if omitted; full role) |
 | `POST /api/v1/execution/pools/resolve` | Resolve a pool request (`pool`, `project?`, `sticky_machine?`, `allowed_machines?`, `machine_dirs?`, `spec_override?`) with `resolved_cwd` and diagnostics |
 | `GET /api/v1/execution/topology` | Read network topology zones and legacy project routes |
