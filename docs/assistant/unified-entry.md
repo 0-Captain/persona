@@ -1624,11 +1624,13 @@ asks.
   them only for a gate the node proxies (its credentials stay in the node, which sends the call itself), when every call
   it asks about creates one plain text message in one exact chat: `POST /conversations/<chat>/messages` with a static
   JSON body of text and nothing that changes where or how it goes (no reply, thread, mention, file, image, card, rich
-  content or Markdown mode, no query, no `@file` body), sent as a sender the node can bind: the Agent API's own gate
-  reads the routed account a call picks; any other proxied gate qualifies only when nothing it forwards or lets a call
-  set could pick the sender (its declared headers only `accept`, `accept-encoding`, `accept-language`, `content-type`,
-  `user-agent`, its allowed variables only `*_TIMEOUT`); a custom sender header or a profile variable keeps the card,
-  with Allow once only. Each send names its extension (`plugin`), gate, account, chat and route, so
+  content or Markdown mode, no query, no `@file` body), sent as a sender the node can bind: on every gate, the headers
+  it forwards may only be `accept`, `accept-encoding`, `accept-language`, `content-type` and `user-agent`, and the
+  variables a call may set only `*_TIMEOUT`; the one exception is the routed account selector of the Agent API's
+  authenticated protocol (its `*-account` header and `*_ACCOUNT` variable), which the node reads into the call's
+  account and so into the grant's key. Any other declared header or variable (a custom sender header, a profile
+  variable, a second account-like header), on a gate shaped like the Agent API too, keeps the card, with Allow once
+  only. Each send names its extension (`plugin`), gate, account, chat and route, so
   another extension reusing the command's name is another gate. **A gate the node does not proxy** (`auth: {"env":
   true}`, or no `base_env` / several secrets) runs with its credentials in the assistant's process, where a script may
   send as any account: its sends keep the per-send card, with Allow once only (no Always). It also gets no Sent ledger
@@ -1645,12 +1647,16 @@ asks.
   own full-access device (`owner_answer`), for the occurrence that was shown: the sends, the computer the round ran
   on, the chat's and the service's names for people go into the task's `send_grant`. A failed write releases the
   claim, the card staying answerable. On a prepared card (the usual gate card) the write happens under a reservation of
-  the card and is **pending**: each entry carries the occurrence it was written for (`pending`), is never in force, and
-  is put in force only when that occurrence's claim ends in an applied allow; otherwise (the original caller went away,
-  the card ended meanwhile, the operation was not applied) it is dropped by that occurrence, never by key, so a later
-  approval of the same chat stays. A failed drop, a failed activation or a crash between the write and the claim leaves
-  the entries pending: still never in force, and dropped when a manager next loads the schedule (no occurrence of an
-  earlier process can be answered then); the apps do not list them. A person's Always that cannot be kept is refused with its reason and the card stays
+  the card and is **pending**: each entry carries the occurrence it was written for (`pending`) and is never in force.
+  Only the answer that wins the card settles it, before its outcome is recorded or anyone (the caller, the apps, the
+  history) is told: an owner's Always whose operation applied puts it in force; if that write fails (tried twice), the
+  answer is recorded as what the owner then got, an allow once, with no Always in its receipt and a note to the agent
+  that the standing permission was not saved. Any other end (the original caller went away, the card ended meanwhile,
+  the operation was not applied) drops it by occurrence, never by key, so a later approval of the same chat stays. An
+  answer that loses the card never touches what was staged, so it cannot drop the winner's entry. A caller that leaves
+  while an Always is being staged waits for the claim's outcome rather than leaving an orphaned card. A failed drop or a
+  crash before the outcome leaves entries pending: still never in force, and dropped when a manager next loads the
+  schedule (no occurrence of an earlier process can be answered then); the apps do not list them. A person's Always that cannot be kept is refused with its reason and the card stays
   for Allow (once) or Deny, never taken as a one-time allow: an extension's or a chat's answer (`routine_send_owner`,
   403; the Lark card does not offer it), a task edited since the card appeared, an offer lost to a hub restart (the
   restored card offers no Always, and a late tap on it is refused too) or displaced, a failed save
