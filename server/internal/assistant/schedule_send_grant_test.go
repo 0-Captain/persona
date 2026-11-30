@@ -117,12 +117,11 @@ func shown(t *testing.T, s *Service, ix proto.Interaction) *shownCard {
 	t.Helper()
 	c := &shownCard{t: t, s: s, heard: make(chan proto.Resolution, 1)}
 	go func() { res, _ := s.nodeInteraction(context.Background(), ix); c.heard <- res }()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitFor(t, ix.ID+" to show", func() bool {
 		for _, p := range s.pendingInteractions() {
 			if p.ID == ix.ID {
 				c.ix = p
-				return c
+				return true
 			}
 		}
 		select {
@@ -130,11 +129,9 @@ func shown(t *testing.T, s *Service, ix proto.Interaction) *shownCard {
 			t.Fatalf("%s was answered without a card: %+v", ix.ID, got)
 		default:
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s never showed", ix.ID)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return false
+	})
+	return c
 }
 
 // try answers the card from ctx and returns the error the answer got (the card stays when there is one).
@@ -629,7 +626,7 @@ func TestRoutineSendWaitsBrieflyForItsOwnCall(t *testing.T) {
 		machine, session := g.sendRound("post", "oc_team")
 		g.mu.Lock()
 		g.before = func(int) []proto.Item {
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond) // sleep-ok: a slow read is the input; the bound under test is wall-clock time
 			g.grantFixture.mu.Lock()
 			defer g.grantFixture.mu.Unlock()
 			return slices.Clone(g.items[:len(g.items)-1])
@@ -639,12 +636,9 @@ func TestRoutineSendWaitsBrieflyForItsOwnCall(t *testing.T) {
 		ix := sendCard("ix_slow", machine, session, "oc_team")
 		out := make(chan proto.Resolution, 1)
 		go func() { res, _ := g.s.nodeInteraction(context.Background(), ix); out <- res }()
-		for !slices.ContainsFunc(g.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == ix.ID }) {
-			if time.Since(started) > 5*time.Second {
-				t.Fatal("the card never showed")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitFor(t, "the card to show", func() bool {
+			return slices.ContainsFunc(g.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == ix.ID })
+		})
 		if waited := time.Since(started); waited > 1100*time.Millisecond {
 			t.Fatalf("the card showed after %v: the wait is not bounded as a whole", waited)
 		}
@@ -1081,7 +1075,7 @@ func TestStagingOutlastsACallerThatLeaves(t *testing.T) {
 		st.mu.Lock()
 		st.after = func() {
 			x.cancel()
-			time.Sleep(10 * time.Millisecond) // the waiter sees its caller gone while the reservation is held
+			time.Sleep(10 * time.Millisecond) // sleep-ok: no signal marks the waiter reaching the reservation; the gap lets it see its caller gone while the reservation is held
 		}
 		st.mu.Unlock()
 		_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
@@ -1101,13 +1095,13 @@ func TestStagingOutlastsACallerThatLeaves(t *testing.T) {
 // Review 5: between the staging write and the claim, a waiter whose caller left keeps waiting (the reservation is
 // held until the claim is published), so it hears the claim's outcome; a gap there is widened on purpose.
 func TestReservationHeldUntilTheClaim(t *testing.T) {
-	stagedGrantHook = func() { time.Sleep(30 * time.Millisecond) }
+	stagedGrantHook = func() { time.Sleep(30 * time.Millisecond) } // sleep-ok: widens the staging-to-claim gap on purpose; nothing signals the waiter inside it
 	t.Cleanup(func() { stagedGrantHook = nil })
 	for i := range 5 {
 		st := &failingTasksStore{fleetMem: newFleetMem()}
 		x := newPreparedSendFixture(t, st)
 		st.mu.Lock()
-		st.after = func() { x.cancel(); time.Sleep(5 * time.Millisecond) }
+		st.after = func() { x.cancel(); time.Sleep(5 * time.Millisecond) } // sleep-ok: lets the waiter see its caller gone before the claim; it has no signal
 		st.mu.Unlock()
 		_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
 		if got := x.wait(t); got.Reason != "caller_gone" {
@@ -1227,7 +1221,7 @@ func TestOverlappingDeviceGetsTheFinalReceipt(t *testing.T) {
 					second.code, second.out = postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
 					close(done)
 				}()
-				time.Sleep(100 * time.Millisecond) // the second device's answer arrives while the winner settles
+				time.Sleep(100 * time.Millisecond) // sleep-ok: no signal marks the second answer arriving; the winner holds its settle open meanwhile
 			}
 			st.mu.Unlock()
 			code, first := postResolve(t, x.s, x.ix, `{"allow":true,"always":true}`)
