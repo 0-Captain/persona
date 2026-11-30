@@ -180,10 +180,20 @@ struct ProviderScopeTests {
             bodies.append(try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data()).object ?? [:])
             return Data(#"{"ok":true}"#.utf8)
         }
-        let e = try Self.stored(#","share":"all","delivery":"push","own_service":"use","legacy_scope":true"#)
+        let e = try Self.stored(#","share":"all","scope_machines":["office"],"delivery":"push","own_service":"use","legacy_scope":true"#)
         let w = wizard(hub, existing: e)
         #expect(await w.save())
         #expect(Self.scopeKeys.allSatisfy { bodies[0][$0] == nil })
+        // Unrelated edits keep the legacy all-scope list stored; only the edited field goes in the PUT.
+        w.scope.delivery = .onDemand
+        #expect(await w.save())
+        #expect(bodies[1]["delivery"]?.string == "on_demand" && bodies[1]["share"] == nil &&
+                bodies[1]["scope_machines"] == nil && bodies[1]["own_service"] == nil)
+        w.scope.delivery = .push
+        w.scope.ownService = .skip
+        #expect(await w.save())
+        #expect(bodies[2]["own_service"]?.string == "skip" && bodies[2]["share"] == nil &&
+                bodies[2]["scope_machines"] == nil && bodies[2]["delivery"] == nil)
         let explicit = try Self.stored(#","share":"all","delivery":"push","own_service":"use""#)
         #expect(ProviderScopeForm.summary(e, name: { $0 }) == ProviderScopeForm.summary(explicit, name: { $0 }))
         let selected = try Self.stored(#","share":"selected","scope_machines":["agentbox"],"delivery":"on_demand","own_service":"skip""#)

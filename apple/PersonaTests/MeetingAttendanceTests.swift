@@ -107,6 +107,10 @@ import PersonaWire
         #expect(MeetingAttendees.mayAttend(session, model: model))
         let bypass = try JSON.decoder.decode(Session.self, from: Data(#"{"machine_id":"office","session_id":"s2","title":"Export fix","cwd":"/tmp","status":"idle","state":"working","permission_mode":"bypassPermissions"}"#.utf8))
         #expect(!MeetingAttendees.mayAttend(bypass, model: model))
+        model.applySessions(Dictionary(grouping: [session, bypass], by: \.machineRef))
+        let allowed = [SessionKey(machineID: "office", sessionID: "s1")]
+        #expect(MeetingAttendees.candidates(model).map(\.key) == allowed)
+        #expect(MeetingHandoff.agents(model).map(\.key) == allowed)
     }
 
     /// One tap (the drawer, Siri, the Control, the Action button) with nothing picked before, or with the main chat picked
