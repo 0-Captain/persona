@@ -321,7 +321,14 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 	var out []proto.RoutineSend
 	for i, c := range calls {
 		if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || c.Method != "POST" || c.Query != "" ||
-			c.fileBody || c.relFile || c.queryUnknown || c.dataInQuery {
+			c.fileBody || c.relFile || c.queryUnknown || c.dataInQuery || !plainTextBody(c.Body) {
+			return nil
+		}
+		g := gates[c.Gate]
+		// The sender must be known: a gate the proxy authenticates as the Agent API reads the account off the call
+		// (larkgate_parse.go); any other gate that lets a call pick an account (an *_ACCOUNT variable or an
+		// *-account header) may send as one this node cannot tell, so it keeps the card.
+		if _, agent := gateAgentToken(g); !agent && (gateAgentAccountEnv(g) != "" || gateAgentAccountHeader(g) != "") {
 			return nil
 		}
 		parts := strings.Split(strings.Trim(c.Path, "/"), "/")
@@ -336,7 +343,7 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 		if _, _, _, ok := larkEffectiveTarget(c, parsed); !ok {
 			return nil
 		}
-		send := proto.RoutineSend{Gate: gates[c.Gate].Command, Account: c.Account, Chat: chat, Route: proto.RoutineSendRoute(chat)}
+		send := proto.RoutineSend{Plugin: g.Plugin, Gate: g.Command, Account: c.Account, Chat: chat, Route: proto.RoutineSendRoute(chat)}
 		if !send.Valid() {
 			return nil
 		}
@@ -349,6 +356,48 @@ func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCa
 	}
 	return out
 }
+
+// plainTextBody: body is a JSON object that asks for a plain text message and nothing else: its text, a text message
+// type, a client id or the expected sender, and no Markdown or rich editor mode (the card's summary reads more shapes
+// than a grant may cover: parseCleanLarkMessage accepts Markdown mode and rich content).
+func plainTextBody(body string) bool {
+	fields, ok := decodeStrictJSONObject(body)
+	if !ok {
+		return false
+	}
+	text := false
+	for k, raw := range fields {
+		switch k {
+		case "text":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || strings.TrimSpace(s) == "" {
+				return false
+			}
+			text = true
+		case "msg_type", "msgType":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || !slices.Contains([]string{"", "text"}, strings.ToLower(strings.TrimSpace(s))) {
+				return false
+			}
+		case "editorType", "editor_type":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || !slices.Contains([]string{"", "plain", "text"}, strings.ToLower(strings.TrimSpace(s))) {
+				return false
+			}
+		case "clientId", "client_id", "uuid", "expectedSenderId", "expected_sender_id", "expect_user", "expectUser":
+			if _, ok := decodeJSONNullOrString(raw); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return text
+}
+
+// routineSendsKey marks a context whose card's RoutineSends this gate named itself (confirmLark): ask drops them
+// from any other card, so no runtime or hook input can offer a scheduled task's send grant.
+type routineSendsKey struct{}
 
 // grantGateCalls lets calls larkCheck let through for session go once through the gate proxy: those of gates with
 // Auth (lark-cli and the others carry their own credentials). through is how they were let through, which the proxy
@@ -511,6 +560,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 		ix.ID = "ix_" + randHex(6)
 	}
 	ix.Detachable = n.state != nil && n.isAssistantSession(session)
+	if len(ix.RoutineSends) > 0 {
+		ctx = context.WithValue(ctx, routineSendsKey{}, true) // named by larkCheckOutcome, the only place that may
+	}
 	res, ok, err := n.ask(ctx, ix)
 	if err != nil {
 		return larkCheckOutcome{}, err

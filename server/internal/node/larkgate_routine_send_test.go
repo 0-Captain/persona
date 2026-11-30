@@ -12,7 +12,8 @@ import (
 
 // envAuthGate is the example gate as the hub hands over one whose file says auth {"env": true}: the script holds its
 // secret itself, so the node does not proxy it (extension.GateFile.ProxyAuth is nil) and its calls never reach the
-// gate proxy or the Sent ledger.
+// gate proxy or the Sent ledger. It lets no call pick another account (no *_ACCOUNT variable, no *-account header), so
+// every call sends as its one account.
 func envAuthGate(t *testing.T) proto.AssistantLark {
 	t.Helper()
 	cfg := olCfg()
@@ -22,6 +23,19 @@ func envAuthGate(t *testing.T) proto.AssistantLark {
 	if cfg.Gates[0].Auth != nil {
 		t.Fatal("a gate with auth env is proxied")
 	}
+	cfg.Gates[0].Plugin = "chat-ext"
+	cfg.Gates[0].AllowedEnv = []string{"EX_TIMEOUT"}
+	cfg.Gates[0].Headers = []string{"content-type", "accept"}
+	return cfg
+}
+
+// agentGate is a proxied gate of the Agent API (path prefix /agent/v1, bearer auth): the proxy reads the account a
+// call picks (EXAMPLE_ACCOUNT, the x-example-account header), so the card can name it.
+func agentGate() proto.AssistantLark {
+	cfg := olCfg()
+	cfg.Gates[0].Plugin = "chat-ext"
+	cfg.Gates[0].PathPrefix = "/agent/v1"
+	cfg.Gates[0].Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
 	return cfg
 }
 
@@ -29,14 +43,19 @@ func envAuthGate(t *testing.T) proto.AssistantLark {
 // proxied, as one with auth env, unless proxied), answered no, and returns the one card it raised.
 func routineSendCard(t *testing.T, mode, command string, proxied bool) proto.Interaction {
 	t.Helper()
-	needsLarkGateForCommand(t, command)
-	n := codexTestNode(t)
-	fh := withFakeHub(t, n)
-	const sid = "11111111-1111-4111-8111-111111111111"
 	cfg := envAuthGate(t)
 	if proxied {
 		cfg.Gates[0].Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
 	}
+	return routineSendCardWith(t, mode, command, cfg)
+}
+
+func routineSendCardWith(t *testing.T, mode, command string, cfg proto.AssistantLark) proto.Interaction {
+	t.Helper()
+	needsLarkGateForCommand(t, command)
+	n := codexTestNode(t)
+	fh := withFakeHub(t, n)
+	const sid = "11111111-1111-4111-8111-111111111111"
 	n.mu.Lock()
 	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
 	n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
@@ -59,7 +78,7 @@ func routineSendCard(t *testing.T, mode, command string, proxied bool) proto.Int
 // image, a mention, a query or anything mixed in names none.
 func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 	send := func(chat string) proto.RoutineSend {
-		return proto.RoutineSend{Gate: "ex", Chat: chat, Route: proto.RoutineSendRoute(chat)}
+		return proto.RoutineSend{Plugin: "chat-ext", Gate: "ex", Chat: chat, Route: proto.RoutineSendRoute(chat)}
 	}
 	for _, tc := range []struct {
 		name, command string
@@ -80,6 +99,9 @@ func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 		{"variable chat", `ex POST /conversations/$CHAT/messages '{"text":"hi"}'`, nil},
 		{"send and delete", `ex POST /conversations/oc_team/messages '{"text":"hi"}'; ex DELETE /files/example`, nil},
 		{"recall", `ex POST /messages/om_1/recall '{}'`, nil},
+		{"markdown mode", `ex POST /conversations/oc_team/messages '{"text":"**hi**","editorType":"markdown"}'`, nil},
+		{"rich content", `ex POST /conversations/oc_team/messages '{"content":"{\"text\":\"hi\"}"}'`, nil},
+		{"post message type", `ex POST /conversations/oc_team/messages '{"msg_type":"post","text":"hi"}'`, nil},
 	} {
 		for _, proxied := range []bool{false, true} {
 			if proxied && tc.name == "variable chat" {
@@ -95,7 +117,8 @@ func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 					t.Fatalf("routine sends = %+v, want %+v", card.RoutineSends, tc.want)
 				}
 				for i, s := range card.RoutineSends {
-					if s.Gate != tc.want[i].Gate || s.Chat != tc.want[i].Chat || s.Route != tc.want[i].Route || s.Account != "" || !s.Valid() {
+					if s.Plugin != tc.want[i].Plugin || s.Gate != tc.want[i].Gate || s.Chat != tc.want[i].Chat || s.Route != tc.want[i].Route ||
+						s.Account != "" || !s.Valid() {
 						t.Fatalf("routine send %d = %+v, want %+v", i, s, tc.want[i])
 					}
 				}
@@ -104,6 +127,43 @@ func TestBypassCardNamesOnlyPlainSendsIntoOneChat(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The sender must be known (#18642 review): a gate that lets a call pick an account it does not authenticate (the
+// example gate's EXAMPLE_ACCOUNT and x-example-account, unproxied) names no sends; a proxied Agent API gate names the
+// account the call picks, so two accounts never share a grant.
+func TestRoutineSendsNameTheSender(t *testing.T) {
+	selector := olCfg() // unproxied, with an account variable and header
+	if card := routineSendCardWith(t, proto.ModeBypass, `ex POST /conversations/oc_team/messages '{"text":"hi"}'`, selector); len(card.RoutineSends) != 0 {
+		t.Fatalf("an unproxied gate that can pick an account named %+v", card.RoutineSends)
+	}
+	for command, account := range map[string]string{
+		`ex POST /conversations/oc_team/messages '{"text":"hi"}'`:                   "",
+		`EXAMPLE_ACCOUNT=2 ex POST /conversations/oc_team/messages '{"text":"hi"}'`: "2",
+	} {
+		card := routineSendCardWith(t, proto.ModeBypass, command, agentGate())
+		if len(card.RoutineSends) != 1 || card.RoutineSends[0].Account != account || card.RoutineSends[0].Plugin != "chat-ext" {
+			t.Fatalf("%s: routine sends %+v, want account %q", command, card.RoutineSends, account)
+		}
+	}
+}
+
+// Only the command gate names routine sends: a card that reaches ask any other way (a runtime's, a hook's) loses them.
+func TestAskDropsRoutineSendsTheGateDidNotName(t *testing.T) {
+	n := codexTestNode(t)
+	fh := withFakeHub(t, n)
+	fh.mu.Lock()
+	fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
+	fh.mu.Unlock()
+	ix := proto.Interaction{ID: "ix_forged", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", ExpiresAt: time.Now().Add(time.Minute),
+		RoutineSends: []proto.RoutineSend{{Gate: "ex", Chat: "oc_team", Route: proto.RoutineSendRoute("oc_team")}}}
+	if _, _, err := n.ask(context.Background(), ix); err != nil {
+		t.Fatal(err)
+	}
+	cards := fh.interactions()
+	if len(cards) != 1 || len(cards[0].RoutineSends) != 0 {
+		t.Fatalf("a card the gate did not name carried routine sends: %+v", cards)
 	}
 }
 

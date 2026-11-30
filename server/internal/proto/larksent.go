@@ -24,6 +24,9 @@ const (
 // RoutineSend is one send a scheduled task's own send grant covers or could cover (Interaction.RoutineSends): one
 // gated command, the account it acts as, the exact chat and the create-message route into it.
 type RoutineSend struct {
+	// Plugin is the extension that declared the gate (proto.CommandGate.Plugin), "" for one the hub configures itself:
+	// another extension that reuses the command's name is another gate.
+	Plugin string `json:"plugin,omitempty"`
 	// Gate is the gated command the call goes through (proto.CommandGate.Command).
 	Gate string `json:"gate"`
 	// Account is the Agent API's routed account the call acts as ("" the primary one).
@@ -42,13 +45,14 @@ func RoutineSendRoute(chat string) string { return "POST /conversations/" + chat
 // Valid: s names a gate and one exact chat, and its route is the create-message route into that chat.
 func (s RoutineSend) Valid() bool {
 	chat := s.Chat
-	return strings.TrimSpace(s.Gate) == s.Gate && s.Gate != "" && !strings.ContainsAny(s.Gate, "|\r\n") && chat != "" && len(chat) <= 128 &&
+	return strings.TrimSpace(s.Gate) == s.Gate && s.Gate != "" && !strings.ContainsAny(s.Gate, "|\r\n") &&
+		!strings.ContainsAny(s.Plugin, "|\r\n") && chat != "" && len(chat) <= 128 &&
 		!strings.ContainsAny(chat, "/*$?#%\\ \t\r\n") && chat != "." && chat != ".." && s.Route == RoutineSendRoute(chat) &&
 		!strings.ContainsAny(s.Account, "|\r\n")
 }
 
-// Key is what a grant keeps s by: the same gate, account, chat and route.
-func (s RoutineSend) Key() string { return s.Gate + "|" + s.Account + "|" + s.Route }
+// Key is what a grant keeps s by: the same extension, gate, account, chat and route.
+func (s RoutineSend) Key() string { return s.Plugin + "|" + s.Gate + "|" + s.Account + "|" + s.Route }
 
 // RoutineSendGrant is a scheduled task's own send grant as the hub keeps it on the task (`send_grant`, #18642,
 // assistant/schedule_send_grant.go): the sends the owner let that task's clean rounds make without the card. Only the
@@ -61,9 +65,12 @@ type RoutineSendGrant struct {
 }
 
 // GrantedSend is one send a RoutineSendGrant covers: a plain text message created in Chat through Gate as Account, by
-// Route (RoutineSend's fields), keyed by Key for Remove.
+// Route (RoutineSend's fields), from a round on Machine, keyed by Key for Remove.
 type GrantedSend struct {
-	Key     string `json:"key"`
+	Key string `json:"key"`
+	// Machine is the computer the round that showed the card ran on: a round on another computer asks again.
+	Machine string `json:"machine"`
+	Plugin  string `json:"plugin,omitempty"`
 	Gate    string `json:"gate"`
 	Account string `json:"account,omitempty"`
 	Chat    string `json:"chat"`
