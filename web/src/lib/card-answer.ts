@@ -190,9 +190,12 @@ async function send(ix: Interaction, body: Resolution, headers?: Record<string, 
       markCardAnswerQueued(ix);
       return { ok: true, already: false };
     }
-    // Answered already (here, its event missed; or elsewhere): the hub says with what, and the card shows that.
+    // Answered already (here, its event missed; or elsewhere): the hub says with what, and the card shows that. A fresh
+    // answer the hub says took effect otherwise (a routine's Always whose standing permission was not saved, #18642:
+    // an allow once) shows as what took effect too, never as what was sent.
     const already = res?.already === true;
-    const r: Resolution = already ? (res.resolution ?? {}) : redacted(ix, body);
+    const effective = res?.resolution && typeof res.resolution === "object" ? res.resolution : undefined;
+    const r: Resolution = already ? (res.resolution ?? {}) : effective ?? redacted(ix, body);
     // The assistant answered this question first (#544): it shows as its answer, which the user may change.
     if (already && r.answered_by === "assistant" && ix.kind === "question") {
       keepDelegated(ix, r);

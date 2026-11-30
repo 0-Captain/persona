@@ -55,6 +55,18 @@ describe("answerCard", () => {
     expect(ended).toEqual([["p1", { ix, resolution: { allow: false, message: "用户已拒绝" }, already: false, handedBack: false }]]);
   });
 
+  // #18642 review 5: a routine's Always whose standing permission was not saved took effect as an allow once; the
+  // receipt shows that, from the hub's effective resolution, not the Always that was sent.
+  it("records what took effect when the hub says it differs from what was sent", async () => {
+    const { answerLines } = await import("./answered");
+    apiOp.mockResolvedValue({ ok: true, resolution: { allow: true, standing_permission: "not_saved" } });
+    expect(await answerCard(ix, { allow: true, always: true })).toEqual({ ok: true, already: false });
+    expect(apiOp).toHaveBeenCalledTimes(1); // allowed once: never sent again
+    const [, end] = ended[0] as [string, { resolution: Record<string, unknown> }];
+    expect(end.resolution).toEqual({ allow: true, standing_permission: "not_saved" });
+    expect(answerLines(ix, end.resolution).map((l) => l.answer)).toEqual(["已批准一次；这个定时任务的长期授权未能保存"]); // i18n-ignore
+  });
+
   it("leaves a handed-back receipt for a fresh hand back, as for an answer", async () => {
     apiOp.mockResolvedValue({ ok: true });
     expect(await answerCard(ix, { dismiss: true })).toEqual({ ok: true, already: false });
