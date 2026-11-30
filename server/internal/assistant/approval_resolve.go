@@ -25,18 +25,13 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 }
 
 // resolvePreparedGrantAt is resolvePreparedAnswerAt with the owner's Always on a card that offers a scheduled task's
-// send grant (routineSendIntent): the grant is written under a reservation of the card (no other answer, expiry or
-// clarification acts meanwhile) after the checks that can still refuse the answer, before it is claimed; a failed write
-// leaves the card as it was. Once written, the claim ends it: an answer that does not end in an applied allow (the
-// caller went away, the card ended meanwhile, the operation was not applied) takes the grant back out.
+// send grant (routineSendIntent): the grant is staged (pending, bound to the card occurrence, never in force) under a
+// reservation of the card after the checks that can still refuse the answer, before it is claimed; a failed write
+// leaves the card as it was. Only the answer that wins the card settles what was staged, before its outcome is
+// recorded or told (settleRoutineOccurrence): an owner's Always whose operation applied puts it in force, or, when that
+// cannot be saved, is recorded as the allow once it then is; any other end drops it. An answer that loses the card
+// never touches it.
 func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation, grant *routineGrant) error {
-	if g := grant; g != nil {
-		defer func() {
-			if g.written && !g.committed {
-				s.rollbackRoutineGrant(g)
-			}
-		}()
-	}
 	if authorization != nil || r.Remembered {
 		// Other prepared operations still require a fresh owner decision. A
 		// detachable command is the narrow exception: before release its original
@@ -91,8 +86,8 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 			return errRoutineSendStale // another occurrence under this id
 		}
 		if p.prepared.clarified || p.prepared.caller.Err() == nil {
-			grant.pending = true // not in force until this claim ends in an applied allow (commitRoutineGrant)
-			reservation := &clarifyAttempt{done: make(chan struct{})}
+			grant.pending = true // not in force until this card's winning answer puts it in force (settleRoutineOccurrence)
+			reservation := &clarifyAttempt{done: make(chan struct{}), routineGrant: true}
 			p.prepared.attempt = reservation
 			s.fleet.mu.Unlock()
 			err := s.persistRoutineGrant(ctx, grant)
@@ -195,6 +190,18 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 		text = cmpOr(a.op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
 	}
 
+	if len(p.ix.RoutineSends) > 0 {
+		// This answer won the card: it alone settles the staged send grant, before anything is recorded or told.
+		applied := grant != nil && grant.written && applyErr == nil && r.UserAllowed() && a.reportStatus != "cancelled"
+		if err := s.settleRoutineOccurrence(p.ix, applied); err != nil && applied {
+			// Allowed and done, but the standing permission is not saved: say what the owner got, an allow once.
+			s.logf("send grant: card %s: put in force: %v", p.ix.ID, err)
+			r.Always = false
+			text = strings.TrimSpace(text + " " + routineSendNotKeptText)
+		} else if applied {
+			grant.committed = true
+		}
+	}
 	s.fleet.mu.Lock()
 	if p.ix.Detachable && clarified && r.UserAllowed() && applyErr == nil {
 		// A late detached Allow records a continuation grant, not permission to
@@ -210,9 +217,8 @@ func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r prot
 	p.expired = false
 	s.fleet.mu.Unlock()
 	s.finishPrepared(p, status)
-	if grant != nil && grant.written && applyErr == nil && r.UserAllowed() && a.reportStatus != "cancelled" {
-		grant.committed = true
-		s.commitRoutineGrant(grant)
+	if grant != nil && grant.committed {
+		s.dropSendOfferFor(p.ix)
 	}
 	if remember && applyErr == nil && r.UserAllowed() {
 		s.keepAlways(p.ix, r)

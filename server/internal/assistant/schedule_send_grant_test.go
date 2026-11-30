@@ -879,7 +879,7 @@ func TestPendingRoutineSendGrantIsDroppedByOccurrence(t *testing.T) {
 	if err := g.s.grantRoutineSends(context.Background(), offer, second, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.s.settlePendingSendGrant("post", occurrenceRef(first), false); err != nil {
+	if err := g.s.settlePendingSendGrant(first, false); err != nil {
 		t.Fatal(err)
 	}
 	tk, _ := taskByID(g.s, "post")
@@ -918,5 +918,163 @@ func TestAutoGrantKeepsAnotherOccurrencesOffer(t *testing.T) {
 	card.answer(proto.Resolution{Allow: &yes, Always: true})
 	if task, _ := taskByID(g.s, "post"); !sendGrantCovers(task.liveSendGrant(), machine, card.ix.RoutineSends) {
 		t.Fatalf("the shown card's Always after another occurrence was let through: %+v", task.SendGrant)
+	}
+}
+
+// preparedSendFixture is a manager on st with a prepared (detached) send card for "post" waiting on its caller, the
+// card offered as a routine's round offers it. heard is what the caller hears.
+type preparedSendFixture struct {
+	s      *Service
+	f      *fakeHub
+	d      *fleetDevs
+	ix     proto.Interaction
+	sends  []proto.RoutineSend
+	heard  chan proto.Resolution
+	cancel context.CancelFunc
+}
+
+func newPreparedSendFixture(t *testing.T, st *failingTasksStore) *preparedSendFixture {
+	t.Helper()
+	f := newFakeHub()
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+	ft := &fleetTest{t: t, s: s, d: d, f: f, st: st.fleetMem}
+	preparedTestConversation(ft)
+	f.setHello(func(h *Hello) { h.SendGrantRevoke = true })
+	setTasks(s, postTask())
+	sends := []proto.RoutineSend{{Plugin: "chat-ext", Gate: "ex", Chat: "oc_team", Route: proto.RoutineSendRoute("oc_team")}}
+	ix := detachedTestCard("ix_staged")
+	ix.ToolUseID, ix.RoutineSends = "toolu_oc_team", sends
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	heard := make(chan proto.Resolution, 1)
+	go func() { res, _ := s.nodeInteraction(ctx, ix); heard <- res }()
+	ft.waitPending(1)
+	task, _ := taskByID(s, "post")
+	kept := true
+	s.fleet.mu.Lock()
+	p := s.fleet.interactions[ix.ID]
+	p.ix.AlwaysHonored, p.ix.AlwaysLabel = &kept, "from now on…"
+	shownIx := p.ix
+	s.fleet.mu.Unlock()
+	s.noteSendOffer(ix.ID, sendOffer{task: "post", basis: task.grantBasis(), ix: shownIx, at: time.Now()})
+	return &preparedSendFixture{s: s, f: f, d: d, ix: shownIx, sends: sends, heard: heard, cancel: cancel}
+}
+
+func (x *preparedSendFixture) wait(t *testing.T) proto.Resolution {
+	t.Helper()
+	select {
+	case got := <-x.heard:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not return")
+	}
+	return proto.Resolution{}
+}
+
+// restarted is a new manager on the same store, as after a restart.
+func (x *preparedSendFixture) restarted(t *testing.T, st Store) *Service {
+	return New(Options{Hub: x.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: x.d})
+}
+
+// Review 4, blocker 1: the owner's Always on a prepared send card with a waiting caller. When the grant is put in
+// force it survives a restart; when that write fails, the answer is recorded as what the owner got, an allow once (no
+// Always in the receipt), and nothing is in force, before or after a restart.
+func TestPreparedRoutineSendAlwaysIsKeptOrHonestlyNotKept(t *testing.T) {
+	t.Run("put in force", func(t *testing.T) {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		if err := x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := x.wait(t); got.Allow == nil || !*got.Allow || !got.Always {
+			t.Fatalf("the caller heard %+v", got)
+		}
+		if tk, _ := taskByID(x.restarted(t, st), "post"); !sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
+			t.Fatalf("after a restart the owner's Always is not in force: %+v", tk.SendGrant)
+		}
+	})
+	t.Run("the write fails", func(t *testing.T) {
+		st := &failingTasksStore{fleetMem: newFleetMem()}
+		x := newPreparedSendFixture(t, st)
+		st.mu.Lock()
+		st.after = func() { st.setFailing(true) } // staged fine; putting it in force fails, twice
+		st.mu.Unlock()
+		if err := x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := x.wait(t)
+		if got.Allow == nil || !*got.Allow || got.Always {
+			t.Fatalf("a standing permission that was not saved: the caller heard %+v, want an allow once", got)
+		}
+		waitFor(t, "the recorded answer", func() bool { status, _, ended := x.s.outcome(x.ix.ID); return ended && status == "resolved" })
+		if _, res, _ := x.s.outcome(x.ix.ID); res.Always {
+			t.Fatalf("the recorded answer says Always for a permission that was not saved: %+v", res)
+		}
+		if live, _ := taskByID(x.s, "post"); sendGrantCovers(live.liveSendGrant(), "mac", x.sends) {
+			t.Fatalf("in force without being saved: %+v", live.SendGrant)
+		}
+		st.setFailing(false)
+		if tk, _ := taskByID(x.restarted(t, st), "post"); tk.SendGrant != nil {
+			t.Fatalf("after a restart: %+v", tk.SendGrant)
+		}
+	})
+}
+
+// Review 4, blocker 1: two Always answers to one occurrence both stage it; the one that loses the card (it finds the
+// card claimed) leaves the staged entry alone, so the winner puts it in force.
+func TestLosingContenderLeavesTheStagedGrant(t *testing.T) {
+	st := &failingTasksStore{fleetMem: newFleetMem()}
+	x := newPreparedSendFixture(t, st)
+	task, _ := taskByID(x.s, "post")
+	offer := sendOffer{task: "post", basis: task.grantBasis(), ix: x.ix}
+	winner := &routineGrant{offer: offer, ix: x.ix, pending: true}
+	loser := &routineGrant{offer: offer, ix: x.ix, pending: true}
+	for _, g := range []*routineGrant{winner, loser} {
+		if err := x.s.persistRoutineGrant(context.Background(), g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.s.fleet.mu.Lock()
+	p := x.s.fleet.interactions[x.ix.ID]
+	p.claimed = true // the winner claimed the card and is about to put the grant in force
+	x.s.fleet.mu.Unlock()
+	if err := x.s.resolvePreparedGrantAt(ownerAnswer(), p, proto.Resolution{Allow: &yes, Always: true}, true, nil, nil, loser); err == nil {
+		t.Fatal("the losing contender's answer was taken")
+	}
+	if err := x.s.settleRoutineOccurrence(x.ix, true); err != nil {
+		t.Fatalf("the winner found nothing to put in force: %v", err)
+	}
+	if tk, _ := taskByID(x.s, "post"); !sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
+		t.Fatalf("the winner's grant is not in force: %+v", tk.SendGrant)
+	}
+	x.s.fleet.mu.Lock()
+	p.claimed = false
+	x.s.fleet.mu.Unlock()
+}
+
+// Review 4: the caller of a resumable prepared send card goes away while the owner's Always is being staged. The
+// waiter waits for the reservation and hears the claim's outcome (the caller was gone: nothing allowed), not an
+// orphaned card; nothing is in force. Run with -race: the waiter reads the outcome under the lock its writer holds.
+func TestStagingOutlastsACallerThatLeaves(t *testing.T) {
+	st := &failingTasksStore{fleetMem: newFleetMem()}
+	x := newPreparedSendFixture(t, st)
+	st.mu.Lock()
+	st.after = func() {
+		x.cancel()
+		time.Sleep(50 * time.Millisecond) // the waiter sees its caller gone while the reservation is held
+	}
+	st.mu.Unlock()
+	_ = x.s.resolveApproved(ownerAnswer(), x.ix.ID, proto.Resolution{Allow: &yes, Always: true}, nil)
+	got := x.wait(t)
+	if got.Allow != nil && *got.Allow || got.Reason != "caller_gone" {
+		t.Fatalf("the waiter heard %+v, want the claim's caller_gone outcome", got)
+	}
+	if slices.ContainsFunc(x.s.pendingInteractions(), func(p proto.Interaction) bool { return p.ID == x.ix.ID }) {
+		t.Fatal("the card was left pending as an orphan")
+	}
+	if tk, _ := taskByID(x.s, "post"); sendGrantCovers(tk.liveSendGrant(), "mac", x.sends) {
+		t.Fatalf("in force for a caller that left: %+v", tk.SendGrant)
 	}
 }

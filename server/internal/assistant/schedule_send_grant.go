@@ -368,69 +368,71 @@ func (s *Service) persistRoutineGrant(ctx context.Context, g *routineGrant) erro
 	return nil
 }
 
-// commitRoutineGrant ends g's offer once its claim ended in the allow it was given with; a pending grant is put in
-// force then. A failed activation leaves it pending, never in force (the next run asks again).
+// commitRoutineGrant ends g's offer once its (ordinary) claim wrote the grant in force.
 func (s *Service) commitRoutineGrant(g *routineGrant) {
 	g.committed = true
 	s.dropSendOfferFor(g.ix)
-	if g.pending && g.written {
-		if err := s.settlePendingSendGrant(g.offer.task, occurrenceRef(g.ix), true); err != nil {
-			s.logf("send grant: task %s: put in force: %v", g.offer.task, err)
-		}
-	}
 }
 
-// rollbackRoutineGrant drops what g wrote pending when the claim it was written for did not end in an allow (the
-// caller went away, the card ended meanwhile, the operation was not applied): by its occurrence, never by key, so a
-// later approval of the same chat stays. A failed drop leaves the entries pending: never in force, and dropped when
-// the manager next loads the schedule.
-func (s *Service) rollbackRoutineGrant(g *routineGrant) {
-	if g == nil || !g.written || !g.pending {
-		return
+// routineSendNotKeptText goes to the agent with an owner's Always on a prepared send card whose standing permission
+// could not be saved: the answer is recorded as the allow once it then is (its receipt has no Always).
+const routineSendNotKeptText = "The owner allowed this send once; the standing permission for the routine could not be saved, so its next run asks again."
+
+// settleRoutineOccurrence settles what was staged for ix's occurrence in any task's send grant (GrantedSend.Pending),
+// called only by the answer that won ix's card: puts it in force (activate; tried twice) or drops it. An answer that
+// lost the card never calls it, so it can never drop what the winner is about to put in force.
+func (s *Service) settleRoutineOccurrence(ix proto.Interaction, activate bool) error {
+	err := s.settlePendingSendGrant(ix, activate)
+	if err != nil && activate {
+		err = s.settlePendingSendGrant(ix, activate)
 	}
-	if err := s.settlePendingSendGrant(g.offer.task, occurrenceRef(g.ix), false); err != nil {
-		s.logf("send grant: task %s: drop the pending entries of %s: %v", g.offer.task, g.ix.ID, err)
-	}
-	g.written = false
+	return err
 }
 
-// settlePendingSendGrant puts task's entries pending for occurrence ref in force (activate) or drops them.
-func (s *Service) settlePendingSendGrant(task, ref string, activate bool) error {
+// settlePendingSendGrant puts every task's entries pending for ix's occurrence in force (activate) or drops them. An
+// activation that finds nothing staged succeeds only when ix's sends are in force already (its staging found them so).
+func (s *Service) settlePendingSendGrant(ix proto.Interaction, activate bool) error {
+	ref := occurrenceRef(ix)
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
 	defer cancel()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
 		return err
 	}
-	i := sc.indexLocked(task)
-	if i < 0 || sc.tasks[i].SendGrant == nil {
-		sc.mu.Unlock()
-		return nil
-	}
 	tasks := slices.Clone(sc.tasks)
-	cp := *tasks[i].SendGrant
-	var sends []proto.GrantedSend
 	changed := false
-	for _, have := range cp.Sends {
-		if have.Pending != ref {
-			sends = append(sends, have)
+	for i := range tasks {
+		g := tasks[i].SendGrant
+		if g == nil || !slices.ContainsFunc(g.Sends, func(have proto.GrantedSend) bool { return have.Pending == ref }) {
 			continue
 		}
-		changed = true
-		if !activate || slices.ContainsFunc(cp.Sends, func(o proto.GrantedSend) bool { return o.Pending == "" && o.Key == have.Key }) {
-			continue // dropped, or already in force from another answer
+		cp := *g
+		var sends []proto.GrantedSend
+		for _, have := range g.Sends {
+			if have.Pending != ref {
+				sends = append(sends, have)
+				continue
+			}
+			if !activate || slices.ContainsFunc(g.Sends, func(o proto.GrantedSend) bool { return o.Pending == "" && o.Key == have.Key }) {
+				continue // dropped, or already in force from another answer
+			}
+			have.Pending = ""
+			sends = append(sends, have)
 		}
-		have.Pending = ""
-		sends = append(sends, have)
+		cp.Sends = sends
+		tasks[i].SendGrant = &cp
+		if len(sends) == 0 {
+			tasks[i].SendGrant = nil
+		}
+		changed = true
 	}
 	if !changed {
+		covered := slices.ContainsFunc(tasks, func(t Task) bool { return sendGrantCovers(t.SendGrant, ix.MachineID, routineSends(ix)) })
 		sc.mu.Unlock()
+		if activate && !covered {
+			return errRoutineSendStale // nothing staged for this occurrence, nothing in force: nothing put in force
+		}
 		return nil
-	}
-	cp.Sends = sends
-	tasks[i].SendGrant = &cp
-	if len(sends) == 0 {
-		tasks[i].SendGrant = nil
 	}
 	err = s.saveLocked(sc, tasks)
 	sc.mu.Unlock() // before broadcastSchedule, which reads the schedule
