@@ -284,7 +284,11 @@ func (s *Service) resolveModelRecord(ctx context.Context, id string, r *modelRec
 	if pool := bindingPool(r.Binding); pool != "" {
 		return s.runPoolModel(ctx, p, base, r.Binding, pool)
 	}
-	b := effectiveModel(p, base, r.Binding)
+	own := r.Binding
+	if poolOnlyUse(id) {
+		own = ModelBinding{} // a pool-only use names a pool or follows its category, never a direct pick (#18453)
+	}
+	b := effectiveModel(p, base, own)
 	if err := checkExternalPurpose(b); err != nil {
 		return b, err
 	}

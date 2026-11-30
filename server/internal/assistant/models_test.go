@@ -539,27 +539,35 @@ func TestModelUsesAreReadOnlyAndIgnoreDeprecatedOverrides(t *testing.T) {
 	}
 	ids := []string{}
 	for _, p := range modelPurposes {
-		if p.Parent != "" && !ownModelRecord(p.ID) { // the uses with a record of their own are set apart on purpose
+		if poolOnlyUse(p.ID) { // the uses with a record of their own are set apart on purpose
 			ids = append(ids, p.ID)
 		}
 	}
+	if len(ids) == 0 {
+		t.Fatal("no pool-only use to check")
+	}
 	for _, id := range ids {
-		old := ModelBinding{Provider: "launcher.deprecated", Model: "deprecated", Effort: "low"}
-		setModel(t, s, id, old)
+		// What an older hub left at the use's old key, and a direct pick in its own record (no route writes one):
+		// neither is what it runs.
+		stale := modelRecord{Revision: 1, Binding: ModelBinding{Provider: "launcher.deprecated", Model: "deprecated", Effort: "low"}}
+		if err := s.store().PutSetting(ctx, modelKey(id), stale); err != nil {
+			t.Fatal(err)
+		}
+		setModel(t, s, id, ModelBinding{Provider: "launcher.direct", Model: "direct", Effort: "high"})
 		b, err := s.resolveModel(ctx, id)
 		if err != nil || b != bindings[modelCategoryID(id)] {
 			t.Fatalf("%s did not follow its category: %+v %v", id, b, err)
 		}
 		p, err := s.modelPurpose(ctx, id, s.modelProviders(ctx))
-		if err != nil || len(p.Fields) != 0 || p.Override != (ModelBinding{}) || p.CategoryID != modelCategoryID(id) {
-			t.Fatalf("%s exposed an editable use: %+v %v", id, p, err)
+		if err != nil || !slices.Equal(p.Fields, []string{"pool"}) || p.CategoryID != modelCategoryID(id) {
+			t.Fatalf("%s exposed more than a pool: %+v %v", id, p, err)
 		}
 		if r := modelRequest(s, "PATCH", id, `{"revision":1,"model":"another"}`); r.Code != http.StatusBadRequest {
 			t.Fatalf("%s accepted an individual override: %d %s", id, r.Code, r.Body.String())
 		}
-		stored, err := s.modelRecord(ctx, id)
-		if err != nil || stored.Binding != old {
-			t.Fatalf("deprecated record was destroyed: %+v %v", stored, err)
+		var kept modelRecord
+		if _, err := s.store().Setting(ctx, modelKey(id), &kept); err != nil || kept != stale {
+			t.Fatalf("deprecated record was destroyed: %+v %v", kept, err)
 		}
 	}
 }

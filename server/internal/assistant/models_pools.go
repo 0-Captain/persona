@@ -46,6 +46,10 @@ type poolUnusableError struct{ err error }
 func (e poolUnusableError) Error() string { return e.err.Error() }
 func (e poolUnusableError) Unwrap() error { return e.err }
 
+// poolUnusable says whether err is a use's pool offering nothing it may run on: the use's status, not a failure of
+// whatever reads the configuration (Settings, a provider's delete or hide).
+func poolUnusable(err error) bool { return errors.As(err, new(poolUnusableError)) }
+
 // poolInUseError refuses to delete or roll away a pool that uses name: they would have nothing to run on.
 type poolInUseError struct {
 	pool proto.ExecutionPoolID
@@ -226,7 +230,7 @@ func (s *Service) checkPoolUses(ctx context.Context, cfg proto.ExecutionPoolConf
 			return err
 		}
 		base, _, err := s.modelBaseline(ctx, p)
-		if err != nil && !errors.As(err, new(poolUnusableError)) {
+		if err != nil && !poolUnusable(err) {
 			return err
 		}
 		if _, err := s.poolModel(ctx, p, base, n.own, cfg, providers); err != nil {

@@ -534,7 +534,7 @@ func (s *Service) providerModelUses(ctx context.Context, provider string) ([]str
 			return nil, err
 		}
 		b, err := s.resolveModel(ctx, id)
-		if err != nil {
+		if err != nil && !poolUnusable(err) { // a use on a pool with nothing it may run on runs on no provider
 			return nil, err
 		}
 		if b.Provider != provider {
@@ -549,7 +549,7 @@ func (s *Service) providerModelUses(ctx context.Context, provider string) ([]str
 			})
 			withoutCtx := withManagedSnapshot(ctx, without)
 			fallback, err := s.resolveModel(withoutCtx, id)
-			if err != nil {
+			if err != nil && !poolUnusable(err) { // its pool has nothing left without provider: it is in use
 				return nil, err
 			}
 			if fallback.Provider != "" && fallback.Provider != provider {

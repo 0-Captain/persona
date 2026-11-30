@@ -279,3 +279,24 @@ func TestPoolUsesOlderAppEdit(t *testing.T) {
 		t.Errorf("model_config.kb = %+v, want %+v", rec.Binding, want)
 	}
 }
+
+// A use on a pool with nothing it may run on is its status, not a failure: deleting or hiding a provider still
+// lists the uses on it (review: providerModelUses answered 500).
+func TestPoolUsesUnfitPoolDoesNotFailProviderUses(t *testing.T) {
+	s, _ := poolUsesService(t)
+	ctx := context.Background()
+	// The in-meeting conversation on a Codex pool (no route accepts it; a store from elsewhere might hold it).
+	if err := s.store().PutSetting(ctx, modelRecordKey(purposeMeetingRoom), modelRecord{Revision: 1, Binding: ModelBinding{Pool: "coding"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.resolveModel(ctx, purposeMeetingRoom); !poolUnusable(err) {
+		t.Fatalf("meeting.room on coding: %v, want its pool unusable", err)
+	}
+	uses, err := s.providerModelUses(ctx, "launcher.gw-codex")
+	if err != nil {
+		t.Fatalf("provider uses: %v", err)
+	}
+	if slices.Contains(uses, purposeName(s.requestCtxLang(ctx), purposeMeetingRoom)) {
+		t.Errorf("meeting.room runs on nothing, yet listed: %v", uses)
+	}
+}
