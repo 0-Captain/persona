@@ -147,6 +147,9 @@ nonisolated struct ProviderScopeForm: Equatable, Sendable {
             if delivery != .onDemand { f.delivery = delivery.rawValue }
             if ownService != nil, own != (assign || kind == "api" ? .use : .skip) { f.ownService = own.rawValue }
         }
+        if old?.share == Share.all.rawValue, (f.delivery != nil || f.ownService != nil) {
+            f.scopeMachines = []
+        }
         var out: [String: String] = [:], refs: [String: String] = [:]
         let allowed = keyMachines(all) + (old?.keyMachines ?? [])
         for (id, key) in keys {

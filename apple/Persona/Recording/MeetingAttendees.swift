@@ -165,6 +165,7 @@ import Foundation
     /// The contract's "Sessions that never attend", from what every client sees: other people's words never reach another
     /// manager, the health space, a chat whose replies leave the apps, or a session that never asks before it acts.
     static func mayAttend(_ s: Session, model: AppModel) -> Bool {
+        if model.machine(s.machineRef)?.trust == "work" { return false }
         // Every listed session carries its manager; only one other than the default's is out.
         if let roster = model.managerRoster {
             if roster.owner(s.manager) != roster.defaultID { return false }
