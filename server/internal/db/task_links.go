@@ -72,8 +72,8 @@ func TaskLinksTx(tx pgx.Tx) TaskLinkStore { return TaskLinkStore{queries: tx} }
 const taskLinkColumns = `id, task_id, kind, external_ref, source_extension, role, delivery_state,
 	label, url, meta_json, created_at, updated_at`
 
-// Create inserts a link with an explicit role and returns the stored row.
-func (s TaskLinkStore) Create(ctx context.Context, link TaskLinkRow) (TaskLinkRow, error) {
+// CreateLink inserts a link with an explicit role and returns the stored row.
+func (s TaskLinkStore) CreateLink(ctx context.Context, link TaskLinkRow) (TaskLinkRow, error) {
 	if err := link.Role.validate(); err != nil {
 		return TaskLinkRow{}, err
 	}
@@ -83,13 +83,13 @@ func (s TaskLinkStore) Create(ctx context.Context, link TaskLinkRow) (TaskLinkRo
 		link.Role.name, link.DeliveryState, link.Label, link.URL, link.MetaJSON, link.CreatedAt, link.UpdatedAt))
 }
 
-// Get reads a link by ID. A missing link returns pgx.ErrNoRows.
-func (s TaskLinkStore) Get(ctx context.Context, id string) (TaskLinkRow, error) {
+// GetLink reads a link by ID. A missing link returns pgx.ErrNoRows.
+func (s TaskLinkStore) GetLink(ctx context.Context, id string) (TaskLinkRow, error) {
 	return scanTaskLink(s.queries.QueryRow(ctx, `SELECT `+taskLinkColumns+` FROM task_links WHERE id = $1`, id))
 }
 
-// Update replaces a link's attributes and update time. A missing link returns pgx.ErrNoRows.
-func (s TaskLinkStore) Update(ctx context.Context, id string, attributes TaskLinkAttributes, at time.Time) (TaskLinkRow, error) {
+// UpdateLink replaces a link's attributes and update time. A missing link returns pgx.ErrNoRows.
+func (s TaskLinkStore) UpdateLink(ctx context.Context, id string, attributes TaskLinkAttributes, at time.Time) (TaskLinkRow, error) {
 	if err := attributes.Role.validate(); err != nil {
 		return TaskLinkRow{}, err
 	}
@@ -99,22 +99,22 @@ func (s TaskLinkStore) Update(ctx context.Context, id string, attributes TaskLin
 		attributes.DeliveryState, attributes.Label, attributes.URL, attributes.MetaJSON, at))
 }
 
-// Delete removes a link by ID. A missing link returns pgx.ErrNoRows.
-func (s TaskLinkStore) Delete(ctx context.Context, id string) error {
+// DeleteLink removes a link by ID. A missing link returns pgx.ErrNoRows.
+func (s TaskLinkStore) DeleteLink(ctx context.Context, id string) error {
 	return s.queries.QueryRow(ctx, `DELETE FROM task_links WHERE id = $1 RETURNING id`, id).Scan(&id)
 }
 
 // ListForTask reads a task's links by ID order. A nil role includes every role.
 func (s TaskLinkStore) ListForTask(ctx context.Context, taskID string, role *TaskLinkRole) ([]TaskLinkRow, error) {
-	return s.list(ctx, role, `task_id = $2`, taskID)
+	return s.listTaskLinks(ctx, role, `task_id = $2`, taskID)
 }
 
 // ListForExternalRef reads links to the exact kind and external reference by ID order. A nil role includes every role.
 func (s TaskLinkStore) ListForExternalRef(ctx context.Context, kind, externalRef string, role *TaskLinkRole) ([]TaskLinkRow, error) {
-	return s.list(ctx, role, `kind = $2 AND external_ref = $3`, kind, externalRef)
+	return s.listTaskLinks(ctx, role, `kind = $2 AND external_ref = $3`, kind, externalRef)
 }
 
-func (s TaskLinkStore) list(ctx context.Context, role *TaskLinkRole, predicate string, keys ...any) ([]TaskLinkRow, error) {
+func (s TaskLinkStore) listTaskLinks(ctx context.Context, role *TaskLinkRole, predicate string, keys ...any) ([]TaskLinkRow, error) {
 	var roleName *string
 	if role != nil {
 		if err := role.validate(); err != nil {

@@ -28,30 +28,30 @@ func TestTaskLinkCRUD(t *testing.T) {
 		},
 		CreatedAt: at, UpdatedAt: at,
 	}
-	got, err := store.Create(ctx, want)
+	got, err := store.CreateLink(ctx, want)
 	requireTaskLinkRow(t, got, err, want)
-	got, err = store.Get(ctx, want.ID)
+	got, err = store.GetLink(ctx, want.ID)
 	requireTaskLinkRow(t, got, err, want)
 
 	attributes := TaskLinkAttributes{SourceExtension: "reporting", Role: TaskLinkContext(), Label: "Background"}
 	want.TaskLinkAttributes = attributes
 	want.MetaJSON = json.RawMessage(`{}`)
 	want.UpdatedAt = at.Add(time.Minute)
-	got, err = store.Update(ctx, want.ID, attributes, want.UpdatedAt)
+	got, err = store.UpdateLink(ctx, want.ID, attributes, want.UpdatedAt)
 	requireTaskLinkRow(t, got, err, want)
-	got, err = store.Get(ctx, want.ID)
+	got, err = store.GetLink(ctx, want.ID)
 	requireTaskLinkRow(t, got, err, want)
 
-	if err := store.Delete(ctx, want.ID); err != nil {
+	if err := store.DeleteLink(ctx, want.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Get(ctx, want.ID); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := store.GetLink(ctx, want.ID); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("get removed link: %v", err)
 	}
-	if _, err := store.Update(ctx, want.ID, attributes, at); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := store.UpdateLink(ctx, want.ID, attributes, at); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("update removed link: %v", err)
 	}
-	if err := store.Delete(ctx, want.ID); !errors.Is(err, pgx.ErrNoRows) {
+	if err := store.DeleteLink(ctx, want.ID); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("delete removed link: %v", err)
 	}
 	if _, err := d.GetTodo(ctx, want.TaskID); err != nil {
@@ -79,7 +79,7 @@ func TestTaskLinkLookupsAndCascade(t *testing.T) {
 			ID: fixture.id, TaskID: fixture.taskID, Kind: fixture.kind, ExternalRef: fixture.externalRef,
 			TaskLinkAttributes: TaskLinkAttributes{Role: fixture.role}, CreatedAt: at, UpdatedAt: at,
 		}
-		got, err := store.Create(ctx, link)
+		got, err := store.CreateLink(ctx, link)
 		if err != nil || string(got.MetaJSON) != "{}" {
 			t.Fatalf("create link %s: metadata = %s, err = %v", fixture.id, got.MetaJSON, err)
 		}
@@ -123,17 +123,17 @@ func TestTaskLinkRejectsInvalidRoles(t *testing.T) {
 	at := time.Now().UTC()
 	link := TaskLinkRow{ID: "link", TaskID: "task", Kind: "artifact", ExternalRef: "result", CreatedAt: at, UpdatedAt: at}
 	link.Role = TaskLinkReference()
-	if _, err := store.Create(ctx, link); err != nil {
+	if _, err := store.CreateLink(ctx, link); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"", "Delivery", "other"} {
 		role := TaskLinkRole{name: name}
 		invalid := link
 		invalid.Role = role
-		if _, err := store.Create(ctx, invalid); !errors.Is(err, ErrInvalidTaskLinkRole) {
+		if _, err := store.CreateLink(ctx, invalid); !errors.Is(err, ErrInvalidTaskLinkRole) {
 			t.Errorf("create with role %q: %v", name, err)
 		}
-		if _, err := store.Update(ctx, link.ID, invalid.TaskLinkAttributes, at); !errors.Is(err, ErrInvalidTaskLinkRole) {
+		if _, err := store.UpdateLink(ctx, link.ID, invalid.TaskLinkAttributes, at); !errors.Is(err, ErrInvalidTaskLinkRole) {
 			t.Errorf("update with role %q: %v", name, err)
 		}
 		if _, err := store.ListForTask(ctx, link.TaskID, &role); !errors.Is(err, ErrInvalidTaskLinkRole) {
@@ -143,7 +143,7 @@ func TestTaskLinkRejectsInvalidRoles(t *testing.T) {
 			t.Errorf("list by external reference with role %q: %v", name, err)
 		}
 	}
-	got, err := store.Get(ctx, link.ID)
+	got, err := store.GetLink(ctx, link.ID)
 	if err != nil || got.Role != TaskLinkReference() {
 		t.Fatalf("role after rejected writes = %q, err = %v", got.Role.name, err)
 	}
@@ -161,7 +161,7 @@ func TestTaskLinkStoreUsesCallerTransaction(t *testing.T) {
 		store := TaskLinksTx(tx)
 		link := TaskLinkRow{ID: "link", TaskID: "task", Kind: "artifact", ExternalRef: "result", CreatedAt: at, UpdatedAt: at}
 		link.Role = TaskLinkReference()
-		if _, err := store.Create(ctx, link); err != nil {
+		if _, err := store.CreateLink(ctx, link); err != nil {
 			return err
 		}
 		links, err := store.ListForTask(ctx, link.TaskID, nil)
@@ -176,7 +176,7 @@ func TestTaskLinkStoreUsesCallerTransaction(t *testing.T) {
 	if !errors.Is(err, abort) {
 		t.Fatalf("transaction error = %v, want %v", err, abort)
 	}
-	if _, err := d.TaskLinks().Get(ctx, "link"); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := d.TaskLinks().GetLink(ctx, "link"); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("link after rollback: %v", err)
 	}
 	if _, err := d.GetTodo(ctx, "task"); !errors.Is(err, ErrTodoNotFound) {
