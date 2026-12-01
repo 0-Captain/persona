@@ -167,6 +167,8 @@ go server/internal/extmgr/imessageport core
 go server/internal/extmgr/mailport core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
+go server/internal/filehash core
+go server/internal/fslock core
 go server/internal/githubwire core
 go server/internal/imessagewire core
 go server/internal/healthhost core
@@ -188,6 +190,7 @@ go server/internal/larkhost core
 go server/internal/larksyncwire core
 go server/internal/lazyre core
 go server/internal/lcuconfirm core
+go server/internal/lineproc core
 go server/internal/link core
 go server/internal/linktray core
 go server/internal/linkwire core
@@ -245,6 +248,7 @@ go server/internal/prompts core
 go server/internal/proto core
 go server/internal/proxyproto core
 go server/internal/pushcrypto core
+go server/internal/qrtext core
 go server/internal/quota core
 go server/internal/recordingcli core
 go server/internal/recordingwire core
