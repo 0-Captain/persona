@@ -105,7 +105,7 @@ func (n *Node) refreshHealth(now time.Time) []proto.MachineProblem {
 	n.health.problems, n.health.at = got, now
 	n.health.mu.Unlock()
 	for _, line := range healthChanges(before, got) {
-		n.logger.Print(line)
+		n.logf("%s", line)
 	}
 	return got
 }
