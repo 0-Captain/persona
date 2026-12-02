@@ -374,9 +374,9 @@ func TestInboxTrustedRuntimesOnConnect(t *testing.T) {
 	if _, ok := trustedCallOf(s.nodeConnectCalls(ctx, "m1")); ok {
 		t.Fatal("an empty list was handed to a new connection")
 	}
-	h.mu.Lock()
+	h.fakeHub.mu.Lock()
 	h.hello.Models.InboxTrustedRuntimes = []string{trustedRuntimeSource}
-	h.mu.Unlock()
+	h.fakeHub.mu.Unlock()
 	if got, ok := trustedCallOf(s.nodeConnectCalls(ctx, "m1")); !ok || !slices.Equal(got, []string{trustedRuntimeSource}) {
 		t.Fatalf("new connection got %v %v", got, ok)
 	}

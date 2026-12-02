@@ -286,6 +286,7 @@ runtime"). Every field is additive and absent while the list is empty: `node.con
 | New node before the list arrives, or a new hub connection | A new connection starts with an empty set and refuses until the manager hands the list over again; the node sends `launchers.changed` when its set changes. |
 | Manager.json without the list, or a hello carrying one | The manager trusts nothing: only `manager.json` sets it, and it replaces any value the hello carries. |
 
+### Ordinary assistant permission defaults on resume (#13653)
 
 The manager sends its current default as `default_permission_mode` and marks a deliberate generic choice with
 `permission_mode_explicit` on `assistant.send`, `session.send` and `assistant.model`. The node persists that explicit
