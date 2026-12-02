@@ -82,6 +82,17 @@ describe("the panel's providers", () => {
     expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: "跟随启动器默认", description: "Opus 5.5 · Use the default model" });
   });
 
+  it("a model's reference price goes with its row; the Default row stands for no model of its own and has none", () => {
+    const price = { input: 4, output: 20, cache_read: 0.2 };
+    const priced: LauncherModels = { ...claudeList, models: claudeList.models.map((m) => (m.id === "opus" || m.id === "default" ? { ...m, price } : m)) };
+    const p = panel({ listOf: (name) => (name === "claude" ? { list: priced } : listOf(name)) });
+    const models = provider(p, "claude").models!;
+    expect(models.find((m) => m.id === "opus")?.price).toEqual(price);
+    expect(models.find((m) => m.id === "sonnet")?.price).toBeUndefined();
+    expect(models[0].providerDefault).toBe(true);
+    expect(models[0].price).toBeUndefined();
+  });
+
   it("a launcher that failed its check here is listed, its rows off with why and a fix to show (#1643)", () => {
     const blocked = provider(panel(), "work_gw");
     expect(blocked.unavailable).toBeTruthy();

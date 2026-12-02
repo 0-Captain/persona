@@ -132,6 +132,9 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   // families unfolded during this opening ("Earlier versions"); a new opening starts folded again
   const [openFamilies, setOpenFamilies] = useState<ReadonlySet<string>>(() => new Set());
   const searching = query.trim() !== "";
+  // reference prices per one million tokens are an Agents detail: a Persona chat says what a reply cost only in plain
+  // words (docs/web/web.md "What it cost", super rules 0 and 4), so its panel draws none, not even "Price unknown"
+  const showPrice = scope === "agent";
   // a wide screen draws three columns: the launcher chosen on the left lists its models in the middle
   const columns = useMedia(COLUMNS_QUERY);
   const [side, setSide] = useState<string>(() => state.current?.provider ?? providers[0]?.id ?? SAVED_SIDE);
@@ -691,6 +694,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         row={row}
         asButton
         dense={columns}
+        showPrice={showPrice}
         routeTag={routeTagOf(row)}
         second={two.text}
         keepSecond={searching || row.kind === "recent" || row.kind === "favorite" || Boolean(modelFirst && !columns) || Boolean(row.kind === "model" && row.model.providerDefault)}
@@ -1070,7 +1074,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                 )}
               </div>
             </div>
-            {columns && <LevelColumn row={levelRow} all={allLevels} disabled={levelOff(levelRow)} onLevel={(effort) => levelRow && void chooseLevel(levelRow, effort)} />}
+            {columns && <LevelColumn row={levelRow} all={allLevels} showPrice={showPrice} disabled={levelOff(levelRow)} onLevel={(effort) => levelRow && void chooseLevel(levelRow, effort)} />}
           </div>
           <div className="flex shrink-0 items-center gap-2 border-t border-line px-3.5 py-[9px]">
             {columns && levelRow?.model.speeds && levelRow.kind !== "preset" && (
@@ -1119,6 +1123,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
           reposition={sections}
           extra={!columns && flyRow.kind === "model" && flyRow.current ? currentExtra : undefined}
           setupElsewhere={columns}
+          showPrice={showPrice}
           engines={engines ? engineChoices(providers, flyRow, state) : undefined}
           onEngine={(choice) => {
             const setup = engineSetup(choice, flyRow.setup);
