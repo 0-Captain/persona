@@ -29,7 +29,7 @@ import persona.spacepro.state.SpatialAppController
 
 /**
  * Volumetric Spatial Voice Orb container (`Form.Volumetric`, `persona_voice_orb_window`).
- * Provides a compact floating voice-command orb and quick hands-free prompts linked to Persona Assistant.
+ * Provides a compact floating voice-command orb and quick 1-tap hands-free prompts linked to Persona Assistant.
  */
 @Composable
 fun VoiceOrbVolumeWindow(
@@ -48,11 +48,11 @@ fun VoiceOrbVolumeWindow(
     ) {
         Column(
             modifier = Modifier
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(SpatialTokens.WindowRadius))
                 .background(SpatialAccents.NeutralSurface)
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Box(
                 modifier = Modifier
@@ -74,18 +74,20 @@ fun VoiceOrbVolumeWindow(
 
             Text(
                 text = stringResource(R.string.spacepro_voice_orb_title),
-                style = PicoTheme.typography.titleLarge,
+                style = spatialTitleStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
             Text(
                 text = stringResource(R.string.spacepro_voice_orb_subtitle),
-                style = PicoTheme.typography.bodySmall,
+                style = spatialMetaStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
 
+            // Single primary filled CTA for the Voice Orb volume (CE-010/CE-014)
             Button(
                 onClick = controller::toggleVoiceListening,
                 size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (state.voiceListening) SpatialAccents.AttentionAmber else PicoTheme.colorScheme.fillPrimary,
                     contentColor = PicoTheme.colorScheme.labelPrimaryLight,
@@ -96,22 +98,25 @@ fun VoiceOrbVolumeWindow(
                         if (state.voiceListening) R.string.spacepro_voice_orb_stop
                         else R.string.spacepro_voice_orb_listen,
                     ),
+                    style = spatialBodyStyle(),
                     maxLines = 1,
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 Button(
                     onClick = { controller.dispatchVoicePrompt(statusPrompt) },
-                    size = ButtonDefaults.Small,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
                 ) {
-                    Text(text = stringResource(R.string.spacepro_state_needs_you), maxLines = 1)
+                    Text(text = stringResource(R.string.spacepro_state_needs_you), style = spatialMetaStyle(), maxLines = 1)
                 }
                 Button(
                     onClick = { controller.dispatchVoicePrompt(summaryPrompt) },
-                    size = ButtonDefaults.Small,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
                 ) {
-                    Text(text = stringResource(R.string.spacepro_nav_agents), maxLines = 1)
+                    Text(text = stringResource(R.string.spacepro_nav_agents), style = spatialMetaStyle(), maxLines = 1)
                 }
             }
         }

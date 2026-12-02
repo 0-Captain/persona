@@ -1,7 +1,15 @@
 // Lazy-loaded WebSpatial 2.0 runtime bridge for PICO Space Pro (PICO OS 6).
-// Ordinary 2D browsers pass children through with zero overhead and never load `@webspatial/react-sdk`.
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
-import { isWebSpatialRuntime, setSpatialDocumentState } from "../lib/spatial";
+// Ordinary 2D browsers pass children through with zero overhead and never load `@webspatial/react-sdk` or `spatial.css`.
+import { lazy, Suspense, useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { t } from "../i18n";
+import { getToken } from "../lib/api";
+import { COLLAPSED_KEY, setSidebarCollapsed } from "../lib/layout";
+import { isWebSpatialRuntime, setSpatialDemoActive, setSpatialDocumentState, useSpatialDemo } from "../lib/spatial";
+import "./spatial.css";
+
+const SpatialCockpitDemo = lazy(() =>
+  import("./SpatialCockpitDemo").then((m) => ({ default: m.SpatialCockpitDemo })),
+);
 
 type SpatialBootComponent = ComponentType<{
   children: ReactNode;
@@ -53,9 +61,39 @@ function SpatialReadySync({ useSpatialReady, children }: { useSpatialReady: () =
   return <>{children}</>;
 }
 
+function SpatialBody({ children }: { children: ReactNode }) {
+  const demo = useSpatialDemo();
+  const signedIn = Boolean(getToken());
+  if (demo) {
+    return (
+      <Suspense fallback={null}>
+        <SpatialCockpitDemo onExit={() => setSpatialDemoActive(false)} />
+      </Suspense>
+    );
+  }
+  return (
+    <>
+      {children}
+      {!signedIn && (
+        <div className="sp-bottom-ornament" data-spatial-demo-launcher enable-xr="">
+          <button
+            type="button"
+            className="sp-pill-btn"
+            data-spatial-try-demo
+            onClick={() => setSpatialDemoActive(true)}
+          >
+            {t("spatial.try_demo_button")}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 /**
  * Wraps the app in WebSpatial's `<SpatialBoot>` when a WebSpatial runtime is detected, syncing spatial
- * readiness onto `document.documentElement` (`data-spatial="true"` + `html.is-spatial`).
+ * readiness onto `document.documentElement` (`data-spatial="true"` + `html.is-spatial`), defaulting to the
+ * collapsed leading vertical rail unless the user saved a sidebar preference, and loading spatial styles lazily.
  * In ordinary 2D browsers, renders `children` directly with zero overhead.
  */
 export function SpatialBridge({ children }: { children: ReactNode }) {
@@ -69,6 +107,15 @@ export function SpatialBridge({ children }: { children: ReactNode }) {
     const hadClass = root.classList.contains("is-spatial");
     const prevSpatial = root.dataset.spatial;
     setSpatialDocumentState(true, false);
+
+    // Default to the calm collapsed leading vertical rail in spatial mode unless the user explicitly chose otherwise.
+    try {
+      if (typeof localStorage !== "undefined" && localStorage.getItem(COLLAPSED_KEY) === null) {
+        setSidebarCollapsed(true);
+      }
+    } catch {
+      // Storage unavailable (private mode): leave existing layout state alone.
+    }
 
     let live = true;
     if (!cachedSdk) {
@@ -92,13 +139,16 @@ export function SpatialBridge({ children }: { children: ReactNode }) {
     };
   }, [spatial]);
 
-  if (!spatial || failed) return <>{children}</>;
+  if (!spatial) return <>{children}</>;
+  if (failed) return <SpatialBody>{children}</SpatialBody>;
   if (!sdk) return null;
 
   const { SpatialBoot, useSpatialReady } = sdk;
   return (
     <SpatialBoot onError={() => setFailed(true)}>
-      <SpatialReadySync useSpatialReady={useSpatialReady}>{children}</SpatialReadySync>
+      <SpatialReadySync useSpatialReady={useSpatialReady}>
+        <SpatialBody>{children}</SpatialBody>
+      </SpatialReadySync>
     </SpatialBoot>
   );
 }

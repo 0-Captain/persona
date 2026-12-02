@@ -5,10 +5,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,10 +51,10 @@ fun SettingsPane(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 28.dp, end = 28.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
             SettingsTabButton(
                 label = stringResource(R.string.spacepro_settings_connection),
                 selected = state.settingsSection == SettingsSection.Connection,
@@ -103,13 +105,14 @@ fun SettingsPane(
 private fun SettingsTabButton(label: String, selected: Boolean, onClick: () -> Unit) {
     Button(
         onClick = onClick,
-        size = ButtonDefaults.Small,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialHitTarget(),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) PicoTheme.colorScheme.fillPrimary else PicoTheme.colorScheme.fillSecondary,
             contentColor = if (selected) PicoTheme.colorScheme.labelPrimaryLight else PicoTheme.colorScheme.labelPrimary,
         ),
     ) {
-        Text(text = label, maxLines = 1)
+        Text(text = label, style = spatialBodyStyle(), maxLines = 1)
     }
 }
 
@@ -127,10 +130,10 @@ private fun ConnectionSettingsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(SpatialAccents.NeutralSurface)
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         val statusText = when (val mode = state.workspaceMode) {
             WorkspaceMode.Unpaired -> stringResource(R.string.spacepro_settings_not_connected)
@@ -139,33 +142,40 @@ private fun ConnectionSettingsCard(
         }
         Text(
             text = statusText,
-            style = PicoTheme.typography.bodyMediumMultiline,
+            style = spatialBodyStyle(),
             color = PicoTheme.colorScheme.labelPrimary,
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onScanQr, size = ButtonDefaults.Regular) {
-                Text(text = stringResource(R.string.spacepro_scan_qr_button), maxLines = 1)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+        ) {
+            Button(onClick = onScanQr, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+                Text(text = stringResource(R.string.spacepro_scan_qr_button), style = spatialBodyStyle(), maxLines = 1)
             }
             if (state.workspaceMode == WorkspaceMode.Demo) {
-                Button(onClick = onExitDemo, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_exit_demo), maxLines = 1)
+                Button(onClick = onExitDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+                    Text(text = stringResource(R.string.spacepro_exit_demo), style = spatialBodyStyle(), maxLines = 1)
                 }
             } else {
-                Button(onClick = onEnterDemo, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_try_demo), maxLines = 1)
+                Button(onClick = onEnterDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+                    Text(text = stringResource(R.string.spacepro_try_demo), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
             if (state.workspaceMode is WorkspaceMode.Live) {
+                // Separate destructive Disconnect by >= 24 dp from safe pairing actions.
+                Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
+                Spacer(modifier = Modifier.weight(1f))
                 Button(
                     onClick = onDisconnectHub,
                     size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SpatialAccents.DangerContainer,
                         contentColor = SpatialAccents.DangerRed,
                     ),
                 ) {
-                    Text(text = stringResource(R.string.spacepro_settings_disconnect), maxLines = 1)
+                    Text(text = stringResource(R.string.spacepro_settings_disconnect), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
         }
@@ -173,25 +183,25 @@ private fun ConnectionSettingsCard(
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = stringResource(R.string.spacepro_settings_pair_link_label),
-            style = PicoTheme.typography.labelMedium,
+            style = spatialMetaStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
         TextField(
             value = state.pairingLinkInput,
             onValueChange = onUpdateLink,
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text(text = stringResource(R.string.spacepro_settings_pair_link_placeholder)) },
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
+            placeholder = { Text(text = stringResource(R.string.spacepro_settings_pair_link_placeholder), style = spatialMetaStyle()) },
             singleLine = true,
         )
         Text(
             text = stringResource(R.string.spacepro_settings_pair_token_label),
-            style = PicoTheme.typography.labelMedium,
+            style = spatialMetaStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
         TextField(
             value = state.pairingTokenInput,
             onValueChange = onUpdateToken,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
             singleLine = true,
         )
 
@@ -199,7 +209,7 @@ private fun ConnectionSettingsCard(
             PairingStatus.Idle -> Unit
             is PairingStatus.Connecting -> Text(
                 text = stringResource(R.string.spacepro_connecting_badge),
-                style = PicoTheme.typography.labelMedium,
+                style = spatialMetaStyle(),
                 color = SpatialAccents.UnreadBlue,
             )
             is PairingStatus.Failed -> Text(
@@ -208,20 +218,22 @@ private fun ConnectionSettingsCard(
                 } else {
                     stringResource(R.string.spacepro_settings_pair_failed, status.message)
                 },
-                style = PicoTheme.typography.bodySmall,
+                style = spatialMetaStyle(),
                 color = SpatialAccents.DangerRed,
             )
         }
 
+        // Single primary filled CTA for Connection settings (CE-010/CE-014)
         Button(
             onClick = onConnectHub,
             size = ButtonDefaults.Regular,
+            modifier = Modifier.spatialHitTarget(),
             colors = ButtonDefaults.buttonColors(
                 containerColor = PicoTheme.colorScheme.fillPrimary,
                 contentColor = PicoTheme.colorScheme.labelPrimaryLight,
             ),
         ) {
-            Text(text = stringResource(R.string.spacepro_settings_pair_connect), maxLines = 1)
+            Text(text = stringResource(R.string.spacepro_settings_pair_connect), style = spatialBodyStyle(), maxLines = 1)
         }
     }
 }
@@ -240,23 +252,24 @@ private fun LanguageSettingsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(SpatialAccents.NeutralSurface)
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
             options.forEach { (tag, label) ->
                 val isSelected = selectedTag == tag
                 Button(
                     onClick = { onSelectLanguage(tag) },
                     size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isSelected) PicoTheme.colorScheme.fillPrimary else PicoTheme.colorScheme.fillSecondary,
                         contentColor = if (isSelected) PicoTheme.colorScheme.labelPrimaryLight else PicoTheme.colorScheme.labelPrimary,
                     ),
                 ) {
-                    Text(text = label, maxLines = 1)
+                    Text(text = label, style = spatialBodyStyle(), maxLines = 1)
                 }
             }
         }
@@ -271,38 +284,50 @@ private fun SpatialHooksSettingsCard(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(SpatialAccents.NeutralSurface)
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         item {
             Text(
                 text = stringResource(R.string.spacepro_settings_hooks_desc),
-                style = PicoTheme.typography.bodyMediumMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = onOpenVoiceOrb, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_settings_hooks_voice_orb), maxLines = 1)
+            Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                Button(
+                    onClick = onOpenVoiceOrb,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PicoTheme.colorScheme.fillPrimary,
+                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                    ),
+                ) {
+                    Text(text = stringResource(R.string.spacepro_settings_hooks_voice_orb), style = spatialBodyStyle(), maxLines = 1)
                 }
-                Button(onClick = onLaunchSystemQr, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), maxLines = 1)
+                Button(
+                    onClick = onLaunchSystemQr,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
         }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { spec ->
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = spec.id,
-                    style = PicoTheme.typography.labelMedium,
+                    style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelPrimary,
                 )
                 Text(
                     text = spec.action,
-                    style = PicoTheme.typography.bodySmall,
+                    style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                 )
             }
@@ -315,24 +340,24 @@ private fun AboutSettingsCard() {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(SpatialAccents.NeutralSurface)
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
             text = stringResource(R.string.spacepro_app_name),
-            style = PicoTheme.typography.titleLarge,
+            style = spatialTitleStyle(),
             color = PicoTheme.colorScheme.labelPrimary,
         )
         Text(
             text = stringResource(R.string.spacepro_settings_about_version, BuildConfig.VERSION_NAME),
-            style = PicoTheme.typography.labelMedium,
+            style = spatialMetaStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
         Text(
             text = stringResource(R.string.spacepro_settings_about_desc),
-            style = PicoTheme.typography.bodyMediumMultiline,
+            style = spatialBodyStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
     }

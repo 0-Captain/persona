@@ -67,6 +67,9 @@
     <string name="spacepro_request_kind_other">リクエスト</string>
     <string name="spacepro_plan_mark_read">プラン全文を確認済みにする</string>
     <string name="spacepro_plan_read_ready">プラン確認済み</string>
+    <string name="spacepro_quick_chip_allow_once">今回のみ許可</string>
+    <string name="spacepro_quick_chip_summarize_diff">先に差分を要約</string>
+    <string name="spacepro_quick_chip_run_tests">テスト後に続行</string>
 
     <string name="spacepro_subwindow_terminal_tab">ターミナル</string>
     <string name="spacepro_subwindow_chat_tab">チャット</string>

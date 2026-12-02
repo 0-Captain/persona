@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,7 +53,10 @@ fun RemoteScreenWindow(
     val target = state.remoteScreenTarget
     var reloadNonce by remember { mutableIntStateOf(0) }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+    ) {
         TitleBar(
             title = {
                 Text(
@@ -61,32 +65,38 @@ fun RemoteScreenWindow(
                     } else {
                         stringResource(R.string.spacepro_open_remote_screen)
                     },
+                    style = spatialTitleStyle(),
                     maxLines = 1,
                 )
             },
             trailingActions = {
                 if (target != null) {
-                    Button(
-                        onClick = controller::toggleRemoteScreenViewOnly,
-                        size = ButtonDefaults.Small,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (target.viewOnly) PicoTheme.colorScheme.fillSecondary else PicoTheme.colorScheme.fillPrimary,
-                            contentColor = if (target.viewOnly) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelPrimaryLight,
-                        ),
-                    ) {
-                        Text(
-                            text = stringResource(
-                                if (target.viewOnly) R.string.spacepro_remote_screen_view_only
-                                else R.string.spacepro_remote_screen_control,
+                    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                        Button(
+                            onClick = controller::toggleRemoteScreenViewOnly,
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialHitTarget(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (target.viewOnly) PicoTheme.colorScheme.fillSecondary else PicoTheme.colorScheme.fillPrimary,
+                                contentColor = if (target.viewOnly) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelPrimaryLight,
                             ),
-                            maxLines = 1,
-                        )
-                    }
-                    Button(
-                        onClick = { reloadNonce++ },
-                        size = ButtonDefaults.Small,
-                    ) {
-                        Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), maxLines = 1)
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (target.viewOnly) R.string.spacepro_remote_screen_view_only
+                                    else R.string.spacepro_remote_screen_control,
+                                ),
+                                style = spatialBodyStyle(),
+                                maxLines = 1,
+                            )
+                        }
+                        Button(
+                            onClick = { reloadNonce++ },
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialHitTarget(),
+                        ) {
+                            Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), style = spatialBodyStyle(), maxLines = 1)
+                        }
                     }
                 }
             },
@@ -96,7 +106,7 @@ fun RemoteScreenWindow(
             Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = stringResource(R.string.spacepro_remote_screen_empty),
-                    style = PicoTheme.typography.bodyLargeMultiline,
+                    style = spatialBodyStyle(),
                     color = PicoTheme.colorScheme.labelSecondary,
                 )
             }
@@ -107,7 +117,7 @@ fun RemoteScreenWindow(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(start = 24.dp, end = 24.dp, bottom = 20.dp),
+                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
         ) {
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
@@ -137,7 +147,7 @@ fun RemoteScreenWindow(
 @Composable
 private fun HubRemoteScreenWebView(streamUrl: String, modifier: Modifier = Modifier) {
     AndroidView(
-        modifier = modifier.clip(RoundedCornerShape(18.dp)),
+        modifier = modifier.clip(RoundedCornerShape(SpatialTokens.CardRadius)),
         factory = { context ->
             WebView(context).apply {
                 settings.javaScriptEnabled = true
@@ -166,68 +176,78 @@ private fun DemoRemoteScreenCanvas(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(SpatialTokens.WindowRadius))
             .background(SpatialAccents.TerminalSurface)
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(SpatialTokens.CardInset),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Text(
-            text = stringResource(R.string.spacepro_remote_screen_demo_note),
-            style = PicoTheme.typography.bodyMediumMultiline,
-            color = SpatialAccents.TerminalText,
-        )
-
+        // Concentric inner viewport: WindowRadius (28dp) - CardInset (12dp) = CardRadius (16dp).
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
                 .background(SpatialAccents.NeutralSurface)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = target.machineName,
-                style = PicoTheme.typography.titleMedium,
+                style = spatialSubtitleStyle(),
                 color = SpatialAccents.TerminalPrompt,
             )
             Text(
+                text = stringResource(R.string.spacepro_remote_screen_demo_note),
+                style = spatialBodyStyle(),
+                color = SpatialAccents.TerminalText,
+            )
+            Text(
                 text = RfbProtocol.CLIENT_VERSION_3_8.trim(),
-                style = PicoTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
                 color = SpatialAccents.WorkingGreen,
             )
             if (parsedVnc != null) {
                 Text(
                     text = "${parsedVnc.host}:${parsedVnc.port}",
-                    style = PicoTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
                     color = SpatialAccents.TerminalText,
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = stringResource(R.string.spacepro_remote_screen_direct_vnc_label),
-            style = PicoTheme.typography.labelMedium,
-            color = PicoTheme.colorScheme.labelSecondary,
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            TextField(
-                value = target.directVncAddress,
-                onValueChange = onUpdateDirectVnc,
-                modifier = Modifier.weight(1f),
-                singleLine = true,
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = stringResource(R.string.spacepro_remote_screen_direct_vnc_label),
+                style = spatialMetaStyle(),
+                color = PicoTheme.colorScheme.labelSecondary,
             )
-            Button(
-                onClick = onConnectDirectVnc,
-                enabled = parsedVnc != null,
-                size = ButtonDefaults.Small,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
             ) {
-                Text(text = stringResource(R.string.spacepro_remote_screen_connect_vnc), maxLines = 1)
+                TextField(
+                    value = target.directVncAddress,
+                    onValueChange = onUpdateDirectVnc,
+                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = SpatialTokens.HitMin),
+                    singleLine = true,
+                )
+                Button(
+                    onClick = onConnectDirectVnc,
+                    enabled = parsedVnc != null,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PicoTheme.colorScheme.fillPrimary,
+                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                    ),
+                ) {
+                    Text(text = stringResource(R.string.spacepro_remote_screen_connect_vnc), style = spatialBodyStyle(), maxLines = 1)
+                }
             }
         }
     }

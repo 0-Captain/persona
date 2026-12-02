@@ -16,6 +16,7 @@ import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.TranscriptRow
 import persona.spacepro.state.projectTranscriptRows
+import persona.spacepro.ui.SpatialTokens
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -143,5 +144,15 @@ class SpaceProCoreLogicTest {
         assertTrue("persona.open_remote_screen" in ids)
         assertTrue("persona.start_qr_pairing" in ids)
         assertTrue(PicoOsHooks.declaredFunctions.all { it.safetyTier in setOf("navigation", "local_demo") })
+    }
+
+    @Test
+    fun spatialErgonomicsTokensSatisfyVisionOsAndPicoOs6Minimums() {
+        assertTrue(SpatialTokens.HitMin.value >= 60f)
+        assertTrue(SpatialTokens.GapMin.value >= 16f)
+        assertTrue(SpatialTokens.DestructiveGap.value >= 24f)
+        assertTrue(SpatialTokens.BodyFontSize.value >= 17f)
+        assertTrue(SpatialTokens.MetaFontSize.value >= 14f)
+        assertEquals(SpatialTokens.WindowRadius.value - SpatialTokens.CardInset.value, SpatialTokens.CardRadius.value)
     }
 }

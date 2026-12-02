@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,12 +22,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
-import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
@@ -43,7 +42,7 @@ import persona.spacepro.state.projectTranscriptRows
 /**
  * Everyday-first Assistant experience (Super Rule 4):
  * plain language, collapsed-by-default tool execution (Super Rule 2), instant local Processing feedback (Super Rule 5),
- * and one-tap Demo Mode / Headset Camera QR Pairing when unpaired.
+ * 1-tap voice/prompt chips (zero virtual-keyboard ambush), and one-tap Demo Mode / Headset Camera QR Pairing.
  */
 @Composable
 fun AssistantPane(
@@ -69,7 +68,7 @@ fun AssistantPane(
         Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
             Text(
                 text = stringResource(R.string.spacepro_empty_chat),
-                style = PicoTheme.typography.bodyLargeMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
         }
@@ -80,6 +79,7 @@ fun AssistantPane(
         session = activeSession,
         state = state,
         composerPlaceholder = stringResource(R.string.spacepro_composer_placeholder),
+        showQuickPromptChips = true,
         onUpdateDraft = onUpdateDraft,
         onSendMessage = onSendMessage,
         onToggleToolGroup = onToggleToolGroup,
@@ -98,57 +98,55 @@ private fun UnpairedWelcomeCard(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 580.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .widthIn(max = 620.dp)
+                .clip(RoundedCornerShape(SpatialTokens.WindowRadius))
                 .background(SpatialAccents.NeutralSurface)
                 .padding(32.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Text(
                 text = stringResource(R.string.spacepro_welcome_title),
-                style = PicoTheme.typography.displaySmall,
+                style = spatialTitleStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
             Text(
                 text = stringResource(R.string.spacepro_welcome_subtitle),
-                style = PicoTheme.typography.bodyLargeMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
             Spacer(modifier = Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                // Single primary filled CTA for the welcome panel (CE-010/CE-014)
                 Button(
                     onClick = onEnterDemo,
                     size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = PicoTheme.colorScheme.fillPrimary,
                         contentColor = PicoTheme.colorScheme.labelPrimaryLight,
                     ),
                 ) {
-                    Text(text = stringResource(R.string.spacepro_try_demo), maxLines = 1)
+                    Text(text = stringResource(R.string.spacepro_try_demo), style = spatialBodyStyle(), maxLines = 1)
                 }
                 Button(
                     onClick = onScanQr,
                     size = ButtonDefaults.Regular,
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_spacepro_qr),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
+                    modifier = Modifier.spatialHitTarget(),
+                    leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_qr) },
                 ) {
-                    Text(text = stringResource(R.string.spacepro_scan_qr_button), maxLines = 1)
+                    Text(text = stringResource(R.string.spacepro_scan_qr_button), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
             Button(
                 onClick = onOpenManualPairing,
-                size = ButtonDefaults.Small,
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = PicoTheme.colorScheme.fillSecondary,
                     contentColor = PicoTheme.colorScheme.labelPrimary,
                 ),
             ) {
-                Text(text = stringResource(R.string.spacepro_connect_link_button), maxLines = 1)
+                Text(text = stringResource(R.string.spacepro_connect_link_button), style = spatialBodyStyle(), maxLines = 1)
             }
         }
     }
@@ -159,6 +157,7 @@ fun ConversationPane(
     session: Session,
     state: SpatialUiState,
     composerPlaceholder: String,
+    showQuickPromptChips: Boolean = false,
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
@@ -167,11 +166,14 @@ fun ConversationPane(
     val optimistic = state.optimisticMessages[session.key].orEmpty()
     val rows = remember(rawItems, optimistic) { projectTranscriptRows(rawItems, optimistic) }
     val draft = state.drafts[session.key].orEmpty()
+    val statusPrompt = stringResource(R.string.spacepro_voice_prompt_status)
+    val summaryPrompt = stringResource(R.string.spacepro_voice_prompt_summary)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 28.dp, end = 28.dp, bottom = 24.dp),
+            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         if (rows.isEmpty()) {
             Box(
@@ -180,14 +182,14 @@ fun ConversationPane(
             ) {
                 Text(
                     text = stringResource(R.string.spacepro_empty_chat),
-                    style = PicoTheme.typography.bodyLargeMultiline,
+                    style = spatialBodyStyle(),
                     color = PicoTheme.colorScheme.labelSecondary,
                 )
             }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
             ) {
                 items(rows, key = { it.stableId }) { row ->
                     when (row) {
@@ -202,32 +204,54 @@ fun ConversationPane(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        if (showQuickPromptChips) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = { onSendMessage(session.key, statusPrompt) },
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = statusPrompt, style = spatialMetaStyle(), maxLines = 1)
+                }
+                Button(
+                    onClick = { onSendMessage(session.key, summaryPrompt) },
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = summaryPrompt, style = spatialMetaStyle(), maxLines = 1)
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             TextField(
                 value = draft,
                 onValueChange = { onUpdateDraft(session.key, it) },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text(text = composerPlaceholder) },
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = SpatialTokens.HitMin),
+                placeholder = { Text(text = composerPlaceholder, style = spatialBodyStyle()) },
                 singleLine = true,
             )
+            // Single primary filled CTA for the conversation composer (CE-010/CE-014)
             Button(
                 onClick = { onSendMessage(session.key, draft) },
                 enabled = draft.isNotBlank(),
                 size = ButtonDefaults.Regular,
-                leadingIcon = {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_spacepro_send),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
+                modifier = Modifier.spatialHitTarget(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PicoTheme.colorScheme.fillPrimary,
+                    contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                ),
+                leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_send) },
             ) {
-                Text(text = stringResource(R.string.spacepro_send), maxLines = 1)
+                Text(text = stringResource(R.string.spacepro_send), style = spatialBodyStyle(), maxLines = 1)
             }
         }
     }
@@ -245,14 +269,14 @@ private fun ChatBubbleRow(row: TranscriptRow.MessageRow) {
         Column(
             modifier = Modifier
                 .widthIn(max = 680.dp)
-                .clip(RoundedCornerShape(18.dp))
+                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
                 .background(surfaceColor)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = row.text,
-                style = PicoTheme.typography.bodyLargeMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
             row.optimisticStatus?.let { status ->
@@ -268,7 +292,7 @@ private fun ChatBubbleRow(row: TranscriptRow.MessageRow) {
                 }
                 Text(
                     text = stringResource(statusRes),
-                    style = PicoTheme.typography.labelSmall,
+                    style = spatialMetaStyle(),
                     color = statusColor,
                 )
             }
@@ -286,12 +310,13 @@ private fun CollapsedToolsRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .defaultMinSize(minHeight = SpatialTokens.HitMin)
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(PicoTheme.colorScheme.fillTertiary)
             .spatialHoverEffect()
             .clickable(onClick = onToggle)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         val label = if (expanded) {
             stringResource(R.string.spacepro_tools_summary_expanded, row.steps.size)
@@ -300,21 +325,21 @@ private fun CollapsedToolsRow(
         }
         Text(
             text = label,
-            style = PicoTheme.typography.labelMedium,
+            style = spatialBodyStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
         if (expanded) {
             row.steps.forEach { step ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = step.name,
-                        style = PicoTheme.typography.labelSmall,
+                        style = spatialMetaStyle(),
                         color = if (step.isError) SpatialAccents.DangerRed else PicoTheme.colorScheme.labelPrimary,
                     )
                     if (step.detail.isNotBlank()) {
                         Text(
                             text = step.detail,
-                            style = PicoTheme.typography.bodySmall,
+                            style = spatialMetaStyle(),
                             color = PicoTheme.colorScheme.labelSecondary,
                         )
                     }

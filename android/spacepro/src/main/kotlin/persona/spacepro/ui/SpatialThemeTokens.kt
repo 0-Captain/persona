@@ -1,12 +1,83 @@
 package persona.spacepro.ui
 
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.PicoTheme
 import persona.core.contracts.AgentState
 import persona.spacepro.R
+
+/**
+ * Calm visionOS -> PICO OS 6 spatial ergonomics tokens shared across every `:spacepro` container.
+ * - Hit targets >= 60 dp for eye-gaze + pinch comfort at ~1.75 m.
+ * - Adjacent interactive spacing >= 16 dp; Approve vs Deny / destructive separation >= 24 dp.
+ * - Concentric radii: outer WindowRadius (28 dp) - CardInset (12 dp) = CardRadius (16 dp).
+ * - Calm micro-OLED typography: >= 17 sp Medium+ body, >= 14 sp Medium metadata.
+ */
+object SpatialTokens {
+    val HitMin = 60.dp
+    val GapMin = 16.dp
+    val DestructiveGap = 24.dp
+    val WindowRadius = 28.dp
+    val CardInset = 12.dp
+    val CardRadius = 16.dp
+    val ControlRadius = 14.dp
+    val BodyFontSize = 17.sp
+    val MetaFontSize = 14.sp
+    val SubTitleFontSize = 18.sp
+    val TitleFontSize = 22.sp
+}
+
+fun Modifier.spatialHitTarget(): Modifier =
+    defaultMinSize(minWidth = SpatialTokens.HitMin, minHeight = SpatialTokens.HitMin)
+
+fun Modifier.spatialIconTarget(): Modifier =
+    size(SpatialTokens.HitMin)
+
+@Composable
+fun SpatialLeadingIcon(@DrawableRes drawableRes: Int, contentDescription: String? = null) {
+    Icon(
+        painter = painterResource(drawableRes),
+        contentDescription = contentDescription,
+        modifier = Modifier.size(20.dp),
+    )
+}
+
+@Composable
+fun spatialBodyStyle(): TextStyle = PicoTheme.typography.bodyLargeMultiline.copy(
+    fontSize = SpatialTokens.BodyFontSize,
+    fontWeight = FontWeight.Medium,
+    lineHeight = 25.sp,
+)
+
+@Composable
+fun spatialMetaStyle(): TextStyle = PicoTheme.typography.labelMedium.copy(
+    fontSize = SpatialTokens.MetaFontSize,
+    fontWeight = FontWeight.Medium,
+)
+
+@Composable
+fun spatialSubtitleStyle(): TextStyle = PicoTheme.typography.titleMedium.copy(
+    fontSize = SpatialTokens.SubTitleFontSize,
+    fontWeight = FontWeight.SemiBold,
+)
+
+@Composable
+fun spatialTitleStyle(): TextStyle = PicoTheme.typography.titleLarge.copy(
+    fontSize = SpatialTokens.TitleFontSize,
+    fontWeight = FontWeight.SemiBold,
+)
 
 /**
  * Semantic accent tokens layered cleanly onto PICO OS 6 Cloud Crystal (`PicoTheme`).

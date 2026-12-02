@@ -13,6 +13,10 @@ Both tracks preserve Persona's highest-priority product rules and follow PICO OS
 - **Everyday-first Assistant (Super Rule 4)**: Assistant stays free of developer chrome; specialist controls (live terminal, detached agent window, remote desktop) appear in **Agents** and machine views.
 - **Collapsed tool execution (Super Rule 2)**: Thinking steps, tool calls, and tool outputs fold into a single expandable summary row by default.
 - **Immediate local feedback (Super Rule 5)**: Sent messages appear immediately with a `Processing` badge until hub delivery completes; failed sends restore editable drafts.
+- **Spatial ergonomics & calm Cloud Crystal craft**:
+  - `>= 60 dp/px` interactive hit targets (`SpatialTokens.HitMin` / `--sp-hit-min`) and `>= 16 dp/px` spacing (`SpatialTokens.GapMin` / `--sp-gap-min`) for eye-gaze + pinch comfort at ~1.75 m.
+  - `>= 24 dp/px` separation between destructive `Deny`/`Disconnect` and `Allow`/`Approve` (`SpatialTokens.DestructiveGap` / `--sp-destructive-gap`) so gaze-pinch errors cannot trigger accidental approvals.
+  - Single-layer Cloud Crystal glass (`baseplate_visibility: "hidden"`), concentric corner radii (`28 dp/px` window outer − `12 dp/px` inset = `16 dp/px` card), `>= 17 sp/px` Medium+ body typography, max 1 primary filled CTA per panel, zero dual stacked headers, zero `autoFocus` virtual-keyboard ambush in headset mode, and 1-tap voice/approval quick-reply chips.
 - **Multi-window spatial cockpit (`android/spacepro`)**:
   - **Main window (`persona_main_window`, `Form.Planar`)**: Viewpoint-following `TabBar` (`Assistant` / `Agents`), 316 dp `SideNavigation` rail (main chat, pinned directions, recent chats, Settings entry), and main conversation or Agents canvas.
   - **Companion `Subwindow` (`SubwindowPlacement.Right`, 360 dp)**: Native single-layer glass panel for inspecting an Agent's live terminal (`ScrollbackGrid`), chat, and pending approvals without leaving the cockpit.
@@ -49,7 +53,8 @@ The web client in `web/` upgrades progressively when opened inside PICO OS 6's C
 - **Dependencies**: `@webspatial/react-sdk@2.0.0` and `@webspatial/core-sdk@2.0.0` in `web/package.json`.
 - **Zero-cost 2D loading**: `web/src/main.tsx` detects spatial runtimes inline and dynamically imports `web/src/views/SpatialBridge.tsx`, which mounts `<SpatialBoot>` and syncs `useSpatialReady()` to `document.documentElement.dataset.spatial` and `html.is-spatial`. Standard 2D browsers never download the WebSpatial SDK chunk.
 - **Manifest**: `web/public/manifest.webmanifest` adds `xr_main_scene` (`type: "window"`, `1280 × 780`, `world_scaling: "dynamic"`, `world_alignment: "gravityAligned"`, `baseplate_visibility: "hidden"`).
-- **Spatial materials & Z-depth**: `web/src/styles.css` scopes `--xr-background-material: translucent|thin` and `--xr-back` depth elevations strictly under `:is(html.is-spatial, html[data-spatial="true"])` for the shell, sidebar/rail (`web/src/views/Sidebar.tsx`, `web/src/views/SidebarRail.tsx`), side panel (`web/src/views/SidePanel.tsx`), and Assistant floating bar (`web/src/views/assistant/Tasks.tsx`).
+- **Spatial materials & ergonomics**: `web/src/styles.css` scopes core `--xr-background-material: translucent|thin` and `--xr-back` rules strictly under `:is(html.is-spatial, html[data-spatial="true"])`, while `web/src/views/SpatialBridge.tsx` lazily loads `web/src/views/spatial.css` (`--sp-hit-min: 60px`, `--sp-gap-min: 16px`, `--sp-destructive-gap: 24px`, concentric radii, `rem`-based `>=17px` body scale) and defaults to the collapsed leading vertical rail without hover-peek spam or `autoFocus` keyboard traps.
+- **Zero-backend Spatial Cockpit Demo**: Appending `?spatial=1&demo=1` (or selecting **Try Spatial Demo** when unpaired in spatial mode) lazily loads `web/src/views/SpatialCockpitDemo.tsx` showcasing the collapsed rail (`Inbox / Agents / Fleet / Approvals`), single bottom pill ornament, companion Agent subwindow, multi-window `initScene` triggers, and 1-tap approval chips with zero hub setup.
 - **Multi-window launch**: `web/src/lib/spatial.ts` exposes `openSpatialScene()`, `openAgentSpatialWindow(machineId, sessionId)` (wired in `web/src/views/chat/ChatView.tsx` and `web/src/views/AgentMenus.tsx` for Agent sessions only), and `openRemoteScreenSpatialWindow(machineId)` (wired in `web/src/views/machines/MachineDetail.tsx`).
 
 ## Localization (`en`, `zh-Hans`, `ja`)
@@ -57,7 +62,7 @@ The web client in `web/` upgrades progressively when opened inside PICO OS 6's C
 All user-facing copy ships simultaneously in English, Simplified Chinese, and Japanese (`docs/protocol/i18n.md`):
 
 - Native Android (`:spacepro`): `android/spacepro/src/main/res/values/strings.xml`, `android/spacepro/src/main/res/values-zh/strings.xml`, `android/spacepro/src/main/res/values-ja/strings.xml`, checked by `scripts/app/android_i18n_check.py`.
-- WebSpatial (`web/`): `web/src/i18n/locales/en/agentmenus.json`, `web/src/i18n/locales/zh-Hans/agentmenus.json`, `web/src/i18n/locales/ja/agentmenus.json`, and `machines-machinedetail.json` in all three locales, checked by `web/src/i18n/catalog.test.ts`.
+- WebSpatial (`web/`): `web/src/i18n/locales/en/agentmenus.json`, `web/src/i18n/locales/zh-Hans/agentmenus.json`, `web/src/i18n/locales/ja/agentmenus.json`, `machines-machinedetail.json`, and `spatial.json` in all three locales, checked by `web/src/i18n/catalog.test.ts`.
 
 ## Environment setup and local build
 
@@ -147,8 +152,8 @@ pico-cli app install android/spacepro/build/outputs/apk/debug/spacepro-debug.apk
 adb shell am start -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
 
 # Optional: trigger PICO OS 6 hook intents directly
-adb shell am start -a persona.spacepro.action.ENTER_DEMO -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
-adb shell am start -a persona.spacepro.action.START_QR_PAIRING -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
+adb shell am start -a persona.spacepro.ACTION_ENTER_DEMO -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
+adb shell am start -a persona.spacepro.ACTION_START_QR_PAIRING -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
 ```
 
 On first launch without a hub, tap **No hub? Try the demo** to explore Assistant, Agents, the companion Subwindow, the Needs You floating toolbar, detached Agent windows, Remote Screen, and the volumetric Voice Orb immediately.

@@ -77,6 +77,9 @@
     <string name="spacepro_request_kind_other">Request</string>
     <string name="spacepro_plan_mark_read">Mark full plan reviewed</string>
     <string name="spacepro_plan_read_ready">Plan reviewed</string>
+    <string name="spacepro_quick_chip_allow_once">Allow once</string>
+    <string name="spacepro_quick_chip_summarize_diff">Summarize diff first</string>
+    <string name="spacepro_quick_chip_run_tests">Run tests then continue</string>
 
     <string name="spacepro_subwindow_terminal_tab">Terminal</string>
     <string name="spacepro_subwindow_chat_tab">Chat</string>

@@ -41,6 +41,7 @@ fun DetachedAgentWindow(
             title = {
                 Text(
                     text = session?.displayTitle ?: stringResource(R.string.spacepro_nav_agents),
+                    style = spatialTitleStyle(),
                     maxLines = 1,
                 )
             },
@@ -48,7 +49,7 @@ fun DetachedAgentWindow(
                 session?.let { s ->
                     Text(
                         text = stringResource(agentStateLabelRes(s.foldedState)),
-                        style = PicoTheme.typography.labelMedium,
+                        style = spatialMetaStyle(),
                         color = agentStateColor(s.foldedState),
                         maxLines = 1,
                     )
@@ -60,7 +61,7 @@ fun DetachedAgentWindow(
             Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp)) {
                 Text(
                     text = stringResource(R.string.spacepro_no_agents),
-                    style = PicoTheme.typography.bodyLarge,
+                    style = spatialBodyStyle(),
                     color = PicoTheme.colorScheme.labelSecondary,
                 )
             }
@@ -70,7 +71,7 @@ fun DetachedAgentWindow(
         val pendingForSession = state.actionableInteractions.filter { it.sessionKey == session.key }
         Row(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                 if (pendingForSession.isNotEmpty()) {
@@ -80,6 +81,7 @@ fun DetachedAgentWindow(
                             reviewedPlanIds = state.reviewedPlanIds,
                             onMarkPlanRead = controller::markPlanReviewed,
                             onResolve = controller::resolveInteraction,
+                            onQuickReply = controller::sendMessage,
                         )
                     }
                     Divider(modifier = Modifier.fillMaxWidth())

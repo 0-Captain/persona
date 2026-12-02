@@ -67,6 +67,9 @@
     <string name="spacepro_request_kind_other">请求</string>
     <string name="spacepro_plan_mark_read">确认已阅读完整计划</string>
     <string name="spacepro_plan_read_ready">已阅计划</string>
+    <string name="spacepro_quick_chip_allow_once">仅本次允许</string>
+    <string name="spacepro_quick_chip_summarize_diff">先总结变更差异</string>
+    <string name="spacepro_quick_chip_run_tests">先跑测试再继续</string>
 
     <string name="spacepro_subwindow_terminal_tab">终端</string>
     <string name="spacepro_subwindow_chat_tab">对话</string>

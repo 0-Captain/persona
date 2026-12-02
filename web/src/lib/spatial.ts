@@ -15,6 +15,17 @@ function appBasePath(): string {
   }
 }
 
+export const SPATIAL_ERGONOMICS = {
+  hitMinPx: 60,
+  gapMinPx: 16,
+  destructiveGapPx: 24,
+  bodyFontPx: 17,
+  metaFontPx: 14,
+  windowRadiusPx: 28,
+  cardRadiusPx: 16,
+  controlRadiusPx: 14,
+} as const;
+
 export interface SpatialSceneOptions {
   width?: number;
   height?: number;
@@ -42,6 +53,30 @@ function hasSpatialQueryParam(): boolean {
   } catch {
     return false;
   }
+}
+
+let spatialDemoOverride: boolean | null = null;
+
+/** Reports whether the zero-backend Spatial Cockpit Demo is active (`?spatial=1&demo=1` or toggled in spatial mode). */
+export function isSpatialDemoRequested(): boolean {
+  if (!isWebSpatialRuntime()) return false;
+  if (spatialDemoOverride !== null) return spatialDemoOverride;
+  try {
+    return new URLSearchParams(window.location.search).get("demo") === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Switches the interactive Spatial Cockpit Demo on or off inside an active WebSpatial session. */
+export function setSpatialDemoActive(active: boolean | null): void {
+  spatialDemoOverride = active;
+  notifySpatialListeners();
+}
+
+/** React hook synced with `isSpatialDemoRequested()` for lazy SpatialBridge demo routing. */
+export function useSpatialDemo(): boolean {
+  return useSyncExternalStore(subscribeSpatial, isSpatialDemoRequested, () => false);
 }
 
 /**

@@ -7,13 +7,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -48,6 +51,7 @@ import persona.spacepro.state.SubwindowTab
 /**
  * Attached right-hand companion `Subwindow` content (360dp wide, matching owner height,
  * native `Material.Regular` glass — do not double-wrap glass per PICO Subwindow guide / CE-001).
+ * Enforces >=60dp hit targets, >=16dp gaps, and >=24dp separation between Approve and Deny.
  */
 @Composable
 fun CompanionSubwindowContent(
@@ -66,14 +70,45 @@ fun CompanionSubwindowContent(
     onOpenVoiceOrb: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
+        if (mode == SubwindowMode.None) return
+        val headerTitle = when (mode) {
+            SubwindowMode.None -> ""
+            is SubwindowMode.AgentInspector -> {
+                state.sessions.firstOrNull { it.key == mode.sessionKey }?.displayTitle
+                    ?: mode.sessionKey.sessionId.take(8)
+            }
+            is SubwindowMode.NeedsYouReviewer -> stringResource(R.string.spacepro_pending_requests_title)
+            SubwindowMode.PicoHooks -> stringResource(R.string.spacepro_settings_spatial_hooks)
+        }
+        TitleBar(
+            title = { Text(text = headerTitle, style = spatialSubtitleStyle(), maxLines = 1) },
+            leadingActions = {
+                IconButton(onClick = onClose, modifier = Modifier.spatialIconTarget()) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_spacepro_close),
+                        contentDescription = stringResource(R.string.spacepro_close),
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            },
+            trailingActions = if (mode is SubwindowMode.AgentInspector) {
+                {
+                    IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_spacepro_popout),
+                            contentDescription = stringResource(R.string.spacepro_popout_window),
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            } else null,
+        )
         when (mode) {
             SubwindowMode.None -> Unit
             is SubwindowMode.AgentInspector -> AgentInspectorSubwindow(
                 state = state,
                 mode = mode,
-                onClose = onClose,
                 onSwitchTab = onSwitchTab,
-                onPopOutAgent = onPopOutAgent,
                 onSendTerminalKeys = onSendTerminalKeys,
                 onUpdateDraft = onUpdateDraft,
                 onSendMessage = onSendMessage,
@@ -84,12 +119,11 @@ fun CompanionSubwindowContent(
             is SubwindowMode.NeedsYouReviewer -> NeedsYouSubwindow(
                 state = state,
                 focusedId = mode.interactionId,
-                onClose = onClose,
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
+                onSendMessage = onSendMessage,
             )
             SubwindowMode.PicoHooks -> PicoHooksSubwindow(
-                onClose = onClose,
                 onLaunchSystemQr = onLaunchSystemQr,
                 onOpenVoiceOrb = onOpenVoiceOrb,
             )
@@ -101,9 +135,7 @@ fun CompanionSubwindowContent(
 private fun ColumnScope.AgentInspectorSubwindow(
     state: SpatialUiState,
     mode: SubwindowMode.AgentInspector,
-    onClose: () -> Unit,
     onSwitchTab: (SubwindowTab) -> Unit,
-    onPopOutAgent: (SessionKey) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
@@ -112,36 +144,10 @@ private fun ColumnScope.AgentInspectorSubwindow(
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
 ) {
     val session = state.sessions.firstOrNull { it.key == mode.sessionKey }
-    TitleBar(
-        title = {
-            Text(
-                text = session?.displayTitle ?: mode.sessionKey.sessionId.take(8),
-                maxLines = 1,
-            )
-        },
-        leadingActions = {
-            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_spacepro_close),
-                    contentDescription = stringResource(R.string.spacepro_close),
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        },
-        trailingActions = {
-            IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_spacepro_popout),
-                    contentDescription = stringResource(R.string.spacepro_popout_window),
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        },
-    )
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         SubwindowTabChip(
             label = stringResource(R.string.spacepro_subwindow_terminal_tab),
@@ -160,7 +166,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
         )
     }
 
-    Spacer(modifier = Modifier.height(10.dp))
+    Spacer(modifier = Modifier.height(SpatialTokens.GapMin))
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         when (mode.tab) {
             SubwindowTab.Terminal -> LiveTerminalPanel(
@@ -185,6 +191,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                     reviewedPlanIds = state.reviewedPlanIds,
                     onMarkPlanRead = onMarkPlanRead,
                     onResolve = onResolveInteraction,
+                    onQuickReply = onSendMessage,
                 )
             }
         }
@@ -199,13 +206,14 @@ private fun SubwindowTabChip(
 ) {
     Button(
         onClick = onClick,
-        size = ButtonDefaults.Min,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialHitTarget(),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) PicoTheme.colorScheme.fillPrimary else PicoTheme.colorScheme.fillSecondary,
             contentColor = if (selected) PicoTheme.colorScheme.labelPrimaryLight else PicoTheme.colorScheme.labelPrimary,
         ),
     ) {
-        Text(text = label, maxLines = 1)
+        Text(text = label, style = spatialMetaStyle(), maxLines = 1)
     }
 }
 
@@ -222,13 +230,13 @@ fun LiveTerminalPanel(
         modifier = Modifier
             .fillMaxSize()
             .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         Text(
             text = stringResource(
                 if (snapshot?.isLive == true) R.string.spacepro_terminal_live else R.string.spacepro_terminal_demo,
             ),
-            style = PicoTheme.typography.labelMedium,
+            style = spatialMetaStyle(),
             color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
         )
 
@@ -236,51 +244,55 @@ fun LiveTerminalPanel(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
                 .background(SpatialAccents.TerminalSurface)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val lines = snapshot?.lines.orEmpty()
             items(lines.indices.toList()) { idx ->
                 val line = lines[idx]
                 Text(
                     text = line,
-                    style = PicoTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
                     color = if (line.startsWith("$")) SpatialAccents.TerminalPrompt else SpatialAccents.TerminalText,
                 )
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("Enter"), "") },
-                size = ButtonDefaults.Min,
-            ) { Text(text = stringResource(R.string.spacepro_key_enter), maxLines = 1) }
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+            ) { Text(text = stringResource(R.string.spacepro_key_enter), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("Tab"), "") },
-                size = ButtonDefaults.Min,
-            ) { Text(text = stringResource(R.string.spacepro_key_tab), maxLines = 1) }
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+            ) { Text(text = stringResource(R.string.spacepro_key_tab), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("Escape"), "") },
-                size = ButtonDefaults.Min,
-            ) { Text(text = stringResource(R.string.spacepro_key_esc), maxLines = 1) }
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+            ) { Text(text = stringResource(R.string.spacepro_key_esc), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("C-c"), "") },
-                size = ButtonDefaults.Min,
-            ) { Text(text = stringResource(R.string.spacepro_key_ctrl_c), maxLines = 1) }
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+            ) { Text(text = stringResource(R.string.spacepro_key_ctrl_c), style = spatialMetaStyle(), maxLines = 1) }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             TextField(
                 value = cmdInput,
                 onValueChange = { cmdInput = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text(text = stringResource(R.string.spacepro_terminal_send_hint)) },
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = SpatialTokens.HitMin),
+                placeholder = { Text(text = stringResource(R.string.spacepro_terminal_send_hint), style = spatialMetaStyle()) },
                 singleLine = true,
             )
             Button(
@@ -291,9 +303,14 @@ fun LiveTerminalPanel(
                         cmdInput = ""
                     }
                 },
-                size = ButtonDefaults.Small,
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PicoTheme.colorScheme.fillPrimary,
+                    contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                ),
             ) {
-                Text(text = stringResource(R.string.spacepro_send), maxLines = 1)
+                Text(text = stringResource(R.string.spacepro_send), style = spatialBodyStyle(), maxLines = 1)
             }
         }
     }
@@ -303,22 +320,10 @@ fun LiveTerminalPanel(
 private fun NeedsYouSubwindow(
     state: SpatialUiState,
     focusedId: String?,
-    onClose: () -> Unit,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
+    onSendMessage: (SessionKey, String) -> Unit,
 ) {
-    TitleBar(
-        title = { Text(text = stringResource(R.string.spacepro_pending_requests_title), maxLines = 1) },
-        leadingActions = {
-            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_spacepro_close),
-                    contentDescription = stringResource(R.string.spacepro_close),
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        },
-    )
     val ordered = remember(state.actionableInteractions, focusedId) {
         if (focusedId == null) state.actionableInteractions
         else state.actionableInteractions.sortedByDescending { it.id == focusedId }
@@ -328,6 +333,7 @@ private fun NeedsYouSubwindow(
         reviewedPlanIds = state.reviewedPlanIds,
         onMarkPlanRead = onMarkPlanRead,
         onResolve = onResolveInteraction,
+        onQuickReply = onSendMessage,
     )
 }
 
@@ -337,12 +343,13 @@ fun PendingApprovalList(
     reviewedPlanIds: Set<String>,
     onMarkPlanRead: (String) -> Unit,
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
+    onQuickReply: ((SessionKey, String) -> Unit)? = null,
 ) {
     if (interactions.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
                 text = stringResource(R.string.spacepro_no_pending_requests),
-                style = PicoTheme.typography.bodyMediumMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
         }
@@ -350,14 +357,16 @@ fun PendingApprovalList(
     }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        items(interactions, key = { it.id }) { interaction ->
+        itemsIndexed(interactions, key = { _, it -> it.id }) { index, interaction ->
             ApprovalCard(
                 interaction = interaction,
                 planReviewed = interaction.id in reviewedPlanIds,
+                isPrimaryCard = index == 0,
                 onMarkPlanRead = { onMarkPlanRead(interaction.id) },
                 onResolve = { action, draft -> onResolve(interaction, action, draft) },
+                onQuickReply = onQuickReply?.let { reply -> { text -> reply(interaction.sessionKey, text) } },
             )
         }
     }
@@ -367,16 +376,21 @@ fun PendingApprovalList(
 private fun ApprovalCard(
     interaction: Interaction,
     planReviewed: Boolean,
+    isPrimaryCard: Boolean,
     onMarkPlanRead: () -> Unit,
     onResolve: (AnswerAction, AnswerDraft) -> Unit,
+    onQuickReply: ((String) -> Unit)? = null,
 ) {
+    val summarizeDiffText = stringResource(R.string.spacepro_quick_chip_summarize_diff)
+    val runTestsText = stringResource(R.string.spacepro_quick_chip_run_tests)
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             .background(SpatialAccents.NeutralSurface)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -385,13 +399,13 @@ private fun ApprovalCard(
         ) {
             Text(
                 text = interactionKindLabel(interaction.kind),
-                style = PicoTheme.typography.labelMedium,
+                style = spatialMetaStyle(),
                 color = SpatialAccents.AttentionAmber,
             )
             interaction.sessionTitle?.takeIf(String::isNotBlank)?.let { title ->
                 Text(
                     text = title,
-                    style = PicoTheme.typography.labelSmall,
+                    style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                     maxLines = 1,
                 )
@@ -406,67 +420,127 @@ private fun ApprovalCard(
         if (summaryText.isNotBlank()) {
             Text(
                 text = summaryText,
-                style = PicoTheme.typography.bodyMediumMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
         }
 
-        when (interaction.kind) {
-            "permission" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (onQuickReply != null && (interaction.kind == "permission" || interaction.kind == "plan")) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 Button(
-                    onClick = { onResolve(AnswerAction.Allow, AnswerDraft()) },
-                    size = ButtonDefaults.Small,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PicoTheme.colorScheme.fillPrimary,
-                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
-                    ),
-                ) { Text(text = stringResource(R.string.spacepro_allow), maxLines = 1) }
+                    onClick = { onQuickReply(summarizeDiffText) },
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = summarizeDiffText, style = spatialMetaStyle(), maxLines = 1)
+                }
+                Button(
+                    onClick = { onQuickReply(runTestsText) },
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = runTestsText, style = spatialMetaStyle(), maxLines = 1)
+                }
+            }
+        }
+
+        when (interaction.kind) {
+            "permission" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                // Destructive Deny separated by >= 24 dp from Approve / Allow (zero accidental approvals!)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = { onResolve(AnswerAction.Deny, AnswerDraft()) },
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpatialAccents.DangerContainer,
+                            contentColor = SpatialAccents.DangerRed,
+                        ),
+                    ) { Text(text = stringResource(R.string.spacepro_deny), style = spatialBodyStyle(), maxLines = 1) }
+
+                    Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Button(
+                        onClick = { onResolve(AnswerAction.Allow, AnswerDraft()) },
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = if (isPrimaryCard) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = PicoTheme.colorScheme.fillPrimary,
+                                contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors(
+                                containerColor = SpatialAccents.AttentionAmberContainer,
+                                contentColor = SpatialAccents.AttentionAmber,
+                            )
+                        },
+                    ) { Text(text = stringResource(R.string.spacepro_allow), style = spatialBodyStyle(), maxLines = 1) }
+                }
 
                 if (interaction.alwaysHonored != false) {
                     Button(
                         onClick = { onResolve(AnswerAction.Always, AnswerDraft()) },
-                        size = ButtonDefaults.Small,
-                    ) { Text(text = stringResource(R.string.spacepro_always_allow), maxLines = 1) }
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                    ) { Text(text = stringResource(R.string.spacepro_always_allow), style = spatialBodyStyle(), maxLines = 1) }
                 }
-
-                Button(
-                    onClick = { onResolve(AnswerAction.Deny, AnswerDraft()) },
-                    size = ButtonDefaults.Small,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PicoTheme.colorScheme.fillTertiary,
-                        contentColor = PicoTheme.colorScheme.labelPrimary,
-                    ),
-                ) { Text(text = stringResource(R.string.spacepro_deny), maxLines = 1) }
             }
 
-            "plan" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            "plan" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 if (!planReviewed) {
                     Button(
                         onClick = onMarkPlanRead,
-                        size = ButtonDefaults.Small,
-                    ) { Text(text = stringResource(R.string.spacepro_plan_mark_read), maxLines = 1) }
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                    ) { Text(text = stringResource(R.string.spacepro_plan_mark_read), style = spatialBodyStyle(), maxLines = 1) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Destructive Reject separated by >= 24 dp from Approve
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = { onResolve(AnswerAction.Reject, AnswerDraft()) },
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpatialAccents.DangerContainer,
+                            contentColor = SpatialAccents.DangerRed,
+                        ),
+                    ) { Text(text = stringResource(R.string.spacepro_deny), style = spatialBodyStyle(), maxLines = 1) }
+
+                    Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
+                    Spacer(modifier = Modifier.weight(1f))
+
                     Button(
                         onClick = { onResolve(AnswerAction.ApproveAll, AnswerDraft()) },
                         enabled = planReviewed,
-                        size = ButtonDefaults.Small,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PicoTheme.colorScheme.fillPrimary,
-                            contentColor = PicoTheme.colorScheme.labelPrimaryLight,
-                        ),
-                    ) { Text(text = stringResource(R.string.spacepro_approve), maxLines = 1) }
-                    Button(
-                        onClick = { onResolve(AnswerAction.Reject, AnswerDraft()) },
-                        size = ButtonDefaults.Small,
-                    ) { Text(text = stringResource(R.string.spacepro_deny), maxLines = 1) }
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = if (isPrimaryCard) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = PicoTheme.colorScheme.fillPrimary,
+                                contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors(
+                                containerColor = SpatialAccents.AttentionAmberContainer,
+                                contentColor = SpatialAccents.AttentionAmber,
+                            )
+                        },
+                    ) { Text(text = stringResource(R.string.spacepro_approve), style = spatialBodyStyle(), maxLines = 1) }
                 }
             }
 
             "question" -> {
                 val question = interaction.questions?.firstOrNull()
                 if (question != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                         question.options.take(4).forEach { opt ->
                             Button(
                                 onClick = {
@@ -475,8 +549,9 @@ private fun ApprovalCard(
                                         AnswerDraft(picks = mapOf(question.question to setOf(opt.label))),
                                     )
                                 },
-                                size = ButtonDefaults.Small,
-                            ) { Text(text = opt.label, maxLines = 1) }
+                                size = ButtonDefaults.Regular,
+                                modifier = Modifier.spatialHitTarget(),
+                            ) { Text(text = opt.label, style = spatialBodyStyle(), maxLines = 1) }
                         }
                     }
                 }
@@ -485,7 +560,7 @@ private fun ApprovalCard(
             "screen" -> {
                 val dialog = interaction.dialog
                 if (dialog != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                         dialog.options.take(4).forEach { opt ->
                             Button(
                                 onClick = {
@@ -494,8 +569,9 @@ private fun ApprovalCard(
                                         AnswerDraft(option = opt.key),
                                     )
                                 },
-                                size = ButtonDefaults.Small,
-                            ) { Text(text = opt.label, maxLines = 1) }
+                                size = ButtonDefaults.Regular,
+                                modifier = Modifier.spatialHitTarget(),
+                            ) { Text(text = opt.label, style = spatialBodyStyle(), maxLines = 1) }
                         }
                     }
                 }
@@ -506,47 +582,46 @@ private fun ApprovalCard(
 
 @Composable
 private fun PicoHooksSubwindow(
-    onClose: () -> Unit,
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
 ) {
-    TitleBar(
-        title = { Text(text = stringResource(R.string.spacepro_settings_spatial_hooks), maxLines = 1) },
-        leadingActions = {
-            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_spacepro_close),
-                    contentDescription = stringResource(R.string.spacepro_close),
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        },
-    )
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         item {
             Text(
                 text = stringResource(R.string.spacepro_settings_hooks_desc),
-                style = PicoTheme.typography.bodyMediumMultiline,
+                style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
             )
         }
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onOpenVoiceOrb, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_settings_hooks_voice_orb), maxLines = 1)
+            Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                Button(
+                    onClick = onOpenVoiceOrb,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PicoTheme.colorScheme.fillPrimary,
+                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                    ),
+                ) {
+                    Text(text = stringResource(R.string.spacepro_settings_hooks_voice_orb), style = spatialBodyStyle(), maxLines = 1)
                 }
-                Button(onClick = onLaunchSystemQr, size = ButtonDefaults.Regular) {
-                    Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), maxLines = 1)
+                Button(
+                    onClick = onLaunchSystemQr,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                ) {
+                    Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
         }
         item {
             Text(
                 text = stringResource(R.string.spacepro_settings_hooks_contract_title),
-                style = PicoTheme.typography.titleSmall,
+                style = spatialSubtitleStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
         }
@@ -554,19 +629,19 @@ private fun PicoHooksSubwindow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(SpatialTokens.CardRadius))
                     .background(SpatialAccents.NeutralSurface)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = fn.id,
-                    style = PicoTheme.typography.labelMedium,
+                    style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelPrimary,
                 )
                 Text(
                     text = fn.action,
-                    style = PicoTheme.typography.bodySmall,
+                    style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                 )
             }

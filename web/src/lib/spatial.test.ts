@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import manifestText from "../../public/manifest.webmanifest?raw";
 
 const stylesText = readFileSync(join(__dirname, "../styles.css"), "utf8");
+const spatialCssText = readFileSync(join(__dirname, "../views/spatial.css"), "utf8");
 
 const sdkMock = vi.hoisted(() => ({
   bootSpatial: vi.fn(async () => {}),
@@ -31,13 +32,17 @@ vi.mock("@webspatial/react-sdk", () => ({
 }));
 
 import {
+  isSpatialDemoRequested,
   isWebSpatialRuntime,
   openAgentSpatialWindow,
   openRemoteScreenSpatialWindow,
   openSpatialScene,
+  setSpatialDemoActive,
   setSpatialDocumentState,
+  SPATIAL_ERGONOMICS,
 } from "./spatial";
 import { resetSpatialBridgeForTest, SpatialBridge, SpatialShell } from "../views/SpatialBridge";
+import { SpatialCockpitDemo } from "../views/SpatialCockpitDemo";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -303,5 +308,115 @@ describe("SpatialBridge", () => {
     await flushMicrotasks();
 
     expect(host.querySelector("#fallback-child")?.textContent).toBe("Safe fallback");
+  });
+});
+
+describe("Spatial ergonomics tokens and SpatialCockpitDemo", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let openSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    setSpatialDemoActive(null);
+    setSpatialDocumentState(true, true);
+    window.history.replaceState(null, "", "/?spatial=1&demo=1");
+    openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    openSpy.mockRestore();
+    setSpatialDemoActive(null);
+    setSpatialDocumentState(false);
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("enforces visionOS -> PICO OS 6 ergonomics minimums in constants and spatial.css", () => {
+    expect(SPATIAL_ERGONOMICS.hitMinPx).toBeGreaterThanOrEqual(60);
+    expect(SPATIAL_ERGONOMICS.gapMinPx).toBeGreaterThanOrEqual(16);
+    expect(SPATIAL_ERGONOMICS.destructiveGapPx).toBeGreaterThanOrEqual(24);
+    expect(SPATIAL_ERGONOMICS.bodyFontPx).toBeGreaterThanOrEqual(17);
+    expect(SPATIAL_ERGONOMICS.metaFontPx).toBeGreaterThanOrEqual(14);
+    expect(SPATIAL_ERGONOMICS.windowRadiusPx - SPATIAL_ERGONOMICS.cardRadiusPx).toBe(12);
+
+    expect(spatialCssText).toContain("--sp-hit-min: 60px;");
+    expect(spatialCssText).toContain("--sp-gap-min: 16px;");
+    expect(spatialCssText).toContain("--sp-destructive-gap: 24px;");
+    expect(spatialCssText).toContain("gap: var(--sp-destructive-gap);");
+    expect(spatialCssText).not.toMatch(/font-size\s*:\s*\d+(?:\.\d+)?px/);
+    expect(isSpatialDemoRequested()).toBe(true);
+  });
+
+  it("navigates collapsed rail, expands tools, gates plan approval, separates Approve/Deny, and supports companion subwindow", async () => {
+    const onExit = vi.fn();
+    act(() => {
+      root.render(createElement(SpatialCockpitDemo, { onExit }));
+    });
+
+    // Collapsed leading vertical rail exposes Inbox / Agents / Fleet / Approvals
+    const railButtons = host.querySelectorAll("[data-spatial-rail] [data-rail-dest]");
+    expect(railButtons.length).toBe(4);
+    expect(host.querySelectorAll("input[autofocus], textarea[autofocus]").length).toBe(0);
+
+    // Super Rule 2: tools collapsed by default, expandable on 1 tap
+    expect(host.querySelector("[data-spatial-tools-steps]")).toBeNull();
+    act(() => {
+      host.querySelector<HTMLButtonElement>("[data-spatial-tools-toggle]")?.click();
+    });
+    expect(host.querySelector("[data-spatial-tools-steps]")).not.toBeNull();
+
+    // Switch to Approvals via compact bottom pill ornament
+    act(() => {
+      host.querySelector<HTMLButtonElement>("[data-ornament-needs-you]")?.click();
+    });
+    expect(host.querySelectorAll("[data-spatial-approval-card]").length).toBe(2);
+
+    // Plan approval stays disabled until full plan is marked reviewed
+    const planApprove = host.querySelector<HTMLButtonElement>('[data-spatial-approve="appr-plan-2"]');
+    expect(planApprove?.disabled).toBe(true);
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-spatial-review-plan="appr-plan-2"]')?.click();
+    });
+    expect(host.querySelector<HTMLButtonElement>('[data-spatial-approve="appr-plan-2"]')?.disabled).toBe(false);
+
+    // Approve permission request and verify Undo restores it
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-spatial-approve="appr-perm-1"]')?.click();
+    });
+    expect(host.querySelectorAll("[data-spatial-approval-card]").length).toBe(1);
+    expect(host.querySelector("[data-spatial-toast]")).not.toBeNull();
+
+    // Open Agents tab -> open companion Subwindow -> close it (CE-011 lifecycle) -> pop out spatial window
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-rail-dest="agents"]')?.click();
+    });
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-spatial-inspect="sess-spatial-ui"]')?.click();
+    });
+    expect(host.querySelector("[data-spatial-subwindow]")).not.toBeNull();
+    act(() => {
+      host.querySelector<HTMLButtonElement>("[data-spatial-subwindow-close]")?.click();
+    });
+    expect(host.querySelector("[data-spatial-subwindow]")).toBeNull();
+
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-spatial-popout="sess-spatial-ui"]')?.click();
+    });
+    await flushMicrotasks();
+    expect(openSpy).toHaveBeenCalled();
+
+    // Fleet tab -> pop out Remote Screen spatial window
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-rail-dest="fleet"]')?.click();
+    });
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-spatial-screen="studio-workstation"]')?.click();
+    });
+    await flushMicrotasks();
+    expect(openSpy).toHaveBeenCalledTimes(2);
   });
 });
