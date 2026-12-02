@@ -293,10 +293,10 @@
           "question": "Also build PDF export?",
           "options": [
             {
-              "label": "Yes, build it"
+              "label": "Yes - build it"
             },
             {
-              "label": "No, CSV only"
+              "label": "No - CSV only"
             }
           ]
         }

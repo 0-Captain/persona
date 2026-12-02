@@ -23,7 +23,7 @@
           "question": "Which date format for the exported file name?",
           "options": [
             {
-              "label": "ISO date, 2026-11-10",
+              "label": "ISO date (2026-11-10)",
               "description": "recommended: sorts by name"
             },
             {
@@ -37,7 +37,7 @@
       ],
       "answers": {
         "Which date format for the exported file name?": [
-          "ISO date, 2026-11-10"
+          "ISO date (2026-11-10)"
         ]
       }
     },
