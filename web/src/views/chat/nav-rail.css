@@ -5,14 +5,16 @@
   scrollbar-width: none;
 }
 
+/* A phone-width pane's rail takes its own room at the right edge of the transcript. */
 [data-chat-scroll][data-nav-compact] > [data-chat-content] {
-  padding-inline-start: var(--nav-compact-inset);
+  padding-inline-end: var(--nav-compact-inset);
 }
 
-/* Experimental timeline highlights (#18813, #18867) — loaded lazily with NavRail only. */
+/* Experimental timeline highlights (#18813, #18867) — loaded lazily with NavRail only. The rail sits in the right
+   gutter, so marks grow leftward toward the transcript and popovers open to the left. */
 .nav-hl-active-bar {
   position: absolute;
-  left: 0;
+  right: 0;
   top: 50%;
   width: 2px;
   height: 10px;
@@ -24,7 +26,7 @@
 
 .nav-hl-shape {
   position: absolute;
-  left: 3px;
+  right: 3px;
   top: 50%;
   width: 6px;
   height: 6px;
@@ -86,7 +88,7 @@
   flex-shrink: 0;
   width: 3px;
   height: 3px;
-  margin-left: 2px;
+  margin-right: 2px;
   border-radius: 9999px;
   background-color: var(--attention);
   pointer-events: none;
@@ -105,9 +107,9 @@
 .nav-hl-controls {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: flex-end;
   gap: 2px;
-  padding-left: 2px;
+  padding-right: 2px;
   margin-bottom: 6px;
   opacity: 0.22;
   transition: opacity 160ms ease;
@@ -162,10 +164,10 @@
   cursor: default;
 }
 
-/* Floating filter popover beside top of rail */
+/* Floating filter popover beside top of rail, toward the transcript */
 .nav-hl-popover {
   position: absolute;
-  left: calc(100% + 6px);
+  right: calc(100% + 6px);
   top: 0;
   z-index: 30;
   min-width: 196px;
@@ -220,7 +222,7 @@
 /* Active filter dismissible chip beside rail */
 .nav-hl-filter-chip {
   position: absolute;
-  left: calc(100% + 6px);
+  right: calc(100% + 6px);
   top: 0;
   z-index: 25;
   display: inline-flex;
@@ -247,7 +249,7 @@
   display: inline-block;
   width: 3px;
   height: 3px;
-  margin-left: 2px;
+  margin-right: 2px;
   border-radius: 9999px;
   background: var(--ink-3);
   opacity: 0.45;
@@ -265,7 +267,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-left: 2px;
+  margin-right: 2px;
   padding: 2px 5px;
   border-radius: 9999px;
   border: 1px solid var(--line);
@@ -286,8 +288,10 @@
 
 /* Bottom LOD mode toggle (>120 turns) */
 .nav-hl-lod {
+  /* wider than the strip in some languages: grow toward the transcript, not past the pane's edge */
+  align-self: flex-end;
   margin-top: 6px;
-  margin-left: 2px;
+  margin-right: 2px;
   padding: 2px 6px;
   border-radius: 6px;
   border: 1px solid var(--line);
