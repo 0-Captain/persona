@@ -274,7 +274,12 @@ def hub_upgrade_statuses():
             yield "HubUpgradeStatus", where, status
 
 
-SAMPLES = {"agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+def criterion_evidence():
+    for where, c in domain_cases("criterion-evidence"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
+SAMPLES = {"criterion-evidence.schema.json": criterion_evidence, "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,

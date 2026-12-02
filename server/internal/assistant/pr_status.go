@@ -537,6 +537,30 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	return out
 }
 
+// observedPRsExcept adds bounded criterion references only to provider reads. They never become
+// delivery or park prerequisites, and delivery-role exclusions do not suppress evidence observations.
+func observedPRsExcept(t Todo, excluded map[string]bool) []string {
+	out := polledPRsExcept(t, excluded)
+	seen := make(map[string]bool, len(out))
+	for _, u := range out {
+		seen[normalizePRKey(u)] = true
+	}
+	added := 0
+	for _, u := range criterionPRs(t) {
+		key := normalizePRKey(u)
+		if u == "" || seen[key] {
+			continue
+		}
+		if added >= prsPolled {
+			break
+		}
+		out = append(out, u)
+		seen[key] = true
+		added++
+	}
+	return out
+}
+
 // prFacts are t's last observed facts for PR url: its current PR's, or an earlier one's.
 func prFacts(t Todo, url string) *TodoPRStatus {
 	if url == t.PRURL {
@@ -566,7 +590,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
+		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || len(criterionPRs(*t)) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -582,7 +606,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 		}
 		held := todoParking(t)
 		source := externalParkPRURL(held)
-		for _, url := range polledPRsExcept(t, excluded) {
+		for _, url := range observedPRsExcept(t, excluded) {
 			m := ciPRURL.FindStringSubmatch(url)
 			var other codeHost
 			switch {
@@ -651,6 +675,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 				observedAt = held.At
 			}
 			status.URL, status.CheckedAt = url, observedAt
+			s.observeCriterionPR(ctx, t.ID, status)
 			if err := s.applyPRStatus(ctx, t, status); err != nil {
 				s.logf("task %s: keep PR status: %v", t.ID, err)
 				continue

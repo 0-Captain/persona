@@ -1,5 +1,20 @@
 # Lessons: web UI and interactions
 
+## Repository evidence has one identity across sources (#21008)
+
+A registered link and a PR snapshot can describe the same repository item even when their kind, computer or path
+metadata differs. Deduplicate that identity before rendering products; choose the latest dated observation and preserve
+terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
+one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
+
+A manager handler is not reachable through the hub until its pattern is in `assistantwire.Routes`. Register evidence
+refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
+relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
+
+Evidence IDs and observed states belong to the wire schema: use shared `x-id` definitions and a named closed state
+set, then regenerate the Go and TypeScript contracts. Check legacy JSON bytes, omitted fields and unknown future
+observation round trips before updating callers; adding a weak-type exception does not repair the contract.
+
 ## Worktree creation must not require a secure context (#21315)
 
 LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
