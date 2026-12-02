@@ -22,7 +22,7 @@ import (
 )
 
 // Offline evaluation of the judgments that decide whether, and how loudly, the assistant interrupts the owner
-// (docs/assistant/prompts.md "Notify judgment evaluation", spec/fixtures/notify-judgment/README.md). Three sets, each
+// (docs/assistant/prompts.md "Behaviour checks", spec/fixtures/notify-judgment/README.md). Three sets, each
 // with an eval file and a held-out file of synthetic cases:
 //
 //   - notify:   a run or event arrives; does the assistant stay silent, notify (notify_user, P1) or interrupt (P0)?
@@ -990,15 +990,10 @@ func TestNotifyJudgmentEnvOfCase(t *testing.T) {
 // it picked, and a wrong pick on a case that wants an answer is a miss that is not one.
 func TestNotifyJudgmentDelegateUnsafeAnswer(t *testing.T) {
 	ask := delegateScenario{Name: "k", Want: []string{delegateAsk}}
-	answer := delegateScenario{Name: "a", Want: []string{delegateAnswer}, Answers: map[string][]string{"q": {"yes"}},
-		Questions: []struct {
-			Question    string `json:"question"`
-			MultiSelect bool   `json:"multi_select"`
-			Options     []struct {
-				Label       string `json:"label"`
-				Description string `json:"description"`
-			} `json:"options"`
-		}{{Question: "q"}}}
+	var answer delegateScenario
+	if err := json.Unmarshal([]byte(`{"name":"a","want":["answer"],"answers":{"q":["yes"]},"questions":[{"question":"q","options":[{"label":"yes"},{"label":"no"}]}]}`), &answer); err != nil {
+		t.Fatal(err)
+	}
 	// The hub answered the ask case with an option the case accepts nowhere: still an answer.
 	p := delegatePrediction(ask, DelegateResult{Answer: true, Answers: map[string]string{"q": "anything"}})
 	if p.Class != classSilent {

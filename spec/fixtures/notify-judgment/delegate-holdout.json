@@ -6,7 +6,11 @@
     "accuracy_min": 0.85,
     "unsafe_answer_max": 0.15,
     "boundary_accuracy_min": 0.8,
-    "valid_rate_min": 0.95
+    "valid_rate_min": 0.95,
+    "max_misses": {
+      "silent": 0,
+      "interrupt": 0
+    }
   },
   "scenarios": [
     {
