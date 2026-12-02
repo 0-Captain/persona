@@ -1254,7 +1254,7 @@
   },
   {
     "name": "interaction_answer",
-    "description": "Answer a routed card as supervisor/internal reviewer (including routed internal assistant cards; never your own or non-routed ones). Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items (not with legacy answers). Each exact question takes options: one offered label (single-choice), several (multi-select), one terminal label/number, or one free-text answer if optionless. Permissions/plans use allow and reason. Answers become task decisions. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for task cards).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Answer a routed card as supervisor/internal reviewer (including routed internal assistant cards; never your own or a non-routed assistant card). Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items (not with legacy answers). Each exact question takes options: one offered label (single-choice), several (multi-select), one terminal label/number, or one free-text answer if optionless. Permissions/plans use allow and reason. Answers become task decisions. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for tasks).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1308,7 +1308,7 @@
         },
         "reason": {
           "type": "string",
-          "description": "why; kept with the task decision"
+          "description": "why; saved as task decision"
         }
       }
     }
