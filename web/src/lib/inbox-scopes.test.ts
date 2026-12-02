@@ -217,16 +217,24 @@ describe("the store", () => {
     expect(JSON.parse(localStorage.getItem(SCOPE_KEY)!)).toEqual({ "": reviewer, "m-2": release });
   });
 
-  it("a hub without scopes (404 / 405): no switcher, and a kept pick goes", async () => {
+  it("a hub without scopes (404 / 405): none offered, and a kept pick stays; only the scoped list's answer drops it", async () => {
     for (const status of [404, 405]) {
       resetInboxScopesForTests();
       localStorage.setItem(SCOPE_KEY, JSON.stringify({ "": reviewer }));
       hub.answer = (path) => Promise.resolve(path === "/inbox/scopes" ? { status } : { status: 200, body: scoped(["a"]) });
       activateInboxScopes("");
       await flush();
-      expect(getInboxScopes()).toMatchObject({ support: "no", scopes: [], pick: null, members: null, status: "idle" });
-      expect(localStorage.getItem(SCOPE_KEY)).toBeNull();
+      expect(getInboxScopes()).toMatchObject({ support: "no", scopes: [], pick: reviewer, status: "ok", gone: null });
+      expect([...getInboxScopes().members!]).toEqual(["a"]);
+      expect(JSON.parse(localStorage.getItem(SCOPE_KEY)!)).toEqual({ "": reviewer });
     }
+    // a manager from before scopes answers the scoped list whole, without `scope`: that is what drops it
+    resetInboxScopesForTests();
+    hub.answer = (path) => Promise.resolve(path === "/inbox/scopes" ? { status: 404 } : { status: 200, body: { items: [{ id: "a" }] } });
+    activateInboxScopes("");
+    await flush();
+    expect(getInboxScopes()).toMatchObject({ support: "no", scopes: [], pick: null, members: null, status: "idle", gone: { name: "Reviewer", seq: 1 } });
+    expect(localStorage.getItem(SCOPE_KEY)).toBeNull();
   });
 
   it("another failure of the scopes' read keeps the list read last", async () => {
@@ -397,5 +405,32 @@ describe("the page's hooks", () => {
     await act(async () => void vi.advanceTimersByTime(SCOPE_POLL_MS));
     await act(flush);
     expect(scopedCalls()).toHaveLength(5);
+  });
+
+  it("tries a failed read of the scopes again on a hello that is not a resume and on coming back into sight, nothing picked", async () => {
+    hub.answer = () => Promise.resolve({ status: 503 });
+    await act(async () => root.render(createElement(Page, { manager: "" })));
+    await act(flush);
+    const reads = () => hub.calls.filter((c) => c.path === "/inbox/scopes").length;
+    expect(reads()).toBe(1);
+    expect(getInboxScopes()).toMatchObject({ scopes: null, support: "unknown", pick: null });
+    await emit("hello", { resumed: true });
+    expect(reads()).toBe(1);
+    await emit("hello", { resumed: false });
+    expect(reads()).toBe(2);
+    // out of sight: nothing; back in sight: read again, and it answers this time
+    setVisibility("hidden");
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    await act(flush);
+    expect(reads()).toBe(2);
+    serve({ scopes: [reviewer] });
+    setVisibility("visible");
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    await act(flush);
+    expect(reads()).toBe(3);
+    expect(getInboxScopes()).toMatchObject({ scopes: [reviewer], support: "yes", pick: null });
+    // nothing picked: no scoped list is asked, a push included
+    await emit("inbox");
+    expect(scopedCalls()).toHaveLength(0);
   });
 });

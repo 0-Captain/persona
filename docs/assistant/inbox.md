@@ -1221,8 +1221,8 @@ new control and its list is the same bytes as before.
   switcher sits beside the Inbox title and By channel in the grouping menu, each only when there is something to show. The
   page keeps the shared list and draws the rows whose ids the scoped answer lists, so nothing that reads the list changes;
   with several managers it names the current one on both requests. It drops a pick only on a 404 (`not_found`, or the
-  hub's `no_manager`) or an answer without `scope`, never because `/inbox/scopes` leaves it out, and keeps the rows shown
-  on any other failure. A scope with a `session` shows that Agent session's waiting rows; any other scope shows none.
+  hub's `no_manager`) or an answer without `scope`, never because `/inbox/scopes` leaves it out or answers 404 / 405, and
+  keeps the rows shown on any other failure; until the first answer is in it narrows nothing and holds bulk actions. A scope with a `session` shows that Agent session's waiting rows; any other scope shows none.
   Tests: `web/src/lib/inbox-scopes.test.ts`, `web/src/views/inbox/InboxList.scopes.test.tsx`; mock `MOCK_INBOX_SCOPES`
   (`scripts/mock/inbox_scopes_mock.py`).
 

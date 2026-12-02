@@ -1,7 +1,7 @@
 """Exercise the mock's Inbox channels and scopes (#21259, MOCK_INBOX_SCOPES): the made-up connectors' items carry their
 channels, the scopes list by provider, a scope narrows the list by the protocol's rule (a channel is its source and its
-id together), an unknown or gone scope is 404 and a down one 503, an older hub has no scopes and ignores ?scope, and
-without the switch the hub answers as before."""
+id together), an unknown or gone scope is 404, a provider down answers 503 for its scopes and is listed as unavailable
+instead of them, an older hub has no scopes and ignores ?scope, and without the switch the hub answers as before."""
 import json
 import os
 from pathlib import Path
@@ -119,10 +119,17 @@ class WithScopes(InboxScopesMockTests):
         self.assertEqual((status, body["code"]), (404, "not_found"))
 
     def test_a_scope_down_or_gone_then_back(self):
+        self.assertNotIn("unavailable", self.get("/api/v1/inbox/scopes"))
         self.assertEqual(self.get("/mock/inbox_scopes?state=down&scope=" + quote(REVIEWER, safe=""))["states"], {REVIEWER: "down"})
         status, body = self.refused("/api/v1/inbox?sources=all&scope=" + quote(REVIEWER, safe=""))
         self.assertEqual((status, body["code"]), (503, "scope_unavailable"))
-        self.assertIn("scope", self.scoped(RELEASE))  # the others still answer
+        # its provider is down: its other scope too, and the scopes' list names it instead of its scopes
+        self.assertEqual(self.refused("/api/v1/inbox?sources=all&scope=" + quote(RELEASE, safe=""))[0], 503)
+        self.assertIn("scope", self.scoped(EXAMPLE))  # another provider's still answer
+        listed = self.get("/api/v1/inbox/scopes")
+        self.assertEqual([s["id"] for s in listed["scopes"]], [EXAMPLE])
+        self.assertEqual(listed["unavailable"], [{"provider_id": "example-agents/agents", "provider": "Agents"}])
+        self.get("/mock/inbox_scopes?state=ok")
         self.get("/mock/inbox_scopes?state=gone&scope=" + quote(REVIEWER, safe=""))
         status, body = self.refused("/api/v1/inbox?sources=all&scope=" + quote(REVIEWER, safe=""))
         self.assertEqual((status, body["code"]), (404, "not_found"))
@@ -130,9 +137,13 @@ class WithScopes(InboxScopesMockTests):
         self.get("/mock/inbox_scopes?state=ok")
         self.assertIn(REVIEWER, [s["id"] for s in self.get("/api/v1/inbox/scopes")["scopes"]])
         self.assertIn("scope", self.scoped(REVIEWER))
-        # every scope at once
+        # every provider at once
         self.get("/mock/inbox_scopes?state=down")
         self.assertEqual(self.refused("/api/v1/inbox?sources=all&scope=" + quote(EXAMPLE, safe=""))[0], 503)
+        self.assertEqual(self.get("/api/v1/inbox/scopes"), {"scopes": [], "unavailable": [
+            {"provider_id": "example-agents/agents", "provider": "Agents"},
+            {"provider_id": "example-projects/projects", "provider": "Projects"},
+        ]})
 
 
 class WithOneProvider(InboxScopesMockTests):

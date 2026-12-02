@@ -52,9 +52,11 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
   const scope = useScope();
   const composer = scope.several ? otherManager(scope.id) : undefined;
   // Inbox scopes (#21259, lib/inbox-scopes.ts): the current assistant's, read here rather than in the list, which is drawn
-  // anew with each returned history entry; `/inbox?session=` picks the one that stands for that Agent session
-  useInboxScopePolling(scope.several ? scope.id : "");
-  useScopeSessionPick(!id);
+  // anew with each returned history entry; `/inbox?session=` picks the one that stands for that Agent session, under the
+  // manager the roster settles on
+  const scopeManager = scope.several ? scope.id : "";
+  useInboxScopePolling(scopeManager);
+  useScopeSessionPick(!id, scopeManager);
   const { mailbox } = useMailbox();
   const accounts = useMailAccounts({ manager: composer });
   const [composing, setComposing] = useState(false);

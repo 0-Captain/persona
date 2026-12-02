@@ -110,7 +110,13 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const items = useInboxScopeRows(all);
   const scopePick = useInboxScopes((s) => s.pick);
   const scopeStatus = useInboxScopes((s) => s.status);
-  const scopedOn = scopePick !== null;
+  const scopeAnswered = useInboxScopes((s) => s.members !== null);
+  // A pick narrows the list only once its answer is in: before it (still out, or its provider not answering) every row is
+  // shown, so the waiting Agents, Done's history, the empty state and what a bulk action names stay the whole Inbox's.
+  const narrowing = scopePick !== null && scopeAnswered;
+  const narrowedTo = narrowing ? scopePick : null;
+  // and the bulk actions wait for it rather than act on every row while a scope is picked
+  const bulkHeld = scopePick !== null && (!scopeAnswered || scopeStatus === "loading");
   const loaded = useInbox((s) => s.loaded);
   const loading = useInbox((s) => s.loading);
   const error = useInbox((s) => s.error);
@@ -130,7 +136,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // The waiting agents come with the store, often after the items: painting the items first and then the agents over
   // them pushed every row down (a layout shift of 600px on a phone), so the list waits for both and paints once; with a
   // scope picked, for its first answer too, so its rows don't come in over every row
-  const ready = loaded && storeLoaded && !(scopedOn && scopeStatus === "loading");
+  const ready = loaded && storeLoaded && !(scopePick !== null && scopeStatus === "loading");
   const [source, setSource] = useStored("inbox.source");
   const [kind, setKind] = useStored("inbox.kind");
   // A hidden source or kind chip must not remain as an invisible persisted filter (#17399, #17814).
@@ -178,7 +184,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // with every row in it, does not render again. Under a scope, only the cards of the Agent session it stands for (none
   // for a scope that stands for none): they are the apps' own rows, which the hub's filter never sees.
   const waitingAll = useScoped(useStore((st) => waitingAgents(directoryVisibleCards(st.interactions), st.sessions, st.mutes, { source, kind, query, folder })));
-  const agents = useMemo(() => scopeWaiting(waitingAll, scopePick), [waitingAll, scopePick]);
+  const agents = useMemo(() => scopeWaiting(waitingAll, narrowedTo), [waitingAll, narrowedTo]);
   // the sections opened or closed by hand, by "<manager group>:<section>" (each manager's group keeps its own; one
   // manager: the group ""), the others as they are at first
   const [toggled, setToggled] = useState<Set<string>>(() => view.listToggled());
@@ -224,11 +230,11 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const offline = useShownOffline();
   const away = ready && empty && !failed && Boolean(offline);
   // nothing ever came in, nothing filtered: is anything connected at all? (still unknown: the plain "All caught up")
-  const sources = useInboxSources(ready && empty && !failed && !away && !all.length && !scopedOn && !query && !source && !kind && !folder);
-  const unconnected = !scopedOn && sources && !sources.connected ? sources : null;
+  const sources = useInboxSources(ready && empty && !failed && !away && !all.length && !narrowing && !query && !source && !kind && !folder);
+  const unconnected = !narrowing && sources && !sources.connected ? sources : null;
   const filtered = Boolean(source || kind || query || folder);
   // what a bulk action's words name: the scope first, then the filters and the search
-  const narrowed = filtered || scopedOn;
+  const narrowed = filtered || narrowing;
   // a filter or a folder narrows the list (the search alone says so in its own field)
   const chipsOn = Boolean(source || kind || folder);
   // "Clear filters" under a filtered list that shows nothing open: back to the whole Inbox (the filters are kept on this
@@ -258,10 +264,10 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const kindName = kind ? filterNames[1] || kind : t("inbox-inboxlist.all_kinds");
   // what it covers, said only once the list is in: loading or after a failed read there is nothing to count yet, and
   // "Nothing to do" there claimed an Inbox nobody had read (audit item 84). Nothing open under filters or a search
-  // names them without a count: "Nothing to do" there read as the whole Inbox done (audit item 15). A scope picked is
-  // named first, as the filters are.
-  const bulkNames = scopePick ? [scopePick.name, ...filterNames] : filterNames;
-  const scope = !ready || failed ? "" : openInView.length || !narrowed ? bulkScope(bulkNames, query, openInView.length) : bulkScopeName(bulkNames, query);
+  // names them without a count: "Nothing to do" there read as the whole Inbox done (audit item 15). A scope that narrows
+  // the list is named first, as the filters are; one whose rows aren't known yet holds Clean up all, which says nothing.
+  const bulkNames = narrowedTo ? [narrowedTo.name, ...filterNames] : filterNames;
+  const scope = !ready || failed || bulkHeld ? "" : openInView.length || !narrowed ? bulkScope(bulkNames, query, openInView.length) : bulkScopeName(bulkNames, query);
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
@@ -286,8 +292,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Under a scope Done is the list's own done rows of it: the history and the day counts are the whole Inbox's (#21259).
   const doneGroupsOf = (group: string, done: InboxItem[]): { groups: DoneGroup[]; next?: DoneGroup } => {
     const loaded = doneGroups(done, now);
-    const days = scopedOn ? undefined : doneDays[group];
-    if (!days) return { groups: loaded.map((g, i) => ({ ...g, count: g.items.length, plus: !scopedOn && i === loaded.length - 1 && historyMore.includes(group), more: false, range: timeRange(g.key, now) })) };
+    const days = narrowing ? undefined : doneDays[group];
+    if (!days) return { groups: loaded.map((g, i) => ({ ...g, count: g.items.length, plus: !narrowing && i === loaded.length - 1 && historyMore.includes(group), more: false, range: timeRange(g.key, now) })) };
     const counts = dayGroupCounts(days, now, filtered ? 0 : loaded.find((g) => g.key === "just")?.items.length ?? 0);
     const byKey = new Map(loaded.map((g) => [g.key, g.items]));
     // complete: a page of its own reached its start, or (unfiltered) as many are loaded as the hub counts. The list's
@@ -311,7 +317,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       const groups: InboxGroup[] = tier.key === "working" ? [] : grouping === "time" ? groupByTime(list, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(list, order, mailName) : groupBySource(list, order, mailName);
       return { tier, list, waiting, groups, titled: tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
     });
-    const done = doneWithHistory(sec.done, scopedOn ? [] : scoped(history, mine), { source, kind, query, folder });
+    const done = doneWithHistory(sec.done, narrowing ? [] : scoped(history, mine), { source, kind, query, folder });
     const group = manager?.id ?? "";
     const { groups: dg, next } = doneGroupsOf(group, done);
     return { manager, group, sec, ags, tiers, done, doneGroups: dg, doneNext: next };
@@ -320,14 +326,14 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // under the filters and the search (Needs you's with the agents waiting, as its title counts them; Done's loaded, and
   // the hub's day counts while nothing narrows the list), the sections the choice draws, and why it draws nothing.
   const here = layout[0]!;
-  const hereDays = scopedOn ? undefined : doneDays[here.group];
+  const hereDays = narrowing ? undefined : doneDays[here.group];
   const sectionBar = inboxBar({
     rows: barRows(here.sec, here.ags.length, here.done.length),
     chosen: choice,
     chips: chipsOn,
     search: searching(query),
     doneDays: hereDays ? Object.values(hereDays).reduce((n, c) => n + c, 0) : undefined,
-    scoped: scopedOn,
+    scoped: narrowing,
   });
   // a section drawn open: under a choice, the one chosen, which doesn't fold; under All, as its title left it (In
   // progress is always open)
@@ -357,17 +363,17 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // history instead, and more on "Show older", as before
   useEffect(() => {
     // under a scope Done has only the list's rows: they are read once All channels is back
-    if (!ready || scopedOn) return;
+    if (!ready || narrowing) return;
     void loadDoneDays(historyManagers).then((without) => {
       if (without.length && !history.length) void loadOlderDone(without);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, mine.manager?.id, scopedOn]);
+  }, [ready, mine.manager?.id, narrowing]);
   // A Done group shown open whose items haven't all come loads its first page by itself, once while the list is up;
   // the next pages come on its "Show older", so opening 1+ month doesn't stream in every item of it
   const autoLoaded = useRef(new Set<string>());
   useEffect(() => {
-    if (scopedOn) return; // Done under a scope has only the list's rows
+    if (narrowing) return; // Done under a scope has only the list's rows
     for (const { manager, group, doneGroups: dg } of layout) {
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
@@ -404,7 +410,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const todoChosen = () => openTodoDialog(chosen, () => onPicked?.(null));
   // Clean up all files them as Dismiss (dismiss): the user set them aside, they did not handle them.
   const runBulk = () => {
-    if (!openInView.length) return;
+    if (!openInView.length || bulkHeld) return;
     if (openInView.length >= BULK_CONFIRM_AT) setConfirm({ items: openInView, scope: bulkScopeName(bulkNames, query) });
     else void setAllDone(openInView, "dismiss");
   };
@@ -462,7 +468,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       const shows = sectionOpen(group, barSectionOf(routed));
       const outside = !openedInInbox(window.history.state); // the browser's: `history` in this list is Done's
       // an item outside the scope picked has no row here to land on: the list stays as it is
-      const member = !scopedOn || items.some((x) => sameItem(x, routed));
+      const member = !narrowing || items.some((x) => sameItem(x, routed));
       const moves = !shows && member && (outside || listBeside());
       if (moves) {
         const land = barLanding(routed);
@@ -568,7 +574,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         </div>
         <button
           type="button"
-          disabled={!openInView.length || picking}
+          disabled={!openInView.length || picking || bulkHeld}
           title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
           onClick={runBulk}
           data-clean-all
@@ -583,7 +589,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         {more.anchor && (
           <Menu anchor={more.anchor} onClose={more.close} align="right" width={240}
             items={[
-              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: !openInView.length, onSelect: runBulk },
+              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: !openInView.length || bulkHeld, onSelect: runBulk },
               { key: "muted", label: t("inbox-inboxlist.muted_list"), icon: "bellOff", divider: true, onSelect: () => setMutesOpen(true) },
               { key: "rules", label: t("inbox-inboxlist.rules_list"), icon: "target", onSelect: () => setRulesOpen(true) },
               { key: "folders", label: t("inbox-folders.settings_menu"), icon: "folder", onSelect: () => setFoldersOpen(true) },
@@ -654,7 +660,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             <span className={cx("flex size-10 items-center justify-center rounded-full", emptyKind === "caught_up" ? "bg-green-tint text-green" : "bg-field text-ink-3")}>
               {emptyKind === "caught_up" ? <Icon name="check" size={17} stroke={2.6} /> : <Icon name={emptyKind === "filtered" ? "filter" : emptyKind === "no_match" ? "search" : "inbox"} size={17} />}
             </span>
-            <p className="text-[13.5px] font-medium text-ink">{emptyKind === "section" ? choice !== "all" && t(SECTION_EMPTY[choice]) : emptyKind === "scoped" ? t("inbox-scopes.empty_title", { name: scopePick?.name ?? "" }) : t(emptyKind === "caught_up" ? "inbox-inboxlist.empty_all_done" : emptyKind === "filtered" ? "inbox-inboxlist.empty_filtered" : "inbox-inboxlist.empty_no_match")}</p>
+            <p className="text-[13.5px] font-medium text-ink">{emptyKind === "section" ? choice !== "all" && t(SECTION_EMPTY[choice]) : emptyKind === "scoped" ? t("inbox-scopes.empty_title", { name: narrowedTo?.name ?? "" }) : t(emptyKind === "caught_up" ? "inbox-inboxlist.empty_all_done" : emptyKind === "filtered" ? "inbox-inboxlist.empty_filtered" : "inbox-inboxlist.empty_no_match")}</p>
             {/* a chosen section's: where the rest are, or (Done) what comes to it */}
             {(emptyKind !== "section" || choice !== "all") && <p className={cx("text-[12.5px] text-ink-3", emptyKind !== "caught_up" && "max-w-80")} data-inbox-empty-hint>{emptyKind === "scoped" ? t("inbox-scopes.empty_hint") : t(emptyKind === "section" ? (choice === "done" ? "inbox-inboxlist.empty_done_hint" : "inbox-inboxlist.empty_section_hint") : emptyKind === "caught_up" ? emptyDoneHint : emptyKind === "filtered" ? "inbox-inboxlist.empty_filtered_hint" : "inbox-inboxlist.empty_no_match_hint")}</p>}
             {emptyCleared && <Button tone="secondary" onClick={clearFilters} className="mt-2 touch-hit">{t(emptyKind === "filtered" ? "inbox-inboxlist.clear_filters" : "inbox-inboxlist.clear_search")}</Button>}
@@ -664,8 +670,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
 
         {layout.map(({ manager, group, tiers, done, doneGroups: dg, doneNext: nextGroup }) => {
           // under a scope Done has only the list's own rows of it: no day counts, nothing older to load
-          const exact = !scopedOn && Boolean(doneDays[group]);
-          const more = scopedOn ? false : exact ? Boolean(nextGroup) || dg.some((g) => g.plus) : historyMore.includes(group);
+          const exact = !narrowing && Boolean(doneDays[group]);
+          const more = narrowing ? false : exact ? Boolean(nextGroup) || dg.some((g) => g.plus) : historyMore.includes(group);
           const doneCount = exact ? dg.reduce((n, g) => n + g.count, 0) : done.length;
           const moreError = historyError[group] ?? "";
           const isSelected = (it: InboxItem) => !!selected && sameItem(it, selected);
@@ -679,7 +685,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             const n = picking && opts.pickable ? g.items.filter((it) => picked.has(itemKey(it))).length : 0;
             return (
               <Group key={id} id={id} title={g.title} count={opts.count ?? g.items.length} more={opts.more} open={groupOpen(group, section, g.key)} onToggle={(open) => putGroupFold(id, open)}
-                pick={picking && opts.pickable ? { state: n === 0 ? "none" : n === g.items.length ? "all" : "some", picked: n, run: () => pickGroup(g.items) } : undefined} clear={picking ? undefined : opts.clear}>
+                pick={picking && opts.pickable ? { state: n === 0 ? "none" : n === g.items.length ? "all" : "some", picked: n, run: () => pickGroup(g.items) } : undefined} clear={picking || bulkHeld ? undefined : opts.clear}>
                 {body}
               </Group>
             );
@@ -694,7 +700,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                 const folds = choice === "all" && tier.key !== "working";
                 return (
                   <Section key={tier.key} k={tier.key} title={tier.title} count={sectionCount(list.length, waiting.length)} open={sectionOpen(group, tier.key)} onToggle={folds ? () => toggle(group, tier.key) : undefined}
-                    action={clear && list.length && !picking ? { label: clear, run: () => setAllDone(list, true) } : undefined}>
+                    action={clear && list.length && !picking && !bulkHeld ? { label: clear, run: () => setAllDone(list, true) } : undefined}>
                     {titled ? (
                       <>
                         {waiting.length > 0 && groupOf(tier.key, { key: "agents", title: t("lib-inbox-groups.group_agents"), items: [] }, agentRows, { count: waiting.length })}
@@ -727,7 +733,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                   }) : <Rows items={done} row={doneRow} keep={isSelected} all={view.restored} />}
                   {!exact && more && history.length > 0 && <OlderButton busy={historyLoading} error={moreError} run={() => void loadOlderDone(historyManagers)} />}
                   {nextGroup && <OlderButton busy={groupLoading.includes(`${group}|${nextGroup.key}`)} error={moreError} run={() => void loadDoneGroup(manager?.id, nextGroup.key, nextGroup.range)} />}
-                  {scopedOn && <p className="px-1 pt-1 text-submeta text-ink-3" data-inbox-scope-done-hint>{t("inbox-scopes.done_hint")}</p>}
+                  {narrowing && <p className="px-1 pt-1 text-submeta text-ink-3" data-inbox-scope-done-hint>{t("inbox-scopes.done_hint")}</p>}
                 </Section>
               )}
             </Fragment>

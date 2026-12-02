@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { chooseScope, loadScopes, reloadScoped, scopeForSession, scopeSections, useInboxScopes, type InboxScope } from "../../lib/inbox-scopes";
+import { useKnownDefault } from "../../lib/manager-choice";
 import { href } from "../../lib/router";
 import { Button, cx, Menu, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -30,6 +31,8 @@ export function ScopeMenu({ className }: { className?: string }) {
   if (!pick && !scopes?.length) return null;
   const name = pick ? pick.name : t("inbox-scopes.all");
   const trouble = Boolean(pick) && (status === "unavailable" || status === "failed");
+  // the button's name says the trouble, which its mark's title alone would not (the name stands over what is inside)
+  const label = trouble ? t("inbox-scopes.unavailable_mark", { name }) : t("inbox-scopes.menu_label", { name });
   const row = (s: InboxScope): MenuItem => ({ key: `scope:${s.id}`, label: s.name, radio: true, checked: pick?.id === s.id, onSelect: () => chooseScope(s) });
   const listed = Boolean(pick && scopes?.some((s) => s.id === pick.id));
   const items: MenuItem[] = [
@@ -52,8 +55,8 @@ export function ScopeMenu({ className }: { className?: string }) {
         }}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
-        aria-label={t("inbox-scopes.menu_label", { name })}
-        title={t("inbox-scopes.menu_label", { name })}
+        aria-label={label}
+        title={label}
         data-inbox-scope-menu
         data-on={pick ? "" : undefined}
         className={cx(
@@ -101,19 +104,25 @@ export function ScopeNotice() {
   );
 }
 
-/** `/inbox?session=<machine>/<session>` (`on`: the list's own address): once the scopes are read, the scope that stands for
- *  that Agent session is picked, and the address loses the query, so a reload doesn't pick it again. */
-export function useScopeSessionPick(on: boolean): void {
+/** `/inbox?session=<machine>/<session>` (`on`: the list's own address), on the page of `manager` (useInboxScopePolling's):
+ *  once the roster's default is known, so that manager no longer moves, and its scopes are read, the scope that stands for
+ *  that Agent session is picked (and kept under it), and the address loses the query, so a reload doesn't pick it again.
+ *  Before that the query waits: a pick made under the manager taken before the roster is read would be replaced by the
+ *  real one's kept pick. */
+export function useScopeSessionPick(on: boolean, manager: string): void {
   const [ask] = useState(() => (on && typeof location !== "undefined" ? new URLSearchParams(location.search).get("session") : null));
+  const settled = useKnownDefault() !== "";
+  // the store's manager: until it is `manager`, the scopes read are another's
+  const reading = useInboxScopes((s) => s.manager);
   const scopes = useInboxScopes((s) => s.scopes);
   const support = useInboxScopes((s) => s.support);
   const done = useRef(false);
   useEffect(() => {
-    if (!ask || done.current || (scopes === null && support !== "no")) return;
+    if (!ask || done.current || !settled || reading !== manager || (scopes === null && support !== "no")) return;
     done.current = true;
     const at = ask.indexOf("/");
     const found = at > 0 ? scopeForSession(scopes ?? [], ask.slice(0, at), ask.slice(at + 1)) : undefined;
     if (found) chooseScope(found);
     if (new URLSearchParams(location.search).has("session")) history.replaceState(history.state, "", href({ name: "inbox" }));
-  }, [ask, scopes, support]);
+  }, [ask, settled, manager, reading, scopes, support]);
 }

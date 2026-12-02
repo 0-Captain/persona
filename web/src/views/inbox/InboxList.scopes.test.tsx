@@ -18,11 +18,13 @@ const hub = vi.hoisted(() => ({
   items: [] as { id: string }[],
   scopes: { scopes: [] } as unknown,
   scopesStatus: 200,
-  // the scoped list's answer for a scope id; null: the hub's own (the scope's members)
-  scoped: null as ((id: string) => Reply) | null,
+  // the scoped list's answer for a scope id (or one to wait for); null: the hub's own (the scope's members)
+  scoped: null as ((id: string) => Reply | Promise<Reply>) | null,
   members: {} as Record<string, string[]>,
   history: false,
   interactions: [] as unknown[],
+  // the roster's read never answers: a test puts the roster in place itself (setRoster), when it wants it there
+  rosterHeld: false,
   listeners: new Map<string, Listener[]>(),
 }));
 vi.mock("../../lib/api", async (orig) => {
@@ -36,9 +38,10 @@ vi.mock("../../lib/api", async (orig) => {
       if (path === "/inbox/scopes") return hub.scopesStatus === 200 ? Promise.resolve(hub.scopes) : refuse(hub.scopesStatus);
       if (path.startsWith("/inbox?") && q.has("scope")) {
         const id = q.get("scope")!;
-        const r: Reply = hub.scoped?.(id) ?? { status: 200, body: { items: hub.items.filter((it) => hub.members[id]?.includes(it.id)), scope: { id, name: id.split(":").pop(), channels: [] } } };
-        return r.status === 200 ? Promise.resolve(r.body) : refuse(r.status, r.code);
+        const own: Reply = { status: 200, body: { items: hub.items.filter((it) => hub.members[id]?.includes(it.id)), scope: { id, name: id.split(":").pop(), channels: [] } } };
+        return Promise.resolve(hub.scoped?.(id) ?? own).then((r) => (r.status === 200 ? r.body : refuse(r.status, r.code)));
       }
+      if (path === "/managers" && hub.rosterHeld) return new Promise(() => {});
       if (path.startsWith("/inbox?")) return Promise.resolve({ items: hub.items });
       // Done's history: no day counts (an older hub), and a page with more after it
       if (path.startsWith("/inbox/done/days?")) return refuse(404);
@@ -71,6 +74,8 @@ import { t } from "../../i18n";
 import { resetInboxForTests, type InboxItem } from "../../lib/inbox";
 import { getInboxScopes, resetInboxScopesForTests, SCOPE_KEY, type InboxScope } from "../../lib/inbox-scopes";
 import { resetMailForTests } from "../../lib/mail";
+import { BUILTIN_MANAGER, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { toast } from "../../ui/atoms";
 import { Inbox } from "./Inbox";
 
@@ -156,6 +161,13 @@ afterEach(() => {
   host.remove();
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
+  if (hub.rosterHeld) {
+    // back to one manager, its default known, as the roster's first read here leaves it
+    hub.rosterHeld = false;
+    resetRoster();
+    resetManagerChoice();
+    setRoster({ managers: [], default: BUILTIN_MANAGER });
+  }
 });
 
 describe("the scope switcher", () => {
@@ -243,11 +255,14 @@ describe("a scope picked", () => {
     expect(notice.getAttribute("role")).toBe("status");
     expect(notice.textContent).toContain(t("inbox-scopes.unavailable", { name: "Reviewer" }));
     expect(switcher()?.querySelector("[data-inbox-scope-trouble]")).not.toBeNull();
+    // the switcher's name says it too, so a screen reader hears it (its mark's title alone is not read out)
+    expect(switcher()?.getAttribute("aria-label")).toBe(t("inbox-scopes.unavailable_mark", { name: "Reviewer" }));
     // Retry: read again
     hub.scoped = null;
     await click(host.querySelector('[data-testid="inbox-scope-retry"]'));
     expect(host.querySelector("[data-inbox-scope-notice]")).toBeNull();
     expect(rows()).toEqual(["r1"]);
+    expect(switcher()?.getAttribute("aria-label")).toBe(t("inbox-scopes.menu_label", { name: "Reviewer" }));
     // All channels: every row, nothing picked any more
     hub.scoped = () => ({ status: 503, code: "scope_unavailable" });
     await emit("inbox");
@@ -265,6 +280,55 @@ describe("a scope picked", () => {
     expect(rows()).toEqual(["d1", "n1", "r1"]);
     expect(host.querySelector("[data-inbox-scope-notice]")?.textContent).toContain(t("inbox-scopes.unavailable_all", { name: "Reviewer" }));
     expect(getInboxScopes().pick?.id).toBe(REVIEWER.id);
+  });
+
+  it("narrows nothing before its first answer: no bulk action in its name or at all, every waiting Agent, Done's history", async () => {
+    keep(REVIEWER);
+    hub.scoped = () => ({ status: 503, code: "scope_unavailable" });
+    hub.history = true;
+    hub.interactions = [
+      { id: "ix1", machine_id: "m1", session_id: "s1", session_title: "Fix the login page", kind: "question" },
+      { id: "ix2", machine_id: "m2", session_id: "s2", session_title: "Write the notes", kind: "question" },
+    ];
+    await mount();
+    expect(rows()).toEqual(["d1", "n1", "r1"]);
+    // Clean up all is held (every row is shown, none of them known to be the scope's), and says nothing of the scope
+    const clean = host.querySelector<HTMLButtonElement>("[data-clean-all]")!;
+    expect(clean.disabled).toBe(true);
+    expect(clean.textContent).not.toContain("Reviewer");
+    expect(clean.title).not.toContain("Reviewer");
+    // the waiting Agents as under All channels, not only the session's the scope stands for
+    expect(host.querySelectorAll('[data-group="|action|agents"] a').length).toBe(2);
+    // FYI's Mark all seen is held as well
+    await click(host.querySelector('[data-bar-choice="fyi"]'));
+    expect(rows()).toEqual(["r2"]);
+    expect([...host.querySelectorAll('[data-section="fyi"] button')].some((b) => b.textContent?.trim() === t("inbox-inboxlist.clear_fyi"))).toBe(false);
+    // Done's history is read, with Show older, and without the scope's line
+    await click(host.querySelector('[data-bar-choice="done"]'));
+    expect(hub.calls.some((c) => c.path.startsWith("/inbox/done?"))).toBe(true);
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === t("inbox-inboxlist.load_older"))).toBe(true);
+    expect(host.querySelector("[data-inbox-scope-done-hint]")).toBeNull();
+    // and the ⋯ menu's Clean up all is held too
+    await click(host.querySelector(`[aria-label="${t("inbox-inboxlist.more")}"]`));
+    const menuClean = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) => el.textContent?.includes(t("inbox-inboxlist.clean_all")));
+    expect(menuClean?.disabled).toBe(true);
+    expect(hub.calls.some((c) => c.path === "/inbox/bulk")).toBe(false);
+  });
+
+  it("holds the bulk actions while its first read is out", async () => {
+    keep(REVIEWER);
+    let answer!: () => void;
+    hub.scoped = (id) => new Promise<Reply>((done) => (answer = () => done({ status: 200, body: { items: hub.items.filter((it) => hub.members[id]?.includes(it.id)), scope: { id, name: "Reviewer", channels: [] } } })));
+    await mount();
+    expect(getInboxScopes().status).toBe("loading");
+    const clean = () => host.querySelector<HTMLButtonElement>("[data-clean-all]")!;
+    expect(clean().disabled).toBe(true);
+    expect(clean().textContent).not.toContain("Reviewer");
+    await act(async () => answer());
+    await flush();
+    expect(getInboxScopes().status).toBe("ok");
+    expect(clean().disabled).toBe(false);
+    expect(clean().textContent).toContain("Reviewer");
   });
 
   it("goes back to all channels when the scope is gone, reads the scopes again and says so", async () => {
@@ -343,5 +407,23 @@ describe("a scope picked", () => {
     expect(getInboxScopes().pick?.id).toBe(REVIEWER.id);
     expect([location.pathname, location.search]).toEqual(["/inbox", ""]);
     expect(rows()).toEqual(["r1"]);
+  });
+
+  it("with several managers, picks it for /inbox?session= once the roster is in, and keeps it under the manager it gives", async () => {
+    // the roster not read yet: the default is not known, and the scopes are read without naming a manager
+    hub.rosterHeld = true;
+    resetRoster();
+    resetManagerChoice();
+    window.history.replaceState(null, "", "/inbox?session=m1/s1");
+    await mount();
+    expect(getInboxScopes()).toMatchObject({ manager: "", scopes: [REVIEWER, RELEASE, WEB], pick: null });
+    expect(location.search).toBe("?session=m1/s1");
+    // the roster comes, with another manager as the default: the page is that one's, and the pick lands there
+    await act(async () => setRoster({ default: "m-1", managers: [{ id: BUILTIN_MANAGER, name: "Assistant", online: true, builtin: true }, { id: "m-1", name: "Work", online: true }] }));
+    await flush();
+    expect(getInboxScopes()).toMatchObject({ manager: "m-1", pick: { id: REVIEWER.id } });
+    expect(hub.calls.some((c) => c.path === "/inbox/scopes" && c.headers?.["X-Persona-Manager"] === "m-1")).toBe(true);
+    expect(JSON.parse(localStorage.getItem(SCOPE_KEY)!)).toEqual({ "m-1": REVIEWER });
+    expect([location.pathname, location.search]).toEqual(["/inbox", ""]);
   });
 });

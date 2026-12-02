@@ -240,8 +240,9 @@ export function activateInboxScopes(manager: string): boolean {
 }
 
 /** Reads the scopes offered, unless they were read in the last SCOPES_FRESH_MS (`force`: anyway). With several managers
- *  the request names the current one, whose ids they are. A 404 / 405 is a hub without scopes: no switcher, and a pick
- *  kept from before goes. Any other failure keeps the list read last. */
+ *  the request names the current one, whose ids they are. A 404 / 405 is a hub without scopes: none to offer. A pick
+ *  kept from before stays (the hub answers 404 for a manager it could not look up just now too): only the scoped list's
+ *  own answer drops it. Any other failure keeps the list read last, and is tried again (useInboxScopePolling). */
 export function loadScopes(force = false): Promise<void> {
   const manager = state.manager;
   if (manager === null) return Promise.resolve();
@@ -257,8 +258,7 @@ export function loadScopes(force = false): Promise<void> {
       (e: unknown) => {
         if (gen !== generation) return;
         if (!(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) return;
-        if (state.pick) storePick(manager, null);
-        set({ scopes: [], unavailable: [], support: "no", scopesAt: Date.now(), pick: null, members: null, etag: "", status: "idle", error: "", epoch: state.epoch + 1 });
+        set({ scopes: [], unavailable: [], support: "no", scopesAt: Date.now() });
       },
     )
     .finally(() => {
@@ -388,10 +388,14 @@ export function useInboxScopeRows<T extends { id: string }>(all: T[]): T[] {
   return useMemo(() => (pick && members ? all.filter((it) => members.has(it.id)) : all), [all, pick, members]);
 }
 
+const inSight = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+
 /**
- * The Inbox page's side of it, for `manager` ("" with one manager): the kept pick comes back and the scopes are read; while
- * a scope is picked and the page is mounted, its list is read again on every `inbox` push and every hello that is not a
- * resume, when the page comes back into sight, and every SCOPE_POLL_MS while it is in sight (none while hidden).
+ * The Inbox page's side of it, for `manager` ("" with one manager): the kept pick comes back and the scopes are read. While
+ * the page is mounted, every hello that is not a resume and the page coming back into sight read the scopes again, picked
+ * or not, so a read that failed is tried again (one in the last SCOPES_FRESH_MS stands), and the picked scope's list. While
+ * a scope is picked, its list is also read again on every `inbox` push and every SCOPE_POLL_MS while the page is in sight
+ * (none while hidden).
  */
 export function useInboxScopePolling(manager: string): void {
   useEffect(() => {
@@ -400,19 +404,30 @@ export function useInboxScopePolling(manager: string): void {
     void loadScopes();
     void reloadScoped();
   }, [manager]);
+  useEffect(() => {
+    // reloadScoped asks nothing without a pick
+    const back = () => {
+      if (!inSight()) return;
+      void loadScopes();
+      void reloadScoped();
+    };
+    const stop = onHubEvent("hello", (msg) => !isResumed(msg) && back());
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, []);
   const picked = useInboxScopes((s) => s.manager === manager && s.pick !== null);
   useEffect(() => {
     if (!picked) return;
-    const inSight = () => typeof document === "undefined" || document.visibilityState !== "hidden";
     const again = () => {
       if (inSight()) void reloadScoped();
     };
-    const stops = [onHubEvent("inbox", again), onHubEvent("hello", (msg) => !isResumed(msg) && again())];
-    document.addEventListener("visibilitychange", again);
+    const stop = onHubEvent("inbox", again);
     const timer = setInterval(again, SCOPE_POLL_MS);
     return () => {
-      stops.forEach((stop) => stop());
-      document.removeEventListener("visibilitychange", again);
+      stop();
       clearInterval(timer);
     };
   }, [picked]);

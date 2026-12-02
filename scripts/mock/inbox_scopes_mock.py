@@ -11,9 +11,10 @@ source and its id together, and how two groups of one title are told apart. The 
     MOCK_INBOX_SCOPES=old       a hub from before scopes: /api/v1/inbox/scopes is 404 and ?scope= is ignored
     MOCK_INBOX_SCOPES=channels  the channel items only, no scopes
 
-GET /mock/inbox_scopes?state=down|gone|ok[&scope=<id>] makes a scope (every scope without `scope`) answer 503
-scope_unavailable (down) or 404 not_found and leave the list (gone), or puts it back (ok), then pushes {"type": "inbox"}
-so the apps read it again. scripts/mock/test_inbox_scopes_mock.py drives it.
+GET /mock/inbox_scopes?state=down|gone|ok[&scope=<id>] takes a scope's provider down (every provider without `scope`):
+as the real hub does for a provider it cannot ask, its scopes answer 503 scope_unavailable and /api/v1/inbox/scopes leaves
+them out and names it under `unavailable`; or makes a scope answer 404 not_found and leave the list (gone), or puts it
+back (ok); then pushes {"type": "inbox"} so the apps read it again. scripts/mock/test_inbox_scopes_mock.py drives it.
 """
 import os
 
@@ -51,6 +52,12 @@ def offered():
 
 def state_of(sid):
     return STATE.get(sid) or STATE.get("*")
+
+
+def down(sid):
+    """Whether the provider offering the scope can't be asked: `state=down` set for one of its scopes, or for all."""
+    pid = SCOPES[sid]["provider_id"]
+    return any(state_of(other) == "down" for other in offered() if SCOPES[other]["provider_id"] == pid)
 
 
 def item(iid, source, title, sender, preview, minutes, tier, kind, channel=None):
@@ -91,19 +98,28 @@ def covers(channels, x):
 
 def scope_list(h, req):
     """GET /api/v1/inbox/scopes: the scopes this mode offers, each with its provider and, where it stands for one, its
-    made-up Agent session; a scope set gone is left out."""
+    made-up Agent session; a scope set gone is left out, and so is every scope of a provider set down, which is named
+    under `unavailable` instead (only when there is one, as the real hub answers)."""
     if MODE == "old":
         return h.send_json({"error": "not found"}, 404)
-    out = []
+    out, unavailable = [], []
     for sid in offered():
+        s = SCOPES[sid]
+        if down(sid):
+            provider = {"provider_id": s["provider_id"], "provider": s["provider"]}
+            if provider not in unavailable:
+                unavailable.append(provider)
+            continue
         if state_of(sid) == "gone":
             continue
-        s = SCOPES[sid]
         entry = {"id": sid, "name": s["name"], "provider": s["provider"], "provider_id": s["provider_id"]}
         if "session" in s:
             entry["session"] = s["session"]
         out.append(entry)
-    return h.send_json({"scopes": out})
+    body = {"scopes": out}
+    if unavailable:
+        body["unavailable"] = unavailable
+    return h.send_json(body)
 
 
 def scoped_list(h, req):
@@ -113,7 +129,7 @@ def scoped_list(h, req):
         return False  # an older hub ignores ?scope and answers its whole list
     if sid not in offered() or state_of(sid) == "gone":
         return h.send_json({"error": "no such Inbox scope", "code": "not_found"}, 404)
-    if state_of(sid) == "down":
+    if down(sid):
         return h.send_json({"error": "the extension offering this scope is not answering", "code": "scope_unavailable"}, 503)
     s = SCOPES[sid]
     body = HUB.inbox_list(req.query)
@@ -123,8 +139,8 @@ def scoped_list(h, req):
 
 
 def control(h, req):
-    """GET /mock/inbox_scopes?state=down|gone|ok[&scope=<id>]: a scope (or every one) unavailable, gone or back; then
-    the apps are told to read the Inbox again. Without `state`: what is set."""
+    """GET /mock/inbox_scopes?state=down|gone|ok[&scope=<id>]: a scope's provider (or every one) unavailable, a scope (or
+    every one) gone, or back; then the apps are told to read the Inbox again. Without `state`: what is set."""
     state = (req.query.get("state") or [""])[0]
     sid = (req.query.get("scope") or ["*"])[0] or "*"
     if state in ("down", "gone"):
