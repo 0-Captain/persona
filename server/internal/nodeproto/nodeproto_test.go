@@ -128,3 +128,10 @@ func TestReservedHotUpdateCapabilitiesAreNotAnnounced(t *testing.T) {
 		}
 	}
 }
+
+// A node that attaches its attested caller to the tool calls it forwards says so (#20717).
+func TestCallerAttestationIsAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, CallerAttestation) {
+		t.Fatalf("Announced lacks %q", CallerAttestation)
+	}
+}

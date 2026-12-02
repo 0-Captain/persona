@@ -138,6 +138,8 @@ go server/internal/builtinext core
 go server/internal/bus core
 go server/internal/buswire core
 go server/internal/cachewarm core
+go server/internal/callerattest core
+go server/internal/callerattest/callerattestadapt core
 go server/internal/channel core
 go server/internal/channel/conformance core
 go server/internal/chatexport core

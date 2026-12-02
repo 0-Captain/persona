@@ -250,8 +250,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "secret.env": // personad launch --ticket (secretenv.go)
 		resp = n.secretEnvFor(req)
 	case "mcp.tools":
+		caller := n.toolCallerOf(c, req) // recorded by the manager only (caller_attest.go)
 		if req.A2AToken != "" {
-			resp = n.scopedA2AMCP(ctx, req)
+			resp = n.scopedA2AMCP(ctx, req, caller)
 			break
 		}
 		// The assistant's only when the node says so too (clicall.go mcpSession).
@@ -278,6 +279,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
 		// it gives the whole list.
 		params.ToolSet = req.ToolSet
+		params.ToolCaller = caller
 		res, err := n.discoverMCP(ctx, params)
 		if err != nil {
 			resp = map[string]any{"tools": []proto.Tool{}, "error": err.Error()}
@@ -304,8 +306,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		resp = n.cliCall(ctx, c, req)
 	case "mcp.call":
 		req.Name = compat.MCPToolIdentity(req.Name)
+		caller := n.toolCallerOf(c, req) // recorded by the manager only (caller_attest.go)
 		if req.A2AToken != "" {
-			resp = n.scopedA2AMCP(ctx, req)
+			resp = n.scopedA2AMCP(ctx, req, caller)
 			break
 		}
 		var res proto.ToolResult
@@ -378,6 +381,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		if sid == "" && viewSession != "" {
 			params["visibility_session_id"] = viewSession
 		}
+		putToolCaller(params, caller)
 		n.putMCPCallerCwd(c, params, sid)
 		// Only attach live source_permission when the caller is not making a mismatched session claim.
 		if assistant || req.SessionID == "" || n.canonicalAssistantSession(req.SessionID) == sid {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -48,14 +49,14 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	call := sockRequest{Kind: "mcp.call", SessionID: sessionID, A2AToken: ticket.Token, Name: "a2a_get", Args: json.RawMessage(`{}`)}
 	checkList := func(wantSession string) {
 		t.Helper()
-		out := n.scopedA2AMCP(t.Context(), list).(map[string]any)
+		out := n.scopedA2AMCP(t.Context(), list, assistantwire.ToolCaller{}).(map[string]any)
 		tools := out["tools"].([]proto.Tool)
 		if len(tools) != 1 || tools[0].Name != "a2a_get" || out["revision"] != "1" || discovered != wantSession {
 			t.Fatalf("tools for %q: %+v", wantSession, out)
 		}
 	}
 	checkList("")
-	if got := n.scopedA2AMCP(t.Context(), call).(proto.ToolResult); !got.IsError {
+	if got := n.scopedA2AMCP(t.Context(), call, assistantwire.ToolCaller{}).(proto.ToolResult); !got.IsError {
 		t.Fatal("unregistered session used its ticket")
 	}
 	publish := func(f *fakeRuntime, id string) {
@@ -67,7 +68,7 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	}
 	publish(provider, sessionID)
 	checkList(sessionID)
-	if got := n.scopedA2AMCP(t.Context(), call).(proto.ToolResult); got.IsError || called != sessionID+"/a2a_get" {
+	if got := n.scopedA2AMCP(t.Context(), call, assistantwire.ToolCaller{}).(proto.ToolResult); got.IsError || called != sessionID+"/a2a_get" {
 		t.Fatalf("ticket call: %+v (%q)", got, called)
 	}
 	other := dshHello()
@@ -85,7 +86,7 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	}
 	wrongRuntime.A2AToken = ticket.Token
 	for _, req := range []sockRequest{wrongSession, wrongTool, wrongRuntime} {
-		if got := n.scopedA2AMCP(t.Context(), req).(proto.ToolResult); !got.IsError {
+		if got := n.scopedA2AMCP(t.Context(), req, assistantwire.ToolCaller{}).(proto.ToolResult); !got.IsError {
 			t.Fatal("ticket granted a call outside its session and tool scope")
 		}
 	}

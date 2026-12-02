@@ -830,6 +830,8 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		query := assistantwire.MCPToolsQuery{
 			SessionID: wireids.SessionID(mcpSID), Assistant: assistant,
 			Guest: isGuest, LeaderOnly: p.LeaderOnly, WithVisibility: true,
+			// Recorded by the manager only (caller_attest.go): a named session got here only if the runtime owns it.
+			ToolCaller: runtimeSocketCaller(p.SessionID, true),
 		}
 		res, err := n.discoverMCP(ctx, query)
 		if err != nil {
@@ -926,6 +928,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		if p.SessionID != "" && !owned {
 			params["visibility_unattributed"] = true
 		}
+		putToolCaller(params, runtimeSocketCaller(p.SessionID, owned)) // recorded by the manager only (caller_attest.go)
 		if origin := n.assistantOrigin(p.SessionID); origin != "" {
 			params["origin"] = origin
 		}

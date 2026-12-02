@@ -219,6 +219,22 @@ unrecognized enum to `unknown`. The four terminal messages are a presentation ma
 before its final socket write prevents late updates after the answer. The peer-combination table and terminal messages
 are in [protocol.md](protocol.md) ("MCP tools (`personad mcp`)").
 
+### Attested tool callers (`caller_attestation_v1`, #20717)
+
+`caller_attestation_v1` is additive and does not raise the node protocol floor. A node that announces it attaches
+`caller_session_id` and `caller_attestation` (`assistant_proc`, `runtime_tree`, `claude_pid`, `pane_verified`,
+`codex_thread_env`, `a2a_token`, `shared_mcp` or `none`) to every `mcp.tools` and `mcp.call` it forwards for a caller: its MCP
+servers', `personad tool`'s (`cli.call`), A2A MCP servers' and a connected runtime's own socket calls (`runtime_tree` for
+a session the runtime owns). The visibility-only `mcp.tools` the node makes for its own checks carries none. Both fields are omitted when empty, and no
+peer decides anything on them yet (#19440): tool lists, routing and refusals stay as they were.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and new node | The manager decodes the caller (`internal/callerattest/callerattestadapt`), records it on the call's context and in a debug log line. |
+| New manager and older node | Neither field arrives; the caller reads as `none` with no session. |
+| Older manager and new node | The manager's decoders ignore the unknown fields; nothing else changes. |
+| Any manager and a newer node | An attestation name the manager does not know reads as `none`, and its session is dropped. |
+
 ### Task workspace sources
 
 The read-only `task.workspace.capabilities` probe adds optional `empty_repositories` and `local_git` fields.

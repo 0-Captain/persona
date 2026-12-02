@@ -128,6 +128,8 @@ type MCPToolsQuery struct {
 	LeaderOnly     bool              `json:"leader_only,omitempty"`
 	WithVisibility bool              `json:"with_visibility,omitempty"`
 	VisibilityOnly bool              `json:"visibility_only,omitempty"`
+	// ToolCaller is the node's attested caller (caller_session_id, caller_attestation), recorded only.
+	ToolCaller
 }
 
 type MCPToolsReply struct {

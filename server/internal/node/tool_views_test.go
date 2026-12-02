@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -168,7 +169,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 	}
 	a2aRes := n.scopedA2AMCP(t.Context(), sockRequest{
 		Kind: "mcp.call", SessionID: rtAgent, A2AToken: ticket.Token, Name: "a2a_get", Args: json.RawMessage(`{}`),
-	}).(proto.ToolResult)
+	}, assistantwire.ToolCaller{}).(proto.ToolResult)
 	if len(a2aRes.ToolViews) != 0 {
 		t.Fatalf("scopedA2AMCP leaked ToolViews: %+v", a2aRes.ToolViews)
 	}

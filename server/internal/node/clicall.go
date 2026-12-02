@@ -352,6 +352,8 @@ func verifiedSessionRequiredMsg(name string) string {
 // check below, unchanged; no Agent-side exception grants connector access.
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
 	boundAsst, isAsstCaller := n.assistantCaller(c)
+	// Worked out only for a call that goes to the hub, and recorded by the manager only (caller_attest.go).
+	caller := func() assistantwire.ToolCaller { return n.toolCallerOf(c, req) }
 	if slices.Contains(callerTools, req.Name) {
 		session, assistant := "", false
 		if isAsstCaller {
@@ -397,6 +399,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 				"assistant": assistant, "guest": guestTools != nil}
+			putToolCaller(params, caller())
 			n.putMCPCallerCwd(c, params, session)
 			n.putSourcePermission(c, params, session, req.Name, req.Args)
 			if origin := n.assistantOrigin(session); origin != "" {
@@ -446,6 +449,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	}
 	var res proto.ToolResult
 	params := map[string]any{"name": req.Name, "args": req.Args, "session_id": session, "assistant": true}
+	putToolCaller(params, caller())
 	n.putMCPCallerCwd(c, params, session)
 	n.putSourcePermission(c, params, session, req.Name, req.Args)
 	if origin := n.assistantOrigin(session); origin != "" {
@@ -708,12 +712,33 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 	if !validID(thread) {
 		return ""
 	}
-	matchPane := func(pane string) string {
-		if id := n.paneCaller(pane); id != "" && n.codexSessionMatchesThread(id, thread) && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
+	if id := n.codexPaneInLine(line, reqPane, thread, claimed); id != "" {
+		return id
+	}
+	if reqPane != "" {
+		if id := n.codexPaneSession(reqPane, thread, claimed); id != "" && n.paneMatchesHostProcesses(ctx, reqPane, line) {
 			return id
 		}
+	}
+	return ""
+}
+
+// codexPaneSession is the session pane runs when it runs the exact Codex thread (and is the claimed one, when one is
+// claimed), not an assistant's; "" otherwise.
+func (n *Node) codexPaneSession(pane, thread, claimed string) string {
+	if id := n.paneCaller(pane); id != "" && n.codexSessionMatchesThread(id, thread) && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
+		return id
+	}
+	return ""
+}
+
+// codexPaneInLine is verifiedCodexPaneCaller's check of the panes of line's processes, by their environment and then by
+// the pids the node knows, without asking a pane's engine.
+func (n *Node) codexPaneInLine(line []int, reqPane, thread, claimed string) string {
+	if !validID(thread) {
 		return ""
 	}
+	matchPane := func(pane string) string { return n.codexPaneSession(pane, thread, claimed) }
 	checkPanes := func(panes []string) string {
 		if len(panes) == 0 {
 			return ""
@@ -738,11 +763,6 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 	}
 	for _, ancestor := range line {
 		if id := checkPanes(n.panesForKnownPID(ancestor)); id != "" {
-			return id
-		}
-	}
-	if reqPane != "" {
-		if id := matchPane(reqPane); id != "" && n.paneMatchesHostProcesses(ctx, reqPane, line) {
 			return id
 		}
 	}

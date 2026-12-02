@@ -396,6 +396,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
 		}
+		ctx = withAttestedCaller(ctx, assistantwire.NodeMCPTools, machine, p.ToolCaller) // recorded only (attested_caller.go)
 		session := p.SessionID.String()
 		ctx = withNodeCallerCwd(ctx, machine, session, p.CallerCwd)
 		if p.VisibilityOnly {
@@ -444,10 +445,13 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			// A pane-derived caller can scope policy while preserving the connector's existing dispatch context.
 			VisibilitySessionID    wireids.SessionID `json:"visibility_session_id"`
 			VisibilityUnattributed bool              `json:"visibility_unattributed"`
+			// The node's attested caller (caller_session_id, caller_attestation), recorded only (attested_caller.go).
+			assistantwire.ToolCaller
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
 		}
+		ctx = withAttestedCaller(ctx, "mcp.call", machine, p.ToolCaller)
 		ctx = withNodeCallerCwd(ctx, machine, p.SessionID, p.CallerCwd)
 		ctx = devicewire.WithSourcePermission(ctx, proto.SourcePermission{})
 		if p.SourcePermission.Matches(p.SessionID, p.Name, p.Args) {

@@ -205,6 +205,20 @@ those ids cannot be guessed, but any process of the same user can read them from
 hub lists these tools only for assistant=true and forwards calls to the assistant (`assistant/tools.go`). Ordinary Agents in herdr can't see them, even with the assistant's environment;
 a program run under the assistant's own process (its Bash tool) counts as the assistant, as for `personad tool`, and so does an Agent in an engine whose server that shell started without detaching it.
 
+### Who made a tool call (caller attestation, #20717)
+
+**Audience: maintainers and extension authors.** No user-visible change. Besides deciding the assistant's tools as above, node attaches to every MCP and command-line tool call it
+forwards (`mcp.tools`, `mcp.call`, `personad tool`, and a connected runtime's own socket calls) the session that made it, when it can tell, and how it knows (`caller_session_id`, `caller_attestation`;
+[protocol.md](../protocol/protocol.md), capability `caller_attestation_v1`). It asks, in order: the assistant's own processes (`assistant_proc`), a connected runtime's tree
+(`runtime_tree`), a runtime session's A2A token (`a2a_token`), the `CODEX_THREAD_ID` in the caller's processes, below a Codex process (`codex_thread_env`), a live process node knows runs Claude Code
+(its command line, or a pane's engine) whose `sessions/<pid>.json` start matches the process, so a reused pid attests nothing (`claude_pid`), then an engine pane node itself tied
+to one of the caller's processes, never a pane variable alone (`pane_verified`). The environment and sessions files are the user's own processes' to write, so the
+environment- and file-based values record node's bookkeeping, not proof against a hostile process of the same user. An MCP server
+a Codex app-server shares among its threads is `shared_mcp`, with no session, before the thread and pane checks; anything else is `none` (Windows, where the socket's peer
+is unknown, gets only `a2a_token` or `none`). Node keeps an MCP server's caller per process (pid and start time) for ten seconds (never a `none`, which it may tell
+a few seconds later), and works a `claude_pid` one out again when its sessions file changes (`node/caller_attest.go`). The manager only records the value (`assistant/attested_caller.go`): nothing reads it for a decision yet, and tool lists,
+routing and refusals are exactly as above. Approval rules, provenance and per-session grants are later work (#19440).
+
 ## Role-scoped supervision instructions (#8251)
 
 **Audience: assistant supervisors.** All ordinary assistant conversations share a working directory and the generated `CLAUDE.md` / `AGENTS.md`. Those files contain common interaction and task-planning instructions, not a role-specific supervision manual. Never rewrite them per conversation; switching the main/background supervision mode leaves their bytes unchanged.

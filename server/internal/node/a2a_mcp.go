@@ -42,7 +42,7 @@ func a2aMCPDigest(runtimeID, sessionID string) (string, error) {
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
+func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest, caller assistantwire.ToolCaller) any {
 	list := req.Kind == "mcp.tools"
 	unavailable := func() any {
 		if list {
@@ -75,7 +75,9 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		if owner == nil {
 			session = ""
 		}
-		res, err := n.discoverMCP(ctx, mcpToolsParams(req.Input, session, false, guest))
+		params := mcpToolsParams(req.Input, session, false, guest)
+		params.ToolCaller = caller
+		res, err := n.discoverMCP(ctx, params)
 		if err != nil || res.Error != "" {
 			return map[string]any{"error": "A2A is temporarily unavailable"}
 		}
@@ -89,6 +91,7 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		return proto.TextResult("This MCP server exposes only A2A tools", true)
 	}
 	meta := map[string]any{"session_id": req.SessionID, "guest": guest, "name": req.Name, "args": req.Args}
+	putToolCaller(meta, caller)
 	var res proto.ToolResult
 	if err := n.peer.Call(ctx, "mcp.call", meta, &res); err != nil {
 		return proto.TextResult("A2A is temporarily unavailable", true)
