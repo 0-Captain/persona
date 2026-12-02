@@ -33,7 +33,7 @@ func serveInboxScopesForTest() {
 			}
 			switch method {
 			case "list":
-				scope := "reviewer"
+				scope := wire.InboxScopeLocalID("reviewer")
 				if id == "bad" {
 					scope = "a/b"
 				}
