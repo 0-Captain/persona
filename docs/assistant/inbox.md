@@ -1183,8 +1183,8 @@ new control and its list is the same bytes as before.
 
 - **Channel**: a connector's thing may say which of its conversations it came from, `channel: {id, kind, name?}`
   (`docs/protocol/connector-protocol.md`, "Hub calls the program"). `id` is stable within the connector (1 to 128 bytes),
-  `kind` a lowercase word (`direct`, `group`, `topic`, `mail`, `webhook`, `schedule`, `repo`, `doc`, `other`; an open set,
-  drawn generically when unknown) and `name` what people read (at most 80 characters). The item keeps it on its connector
+  `kind` one of `direct`, `group`, `topic`, `mail`, `webhook`, `schedule`, `repo`, `doc`, `other` (a kind the hub does
+  not know is kept as `other`) and `name` what people read (at most 80 characters). The item keeps it on its connector
   block and lists it as `connector.channel`; the newest move's wins, and a move without one clears it. A channel that
   does not hold is left out and the thing is still taken. Two connectors may use the same id: a channel is its item's
   `source` and the id together.

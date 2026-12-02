@@ -5278,19 +5278,45 @@ export interface ConnectorInboxThing {
 }
 
 /**
+ * A connector's own id of one of its conversations: stable for it, compared only with ids of the same connector.
+ */
+export type ConnectorChannelID = string & { readonly __brand: "ConnectorChannelID" };
+/** A ConnectorChannelID from its raw string. */
+export function connectorChannelID(raw: string): ConnectorChannelID {
+  return raw as ConnectorChannelID;
+}
+
+/**
+ * What a channel is. A kind the hub does not know is kept as other.
+ */
+export type ConnectorChannelKind = "direct" | "group" | "topic" | "mail" | "webhook" | "schedule" | "repo" | "doc" | "other";
+export const CONNECTOR_CHANNEL_KINDS: readonly ConnectorChannelKind[] = ["direct", "group", "topic", "mail", "webhook", "schedule", "repo", "doc", "other"];
+
+/** A ConnectorChannelKind this app does not know, kept as it came. */
+export interface UnknownConnectorChannelKind {
+  unknown: string;
+}
+
+/** A raw ConnectorChannelKind: one this app knows, or UnknownConnectorChannelKind with the raw value. */
+export function parseConnectorChannelKind(raw: string): ConnectorChannelKind | UnknownConnectorChannelKind {
+  const known = CONNECTOR_CHANNEL_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorChannelKind = { unknown: raw };
+  return unknown;
+}
+
+/**
  * The conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one connector fronts
  * several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id (docs "Channels
- * and scopes"). One that does not hold (an id past 128 bytes, a kind that is not a lowercase word) is left out; the
- * thing is still taken.
+ * and scopes"). One that does not hold (an id past 128 bytes, a name past 80 characters) is left out; the thing is
+ * still taken.
  */
 export interface ConnectorThingChannel {
   /** Stable for the conversation within this connector. */
-  id: string;
-  /**
-   * What it is, a lowercase word: direct, group, topic, mail, webhook, schedule, repo, doc, other. An open set; the
-   * apps draw one they do not know generically.
-   */
-  kind: string;
+  id: ConnectorChannelID;
+  kind: ConnectorChannelKind;
   /** What people read; the apps show the id without one. */
   name?: string;
 }
@@ -9982,6 +10008,42 @@ export interface RoutineFactsResult {
   sections?: RoutineReportSection[];
 }
 
+/**
+ * A provider's own id of one of its scopes.
+ */
+export type InboxScopeLocalID = string & { readonly __brand: "InboxScopeLocalID" };
+/** A InboxScopeLocalID from its raw string. */
+export function inboxScopeLocalID(raw: string): InboxScopeLocalID {
+  return raw as InboxScopeLocalID;
+}
+
+/**
+ * The id of the computer an Agent session runs on.
+ */
+export type InboxScopeMachineID = string & { readonly __brand: "InboxScopeMachineID" };
+/** A InboxScopeMachineID from its raw string. */
+export function inboxScopeMachineID(raw: string): InboxScopeMachineID {
+  return raw as InboxScopeMachineID;
+}
+
+/**
+ * An Agent session's id on its computer.
+ */
+export type InboxScopeSessionID = string & { readonly __brand: "InboxScopeSessionID" };
+/** A InboxScopeSessionID from its raw string. */
+export function inboxScopeSessionID(raw: string): InboxScopeSessionID {
+  return raw as InboxScopeSessionID;
+}
+
+/**
+ * A connector's own id of one of its conversations, as its Inbox things carry it.
+ */
+export type InboxScopeChannelID = string & { readonly __brand: "InboxScopeChannelID" };
+/** A InboxScopeChannelID from its raw string. */
+export function inboxScopeChannelID(raw: string): InboxScopeChannelID {
+  return raw as InboxScopeChannelID;
+}
+
 export interface InboxScopeListParams {
   contribution: InboxScopeContributionID;
 }
@@ -9990,13 +10052,13 @@ export interface InboxScopeListParams {
  * The Agent session a scope stands for, so an app that has the session selected can choose its scope.
  */
 export interface InboxScopeSession {
-  machine_id: string;
-  session_id: string;
+  machine_id: InboxScopeMachineID;
+  session_id: InboxScopeSessionID;
 }
 
 export interface InboxScope {
   /** The provider's own id of the scope, without a slash. */
-  id: string;
+  id: InboxScopeLocalID;
   name: string;
   session?: InboxScopeSession;
 }
@@ -10010,7 +10072,7 @@ export interface InboxScopeListResult {
 
 export interface InboxScopeChannelsParams {
   contribution: InboxScopeContributionID;
-  scope: string;
+  scope: InboxScopeLocalID;
 }
 
 /**
@@ -10020,7 +10082,7 @@ export interface InboxScopeChannel {
   /** The connector's id, as the Inbox item's source. */
   source: string;
   /** The channel's id. Omitted: every item of the source. */
-  id?: string;
+  id?: InboxScopeChannelID;
 }
 
 /**

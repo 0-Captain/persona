@@ -9,6 +9,10 @@
     "inbox_scope.channels": {"from": "hub", "params": "InboxScopeChannelsParams", "result": "InboxScopeChannelsResult"}
   },
   "$defs": {
+    "InboxScopeLocalID": {"type": "string", "x-id": "InboxScopeLocalID", "description": "A provider's own id of one of its scopes."},
+    "InboxScopeMachineID": {"type": "string", "x-id": "InboxScopeMachineID", "description": "The id of the computer an Agent session runs on."},
+    "InboxScopeSessionID": {"type": "string", "x-id": "InboxScopeSessionID", "description": "An Agent session's id on its computer."},
+    "InboxScopeChannelID": {"type": "string", "x-id": "InboxScopeChannelID", "description": "A connector's own id of one of its conversations, as its Inbox things carry it."},
     "InboxScopeListParams": {
       "type": "object",
       "additionalProperties": false,
@@ -22,8 +26,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "machine_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "session_id": {"type": "string", "minLength": 1, "maxLength": 256}
+        "machine_id": {"type": "string", "x-id": "InboxScopeMachineID", "minLength": 1, "maxLength": 128},
+        "session_id": {"type": "string", "x-id": "InboxScopeSessionID", "minLength": 1, "maxLength": 256}
       },
       "required": ["machine_id", "session_id"]
     },
@@ -31,7 +35,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^/]+$", "description": "The provider's own id of the scope, without a slash."},
+        "id": {"type": "string", "x-id": "InboxScopeLocalID", "minLength": 1, "maxLength": 128, "pattern": "^[^/]+$", "description": "The provider's own id of the scope, without a slash."},
         "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "session": {"$ref": "#/$defs/InboxScopeSession"}
       },
@@ -50,7 +54,7 @@
       "additionalProperties": false,
       "properties": {
         "contribution": {"$ref": "manifest.schema.json#/$defs/InboxScopeContributionID"},
-        "scope": {"type": "string", "minLength": 1, "maxLength": 128}
+        "scope": {"type": "string", "x-id": "InboxScopeLocalID", "minLength": 1, "maxLength": 128}
       },
       "required": ["contribution", "scope"]
     },
@@ -60,7 +64,7 @@
       "additionalProperties": false,
       "properties": {
         "source": {"type": "string", "minLength": 1, "maxLength": 64, "description": "The connector's id, as the Inbox item's source."},
-        "id": {"type": "string", "maxLength": 128, "description": "The channel's id. Omitted: every item of the source."}
+        "id": {"type": "string", "x-id": "InboxScopeChannelID", "maxLength": 128, "description": "The channel's id. Omitted: every item of the source."}
       },
       "required": ["source"]
     },

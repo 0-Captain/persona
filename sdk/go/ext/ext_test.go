@@ -377,7 +377,7 @@ func TestInboxScopes(t *testing.T) {
 					Session: &wire.InboxScopeSession{MachineID: "m1", SessionID: "s1"}}}}, nil
 			},
 			Channels: func(_ context.Context, req wire.InboxScopeChannelsParams) (wire.InboxScopeChannelsResult, error) {
-				return wire.InboxScopeChannelsResult{Channels: []wire.InboxScopeChannel{{Source: "example", ID: req.Scope}, {Source: "mail"}}}, nil
+				return wire.InboxScopeChannelsResult{Channels: []wire.InboxScopeChannel{{Source: "example", ID: wire.InboxScopeChannelID(req.Scope)}, {Source: "mail"}}}, nil
 			},
 		},
 	}})

@@ -137,9 +137,6 @@ type Service struct {
 	channelPicture func(ctx context.Context, caller, rawURL string, size int) (*remoteimage.Image, error)
 	// inboxExt is what the extensions wrote for the Inbox, read at most once a minute (extension_context.go).
 	inboxExt inboxExtensionCache
-	// inboxScope is the Inbox scopes the extensions offer and what each covers, read at most every inboxScopeEvery
-	// (inbox_scope.go).
-	inboxScope inboxScopeCache
 	// extTr are the extensions' transcription jobs running now (extension_transcribe.go).
 	extTr extTranscriptions
 	// integrationReads is the owning extension manager's settings reader, installed before Run.

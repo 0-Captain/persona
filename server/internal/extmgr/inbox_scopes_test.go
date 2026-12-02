@@ -55,8 +55,8 @@ func installInboxScopesForTest(t *testing.T, h *Manager, id string) string {
 	calls := filepath.Join(t.TempDir(), "last-request")
 	manifest := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":"Scopes","version":"1.0.0","engines":{"extension_protocol":1},
 		"activation_events":["on_call"],"runtime":{"command":{%q:"scopes"},"env":{"SCOPE_FIXTURE_ID":%q,"SCOPE_FIXTURE_LOG":%q}},
-		"contributes":{"inbox_scopes":[{"id":"agents","name":"Agents"}]}}`,
-		id, runtime.GOOS+"-"+runtime.GOARCH, id, calls)
+		"contributes":{"inbox_scopes":[{"id":%q,"name":"Agents"}]}}`,
+		id, runtime.GOOS+"-"+runtime.GOARCH, id, calls, id+"-agents")
 	dir := declarativePackage(t, manifest)
 	self, err := os.Executable()
 	if err != nil {
@@ -72,7 +72,7 @@ func installInboxScopesForTest(t *testing.T, h *Manager, id string) string {
 func TestInboxScopes(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	logPath := installInboxScopesForTest(t, h, "router")
-	want := modapi.InboxScope{ID: "router/agents/reviewer", Name: "Reviewer", Provider: "Agents", ProviderID: "router/agents",
+	want := modapi.InboxScope{ID: "router/router-agents/reviewer", Name: "Reviewer", Provider: "Agents", ProviderID: "router/router-agents",
 		Session: &wire.InboxScopeSession{MachineID: "m1", SessionID: "s1"}}
 	if got, unavailable := h.InboxScopes(t.Context()); !reflect.DeepEqual(got, []modapi.InboxScope{want}) || len(unavailable) != 0 {
 		t.Fatalf("scopes: %+v, unavailable %+v", got, unavailable)
@@ -88,15 +88,15 @@ func TestInboxScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fields map[string]string
-	if err := json.Unmarshal(raw, &fields); err != nil || !reflect.DeepEqual(fields, map[string]string{"contribution": "agents", "scope": "reviewer"}) {
+	if err := json.Unmarshal(raw, &fields); err != nil || !reflect.DeepEqual(fields, map[string]string{"contribution": "router-agents", "scope": "reviewer"}) {
 		t.Fatalf("fields delivered to provider: %s", raw)
 	}
-	for _, id := range []string{"router/agents/gone", "router/other/reviewer", "nobody/agents/reviewer", "router/agents", "", "router/agents/"} {
+	for _, id := range []modapi.InboxScopeID{"router/router-agents/gone", "router/other/reviewer", "nobody/router-agents/reviewer", "router/router-agents", "", "router/router-agents/"} {
 		if _, _, err := h.InboxScopeChannels(t.Context(), id); !errors.Is(err, modapi.ErrInboxScopeUnknown) {
 			t.Errorf("scope %q: %v", id, err)
 		}
 	}
-	code, body := call(t, h.routes(), "PUT", "/api/v1/extensions/router/-/contributions/inbox_scopes/agents", h.cfg.Token, `{"enabled":false}`)
+	code, body := call(t, h.routes(), "PUT", "/api/v1/extensions/router/-/contributions/inbox_scopes/router-agents", h.cfg.Token, `{"enabled":false}`)
 	if got, unavailable := h.InboxScopes(t.Context()); code != 200 || len(got) != 0 || len(unavailable) != 0 {
 		t.Fatalf("switching off: %d %v", code, body)
 	}
@@ -114,14 +114,14 @@ func TestInboxScopesUnavailable(t *testing.T) {
 	installInboxScopesForTest(t, h, "bad")
 	start := time.Now()
 	got, unavailable := h.InboxScopes(t.Context())
-	if elapsed := time.Since(start); elapsed > 4*time.Second || len(got) != 1 || got[0].ID != "router/agents/reviewer" {
+	if elapsed := time.Since(start); elapsed > 4*time.Second || len(got) != 1 || got[0].ID != "router/router-agents/reviewer" {
 		t.Fatalf("got %+v in %v", got, elapsed)
 	}
-	want := []modapi.InboxScopeProvider{{ProviderID: "bad/agents", Provider: "Agents"}, {ProviderID: "slow/agents", Provider: "Agents"}}
+	want := []modapi.InboxScopeProvider{{ProviderID: "bad/bad-agents", Provider: "Agents"}, {ProviderID: "slow/slow-agents", Provider: "Agents"}}
 	if !reflect.DeepEqual(unavailable, want) {
 		t.Fatalf("unavailable providers: %+v", unavailable)
 	}
-	for _, id := range []string{"slow/agents/reviewer", "bad/agents/reviewer"} {
+	for _, id := range []modapi.InboxScopeID{"slow/slow-agents/reviewer", "bad/bad-agents/reviewer"} {
 		if _, _, err := h.InboxScopeChannels(t.Context(), id); err == nil || errors.Is(err, modapi.ErrInboxScopeUnknown) {
 			t.Errorf("scope %q: %v", id, err)
 		}

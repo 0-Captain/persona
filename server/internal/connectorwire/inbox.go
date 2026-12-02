@@ -101,12 +101,40 @@ type InboxThing struct {
 }
 
 // ThingChannel is the conversation a thing came from within its connector: ID is stable for it (the connector's own,
-// compared only with the same connector's), Kind a lowercase word for what it is ("direct", "group", "mail",
-// "webhook"; an open set the apps draw generically when they do not know one) and Name what people read.
+// compared only with the same connector's), Kind what it is and Name what people read.
 type ThingChannel struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Name string `json:"name,omitempty"`
+	ID   ThingChannelID   `json:"id"`
+	Kind ThingChannelKind `json:"kind"`
+	Name string           `json:"name,omitempty"`
+}
+
+// ThingChannelID is a connector's own id of one of its conversations: stable for it, compared only with ids of the
+// same connector.
+type ThingChannelID string
+
+// ThingChannelKind is what a channel is, a closed set. A kind the hub does not know is kept as ChannelOther.
+type ThingChannelKind string
+
+// The kinds of a channel.
+const (
+	ChannelDirect   ThingChannelKind = "direct"
+	ChannelGroup    ThingChannelKind = "group"
+	ChannelTopic    ThingChannelKind = "topic"
+	ChannelMail     ThingChannelKind = "mail"
+	ChannelWebhook  ThingChannelKind = "webhook"
+	ChannelSchedule ThingChannelKind = "schedule"
+	ChannelRepo     ThingChannelKind = "repo"
+	ChannelDoc      ThingChannelKind = "doc"
+	ChannelOther    ThingChannelKind = "other"
+)
+
+// Known says whether k is one of the kinds.
+func (k ThingChannelKind) Known() bool {
+	switch k {
+	case ChannelDirect, ChannelGroup, ChannelTopic, ChannelMail, ChannelWebhook, ChannelSchedule, ChannelRepo, ChannelDoc, ChannelOther:
+		return true
+	}
+	return false
 }
 
 // The most a channel's id (bytes) and name (runes) may be.
@@ -115,33 +143,25 @@ const (
 	ChannelNameMost = 80
 )
 
-// Usable gives the channel as the hub keeps it (its name trimmed), and whether it holds: an id of 1 to ChannelIDMost
-// bytes without control characters, a kind of a lowercase letter then up to 31 of a-z, 0-9 and _, and a name of at
-// most ChannelNameMost characters without control characters.
+// Usable gives the channel as the hub keeps it (its name trimmed, a kind it does not know as ChannelOther), and
+// whether it holds: an id of 1 to ChannelIDMost bytes without control characters and a name of at most
+// ChannelNameMost characters without control characters.
 func (c *ThingChannel) Usable() (ThingChannel, bool) {
-	if c == nil || c.ID == "" || len(c.ID) > ChannelIDMost || hasControl(c.ID) || !channelKind(c.Kind) {
+	if c == nil || c.ID == "" || len(c.ID) > ChannelIDMost || hasControl(string(c.ID)) {
 		return ThingChannel{}, false
 	}
 	name := strings.TrimSpace(c.Name)
 	if utf8.RuneCountInString(name) > ChannelNameMost || hasControl(name) {
 		return ThingChannel{}, false
 	}
-	return ThingChannel{ID: c.ID, Kind: c.Kind, Name: name}, true
+	kind := c.Kind
+	if !kind.Known() {
+		kind = ChannelOther
+	}
+	return ThingChannel{ID: c.ID, Kind: kind, Name: name}, true
 }
 
 func hasControl(s string) bool { return strings.ContainsFunc(s, unicode.IsControl) }
-
-func channelKind(k string) bool {
-	if k == "" || len(k) > 32 || k[0] < 'a' || k[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(k); i++ {
-		if c := k[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
-			return false
-		}
-	}
-	return true
-}
 
 // OwnerPromise carries the exact source of a hand-typed follow-up. Request
 // identifies the preceding request when the connector could verify it.

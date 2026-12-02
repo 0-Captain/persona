@@ -4883,16 +4883,49 @@ type ConnectorInboxThing struct {
 	Channel      *ConnectorThingChannel `json:"channel,omitempty"`
 }
 
+// ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
+// same connector.
+type ConnectorChannelID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorChannelID) String() string { return string(v) }
+
+// ConnectorChannelKind: what a channel is. A kind the hub does not know is kept as other.
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorChannelKind string
+
+const (
+	ConnectorChannelKindDirect   ConnectorChannelKind = "direct"
+	ConnectorChannelKindGroup    ConnectorChannelKind = "group"
+	ConnectorChannelKindTopic    ConnectorChannelKind = "topic"
+	ConnectorChannelKindMail     ConnectorChannelKind = "mail"
+	ConnectorChannelKindWebhook  ConnectorChannelKind = "webhook"
+	ConnectorChannelKindSchedule ConnectorChannelKind = "schedule"
+	ConnectorChannelKindRepo     ConnectorChannelKind = "repo"
+	ConnectorChannelKindDoc      ConnectorChannelKind = "doc"
+	ConnectorChannelKindOther    ConnectorChannelKind = "other"
+)
+
+// ConnectorChannelKinds are the values of ConnectorChannelKind, in order.
+var ConnectorChannelKinds = []ConnectorChannelKind{ConnectorChannelKindDirect, ConnectorChannelKindGroup, ConnectorChannelKindTopic, ConnectorChannelKindMail, ConnectorChannelKindWebhook, ConnectorChannelKindSchedule, ConnectorChannelKindRepo, ConnectorChannelKindDoc, ConnectorChannelKindOther}
+
+// Valid reports whether v is one of ConnectorChannelKinds.
+func (v ConnectorChannelKind) Valid() bool {
+	switch v {
+	case ConnectorChannelKindDirect, ConnectorChannelKindGroup, ConnectorChannelKindTopic, ConnectorChannelKindMail, ConnectorChannelKindWebhook, ConnectorChannelKindSchedule, ConnectorChannelKindRepo, ConnectorChannelKindDoc, ConnectorChannelKindOther:
+		return true
+	}
+	return false
+}
+
 // ConnectorThingChannel: the conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one
 // connector fronts several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id
-// (docs "Channels and scopes"). One that does not hold (an id past 128 bytes, a kind that is not a lowercase word) is
-// left out; the thing is still taken.
+// (docs "Channels and scopes"). One that does not hold (an id past 128 bytes, a name past 80 characters) is left out;
+// the thing is still taken.
 type ConnectorThingChannel struct {
 	// Stable for the conversation within this connector.
-	ID string `json:"id"`
-	// What it is, a lowercase word: direct, group, topic, mail, webhook, schedule, repo, doc, other. An open set; the
-	// apps draw one they do not know generically.
-	Kind string `json:"kind"`
+	ID   ConnectorChannelID   `json:"id"`
+	Kind ConnectorChannelKind `json:"kind"`
 	// What people read; the apps show the id without one.
 	Name string `json:"name,omitempty"`
 }
@@ -9388,6 +9421,30 @@ type RoutineFactsResult struct {
 	Sections []RoutineReportSection `json:"sections,omitempty"`
 }
 
+// InboxScopeLocalID: A provider's own id of one of its scopes.
+type InboxScopeLocalID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeLocalID) String() string { return string(v) }
+
+// InboxScopeMachineID: the id of the computer an Agent session runs on.
+type InboxScopeMachineID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeMachineID) String() string { return string(v) }
+
+// InboxScopeSessionID: an Agent session's id on its computer.
+type InboxScopeSessionID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeSessionID) String() string { return string(v) }
+
+// InboxScopeChannelID: A connector's own id of one of its conversations, as its Inbox things carry it.
+type InboxScopeChannelID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeChannelID) String() string { return string(v) }
+
 type InboxScopeListParams struct {
 	Contribution InboxScopeContributionID `json:"contribution"`
 }
@@ -9395,13 +9452,13 @@ type InboxScopeListParams struct {
 // InboxScopeSession: the Agent session a scope stands for, so an app that has the session selected can choose its
 // scope.
 type InboxScopeSession struct {
-	MachineID string `json:"machine_id"`
-	SessionID string `json:"session_id"`
+	MachineID InboxScopeMachineID `json:"machine_id"`
+	SessionID InboxScopeSessionID `json:"session_id"`
 }
 
 type InboxScope struct {
 	// The provider's own id of the scope, without a slash.
-	ID      string             `json:"id"`
+	ID      InboxScopeLocalID  `json:"id"`
 	Name    string             `json:"name"`
 	Session *InboxScopeSession `json:"session,omitempty"`
 }
@@ -9413,7 +9470,7 @@ type InboxScopeListResult struct {
 
 type InboxScopeChannelsParams struct {
 	Contribution InboxScopeContributionID `json:"contribution"`
-	Scope        string                   `json:"scope"`
+	Scope        InboxScopeLocalID        `json:"scope"`
 }
 
 // InboxScopeChannel: items of one connector the scope covers: one channel of it (the id its things carry), or all of
@@ -9422,7 +9479,7 @@ type InboxScopeChannel struct {
 	// The connector's id, as the Inbox item's source.
 	Source string `json:"source"`
 	// The channel's id. Omitted: every item of the source.
-	ID string `json:"id,omitempty"`
+	ID InboxScopeChannelID `json:"id,omitempty"`
 }
 
 // InboxScopeChannelsResult: what the scope covers now. An unknown scope is the error not_found.

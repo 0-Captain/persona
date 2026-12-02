@@ -17,7 +17,7 @@ import (
 type fakeScopeExtensions struct {
 	ExtensionTools
 	scopes   []modapi.InboxScope
-	channels map[string][]modapi.InboxScopeChannel
+	channels map[modapi.InboxScopeID][]modapi.InboxScopeChannel
 	down     *bool
 	asked    *int
 }
@@ -31,7 +31,7 @@ func (f fakeScopeExtensions) InboxScopes(context.Context) ([]modapi.InboxScope, 
 	return f.scopes, nil
 }
 
-func (f fakeScopeExtensions) InboxScopeChannels(_ context.Context, id string) (modapi.InboxScope, []modapi.InboxScopeChannel, error) {
+func (f fakeScopeExtensions) InboxScopeChannels(_ context.Context, id modapi.InboxScopeID) (modapi.InboxScope, []modapi.InboxScopeChannel, error) {
 	*f.asked++
 	if *f.down {
 		return modapi.InboxScope{}, nil, errors.New("provider is restarting")
@@ -64,19 +64,23 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 		channelThing("t1", &connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: " Release room "}, now.Add(-time.Hour)),
 		channelThing("t2", &connectorwire.ThingChannel{ID: "room-2", Kind: "Not A Kind"}, now.Add(-time.Hour)),
 		channelThing("t3", nil, now.Add(-time.Hour)),
+		channelThing("t4", &connectorwire.ThingChannel{Kind: "group"}, now.Add(-time.Hour)),
 	)
 	byThread := map[string]*InboxItem{}
 	for _, it := range openItems(h) {
 		byThread[it.Connector.Thread] = it
 	}
-	if len(byThread) != 3 {
+	if len(byThread) != 4 {
 		t.Fatalf("items: %d", len(byThread))
 	}
 	if ch := byThread["t1"].Connector.Channel; ch == nil || *ch != (connectorwire.ThingChannel{ID: "room-1", Kind: "group", Name: "Release room"}) {
 		t.Fatalf("t1 channel %+v", ch)
 	}
-	if byThread["t2"].Connector.Channel != nil || byThread["t3"].Connector.Channel != nil {
-		t.Fatalf("a channel that does not hold, or none, was kept: %+v %+v", byThread["t2"].Connector.Channel, byThread["t3"].Connector.Channel)
+	if ch := byThread["t2"].Connector.Channel; ch == nil || ch.Kind != connectorwire.ChannelOther {
+		t.Fatalf("a kind the hub does not know was not kept as other: %+v", ch)
+	}
+	if byThread["t3"].Connector.Channel != nil || byThread["t4"].Connector.Channel != nil {
+		t.Fatalf("no channel, or one that does not hold, was kept: %+v %+v", byThread["t3"].Connector.Channel, byThread["t4"].Connector.Channel)
 	}
 	_, list := inboxCall(t, h.routes(), "GET", "/api/v1/inbox?sources=all", "")
 	listed := 0
@@ -84,12 +88,12 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 		block, _ := raw.(map[string]any)["connector"].(map[string]any)
 		if ch, ok := block["channel"].(map[string]any); ok {
 			listed++
-			if ch["id"] != "room-1" || ch["kind"] != "group" || ch["name"] != "Release room" {
+			if block["thread"] == "t1" && (ch["id"] != "room-1" || ch["kind"] != "group" || ch["name"] != "Release room") {
 				t.Fatalf("listed channel %v", ch)
 			}
 		}
 	}
-	if listed != 1 {
+	if listed != 2 {
 		t.Fatalf("items listed with a channel: %d", listed)
 	}
 	moved := channelThing("t1", nil, now.Add(-time.Minute))
@@ -146,9 +150,9 @@ func TestInboxScopedList(t *testing.T) {
 
 	const id = "ext/agents/agent:reviewer"
 	down, asked := false, 0
-	scope := modapi.InboxScope{ID: id, Name: "Reviewer", Provider: "Agents", ProviderID: "ext/agents"}
+	scope := modapi.InboxScope{ID: modapi.InboxScopeID(id), Name: "Reviewer", Provider: "Agents", ProviderID: "ext/agents"}
 	h.ext = fakeScopeExtensions{ExtensionTools: h.ext, scopes: []modapi.InboxScope{scope},
-		channels: map[string][]modapi.InboxScopeChannel{id: {{Source: "example", ID: "room-1"}}}, down: &down, asked: &asked}
+		channels: map[modapi.InboxScopeID][]modapi.InboxScopeChannel{modapi.InboxScopeID(id): {{Source: "example", ID: "room-1"}}}, down: &down, asked: &asked}
 	mux := h.routes()
 
 	code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/scopes", "")
@@ -205,17 +209,17 @@ func TestInboxScopedList(t *testing.T) {
 
 	// A failure is not kept, and is never an empty or unfiltered list.
 	down = true
-	h.inboxScope.mu.Lock()
-	h.inboxScope.channels = nil
-	h.inboxScope.mu.Unlock()
+	h.inbox.scopes.mu.Lock()
+	h.inbox.scopes.channels = nil
+	h.inbox.scopes.mu.Unlock()
 	code, out = inboxCall(t, mux, "GET", scoped, "")
 	if code != 503 || out["code"] != assistantwire.CodeInboxScopeUnavailable || out["items"] != nil {
 		t.Fatalf("provider down: %d %v", code, out)
 	}
 	// The scope list names the provider that could not be asked, and that read is not kept either.
-	h.inboxScope.mu.Lock()
-	h.inboxScope.listAt = time.Time{}
-	h.inboxScope.mu.Unlock()
+	h.inbox.scopes.mu.Lock()
+	h.inbox.scopes.listAt = time.Time{}
+	h.inbox.scopes.mu.Unlock()
 	code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/scopes", "")
 	gone, _ := out["unavailable"].([]any)
 	if scopes, _ := out["scopes"].([]any); code != 200 || len(scopes) != 0 || len(gone) != 1 || gone[0].(map[string]any)["provider_id"] != "ext/agents" {

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -109,12 +110,12 @@ func (target inboxScopeTarget) call(ctx context.Context, ps *extensions, method 
 	return raw, nil
 }
 
-func inboxScopeProviderID(owner string, item wire.InboxScopeItem) string {
-	return owner + "/" + item.ID.String()
+func inboxScopeProviderID(owner string, item wire.InboxScopeItem) modapi.InboxScopeProviderID {
+	return modapi.InboxScopeProviderID(owner + "/" + item.ID.String())
 }
 
-func inboxScopeID(owner string, item wire.InboxScopeItem, scope string) string {
-	return inboxScopeProviderID(owner, item) + "/" + scope
+func inboxScopeID(owner string, item wire.InboxScopeItem, scope string) modapi.InboxScopeID {
+	return modapi.InboxScopeID(string(inboxScopeProviderID(owner, item)) + "/" + scope)
 }
 
 func inboxScopeTextOK(s string) bool {
@@ -134,15 +135,16 @@ func (target inboxScopeTarget) list(ctx context.Context, ps *extensions) ([]moda
 	seen := map[string]bool{}
 	out := make([]modapi.InboxScope, 0, len(result.Scopes))
 	for _, sc := range result.Scopes {
-		if !inboxScopeTextOK(sc.ID) || strings.Contains(sc.ID, "/") || !inboxScopeTextOK(sc.Name) || seen[sc.ID] {
+		local := string(sc.ID)
+		if !inboxScopeTextOK(local) || strings.Contains(local, "/") || !inboxScopeTextOK(sc.Name) || seen[local] {
 			return nil, errors.New("invalid inbox scope")
 		}
-		if sc.Session != nil && (!inboxScopeTextOK(sc.Session.MachineID) || !inboxScopeTextOK(sc.Session.SessionID)) {
+		if sc.Session != nil && (!inboxScopeTextOK(string(sc.Session.MachineID)) || !inboxScopeTextOK(string(sc.Session.SessionID))) {
 			return nil, errors.New("invalid inbox scope session")
 		}
-		seen[sc.ID] = true
+		seen[local] = true
 		out = append(out, modapi.InboxScope{
-			ID: inboxScopeID(target.owner, target.item, sc.ID), Name: strings.TrimSpace(sc.Name),
+			ID: inboxScopeID(target.owner, target.item, local), Name: strings.TrimSpace(sc.Name),
 			Provider: target.item.Name, ProviderID: inboxScopeProviderID(target.owner, target.item), Session: sc.Session,
 		})
 	}
@@ -195,12 +197,12 @@ func (h *Manager) InboxScopes(ctx context.Context) ([]modapi.InboxScope, []modap
 // InboxScopeChannels asks the scope's provider what it covers now. modapi.ErrInboxScopeUnknown when no enabled
 // provider offers the scope (the id names none, or the provider says not_found); any other error when the provider
 // could not be asked.
-func (h *Manager) InboxScopeChannels(ctx context.Context, id string) (modapi.InboxScope, []modapi.InboxScopeChannel, error) {
+func (h *Manager) InboxScopeChannels(ctx context.Context, id modapi.InboxScopeID) (modapi.InboxScope, []modapi.InboxScopeChannel, error) {
 	var none modapi.InboxScope
 	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil {
 		return none, nil, modapi.ErrInboxScopeUnknown
 	}
-	parts := strings.SplitN(id, "/", 3)
+	parts := strings.SplitN(string(id), "/", 3)
 	if len(parts) != 3 || parts[2] == "" {
 		return none, nil, modapi.ErrInboxScopeUnknown
 	}
@@ -227,7 +229,7 @@ func (h *Manager) InboxScopeChannels(ctx context.Context, id string) (modapi.Inb
 	if at < 0 {
 		return none, nil, modapi.ErrInboxScopeUnknown
 	}
-	raw, err := target.call(readCtx, ps, inboxScopeChannelsMethod, wire.InboxScopeChannelsParams{Contribution: target.item.ID, Scope: parts[2]})
+	raw, err := target.call(readCtx, ps, inboxScopeChannelsMethod, wire.InboxScopeChannelsParams{Contribution: target.item.ID, Scope: wire.InboxScopeLocalID(parts[2])})
 	if err != nil {
 		var re *rpc.Error
 		if errors.As(err, &re) && re.Code == "not_found" {
@@ -242,10 +244,10 @@ func (h *Manager) InboxScopeChannels(ctx context.Context, id string) (modapi.Inb
 	}
 	channels := make([]modapi.InboxScopeChannel, 0, len(result.Channels))
 	for _, c := range result.Channels {
-		if !inboxScopeTextOK(c.Source) || strings.ContainsFunc(c.ID, unicode.IsControl) {
+		if !inboxScopeTextOK(c.Source) || strings.ContainsFunc(string(c.ID), unicode.IsControl) {
 			return none, nil, errors.New("invalid inbox scope channel")
 		}
-		channels = append(channels, modapi.InboxScopeChannel{Source: c.Source, ID: c.ID})
+		channels = append(channels, modapi.InboxScopeChannel{Source: c.Source, ID: connectorwire.ThingChannelID(c.ID)})
 	}
 	return scopes[at], channels, nil
 }
