@@ -434,5 +434,20 @@ class PublisherTransactionTests(unittest.TestCase):
                 promoter.promote(self.payload)
 
 
+class ManagerDigestCompatibilityTests(unittest.TestCase):
+    # #20478: manager_target runs on managed Macs whose system Python may be
+    # 3.9/3.10 without hashlib.file_digest; digest() must be chunked and match
+    # the standard SHA-256 vector.
+    def test_digest_matches_sha256_without_file_digest(self):
+        payload = bytes((i * 53 + 7) % 256 for i in range(300_000))
+        expected = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'candidate'
+            path.write_bytes(payload)
+            with patch.object(hashlib, 'file_digest', create=True,
+                               side_effect=AssertionError('Python 3.11+ file_digest used')):
+                self.assertEqual(target_module.digest(path), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
