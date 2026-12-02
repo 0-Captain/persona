@@ -1076,7 +1076,7 @@ Use an RPC runtime. A host that supports this contract advertises `inbox_scopes:
 Both calls have a two-second deadline and a 64 KiB limit, and the host keeps an answer for 15 seconds. An answer that
 does not hold to the schema, a duplicate scope id or a late answer leaves the provider out of the scope list, and makes
 a scoped Inbox request fail with `scope_unavailable` instead of showing an empty list. Answer from a local snapshot.
-The point needs no permission: the extension receives only its own ids, and the owner picks a scope explicitly.
+A contribution's `id` must be unique among all installed extensions' `inbox_scopes`, as for every point. The point needs no permission: the extension receives only its own ids, and the owner picks a scope explicitly.
 
 The TypeScript SDK dispatches by contribution ID (`inboxScopes: { agents: { list, channels } }`); a Go extension
 registers `ext.Program.InboxScopes`.

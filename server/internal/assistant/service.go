@@ -108,6 +108,7 @@ type Service struct {
 	compactRecovery compactRecoveryCache
 	agyNodePush     agyNodeConfigPush
 	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
+	inboxTrustPush  sync.Mutex      // serializes the owner-trusted Inbox runtimes' pushes to the nodes (inbox_trusted_runtimes.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
@@ -136,9 +137,6 @@ type Service struct {
 	channelPicture func(ctx context.Context, caller, rawURL string, size int) (*remoteimage.Image, error)
 	// inboxExt is what the extensions wrote for the Inbox, read at most once a minute (extension_context.go).
 	inboxExt inboxExtensionCache
-	// inboxScope is the Inbox scopes the extensions offer and what each covers, read at most every inboxScopeEvery
-	// (inbox_scope.go).
-	inboxScope inboxScopeCache
 	// extTr are the extensions' transcription jobs running now (extension_transcribe.go).
 	extTr extTranscriptions
 	// integrationReads is the owning extension manager's settings reader, installed before Run.

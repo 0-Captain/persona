@@ -476,7 +476,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				return errRuntimeAway(label)
 			}
 			if h != nil {
-				if isInbox && !n.runtimeSupportsInbox(h) {
+				if isInbox && !n.runtimeAcceptsInbox(h) {
 					return refusal(
 						proto.CodeLauncherIncompatible,
 						i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),

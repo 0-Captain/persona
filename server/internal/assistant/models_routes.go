@@ -224,6 +224,7 @@ func (s *Service) purposeEffectiveCompatibility(ctx context.Context, p ModelPurp
 		return false, true
 	}
 	snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
+	inboxTrusted := s.hello(ctx).Models.InboxTrustedRuntimes
 	checkMachine := func(machineID string, seen []proto.Launcher) (found, compat bool) {
 		picker := s.pickerLaunchersSeen(withUnhidden(ctx, name), machineID, seen, false)
 		idx := slices.IndexFunc(picker, func(l ConfiguredLauncher) bool { return l.Name == name })
@@ -232,7 +233,7 @@ func (s *Service) purposeEffectiveCompatibility(ctx context.Context, p ModelPurp
 		}
 		target := p
 		target.MachineID = machineID
-		return true, s.modelLauncherCompatible(target, picker[idx], stored)
+		return true, s.modelLauncherCompatible(target, picker[idx], stored, inboxTrusted)
 	}
 	checked := map[string]bool{}
 	if p.MachineID != "" {

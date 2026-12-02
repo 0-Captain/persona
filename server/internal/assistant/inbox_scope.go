@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,7 +25,7 @@ const inboxScopeEvery = 15 * time.Second
 
 // inboxScopeAnswer is a scope and what it covers, as the scoped list echoes it.
 type inboxScopeAnswer struct {
-	ID       string                     `json:"id"`
+	ID       modapi.InboxScopeID        `json:"id"`
 	Name     string                     `json:"name"`
 	Channels []modapi.InboxScopeChannel `json:"channels"`
 }
@@ -34,7 +35,7 @@ type inboxScopeCache struct {
 	mu       sync.Mutex
 	listAt   time.Time
 	list     inboxScopeList
-	channels map[string]inboxScopeKept
+	channels map[modapi.InboxScopeID]inboxScopeKept
 }
 
 type inboxScopeKept struct {
@@ -61,7 +62,7 @@ func (s *Service) inboxScopes(ctx context.Context) inboxScopeList {
 	if source == nil {
 		return inboxScopeList{Scopes: []modapi.InboxScope{}}
 	}
-	c := &s.inboxScope
+	c := &s.inbox.scopes
 	c.mu.Lock()
 	if !c.listAt.IsZero() && time.Since(c.listAt) < inboxScopeEvery {
 		defer c.mu.Unlock()
@@ -83,12 +84,12 @@ func (s *Service) inboxScopes(ctx context.Context) inboxScopeList {
 
 // inboxScopeOf is the scope and its channels, read at most once in inboxScopeEvery. modapi.ErrInboxScopeUnknown when
 // no provider offers it; another error when its provider could not be asked.
-func (s *Service) inboxScopeOf(ctx context.Context, id string) (inboxScopeAnswer, error) {
+func (s *Service) inboxScopeOf(ctx context.Context, id modapi.InboxScopeID) (inboxScopeAnswer, error) {
 	source := s.inboxScopeSource()
 	if source == nil {
 		return inboxScopeAnswer{}, modapi.ErrInboxScopeUnknown
 	}
-	c := &s.inboxScope
+	c := &s.inbox.scopes
 	c.mu.Lock()
 	kept, ok := c.channels[id]
 	c.mu.Unlock()
@@ -106,7 +107,7 @@ func (s *Service) inboxScopeOf(ctx context.Context, id string) (inboxScopeAnswer
 	now := time.Now()
 	c.mu.Lock()
 	if c.channels == nil {
-		c.channels = map[string]inboxScopeKept{}
+		c.channels = map[modapi.InboxScopeID]inboxScopeKept{}
 	}
 	for k, v := range c.channels { // scopes no longer asked for
 		if now.Sub(v.at) >= inboxScopeEvery {
@@ -121,7 +122,10 @@ func (s *Service) inboxScopeOf(ctx context.Context, id string) (inboxScopeAnswer
 // inboxScopeMatch says whether the scope covers an item: an entry of the item's source that names its channel, or
 // names none (the whole source).
 func inboxScopeMatch(channels []modapi.InboxScopeChannel) func(*InboxItem) bool {
-	type key struct{ source, id string }
+	type key struct {
+		source string
+		id     connectorwire.ThingChannelID
+	}
 	whole := map[string]bool{}
 	named := map[key]bool{}
 	for _, c := range channels {
@@ -152,7 +156,7 @@ type inboxScopedResponse struct {
 // read). An unknown scope is 404 not_found; a provider that could not be asked is 503 scope_unavailable, so the apps
 // keep what they show instead of taking an empty or unfiltered list for the scope's.
 func (s *Service) writeInboxScoped(ctx context.Context, w http.ResponseWriter, all bool, id string) {
-	scope, err := s.inboxScopeOf(ctx, id)
+	scope, err := s.inboxScopeOf(ctx, modapi.InboxScopeID(id))
 	switch {
 	case errors.Is(err, modapi.ErrInboxScopeUnknown):
 		apierr.WriteCode(w, http.StatusNotFound, proto.CodeNotFound, i18n.Err("assistant-inbox.scope_not_found"))
