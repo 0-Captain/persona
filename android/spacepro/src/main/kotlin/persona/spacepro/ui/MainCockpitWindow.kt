@@ -29,6 +29,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
@@ -38,9 +39,6 @@ import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.LocalContentColor
 import com.pico.spatial.ui.design.NumberBadge
 import com.pico.spatial.ui.design.PicoTheme
-import com.pico.spatial.ui.design.SideNavigation
-import com.pico.spatial.ui.design.SideNavigationItem
-import com.pico.spatial.ui.design.SideNavigationSection
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TitleBar
 import com.pico.spatial.ui.design.windows.Subwindow
@@ -65,8 +63,8 @@ import persona.spacepro.state.WorkspaceMode
 /**
  * Primary Shared Space Planar WindowContainer (`persona_main_window`, 1280x780dp, ~1.75m reading distance).
  * Combines:
- * - Viewpoint-following `TabBar` with Assistant and Agents only (Super Rule 3)
- * - 316dp `SideNavigation` for contextual threads/computers + Settings entry (`>=60dp` targets, `>=16dp` spacing)
+ * - Single viewpoint-following floating `TabBar` with Assistant and Agents only (Super Rule 3 / CE-012)
+ * - Calm 300dp contextual glass master list for threads/computers + Settings entry (`>=60dp` targets, `>=16dp` spacing)
  * - Single page-owned `TitleBar` (CE-004 / CE-012)
  * - On-demand right `Subwindow` for live Agent terminal & approval review
  * - Single compact Z-elevated bottom `Toolbar` Needs You pill + concise spatial quick tools
@@ -105,7 +103,7 @@ private fun CockpitContent(
 
     Box(modifier = modifier.fillMaxSize()) {
         Row(modifier = Modifier.fillMaxSize()) {
-            CockpitSideNavigation(
+            CockpitContextPane(
                 state = state,
                 controller = controller,
                 onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
@@ -131,6 +129,8 @@ private fun CockpitContent(
                             onUpdateToken = controller::updatePairingTokenInput,
                             onConnectHub = { controller.pairFromInputs(context) },
                             onDisconnectHub = { controller.disconnectHub(context) },
+                            onConfirmPendingPairLink = { controller.confirmPendingPairLink(context) },
+                            onDismissPendingPairLink = controller::dismissPendingPairLink,
                             onScanQr = { QrPairingScanActivity.launch(context) },
                             onEnterDemo = { controller.enterDemo(context) },
                             onExitDemo = controller::exitDemo,
@@ -241,158 +241,175 @@ private fun CockpitContent(
 }
 
 @Composable
-private fun CockpitSideNavigation(
+private fun CockpitContextPane(
     state: SpatialUiState,
     controller: SpatialAppController,
     onOpenRemoteScreen: (persona.core.contracts.Machine) -> Unit,
 ) {
-    SideNavigation(
-        modifier = Modifier.fillMaxHeight().width(316.dp),
-        header = {
-            Column(
-                modifier = Modifier.padding(start = 12.dp, top = 24.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.spacepro_app_name),
-                    style = spatialTitleStyle(),
-                    color = PicoTheme.colorScheme.labelPrimary,
-                    maxLines = 1,
-                )
-                val badgeRes = when (val mode = state.workspaceMode) {
-                    WorkspaceMode.Unpaired -> R.string.spacepro_offline_badge
-                    WorkspaceMode.Demo -> R.string.spacepro_demo_badge
-                    is WorkspaceMode.Live -> when (mode.connectionState) {
-                        ConnectionState.Online -> R.string.spacepro_live_badge
-                        ConnectionState.Connecting -> R.string.spacepro_connecting_badge
-                        else -> R.string.spacepro_offline_badge
-                    }
-                }
-                Text(
-                    text = stringResource(badgeRes),
-                    style = spatialMetaStyle(),
-                    color = when (state.workspaceMode) {
-                        WorkspaceMode.Demo -> SpatialAccents.UnreadBlue
-                        is WorkspaceMode.Live -> SpatialAccents.WorkingGreen
-                        WorkspaceMode.Unpaired -> PicoTheme.colorScheme.labelTertiary
-                    },
-                    maxLines = 1,
-                )
-            }
-        },
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(308.dp)
+            .padding(start = SpatialTokens.CardInset, top = SpatialTokens.CardInset, bottom = SpatialTokens.CardInset)
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+            .background(SpatialAccents.NeutralSurface)
+            .padding(SpatialTokens.GapMin),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.spacepro_app_name),
+                style = spatialTitleStyle(),
+                color = PicoTheme.colorScheme.labelPrimary,
+                maxLines = 1,
+            )
+            val badgeRes = when (val mode = state.workspaceMode) {
+                WorkspaceMode.Unpaired -> R.string.spacepro_offline_badge
+                WorkspaceMode.Demo -> R.string.spacepro_demo_badge
+                is WorkspaceMode.Live -> when (mode.connectionState) {
+                    ConnectionState.Online -> R.string.spacepro_live_badge
+                    ConnectionState.Connecting -> R.string.spacepro_connecting_badge
+                    else -> R.string.spacepro_offline_badge
+                }
+            }
+            Text(
+                text = stringResource(badgeRes),
+                style = spatialMetaStyle(),
+                color = when (state.workspaceMode) {
+                    WorkspaceMode.Demo -> SpatialAccents.UnreadBlue
+                    is WorkspaceMode.Live -> SpatialAccents.WorkingGreen
+                    WorkspaceMode.Unpaired -> PicoTheme.colorScheme.labelTertiary
+                },
+                maxLines = 1,
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             if (state.primaryDestination == PrimaryDestination.Assistant) {
                 val sessions = state.assistantSessions
                 if (sessions.isNotEmpty()) {
-                    SideNavigationSection(
-                        title = { Text(text = stringResource(R.string.spacepro_recent_chats), style = spatialMetaStyle()) },
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                            sessions.take(8).forEach { session ->
-                                val isMain = session.sessionId == state.mainAssistantSessionId
-                                val title = if (isMain) stringResource(R.string.spacepro_main_chat) else session.displayTitle
-                                SideNavigationItem(
-                                    selected = !state.settingsOpen && state.activeAssistantSession?.key == session.key,
-                                    leading = {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_spacepro_assistant),
-                                            contentDescription = null,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = SpatialTokens.HitMin)
-                                        .spatialHoverEffect()
-                                        .clickable {
-                                            controller.selectAssistantSession(session.key)
-                                        },
-                                ) {
-                                    Text(text = title, style = spatialBodyStyle(), maxLines = 1)
-                                }
-                            }
+                    Text(
+                        text = stringResource(R.string.spacepro_recent_chats),
+                        style = spatialMetaStyle(),
+                        color = PicoTheme.colorScheme.labelSecondary,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                        sessions.take(8).forEach { session ->
+                            val isMain = session.sessionId == state.mainAssistantSessionId
+                            val title = if (isMain) stringResource(R.string.spacepro_main_chat) else session.displayTitle
+                            ContextPaneRow(
+                                label = title,
+                                selected = !state.settingsOpen && state.activeAssistantSession?.key == session.key,
+                                leading = {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_spacepro_assistant),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                },
+                                onClick = { controller.selectAssistantSession(session.key) },
+                            )
                         }
                     }
                 }
             } else {
-                SideNavigationSection(
-                    title = { Text(text = stringResource(R.string.spacepro_computers_heading), style = spatialMetaStyle()) },
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                        SideNavigationItem(
-                            selected = !state.settingsOpen && state.selectedMachineFilterId == null,
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = SpatialTokens.HitMin)
-                                .spatialHoverEffect()
-                                .clickable {
-                                    controller.selectMachineFilter(null)
-                                },
-                        ) {
-                            Text(text = stringResource(R.string.spacepro_all_computers), style = spatialBodyStyle(), maxLines = 1)
-                        }
-                        state.machines.forEach { machine ->
-                            SideNavigationItem(
-                                selected = !state.settingsOpen && state.selectedMachineFilterId == machine.id,
-                                leading = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(10.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (machine.online) SpatialAccents.WorkingGreen
-                                                else PicoTheme.colorScheme.labelQuaternary,
-                                            ),
+                Text(
+                    text = stringResource(R.string.spacepro_computers_heading),
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelSecondary,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                    ContextPaneRow(
+                        label = stringResource(R.string.spacepro_all_computers),
+                        selected = !state.settingsOpen && state.selectedMachineFilterId == null,
+                        onClick = { controller.selectMachineFilter(null) },
+                    )
+                    state.machines.forEach { machine ->
+                        ContextPaneRow(
+                            label = machine.displayName,
+                            selected = !state.settingsOpen && state.selectedMachineFilterId == machine.id,
+                            leading = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (machine.online) SpatialAccents.WorkingGreen
+                                            else PicoTheme.colorScheme.labelQuaternary,
+                                        ),
+                                )
+                            },
+                            trailing = {
+                                IconButton(
+                                    onClick = { onOpenRemoteScreen(machine) },
+                                    modifier = Modifier.spatialIconTarget(),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_spacepro_screen),
+                                        contentDescription = stringResource(R.string.spacepro_open_remote_screen),
+                                        modifier = Modifier.size(22.dp),
                                     )
-                                },
-                                trailing = {
-                                    IconButton(
-                                        onClick = { onOpenRemoteScreen(machine) },
-                                        modifier = Modifier.spatialIconTarget(),
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_spacepro_screen),
-                                            contentDescription = stringResource(R.string.spacepro_open_remote_screen),
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                },
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = SpatialTokens.HitMin)
-                                    .spatialHoverEffect()
-                                    .clickable {
-                                        controller.selectMachineFilter(machine.id)
-                                    },
-                            ) {
-                                Text(text = machine.displayName, style = spatialBodyStyle(), maxLines = 1)
-                            }
-                        }
+                                }
+                            },
+                            onClick = { controller.selectMachineFilter(machine.id) },
+                        )
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(SpatialTokens.GapMin))
-            SideNavigationItem(
-                selected = state.settingsOpen,
-                leading = {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_spacepro_settings),
-                        contentDescription = null,
-                        modifier = Modifier.size(22.dp),
-                    )
-                },
-                modifier = Modifier
-                    .defaultMinSize(minHeight = SpatialTokens.HitMin)
-                    .spatialHoverEffect()
-                    .clickable {
-                        controller.openSettings(SettingsSection.Connection)
-                    },
-            ) {
-                Text(text = stringResource(R.string.spacepro_nav_settings), style = spatialBodyStyle(), maxLines = 1)
-            }
         }
+
+        ContextPaneRow(
+            label = stringResource(R.string.spacepro_nav_settings),
+            selected = state.settingsOpen,
+            leading = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_spacepro_settings),
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp),
+                )
+            },
+            onClick = { controller.openSettings(SettingsSection.Connection) },
+        )
+    }
+}
+
+@Composable
+private fun ContextPaneRow(
+    label: String,
+    selected: Boolean,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = SpatialTokens.HitMin)
+            .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
+            .background(if (selected) PicoTheme.colorScheme.fillSecondary else SpatialAccents.NeutralSurface)
+            .spatialHoverEffect()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+    ) {
+        leading?.invoke()
+        Text(
+            text = label,
+            style = spatialBodyStyle(),
+            color = PicoTheme.colorScheme.labelPrimary,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+        trailing?.invoke()
     }
 }
 

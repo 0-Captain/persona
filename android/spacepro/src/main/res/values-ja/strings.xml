@@ -114,6 +114,9 @@
     <string name="spacepro_settings_not_connected">ハブのマシンに未接続</string>
     <string name="spacepro_settings_pair_invalid">有効なpersona://pairリンク、またはHTTPSハブURLとトークンを入力してください。</string>
     <string name="spacepro_settings_pair_failed">ハブに接続できませんでした：%1$s</string>
+    <string name="spacepro_settings_replace_hub_title">受信したペアリングリンクで現在のハブ接続を置き換えますか？</string>
+    <string name="spacepro_settings_replace_hub_confirm">ハブを置き換える</string>
+    <string name="spacepro_settings_replace_hub_cancel">現在の接続を維持</string>
     <string name="spacepro_settings_hooks_desc">PICO OS 6 App Functions、システムQRスキャナー、pico-cli連携向けの安全な参照・ナビゲーションフックです。</string>
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>

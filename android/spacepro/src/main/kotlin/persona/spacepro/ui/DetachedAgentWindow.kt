@@ -18,6 +18,7 @@ import com.pico.spatial.ui.design.Divider
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TitleBar
+import persona.core.contracts.SessionKey
 import persona.spacepro.R
 import persona.spacepro.state.SpatialAppController
 
@@ -28,10 +29,12 @@ import persona.spacepro.state.SpatialAppController
 @Composable
 fun DetachedAgentWindow(
     controller: SpatialAppController,
+    boundSessionKey: SessionKey? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val targetKey = state.poppedAgentWindowKey
+    val targetKey = boundSessionKey
+        ?: state.poppedAgentWindowKey
         ?: state.selectedAgentSessionKey
         ?: state.agentSessions.firstOrNull()?.key
     val session = targetKey?.let { key -> state.sessions.firstOrNull { it.key == key } }

@@ -1,3 +1,4 @@
+/** @jsxImportSource @webspatial/react-sdk */
 // Lazy-loaded PICO OS 6 WebSpatial 2.0 interactive cockpit demo (`?spatial=1&demo=1`).
 // Never loaded in ordinary 2D browsers; implements calm visionOS -> PICO OS 6 ergonomics:
 // collapsed leading vertical rail (Inbox / Agents / Fleet / Approvals), single compact bottom pill ornament,
@@ -5,7 +6,7 @@
 // max 1 primary filled CTA per panel, concentric radii, >=17px Medium+ body, zero autoFocus, zero hover spam.
 import { useState } from "react";
 import { t } from "../i18n";
-import { openAgentSpatialWindow, openRemoteScreenSpatialWindow } from "../lib/spatial";
+import { openSpatialScene } from "../lib/spatial";
 import { Icon } from "../ui/icons";
 
 type RailTab = "inbox" | "agents" | "fleet" | "approvals";
@@ -120,7 +121,32 @@ const INITIAL_APPROVALS: DemoApproval[] = [
   },
 ];
 
+function readDemoPopout(): { kind: "agent" | "screen"; id: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const kind = params.get("popout");
+    if (kind === "agent") {
+      return { kind: "agent", id: params.get("agentId") ?? INITIAL_AGENTS[0].id };
+    }
+    if (kind === "screen") {
+      return { kind: "screen", id: params.get("machineId") ?? INITIAL_FLEET[0].id };
+    }
+  } catch {
+    // Ignore malformed query strings.
+  }
+  return null;
+}
+
+function buildDemoPopoutUrl(kind: "agent" | "screen", id: string): string {
+  const base = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "/";
+  const key = kind === "agent" ? "agentId" : "machineId";
+  return `${base}?spatial=1&demo=1&popout=${kind}&${key}=${encodeURIComponent(id)}`;
+}
+
 export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
+  const [popout, setPopout] = useState<{ kind: "agent" | "screen"; id: string } | null>(() => readDemoPopout());
+  const [screenViewOnly, setScreenViewOnly] = useState(true);
   const [tab, setTab] = useState<RailTab>("inbox");
   const [dark, setDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.classList.contains("dark") : true,
@@ -188,14 +214,93 @@ export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
   };
 
   const popOutAgent = (agent: DemoAgent) => {
-    void openAgentSpatialWindow(agent.machineId, agent.id);
+    const demoUrl = buildDemoPopoutUrl("agent", agent.id);
+    setInspectedAgentId(agent.id);
+    void openSpatialScene(`persona-demo-agent-${agent.id}`, demoUrl, {
+      width: 960,
+      height: 680,
+      type: "window",
+      worldScaling: "dynamic",
+      worldAlignment: "gravityAligned",
+    });
     showToast(t("spatial.agents_popout_toast", { title: agent.title }));
   };
 
   const openRemoteScreen = (machine: DemoMachine) => {
-    void openRemoteScreenSpatialWindow(machine.id);
+    const demoUrl = buildDemoPopoutUrl("screen", machine.id);
+    void openSpatialScene(`persona-demo-screen-${machine.id}`, demoUrl, {
+      width: 1200,
+      height: 720,
+      type: "window",
+      worldScaling: "dynamic",
+      worldAlignment: "gravityAligned",
+    });
     showToast(t("spatial.fleet_screen_toast", { name: machine.name }));
   };
+
+  if (popout?.kind === "agent") {
+    const agent = INITIAL_AGENTS.find((a) => a.id === popout.id) ?? INITIAL_AGENTS[0];
+    return (
+      <div className="sp-stage" data-spatial-demo="true" data-spatial-popout="agent">
+        <div className="sp-shell-row">
+          <section className="sp-window" data-spatial-window enable-xr>
+            <header className="sp-header">
+              <div className="sp-header-title-group">
+                <h1 className="sp-title">{agent.title}</h1>
+                <span className="sp-badge">{agent.machineName}</span>
+              </div>
+              <div className="sp-header-actions">
+                <button type="button" className="sp-btn" onClick={() => setPopout(null)}>
+                  {t("spatial.agents_close_panel")}
+                </button>
+              </div>
+            </header>
+            <div className="sp-body">
+              <div className="sp-card-meta">
+                {t("spatial.agents_terminal_title")} · {agent.folder}
+              </div>
+              <pre className="sp-terminal">{agent.terminalLines.join("\n")}</pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  if (popout?.kind === "screen") {
+    const machine = INITIAL_FLEET.find((m) => m.id === popout.id) ?? INITIAL_FLEET[0];
+    return (
+      <div className="sp-stage" data-spatial-demo="true" data-spatial-popout="screen">
+        <div className="sp-shell-row">
+          <section className="sp-window" data-spatial-window enable-xr>
+            <header className="sp-header">
+              <div className="sp-header-title-group">
+                <h1 className="sp-title">{machine.name}</h1>
+                <span className="sp-badge">{machine.detail}</span>
+              </div>
+              <div className="sp-header-actions">
+                <button
+                  type="button"
+                  className={screenViewOnly ? "sp-btn" : "sp-btn sp-btn-primary"}
+                  onClick={() => setScreenViewOnly((v) => !v)}
+                >
+                  {t(screenViewOnly ? "spatial.fleet_view_screen" : "spatial.status_demo")}
+                </button>
+                <button type="button" className="sp-btn" onClick={() => setPopout(null)}>
+                  {t("spatial.agents_close_panel")}
+                </button>
+              </div>
+            </header>
+            <div className="sp-body">
+              <pre className="sp-terminal">
+                {`RFB 003.008 · ${machine.name}\nMode: ${screenViewOnly ? "View only" : "Interactive control"}\nOffline spatial display preview — pair a live hub to stream macOS Screen Sharing.`}
+              </pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
 
   const headerTitle =
     tab === "inbox"
@@ -221,7 +326,7 @@ export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
 
       <div className="sp-shell-row">
         {/* Collapsed leading vertical rail: Inbox / Agents / Fleet / Approvals */}
-        <nav className="sp-rail" aria-label="Spatial destinations" data-spatial-rail enable-xr="">
+        <nav className="sp-rail" aria-label="Spatial destinations" data-spatial-rail enable-xr>
           {(
             [
               ["inbox", "home", t("spatial.rail_inbox"), 0],
@@ -247,7 +352,7 @@ export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
         </nav>
 
         {/* Primary single-layer Cloud Crystal window (single header — zero dual title bars CE-004/CE-012) */}
-        <section className="sp-window" data-spatial-window enable-xr="">
+        <section className="sp-window" data-spatial-window enable-xr>
           <header className="sp-header">
             <div className="sp-header-title-group">
               <h1 className="sp-header-title">{headerTitle}</h1>
@@ -482,7 +587,7 @@ export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
 
         {/* Companion detached spatial subwindow (side-by-side multi-window + CE-011 close lifecycle) */}
         {inspectedAgent && (
-          <aside className="sp-subwindow" data-spatial-subwindow enable-xr="" aria-label={inspectedAgent.title}>
+          <aside className="sp-subwindow" data-spatial-subwindow enable-xr aria-label={inspectedAgent.title}>
             <div className="sp-header">
               <div className="sp-header-title-group">
                 <h2 className="sp-card-title">{inspectedAgent.title}</h2>
@@ -516,7 +621,7 @@ export function SpatialCockpitDemo({ onExit }: { onExit: () => void }) {
       </div>
 
       {/* Single compact bottom pill ornament (--xr-back: 36) */}
-      <div className="sp-bottom-ornament" data-spatial-ornament enable-xr="">
+      <div className="sp-bottom-ornament" data-spatial-ornament enable-xr>
         <button
           type="button"
           className="sp-pill-btn"

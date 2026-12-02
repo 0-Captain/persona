@@ -27,6 +27,7 @@
         android:extractNativeLibs="false"
         android:icon="@mipmap/ic_spatial_launcher"
         android:label="${spaceproAppLabel}"
+        android:networkSecurityConfig="@xml/network_security"
         android:roundIcon="@mipmap/ic_spatial_launcher"
         android:supportsRtl="true">
 

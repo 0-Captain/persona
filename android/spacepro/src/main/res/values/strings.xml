@@ -124,6 +124,9 @@
     <string name="spacepro_settings_not_connected">Not connected to a hub machine</string>
     <string name="spacepro_settings_pair_invalid">Enter a valid persona://pair link or HTTPS hub address with a token.</string>
     <string name="spacepro_settings_pair_failed">Could not connect to hub: %1$s</string>
+    <string name="spacepro_settings_replace_hub_title">Replace active hub connection with the incoming pairing link?</string>
+    <string name="spacepro_settings_replace_hub_confirm">Replace hub</string>
+    <string name="spacepro_settings_replace_hub_cancel">Keep current</string>
     <string name="spacepro_settings_hooks_desc">Safe read-only and navigation hooks for PICO OS 6 App Functions, system QR scanner, and pico-cli automation.</string>
     <string name="spacepro_settings_hooks_launch_qr">Open PICO system QR center</string>
     <string name="spacepro_settings_hooks_voice_orb">Open Spatial Voice Orb window</string>

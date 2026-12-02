@@ -114,6 +114,9 @@
     <string name="spacepro_settings_not_connected">尚未连接 hub 机器</string>
     <string name="spacepro_settings_pair_invalid">请输入有效的 persona://pair 链接，或填写 HTTPS hub 地址与令牌。</string>
     <string name="spacepro_settings_pair_failed">无法连接 hub：%1$s</string>
+    <string name="spacepro_settings_replace_hub_title">确认使用新收到的配对链接替换当前已连接的 hub？</string>
+    <string name="spacepro_settings_replace_hub_confirm">替换 hub</string>
+    <string name="spacepro_settings_replace_hub_cancel">保留当前连接</string>
     <string name="spacepro_settings_hooks_desc">面向 PICO OS 6 App Functions、系统扫码中心与 pico-cli 的安全只读与导航联动钩子。</string>
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>

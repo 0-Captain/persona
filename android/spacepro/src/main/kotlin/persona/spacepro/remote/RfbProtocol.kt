@@ -4,6 +4,8 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * Remote desktop / RFB 3.8 helpers for Persona's independent spatial Remote Screen window.
@@ -28,20 +30,31 @@ object RfbProtocol {
         val desktopName: String,
     )
 
-    /** Builds the hub-served `/screen/<machine-id>` URL with token kept strictly in the fragment. */
+    /**
+     * Builds the hub-served `/screen/<machine-id>` URL with token kept strictly in the fragment.
+     * Emits only the keys consumed and stripped by `web/src/modules/screen-share/screen.ts` (`token`, `name`, `embed`).
+     * Interactive vs. view-only control is toggled live via `window.personaScreen?.setControl(...)`.
+     */
     fun buildHubScreenUrl(
         hubBaseUrl: String,
         machineId: String,
         machineName: String,
         token: String,
-        viewOnly: Boolean,
     ): String {
         val base = hubBaseUrl.trim().trimEnd('/')
         val encodedMachine = encodePathSegment(machineId)
         val encodedName = URLEncoder.encode(machineName, StandardCharsets.UTF_8.name())
         val encodedToken = URLEncoder.encode(token, StandardCharsets.UTF_8.name())
-        val mode = if (viewOnly) "1" else "0"
-        return "$base/screen/$encodedMachine#token=$encodedToken&name=$encodedName&embedded=1&view_only=$mode"
+        return "$base/screen/$encodedMachine#token=$encodedToken&name=$encodedName&embed=1"
+    }
+
+    /** Constant-time SPKI SHA-256 (unpadded Base64URL) match against a paired hub's pinned TLS fingerprint. */
+    fun matchesSpkiFingerprint(spkiEncoded: ByteArray, expectedPin: String?): Boolean {
+        val pin = expectedPin?.trim()?.takeIf(String::isNotEmpty) ?: return false
+        val expectedBytes = runCatching { Base64.getUrlDecoder().decode(pin) }.getOrNull() ?: return false
+        if (expectedBytes.size != 32) return false
+        val actualDigest = MessageDigest.getInstance("SHA-256").digest(spkiEncoded)
+        return MessageDigest.isEqual(expectedBytes, actualDigest)
     }
 
     /** Parses `host` or `host:port` (including bracketed IPv6 `[::1]:5900`). */

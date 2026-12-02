@@ -11,13 +11,16 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,7 +72,10 @@ fun CompanionSubwindowContent(
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+    ) {
         if (mode == SubwindowMode.None) return
         val headerTitle = when (mode) {
             SubwindowMode.None -> ""
@@ -413,7 +419,6 @@ private fun ApprovalCard(
         }
 
         val summaryText = interaction.summary
-            ?: interaction.plan?.take(360)
             ?: interaction.questions?.firstOrNull()?.question
             ?: interaction.dialog?.question
             ?: interaction.toolName.orEmpty()
@@ -423,6 +428,26 @@ private fun ApprovalCard(
                 style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelPrimary,
             )
+        }
+
+        val fullPlan = interaction.plan?.takeIf(String::isNotBlank)
+        if (interaction.kind == "plan" && fullPlan != null) {
+            // Render the complete scrollable plan (never truncated) before unlocking ApproveAll.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp)
+                    .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
+                    .background(SpatialAccents.TerminalSurface.copy(alpha = 0.25f))
+                    .padding(14.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = fullPlan,
+                    style = spatialBodyStyle(),
+                    color = PicoTheme.colorScheme.labelPrimary,
+                )
+            }
         }
 
         if (onQuickReply != null && (interaction.kind == "permission" || interaction.kind == "plan")) {
@@ -445,7 +470,7 @@ private fun ApprovalCard(
         }
 
         when (interaction.kind) {
-            "permission" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+            "permission" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap)) {
                 // Destructive Deny separated by >= 24 dp from Approve / Allow (zero accidental approvals!)
                 Row(
                     modifier = Modifier.fillMaxWidth(),

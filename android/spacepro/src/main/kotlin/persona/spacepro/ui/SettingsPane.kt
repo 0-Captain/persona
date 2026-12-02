@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
@@ -41,6 +42,8 @@ fun SettingsPane(
     onUpdateToken: (String) -> Unit,
     onConnectHub: () -> Unit,
     onDisconnectHub: () -> Unit,
+    onConfirmPendingPairLink: () -> Unit,
+    onDismissPendingPairLink: () -> Unit,
     onScanQr: () -> Unit,
     onEnterDemo: () -> Unit,
     onExitDemo: () -> Unit,
@@ -84,6 +87,8 @@ fun SettingsPane(
                 onUpdateToken = onUpdateToken,
                 onConnectHub = onConnectHub,
                 onDisconnectHub = onDisconnectHub,
+                onConfirmPendingPairLink = onConfirmPendingPairLink,
+                onDismissPendingPairLink = onDismissPendingPairLink,
                 onScanQr = onScanQr,
                 onEnterDemo = onEnterDemo,
                 onExitDemo = onExitDemo,
@@ -123,6 +128,8 @@ private fun ConnectionSettingsCard(
     onUpdateToken: (String) -> Unit,
     onConnectHub: () -> Unit,
     onDisconnectHub: () -> Unit,
+    onConfirmPendingPairLink: () -> Unit,
+    onDismissPendingPairLink: () -> Unit,
     onScanQr: () -> Unit,
     onEnterDemo: () -> Unit,
     onExitDemo: () -> Unit,
@@ -135,6 +142,46 @@ private fun ConnectionSettingsCard(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
+        if (state.pendingPairLinkConfirmation != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
+                    .background(SpatialAccents.AttentionAmberContainer)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            ) {
+                Text(
+                    text = stringResource(R.string.spacepro_settings_replace_hub_title),
+                    style = spatialBodyStyle(),
+                    color = PicoTheme.colorScheme.labelPrimary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap),
+                ) {
+                    Button(
+                        onClick = onDismissPendingPairLink,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                    ) {
+                        Text(text = stringResource(R.string.spacepro_settings_replace_hub_cancel), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    Button(
+                        onClick = onConfirmPendingPairLink,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpatialAccents.DangerContainer,
+                            contentColor = SpatialAccents.DangerRed,
+                        ),
+                    ) {
+                        Text(text = stringResource(R.string.spacepro_settings_replace_hub_confirm), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                }
+            }
+        }
         val statusText = when (val mode = state.workspaceMode) {
             WorkspaceMode.Unpaired -> stringResource(R.string.spacepro_settings_not_connected)
             WorkspaceMode.Demo -> stringResource(R.string.spacepro_demo_banner)
@@ -202,6 +249,7 @@ private fun ConnectionSettingsCard(
             value = state.pairingTokenInput,
             onValueChange = onUpdateToken,
             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
+            visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
         )
 

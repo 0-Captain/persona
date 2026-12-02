@@ -1,24 +1,31 @@
 package persona.spacepro
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
+import persona.core.contracts.SessionKey
+import persona.core.contracts.TerminalEvent
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.OptimisticMessage
 import persona.spacepro.state.OptimisticStatus
+import persona.spacepro.state.RemoteScreenTarget
+import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.TranscriptRow
 import persona.spacepro.state.projectTranscriptRows
 import persona.spacepro.ui.SpatialTokens
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.Base64
 
 class SpaceProCoreLogicTest {
     @Test
@@ -60,12 +67,20 @@ class SpaceProCoreLogicTest {
             machineId = "mac-1",
             machineName = "Studio Mac",
             token = "secret+token",
-            viewOnly = true,
         )
         assertTrue(url.startsWith("https://hub.example.com/screen/mac-1#"))
-        assertTrue(url.contains("embedded=1"))
-        assertTrue(url.contains("view_only=1"))
+        assertTrue(url.contains("&embed=1"))
+        assertFalse(url.contains("embedded="))
+        assertFalse(url.contains("view_only="))
         assertTrue(!url.substringBefore('#').contains("secret"))
+
+        val fakeSpki = "spki-public-key-bytes-for-test".toByteArray()
+        val expectedPin = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(fakeSpki))
+        assertTrue(RfbProtocol.matchesSpkiFingerprint(fakeSpki, expectedPin))
+        assertFalse(RfbProtocol.matchesSpkiFingerprint("other-key".toByteArray(), expectedPin))
+        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, null))
+        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, "not-a-valid-pin"))
 
         assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5900), RfbProtocol.parseVncAddress("192.0.2.9"))
         assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5901), RfbProtocol.parseVncAddress("vnc://192.0.2.9:5901"))
@@ -154,5 +169,51 @@ class SpaceProCoreLogicTest {
         assertTrue(SpatialTokens.BodyFontSize.value >= 17f)
         assertTrue(SpatialTokens.MetaFontSize.value >= 14f)
         assertEquals(SpatialTokens.WindowRadius.value - SpatialTokens.CardInset.value, SpatialTokens.CardRadius.value)
+    }
+
+    @Test
+    fun liveTerminalEventsUpdateScrollbackSnapshotAndHandleStreamEnd() {
+        val controller = SpatialAppController()
+        val key = SessionKey("mac-1", "sess-live")
+        val payload = Base64.getEncoder().encodeToString("$ echo ready\r\nready\r\n".toByteArray())
+        controller.applyTerminalEvent(
+            TerminalEvent(
+                machineId = key.machineId,
+                sessionId = key.sessionId,
+                full = true,
+                cols = 88,
+                rows = 26,
+                data = payload,
+            ),
+        )
+        val liveSnap = controller.state.value.terminalSnapshots[key]
+        assertNotNull(liveSnap)
+        assertTrue(liveSnap!!.isLive)
+        assertTrue(liveSnap.lines.any { it.contains("ready") })
+
+        controller.applyTerminalEvent(
+            TerminalEvent(
+                machineId = key.machineId,
+                sessionId = key.sessionId,
+                error = "stream closed",
+            ),
+        )
+        val endedSnap = controller.state.value.terminalSnapshots[key]
+        assertNotNull(endedSnap)
+        assertFalse(endedSnap!!.isLive)
+        assertEquals("stream closed", controller.state.value.bannerNotice)
+    }
+
+    @Test
+    fun remoteScreenTargetsIsolateMachinesIndependently() {
+        val targetA = RemoteScreenTarget(machineId = "mac-a", machineName = "Studio A", viewOnly = true)
+        val targetB = RemoteScreenTarget(machineId = "mac-b", machineName = "Studio B", viewOnly = false)
+        val state = SpatialUiState(
+            remoteScreenTargets = mapOf("mac-a" to targetA, "mac-b" to targetB),
+            activeRemoteScreenMachineId = "mac-b",
+        )
+        assertEquals("mac-b", state.remoteScreenTarget?.machineId)
+        assertEquals(true, state.remoteScreenTargets["mac-a"]?.viewOnly)
+        assertEquals(false, state.remoteScreenTargets["mac-b"]?.viewOnly)
     }
 }

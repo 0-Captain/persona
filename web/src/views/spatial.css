@@ -63,7 +63,12 @@
   backdrop-filter: blur(28px) saturate(140%);
 }
 
-:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] :is(a, button) {
+:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] :is(nav, div) {
+  gap: var(--sp-gap-min);
+}
+
+:is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] :is(a, button),
+:is(html.is-spatial, html[data-spatial="true"]) .sp-spatial-action {
   min-width: var(--sp-hit-min);
   min-height: var(--sp-hit-min);
   border-radius: var(--sp-radius-control);

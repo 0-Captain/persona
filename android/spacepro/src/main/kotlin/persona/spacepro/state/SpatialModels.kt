@@ -69,6 +69,7 @@ data class RemoteScreenTarget(
     val machineName: String,
     val hubUrl: String? = null,
     val bearerToken: String? = null,
+    val hubFingerprint: String? = null,
     val demoMode: Boolean = false,
     val viewOnly: Boolean = true,
     val directVncAddress: String = "",
@@ -132,7 +133,8 @@ data class SpatialUiState(
     val reviewedPlanIds: Set<String> = emptySet(),
     val subwindowMode: SubwindowMode = SubwindowMode.None,
     val poppedAgentWindowKey: SessionKey? = null,
-    val remoteScreenTarget: RemoteScreenTarget? = null,
+    val remoteScreenTargets: Map<String, RemoteScreenTarget> = emptyMap(),
+    val activeRemoteScreenMachineId: String? = null,
     val drafts: Map<SessionKey, String> = emptyMap(),
     val optimisticMessages: Map<SessionKey, List<OptimisticMessage>> = emptyMap(),
     val expandedToolGroups: Set<String> = emptySet(),
@@ -142,8 +144,12 @@ data class SpatialUiState(
     val pairingLinkInput: String = "",
     val pairingTokenInput: String = "",
     val pairingStatus: PairingStatus = PairingStatus.Idle,
+    val pendingPairLinkConfirmation: String? = null,
     val bannerNotice: String? = null,
 ) {
+    /** Fallback active remote screen target when a detached window opens without an explicit bundle machine_id. */
+    val remoteScreenTarget: RemoteScreenTarget?
+        get() = activeRemoteScreenMachineId?.let { remoteScreenTargets[it] } ?: remoteScreenTargets.values.firstOrNull()
     /** Authoritative pending interactions sorted oldest-first (matching visionOS Needs You order). */
     val actionableInteractions: List<Interaction>
         get() = pendingInteractions

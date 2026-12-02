@@ -1,9 +1,10 @@
+/** @jsxImportSource @webspatial/react-sdk */
 // Lazy-loaded WebSpatial 2.0 runtime bridge for PICO Space Pro (PICO OS 6).
 // Ordinary 2D browsers pass children through with zero overhead and never load `@webspatial/react-sdk` or `spatial.css`.
 import { lazy, Suspense, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { t } from "../i18n";
 import { getToken } from "../lib/api";
-import { COLLAPSED_KEY, setSidebarCollapsed } from "../lib/layout";
+import { COLLAPSED_KEY, getLayout, setSidebarCollapsed } from "../lib/layout";
 import { isWebSpatialRuntime, setSpatialDemoActive, setSpatialDocumentState, useSpatialDemo } from "../lib/spatial";
 import "./spatial.css";
 
@@ -75,7 +76,7 @@ function SpatialBody({ children }: { children: ReactNode }) {
     <>
       {children}
       {!signedIn && (
-        <div className="sp-bottom-ornament" data-spatial-demo-launcher enable-xr="">
+        <div className="sp-bottom-ornament" data-spatial-demo-launcher enable-xr>
           <button
             type="button"
             className="sp-pill-btn"
@@ -108,13 +109,19 @@ export function SpatialBridge({ children }: { children: ReactNode }) {
     const prevSpatial = root.dataset.spatial;
     setSpatialDocumentState(true, false);
 
-    // Default to the calm collapsed leading vertical rail in spatial mode unless the user explicitly chose otherwise.
+    // Default to the calm collapsed leading vertical rail in spatial mode without writing to 2D browser localStorage.
+    let collapsedTransiently = false;
+    const prevCollapsed = getLayout().sidebarCollapsed;
     try {
-      if (typeof localStorage !== "undefined" && localStorage.getItem(COLLAPSED_KEY) === null) {
-        setSidebarCollapsed(true);
+      if (!prevCollapsed && (typeof localStorage === "undefined" || localStorage.getItem(COLLAPSED_KEY) === null)) {
+        setSidebarCollapsed(true, { persist: false });
+        collapsedTransiently = true;
       }
     } catch {
-      // Storage unavailable (private mode): leave existing layout state alone.
+      if (!prevCollapsed) {
+        setSidebarCollapsed(true, { persist: false });
+        collapsedTransiently = true;
+      }
     }
 
     let live = true;
@@ -128,6 +135,9 @@ export function SpatialBridge({ children }: { children: ReactNode }) {
 
     return () => {
       live = false;
+      if (collapsedTransiently) {
+        setSidebarCollapsed(prevCollapsed, { persist: false });
+      }
       if (hadClass || prevSpatial === "true") {
         if (prevSpatial !== undefined) root.dataset.spatial = prevSpatial;
         else delete root.dataset.spatial;

@@ -10,6 +10,8 @@ import com.pico.spatial.ui.foundation.dsl.WindowContainer
 import com.pico.spatial.ui.foundation.dsl.WindowContainerSize
 import com.pico.spatial.ui.foundation.dsl.WorldScale
 import com.pico.spatial.ui.platform.resize.ContainerResizeType
+import persona.core.contracts.SessionKey
+import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.ui.DetachedAgentWindow
 import persona.spacepro.ui.MainCockpitWindow
@@ -44,9 +46,17 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         worldScale = WorldScale.Dynamic,
         enableMaterialBackground = true,
     ) {
+        val windowMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)?.takeIf(String::isNotBlank)
+        val windowSessionId = bundle?.getString(PicoOsHooks.EXTRA_SESSION_ID)?.takeIf(String::isNotBlank)
+        val boundSessionKey = if (windowMachineId != null && windowSessionId != null) {
+            SessionKey(windowMachineId, windowSessionId)
+        } else {
+            null
+        }
         PicoTheme {
             DetachedAgentWindow(
                 controller = controller,
+                boundSessionKey = boundSessionKey,
                 modifier = Modifier.windowConstraints(minWidth = 840.dp, minHeight = 560.dp),
             )
         }
@@ -60,9 +70,11 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         worldScale = WorldScale.Dynamic,
         enableMaterialBackground = true,
     ) {
+        val boundMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)?.takeIf(String::isNotBlank)
         PicoTheme {
             RemoteScreenWindow(
                 controller = controller,
+                boundMachineId = boundMachineId,
                 modifier = Modifier.windowConstraints(minWidth = 880.dp, minHeight = 540.dp),
             )
         }

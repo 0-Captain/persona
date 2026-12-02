@@ -292,6 +292,8 @@ describe("SpatialBridge", () => {
     expect(document.documentElement.classList.contains("is-spatial")).toBe(true);
     expect(document.documentElement.dataset.spatial).toBe("true");
     expect(document.documentElement.dataset.spatialReady).toBe("true");
+    // Spatial rail collapse must remain transient and never leak into 2D browser localStorage.
+    expect(localStorage.getItem("persona.sidebarCollapsed")).toBeNull();
 
     act(() => root.unmount());
     expect(document.documentElement.classList.contains("is-spatial")).toBe(false);
@@ -407,9 +409,10 @@ describe("Spatial ergonomics tokens and SpatialCockpitDemo", () => {
       host.querySelector<HTMLButtonElement>('[data-spatial-popout="sess-spatial-ui"]')?.click();
     });
     await flushMicrotasks();
-    expect(openSpy).toHaveBeenCalled();
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(String(openSpy.mock.calls[0]?.[0])).toContain("?spatial=1&demo=1&popout=agent&agentId=sess-spatial-ui");
 
-    // Fleet tab -> pop out Remote Screen spatial window
+    // Fleet tab -> pop out offline Demo Remote Screen spatial window
     act(() => {
       host.querySelector<HTMLButtonElement>('[data-rail-dest="fleet"]')?.click();
     });
@@ -418,5 +421,24 @@ describe("Spatial ergonomics tokens and SpatialCockpitDemo", () => {
     });
     await flushMicrotasks();
     expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(String(openSpy.mock.calls[1]?.[0])).toContain("?spatial=1&demo=1&popout=screen&machineId=studio-workstation");
+  });
+
+  it("renders standalone offline demo pop-out agent and remote screen views from query params", () => {
+    window.history.replaceState(null, "", "/?spatial=1&demo=1&popout=agent&agentId=sess-webspatial-sdk");
+    act(() => {
+      root.render(createElement(SpatialCockpitDemo, { onExit: vi.fn() }));
+    });
+    expect(host.querySelector('[data-spatial-popout="agent"]')).not.toBeNull();
+    expect(host.textContent).toContain("WebSpatial 2.0 Ergonomics");
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    window.history.replaceState(null, "", "/?spatial=1&demo=1&popout=screen&machineId=laptop-dev");
+    act(() => {
+      root.render(createElement(SpatialCockpitDemo, { onExit: vi.fn() }));
+    });
+    expect(host.querySelector('[data-spatial-popout="screen"]')).not.toBeNull();
+    expect(host.textContent).toContain("Mobile Workstation");
   });
 });

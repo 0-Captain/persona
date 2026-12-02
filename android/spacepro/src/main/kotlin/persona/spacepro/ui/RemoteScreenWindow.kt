@@ -1,6 +1,8 @@
 package persona.spacepro.ui
 
 import android.annotation.SuppressLint
+import android.net.http.SslError
+import android.webkit.SslErrorHandler
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -47,10 +49,11 @@ import persona.spacepro.state.SpatialAppController
 @Composable
 fun RemoteScreenWindow(
     controller: SpatialAppController,
+    boundMachineId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val target = state.remoteScreenTarget
+    val target = boundMachineId?.let { state.remoteScreenTargets[it] } ?: state.remoteScreenTarget
     var reloadNonce by remember { mutableIntStateOf(0) }
 
     Column(
@@ -73,7 +76,7 @@ fun RemoteScreenWindow(
                 if (target != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                         Button(
-                            onClick = controller::toggleRemoteScreenViewOnly,
+                            onClick = { controller.toggleRemoteScreenViewOnly(target.machineId) },
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -122,20 +125,25 @@ fun RemoteScreenWindow(
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
             if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer, target.viewOnly, reloadNonce) {
+                val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
                     RfbProtocol.buildHubScreenUrl(
                         hubBaseUrl = hubUrl,
                         machineId = target.machineId,
                         machineName = target.machineName,
                         token = bearer,
-                        viewOnly = target.viewOnly,
                     )
                 }
-                HubRemoteScreenWebView(streamUrl = streamUrl, modifier = Modifier.fillMaxSize())
+                HubRemoteScreenWebView(
+                    streamUrl = streamUrl,
+                    viewOnly = target.viewOnly,
+                    hubFingerprint = target.hubFingerprint,
+                    reloadNonce = reloadNonce,
+                    modifier = Modifier.fillMaxSize(),
+                )
             } else {
                 DemoRemoteScreenCanvas(
                     target = target,
-                    onUpdateDirectVnc = controller::updateDirectVncAddress,
+                    onUpdateDirectVnc = { addr -> controller.updateDirectVncAddress(addr, target.machineId) },
                     onConnectDirectVnc = { reloadNonce++ },
                 )
             }
@@ -145,7 +153,14 @@ fun RemoteScreenWindow(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun HubRemoteScreenWebView(streamUrl: String, modifier: Modifier = Modifier) {
+private fun HubRemoteScreenWebView(
+    streamUrl: String,
+    viewOnly: Boolean,
+    hubFingerprint: String?,
+    reloadNonce: Int,
+    modifier: Modifier = Modifier,
+) {
+    val loadKey = "$streamUrl::$reloadNonce"
     AndroidView(
         modifier = modifier.clip(RoundedCornerShape(SpatialTokens.CardRadius)),
         factory = { context ->
@@ -153,16 +168,47 @@ private fun HubRemoteScreenWebView(streamUrl: String, modifier: Modifier = Modif
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
-                webViewClient = WebViewClient()
+                webViewClient = createPinnedHubWebViewClient(hubFingerprint = hubFingerprint, initialViewOnly = viewOnly)
+                tag = loadKey
                 loadUrl(streamUrl)
             }
         },
         update = { webView ->
-            if (webView.url != streamUrl) {
+            webView.webViewClient = createPinnedHubWebViewClient(hubFingerprint = hubFingerprint, initialViewOnly = viewOnly)
+            if (webView.tag != loadKey) {
+                webView.tag = loadKey
                 webView.loadUrl(streamUrl)
+            } else {
+                webView.evaluateJavascript(
+                    "window.personaScreen && window.personaScreen.setControl(${!viewOnly});",
+                    null,
+                )
             }
         },
     )
+}
+
+private fun createPinnedHubWebViewClient(
+    hubFingerprint: String?,
+    initialViewOnly: Boolean,
+): WebViewClient = object : WebViewClient() {
+    override fun onPageFinished(view: WebView, url: String?) {
+        super.onPageFinished(view, url)
+        view.evaluateJavascript(
+            "window.personaScreen && window.personaScreen.setControl(${!initialViewOnly});",
+            null,
+        )
+    }
+
+    override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+        val cert = error.certificate?.x509Certificate
+        val pinned = cert != null && RfbProtocol.matchesSpkiFingerprint(cert.publicKey.encoded, hubFingerprint)
+        if (pinned) {
+            handler.proceed()
+        } else {
+            handler.cancel()
+        }
+    }
 }
 
 @Composable
