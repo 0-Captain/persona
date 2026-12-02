@@ -109,8 +109,12 @@ func (target inboxScopeTarget) call(ctx context.Context, ps *extensions, method 
 	return raw, nil
 }
 
+func inboxScopeProviderID(owner string, item wire.InboxScopeItem) string {
+	return owner + "/" + item.ID.String()
+}
+
 func inboxScopeID(owner string, item wire.InboxScopeItem, scope string) string {
-	return owner + "/" + item.ID.String() + "/" + scope
+	return inboxScopeProviderID(owner, item) + "/" + scope
 }
 
 func inboxScopeTextOK(s string) bool {
@@ -139,26 +143,27 @@ func (target inboxScopeTarget) list(ctx context.Context, ps *extensions) ([]moda
 		seen[sc.ID] = true
 		out = append(out, modapi.InboxScope{
 			ID: inboxScopeID(target.owner, target.item, sc.ID), Name: strings.TrimSpace(sc.Name),
-			Provider: target.item.Name, Session: sc.Session,
+			Provider: target.item.Name, ProviderID: inboxScopeProviderID(target.owner, target.item), Session: sc.Session,
 		})
 	}
 	return out, nil
 }
 
 // InboxScopes lists every enabled provider's scopes, asked together under one deadline. A provider that fails or
-// answers something that does not hold is left out; the others still list.
-func (h *Manager) InboxScopes(ctx context.Context) []modapi.InboxScope {
+// answers something that does not hold is named in the second result; the others still list.
+func (h *Manager) InboxScopes(ctx context.Context) ([]modapi.InboxScope, []modapi.InboxScopeProvider) {
 	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil || ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	ps := h.extensions
 	targets := ps.inboxScopeTargets()
 	if len(targets) == 0 {
-		return nil
+		return nil, nil
 	}
 	readCtx, cancel := context.WithTimeout(ctx, inboxScopeWithin)
 	defer cancel()
 	answers := make([][]modapi.InboxScope, len(targets))
+	failed := make([]bool, len(targets))
 	var reads sync.WaitGroup
 	for i, target := range targets {
 		reads.Go(func() {
@@ -166,6 +171,7 @@ func (h *Manager) InboxScopes(ctx context.Context) []modapi.InboxScope {
 			if err != nil {
 				// An answer may name private sessions. Log only its source.
 				ps.logf("extension %s: inbox scopes of %s unavailable", target.owner, target.item.ID)
+				failed[i] = true
 				return
 			}
 			answers[i] = scopes
@@ -173,10 +179,17 @@ func (h *Manager) InboxScopes(ctx context.Context) []modapi.InboxScope {
 	}
 	reads.Wait()
 	var out []modapi.InboxScope
-	for _, scopes := range answers {
+	var unavailable []modapi.InboxScopeProvider
+	for i, scopes := range answers {
+		if failed[i] {
+			unavailable = append(unavailable, modapi.InboxScopeProvider{
+				ProviderID: inboxScopeProviderID(targets[i].owner, targets[i].item), Provider: targets[i].item.Name,
+			})
+			continue
+		}
 		out = append(out, scopes...)
 	}
-	return out
+	return out, unavailable
 }
 
 // InboxScopeChannels asks the scope's provider what it covers now. modapi.ErrInboxScopeUnknown when no enabled

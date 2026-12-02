@@ -33,7 +33,7 @@ type inboxScopeAnswer struct {
 type inboxScopeCache struct {
 	mu       sync.Mutex
 	listAt   time.Time
-	list     []modapi.InboxScope
+	list     inboxScopeList
 	channels map[string]inboxScopeKept
 }
 
@@ -47,11 +47,19 @@ func (s *Service) inboxScopeSource() modapi.InboxScopeSource {
 	return source
 }
 
-// inboxScopes is every provider's scopes, read at most once in inboxScopeEvery. Never nil.
-func (s *Service) inboxScopes(ctx context.Context) []modapi.InboxScope {
+// inboxScopeList is GET /api/v1/inbox/scopes' answer: the scopes offered, and the providers that could not be asked
+// now (a scope of theirs the user picked is not gone).
+type inboxScopeList struct {
+	Scopes      []modapi.InboxScope         `json:"scopes"`
+	Unavailable []modapi.InboxScopeProvider `json:"unavailable,omitempty"`
+}
+
+// inboxScopes is every provider's scopes, read at most once in inboxScopeEvery; a read with a provider that could
+// not be asked is not kept. Its Scopes are never nil.
+func (s *Service) inboxScopes(ctx context.Context) inboxScopeList {
 	source := s.inboxScopeSource()
 	if source == nil {
-		return []modapi.InboxScope{}
+		return inboxScopeList{Scopes: []modapi.InboxScope{}}
 	}
 	c := &s.inboxScope
 	c.mu.Lock()
@@ -60,13 +68,16 @@ func (s *Service) inboxScopes(ctx context.Context) []modapi.InboxScope {
 		return c.list
 	}
 	c.mu.Unlock()
-	list := source.InboxScopes(ctx)
-	if list == nil {
-		list = []modapi.InboxScope{}
+	scopes, unavailable := source.InboxScopes(ctx)
+	if scopes == nil {
+		scopes = []modapi.InboxScope{}
 	}
-	c.mu.Lock()
-	c.list, c.listAt = list, time.Now()
-	c.mu.Unlock()
+	list := inboxScopeList{Scopes: scopes, Unavailable: unavailable}
+	if len(unavailable) == 0 {
+		c.mu.Lock()
+		c.list, c.listAt = list, time.Now()
+		c.mu.Unlock()
+	}
 	return list
 }
 
@@ -162,6 +173,6 @@ func (s *Service) writeInboxScoped(ctx context.Context, w http.ResponseWriter, a
 // inboxScopeRoutes: GET /api/v1/inbox/scopes lists what the apps' scope switcher offers; none, no switcher.
 func (s *Service) inboxScopeRoutes() {
 	s.handle("GET /api/v1/inbox/scopes", func(w http.ResponseWriter, r *http.Request) {
-		apierr.WriteJSON(w, map[string]any{"scopes": s.inboxScopes(r.Context())})
+		apierr.WriteJSON(w, s.inboxScopes(r.Context()))
 	})
 }

@@ -24,7 +24,12 @@ type fakeScopeExtensions struct {
 
 func (f fakeScopeExtensions) ConnectorTool(string) bool { return false }
 
-func (f fakeScopeExtensions) InboxScopes(context.Context) []modapi.InboxScope { return f.scopes }
+func (f fakeScopeExtensions) InboxScopes(context.Context) ([]modapi.InboxScope, []modapi.InboxScopeProvider) {
+	if *f.down {
+		return nil, []modapi.InboxScopeProvider{{ProviderID: "ext/agents", Provider: "Agents"}}
+	}
+	return f.scopes, nil
+}
 
 func (f fakeScopeExtensions) InboxScopeChannels(_ context.Context, id string) (modapi.InboxScope, []modapi.InboxScopeChannel, error) {
 	*f.asked++
@@ -141,15 +146,19 @@ func TestInboxScopedList(t *testing.T) {
 
 	const id = "ext/agents/agent:reviewer"
 	down, asked := false, 0
-	scope := modapi.InboxScope{ID: id, Name: "Reviewer", Provider: "Agents"}
+	scope := modapi.InboxScope{ID: id, Name: "Reviewer", Provider: "Agents", ProviderID: "ext/agents"}
 	h.ext = fakeScopeExtensions{ExtensionTools: h.ext, scopes: []modapi.InboxScope{scope},
 		channels: map[string][]modapi.InboxScopeChannel{id: {{Source: "example", ID: "room-1"}}}, down: &down, asked: &asked}
 	mux := h.routes()
 
 	code, out := inboxCall(t, mux, "GET", "/api/v1/inbox/scopes", "")
 	scopes, _ := out["scopes"].([]any)
-	if code != 200 || len(scopes) != 1 || scopes[0].(map[string]any)["id"] != id || scopes[0].(map[string]any)["provider"] != "Agents" {
+	if code != 200 || len(scopes) != 1 || scopes[0].(map[string]any)["id"] != id || scopes[0].(map[string]any)["provider"] != "Agents" ||
+		scopes[0].(map[string]any)["provider_id"] != "ext/agents" {
 		t.Fatalf("scopes: %d %v", code, out)
+	}
+	if _, has := out["unavailable"]; has {
+		t.Fatalf("every provider answered, yet one is unavailable: %v", out)
 	}
 
 	threads := func(out map[string]any) []string {
@@ -203,7 +212,19 @@ func TestInboxScopedList(t *testing.T) {
 	if code != 503 || out["code"] != assistantwire.CodeInboxScopeUnavailable || out["items"] != nil {
 		t.Fatalf("provider down: %d %v", code, out)
 	}
+	// The scope list names the provider that could not be asked, and that read is not kept either.
+	h.inboxScope.mu.Lock()
+	h.inboxScope.listAt = time.Time{}
+	h.inboxScope.mu.Unlock()
+	code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/scopes", "")
+	gone, _ := out["unavailable"].([]any)
+	if scopes, _ := out["scopes"].([]any); code != 200 || len(scopes) != 0 || len(gone) != 1 || gone[0].(map[string]any)["provider_id"] != "ext/agents" {
+		t.Fatalf("scopes with the provider down: %d %v", code, out)
+	}
 	down = false
+	if code, out = inboxCall(t, mux, "GET", "/api/v1/inbox/scopes", ""); code != 200 || len(out["scopes"].([]any)) != 1 || out["unavailable"] != nil {
+		t.Fatalf("scopes after the provider came back: %d %v", code, out)
+	}
 	if code, out = inboxCall(t, mux, "GET", scoped, ""); code != 200 || len(threads(out)) != 1 {
 		t.Fatalf("after the provider came back: %d %v", code, out)
 	}

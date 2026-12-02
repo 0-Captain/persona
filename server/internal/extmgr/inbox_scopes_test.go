@@ -72,10 +72,10 @@ func installInboxScopesForTest(t *testing.T, h *Manager, id string) string {
 func TestInboxScopes(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	logPath := installInboxScopesForTest(t, h, "router")
-	want := modapi.InboxScope{ID: "router/agents/reviewer", Name: "Reviewer", Provider: "Agents",
+	want := modapi.InboxScope{ID: "router/agents/reviewer", Name: "Reviewer", Provider: "Agents", ProviderID: "router/agents",
 		Session: &wire.InboxScopeSession{MachineID: "m1", SessionID: "s1"}}
-	if got := h.InboxScopes(t.Context()); !reflect.DeepEqual(got, []modapi.InboxScope{want}) {
-		t.Fatalf("scopes: %+v", got)
+	if got, unavailable := h.InboxScopes(t.Context()); !reflect.DeepEqual(got, []modapi.InboxScope{want}) || len(unavailable) != 0 {
+		t.Fatalf("scopes: %+v, unavailable %+v", got, unavailable)
 	}
 	scope, channels, err := h.InboxScopeChannels(t.Context(), want.ID)
 	if err != nil || !reflect.DeepEqual(scope, want) ||
@@ -97,7 +97,7 @@ func TestInboxScopes(t *testing.T) {
 		}
 	}
 	code, body := call(t, h.routes(), "PUT", "/api/v1/extensions/router/-/contributions/inbox_scopes/agents", h.cfg.Token, `{"enabled":false}`)
-	if code != 200 || len(h.InboxScopes(t.Context())) != 0 {
+	if got, unavailable := h.InboxScopes(t.Context()); code != 200 || len(got) != 0 || len(unavailable) != 0 {
 		t.Fatalf("switching off: %d %v", code, body)
 	}
 	if _, _, err := h.InboxScopeChannels(t.Context(), want.ID); !errors.Is(err, modapi.ErrInboxScopeUnknown) {
@@ -113,9 +113,13 @@ func TestInboxScopesUnavailable(t *testing.T) {
 	installInboxScopesForTest(t, h, "slow")
 	installInboxScopesForTest(t, h, "bad")
 	start := time.Now()
-	got := h.InboxScopes(t.Context())
+	got, unavailable := h.InboxScopes(t.Context())
 	if elapsed := time.Since(start); elapsed > 4*time.Second || len(got) != 1 || got[0].ID != "router/agents/reviewer" {
 		t.Fatalf("got %+v in %v", got, elapsed)
+	}
+	want := []modapi.InboxScopeProvider{{ProviderID: "bad/agents", Provider: "Agents"}, {ProviderID: "slow/agents", Provider: "Agents"}}
+	if !reflect.DeepEqual(unavailable, want) {
+		t.Fatalf("unavailable providers: %+v", unavailable)
 	}
 	for _, id := range []string{"slow/agents/reviewer", "bad/agents/reviewer"} {
 		if _, _, err := h.InboxScopeChannels(t.Context(), id); err == nil || errors.Is(err, modapi.ErrInboxScopeUnknown) {

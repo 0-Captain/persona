@@ -1193,7 +1193,8 @@ new control and its list is the same bytes as before.
   their source's group as By source draws them.
 - **Scopes**: an extension contributes `inbox_scopes` (`docs/extensions/extensions.md`, "Inbox scopes") and offers named
   sets of channels, such as what one Agent handles. `GET /api/v1/inbox/scopes` lists them (`{scopes: [{id, name, provider,
-  session?}]}`; `id` is opaque, `provider` the contribution's name, `session` the Agent session a scope stands for), and
+  provider_id, session?}], unavailable?: [{provider_id, provider}]}`; `id` is opaque, `provider` the contribution's name,
+  `provider_id` what tells two providers of one name apart, `session` the Agent session a scope stands for), and
   `GET /api/v1/inbox?scope=<id>` answers the list narrowed to the scope, with `scope: {id, name, channels}` beside it.
   No scopes, or an older hub's 404, means no switcher.
 - **The filter is the server's** (`server/internal/assistant/inbox_scope.go`). The provider says which channels a scope
@@ -1202,12 +1203,17 @@ new control and its list is the same bytes as before.
 - **Failure is explicit** (principle 7). A scope nobody offers any more is `404 not_found`: the apps go back to
   everything and read the scopes again. A provider that is off, restarting or slower than 2 seconds is
   `503 scope_unavailable` with no list: the apps keep the rows they show and offer Retry and everything. Neither is ever
-  answered as an empty or an unfiltered list. A provider that fails is left out of `/inbox/scopes`; the others still list.
+  answered as an empty or an unfiltered list. A provider that fails is named under `unavailable` in `/inbox/scopes` and the others still list, so the apps keep a
+  picked scope of its rather than take it for gone; only the scoped list's 404 says a scope is gone.
 - **Kept briefly**: the scopes and each asked scope's channels are kept 15 seconds, so a list polled every few seconds
   asks the provider once in that time. A failure is not kept.
 - **What is not scoped**: `?since` (a scoped list is always whole and carries no cursor), Done's history and day counts,
   folders, bulk actions and the sidebar's count. With several managers the scopes are the default manager's (or the one
-  the request names), and each manager filters its own items: one that does not know the scope is left out of the merge.
+  the request names) and a scope's id is that manager's own, so with several the apps name the manager on both requests.
+  A request that names none is merged as the list always is: a manager that does not know the scope is left out. A
+  manager from before scopes ignores `?scope` and answers the whole list without `scope`: the apps take that as "cannot
+  scope" and show everything. Waiting-Agent rows are the apps' own, not list items: under a scope with a `session` they
+  show that session's and no others. `triage` in a scoped answer is the whole Inbox's.
 - Tests: `server/internal/assistant/inbox_scope_test.go`, `server/internal/extmgr/inbox_scopes_test.go`,
   `server/internal/connectorwire/inbox_channel_test.go`.
 
