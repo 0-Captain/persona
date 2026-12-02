@@ -5,7 +5,6 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState, Component, type ErrorInfo, type ReactNode } from "react";
-import { SpatialSurface } from "../SpatialSurface";
 import { assistantEntries } from "../../lib/assistant-entries";
 import {  type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
@@ -701,7 +700,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     // shrinks with the dock (ChatView's DOCK_MAX): an open tray gives up its height and scrolls inside, instead of
     // standing taller than the dock and leaving its bottom (a card's answer row) and the entries under the composer;
     // closed it is the capsules alone, which never give way to the cards over them (#10347, #11794)
-    <SpatialSurface as="div" surfaceRef={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !showPager ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
+    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !showPager ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
       {decisionPanel}
       {tray && (
         <Suspense fallback={<Loading />}>
@@ -753,7 +752,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
         })}
       </div>
       {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
-    </SpatialSurface>
+    </div>
   );
 });
 

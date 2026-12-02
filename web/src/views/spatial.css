@@ -56,6 +56,12 @@
 }
 
 /* ── Live Persona shell spatial ergonomics upgrades ──────────────────────────────────────────────────────── */
+:is(html.is-spatial, html[data-spatial="true"]) :is([data-sidebar-root], [data-side-panel]) {
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  backdrop-filter: blur(28px) saturate(140%);
+  border-radius: var(--sp-radius-card);
+}
+
 :is(html.is-spatial, html[data-spatial="true"]) [data-sidebar-rail] {
   gap: var(--sp-gap-min);
   padding-block: var(--sp-gap-min);

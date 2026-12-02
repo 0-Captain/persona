@@ -43,7 +43,6 @@ import {
 } from "./spatial";
 import { resetSpatialBridgeForTest, SpatialBridge, SpatialShell } from "../views/SpatialBridge";
 import { SpatialCockpitDemo } from "../views/SpatialCockpitDemo";
-import { SpatialSurface } from "../views/SpatialSurface";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -443,23 +442,17 @@ describe("Spatial ergonomics tokens and SpatialCockpitDemo", () => {
     expect(host.textContent).toContain("Mobile Workstation");
   });
 
-  it("SpatialSurface renders plain semantic HTML in 2D and lazily mounts SpatialSurfaceInner in spatial mode", async () => {
-    setSpatialDocumentState(false);
-    window.history.replaceState(null, "", "/");
-    act(() => {
-      root.render(createElement(SpatialSurface, { as: "aside", "data-sidebar-root": true }, "2D sidebar"));
-    });
-    const aside2d = host.querySelector("aside[data-sidebar-root]");
-    expect(aside2d?.textContent).toBe("2D sidebar");
-    expect(aside2d?.hasAttribute("enable-xr")).toBe(false);
-
-    setSpatialDocumentState(true, true);
-    act(() => {
-      root.render(createElement(SpatialSurface, { as: "aside", "data-sidebar-root": true }, "XR sidebar"));
-    });
-    await flushMicrotasks();
-    await flushMicrotasks();
-    const asideXr = host.querySelector("aside[data-sidebar-root]");
-    expect(asideXr?.textContent).toBe("XR sidebar");
+  it("keeps signed-in stateful panels free of enable-xr double-mount wrappers", () => {
+    const statefulPanels = [
+      "../views/Sidebar.tsx",
+      "../views/SidebarRail.tsx",
+      "../views/SidePanel.tsx",
+      "../views/assistant/Tasks.tsx",
+    ];
+    for (const rel of statefulPanels) {
+      const src = readFileSync(join(__dirname, rel), "utf8");
+      expect(src).not.toContain("enable-xr");
+      expect(src).not.toContain("SpatialSurface");
+    }
   });
 });

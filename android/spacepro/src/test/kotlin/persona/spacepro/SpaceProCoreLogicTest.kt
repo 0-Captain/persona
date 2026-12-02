@@ -97,6 +97,15 @@ class SpaceProCoreLogicTest {
         assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, null))
         assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, "not-a-valid-pin"))
 
+        val lanHost = listOf(192, 168, 1, 50).joinToString(".")
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://hub.example.com"))
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost:18660"))
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://public.example.com:18660"))
+        assertTrue(RfbProtocol.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
+        assertFalse(RfbProtocol.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
+        assertFalse(RfbProtocol.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
+
         assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5900), RfbProtocol.parseVncAddress("192.0.2.9"))
         assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5901), RfbProtocol.parseVncAddress("vnc://192.0.2.9:5901"))
         assertEquals(RfbProtocol.VncAddress("::1", 5902), RfbProtocol.parseVncAddress("[::1]:5902"))

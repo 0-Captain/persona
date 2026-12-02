@@ -3,6 +3,7 @@ package persona.spacepro.ui
 import android.annotation.SuppressLint
 import android.net.http.SslError
 import android.webkit.SslErrorHandler
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -138,22 +139,35 @@ fun RemoteScreenWindow(
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
             if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                val requiresSpkiPreflight = !target.systemTrusted &&
-                    !target.hubFingerprint.isNullOrBlank() &&
+                val allowedUrl = RfbProtocol.isAllowedHubScreenUrl(hubUrl)
+                val expectedPin = target.hubFingerprint?.takeIf(String::isNotBlank)
+                val requiresSpkiPreflight = allowedUrl &&
+                    !target.systemTrusted &&
+                    expectedPin != null &&
                     hubUrl.startsWith("https://", ignoreCase = true)
 
-                var pinState by remember(hubUrl, target.hubFingerprint, target.systemTrusted, reloadNonce) {
-                    mutableStateOf(if (requiresSpkiPreflight) PinPreflightState.Checking else PinPreflightState.Verified)
+                var pinState by remember(hubUrl, expectedPin, target.systemTrusted, reloadNonce) {
+                    mutableStateOf(
+                        when {
+                            !allowedUrl -> PinPreflightState.Failed
+                            requiresSpkiPreflight -> PinPreflightState.Checking
+                            else -> PinPreflightState.Verified
+                        },
+                    )
                 }
 
-                LaunchedEffect(hubUrl, target.hubFingerprint, target.systemTrusted, reloadNonce) {
-                    if (!requiresSpkiPreflight) {
+                LaunchedEffect(hubUrl, expectedPin, target.systemTrusted, reloadNonce) {
+                    if (!allowedUrl) {
+                        pinState = PinPreflightState.Failed
+                        return@LaunchedEffect
+                    }
+                    if (!requiresSpkiPreflight || expectedPin == null) {
                         pinState = PinPreflightState.Verified
                         return@LaunchedEffect
                     }
                     pinState = PinPreflightState.Checking
                     val ok = withContext(Dispatchers.IO) {
-                        RfbProtocol.verifyPinnedHubTls(hubUrl, target.hubFingerprint!!)
+                        RfbProtocol.verifyPinnedHubTls(hubUrl, expectedPin)
                     }
                     pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
                 }
@@ -199,9 +213,10 @@ fun RemoteScreenWindow(
                             )
                         }
                         HubRemoteScreenWebView(
+                            allowedHubUrl = hubUrl,
                             streamUrl = streamUrl,
                             viewOnly = target.viewOnly,
-                            hubFingerprint = target.hubFingerprint,
+                            hubFingerprint = expectedPin,
                             reloadNonce = reloadNonce,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -217,6 +232,7 @@ fun RemoteScreenWindow(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun HubRemoteScreenWebView(
+    allowedHubUrl: String,
     streamUrl: String,
     viewOnly: Boolean,
     hubFingerprint: String?,
@@ -231,13 +247,21 @@ private fun HubRemoteScreenWebView(
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
-                webViewClient = createPinnedHubWebViewClient(hubFingerprint = hubFingerprint, initialViewOnly = viewOnly)
+                webViewClient = createPinnedHubWebViewClient(
+                    allowedHubUrl = allowedHubUrl,
+                    hubFingerprint = hubFingerprint,
+                    initialViewOnly = viewOnly,
+                )
                 tag = loadKey
                 loadUrl(streamUrl)
             }
         },
         update = { webView ->
-            webView.webViewClient = createPinnedHubWebViewClient(hubFingerprint = hubFingerprint, initialViewOnly = viewOnly)
+            webView.webViewClient = createPinnedHubWebViewClient(
+                allowedHubUrl = allowedHubUrl,
+                hubFingerprint = hubFingerprint,
+                initialViewOnly = viewOnly,
+            )
             if (webView.tag != loadKey) {
                 webView.tag = loadKey
                 webView.loadUrl(streamUrl)
@@ -257,9 +281,16 @@ private fun HubRemoteScreenWebView(
 }
 
 private fun createPinnedHubWebViewClient(
+    allowedHubUrl: String,
     hubFingerprint: String?,
     initialViewOnly: Boolean,
 ): WebViewClient = object : WebViewClient() {
+    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+        val targetUrl = request.url?.toString()
+        // Block cross-origin navigations or redirects so `#token=` never escapes the paired hub origin.
+        return !RfbProtocol.isSameHubOrigin(targetUrl, allowedHubUrl)
+    }
+
     override fun onPageFinished(view: WebView, url: String?) {
         super.onPageFinished(view, url)
         view.evaluateJavascript(

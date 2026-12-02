@@ -1,5 +1,6 @@
 package persona.spacepro.remote
 
+import persona.spacepro.pairing.PairingInputParser
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLEncoder
@@ -121,6 +122,34 @@ object RfbProtocol {
         }
         val bracketed = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
         return "$bracketed:$port"
+    }
+
+    /**
+     * Allows HTTPS origins and private/loopback LAN/Tailscale HTTP origins only; rejects cleartext
+     * public HTTP URLs before a WebView can transmit authenticated `#token=` fragments.
+     */
+    fun isAllowedHubScreenUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
+        return when (scheme) {
+            "https" -> true
+            "http" -> PairingInputParser.isPrivateOrLoopbackHost(host)
+            else -> false
+        }
+    }
+
+    /** Restricts WebView navigations strictly to the same scheme + host:port origin as [allowedHubUrl]. */
+    fun isSameHubOrigin(candidateUrl: String?, allowedHubUrl: String): Boolean {
+        val candidate = candidateUrl?.trim()?.takeIf(String::isNotEmpty) ?: return false
+        val candUri = runCatching { URI(candidate) }.getOrNull() ?: return false
+        val allowedUri = runCatching { URI(allowedHubUrl.trim()) }.getOrNull() ?: return false
+        val candScheme = candUri.scheme?.lowercase() ?: return false
+        val allowedScheme = allowedUri.scheme?.lowercase() ?: return false
+        if (candScheme != allowedScheme) return false
+        val candOrigin = originKey(candidate) ?: return false
+        val allowedOrigin = originKey(allowedHubUrl) ?: return false
+        return candOrigin == allowedOrigin
     }
 
     private fun isIpLiteral(host: String): Boolean =
