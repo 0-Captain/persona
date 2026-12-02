@@ -530,7 +530,9 @@ receives `origin: "inbox"`, a one-time `origin_token` and `inbox_policy {deny_re
 force_command_ask}`, the same policy the built-in companion gets. Before it loads tools into a new or restarted worker
 it must call `session.attest_origin {session_id, origin, origin_token, worker_pid}` (the SDK's `attestOrigin`), where
 `worker_pid` strictly descends from the runtime's own process and is the process that runs the conversation's tools,
-not a stand-in; otherwise the node closes the session. A conversation that changes between ordinary and Inbox use is
+not a stand-in. The node checks this when the session starts and when a conversation becomes an Inbox one, and closes
+the session otherwise; a worker the runtime replaces on its own in between (a crash, an idle restart) is not checked by
+the node, so keeping one attested worker for the conversation's turns is the runtime's responsibility. A conversation that changes between ordinary and Inbox use is
 sent `restart_worker: true` (with `origin: "inbox"` and a new `origin_token` when it becomes an Inbox one, with
 `origin: ""` when it stops being one): replace the worker, and attest the new one before it loads tools when the
 origin is `inbox`, or the node closes the session. It must not

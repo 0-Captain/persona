@@ -603,7 +603,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		isInbox := n.assistantOrigin(p.SessionID) == originInbox
 		if isInbox && (p.PermissionMode == "auto" || p.PermissionMode == proto.ModePlan) {
-			return nil, fmt.Errorf("Antigravity Inbox does not support %s mode", p.PermissionMode), true
+			return nil, fmt.Errorf("Inbox conversations do not support %s mode", p.PermissionMode), true
 		}
 		modeParams := map[string]any{"session_id": p.SessionID, "permission_mode": p.PermissionMode, "effort": p.Effort, "model": p.Model}
 		if orch := p.Orchestrator.Normalized(); orch != nil {
