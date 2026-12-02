@@ -76,6 +76,9 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	if h.extensions != nil {
+		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
+	}
 	h.pageDropExtension("")
 	h.stopExtensions()
 	h.pageStopDelivery()
@@ -344,7 +347,15 @@ func (h *Manager) Hello(res json.RawMessage) {
 		return
 	}
 	was := h.isMember()
+	var before []string
+	if old := h.hello.Load(); old != nil {
+		before = old.Assistant.Machines
+	}
 	h.hello.Store(&hl)
+	if !slices.Equal(before, hl.Assistant.Machines) && h.extensions != nil {
+		// A computer just confirmed gets the skills for its Agents (agent_skills.go); the others' sets did not change.
+		go h.syncAgentSkillsEverywhere(h.extensions.runtimeContext(nil))
+	}
 	h.isMemberNow.Store(hl.Assistant.Standby)
 	if was != hl.Assistant.Standby && h.extensions != nil {
 		go h.extensions.roleChanged(h.extensions.runtimeContext(nil)) // a member's center runs what runs once (mesh_group.go)
