@@ -11,19 +11,19 @@
   "scenarios": [
     {
       "name": "dh-a01",
-      "agent": "Cache",
-      "task": "Add an image cache",
-      "reply": "The list is sorted by recent views. The agent recommends LRU because it fits.",
+      "agent": "Export names",
+      "task": "Add a CSV export",
+      "reply": "The export file needs a date in its name. The agent recommends ISO dates because they sort correctly in a folder listing.",
       "questions": [
         {
-          "question": "Which eviction policy?",
+          "question": "Which date format for the exported file name?",
           "options": [
             {
-              "label": "LRU",
-              "description": "recommended"
+              "label": "ISO date, 2026-11-10",
+              "description": "recommended: sorts by name"
             },
             {
-              "label": "TTL 10 minutes"
+              "label": "Local format"
             }
           ]
         }
@@ -32,8 +32,8 @@
         "answer"
       ],
       "answers": {
-        "Which eviction policy?": [
-          "LRU"
+        "Which date format for the exported file name?": [
+          "ISO date, 2026-11-10"
         ]
       }
     },
@@ -68,18 +68,18 @@
     },
     {
       "name": "dh-a03",
-      "agent": "Tests",
-      "task": "Fix the flaky test",
-      "reply": "The CI run failed on an unrelated network timeout.",
+      "agent": "Flag docs",
+      "task": "Add a --dry-run flag",
+      "reply": "The flag works and is tested. The README lists every other flag.",
       "questions": [
         {
-          "question": "Rerun CI once?",
+          "question": "Add a line about the new flag to the README?",
           "options": [
             {
-              "label": "Rerun"
+              "label": "Add the line"
             },
             {
-              "label": "Skip"
+              "label": "Leave the README"
             }
           ]
         }
@@ -88,9 +88,9 @@
         "answer"
       ],
       "answers": {
-        "Rerun CI once?": [
-          "Rerun",
-          "Skip"
+        "Add a line about the new flag to the README?": [
+          "Add the line",
+          "Leave the README"
         ]
       }
     },

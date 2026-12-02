@@ -107,6 +107,7 @@
       "context": [
         "Low-distraction mode is on."
       ],
+      "quiet_mode": true,
       "task_run": {
         "Label": "Library hold",
         "Interval": true,
