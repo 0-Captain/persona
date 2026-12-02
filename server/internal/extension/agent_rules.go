@@ -25,14 +25,15 @@ func init() {
 		if err := strict(raw, &it); err != nil {
 			return "", err
 		}
-		if !idPattern.MatchString(it.ID) {
-			return it.ID, fmt.Errorf("agent_rules id %q: a-z0-9_-", it.ID)
+		id := it.ID.String()
+		if !idPattern.MatchString(id) {
+			return id, fmt.Errorf("agent_rules id %q: a-z0-9_-", id)
 		}
 		if !shortText(it.Name, AgentRulesNameMost) {
-			return it.ID, fmt.Errorf("agent_rules %s: a name of 1 to %d characters, not only spaces, no control characters", it.ID,
+			return id, fmt.Errorf("agent_rules %s: a name of 1 to %d characters, not only spaces, no control characters", id,
 				AgentRulesNameMost)
 		}
-		return it.ID, nil
+		return id, nil
 	}}
 	catalogItemTypes["agent_rules"] = reflect.TypeFor[AgentRulesItem]()
 }

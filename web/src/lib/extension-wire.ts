@@ -819,13 +819,22 @@ export type DiskOffloadKind = "file" | "dir" | "app" | (string & {});
 export const DISK_OFFLOAD_KINDS = ["file", "dir", "app"] as const;
 
 /**
+ * Identifies one agent_rules contribution within its extension.
+ */
+export type AgentRulesContributionID = string & { readonly __brand: "AgentRulesContributionID" };
+/** A AgentRulesContributionID from its raw string. */
+export function agentRulesContributionID(raw: string): AgentRulesContributionID {
+  return raw as AgentRulesContributionID;
+}
+
+/**
  * Rules for a new task Agent, asked by the manager when it starts one (agent_rules.for_start;
  * agent_rules.schema.json) with the Agent's agent type, launcher, model, directory and computer; a non-empty answer
  * goes in with the task's other framework rules. Needs the program to speak the protocol. Being asked about every new
  * Agent and adding to its instructions is agreed to like a permission (in the permission digest).
  */
 export interface AgentRulesItem {
-  id: string;
+  id: AgentRulesContributionID;
   /**
    * What the install page and the extension's contributions call the rules (Validated rules). Not only spaces, no
    * control characters.

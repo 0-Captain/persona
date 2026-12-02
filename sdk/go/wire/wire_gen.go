@@ -798,12 +798,18 @@ const (
 // DiskOffloadKinds are the values of DiskOffloadKind, in order.
 var DiskOffloadKinds = []string{"file", "dir", "app"}
 
+// AgentRulesContributionID: identifies one agent_rules contribution within its extension.
+type AgentRulesContributionID string
+
+// String returns the ID as it is on the wire.
+func (v AgentRulesContributionID) String() string { return string(v) }
+
 // AgentRulesItem: rules for a new task Agent, asked by the manager when it starts one (agent_rules.for_start;
 // agent_rules.schema.json) with the Agent's agent type, launcher, model, directory and computer; a non-empty answer
 // goes in with the task's other framework rules. Needs the program to speak the protocol. Being asked about every new
 // Agent and adding to its instructions is agreed to like a permission (in the permission digest).
 type AgentRulesItem struct {
-	ID string `json:"id"`
+	ID AgentRulesContributionID `json:"id"`
 	// What the install page and the extension's contributions call the rules (Validated rules). Not only spaces, no
 	// control characters.
 	Name string `json:"name"`
@@ -9375,7 +9381,7 @@ type RoutineFactsResult struct {
 // nothing the manager can see; the program may record that it was asked.
 type AgentRulesForStartParams struct {
 	// The agent_rules item's id.
-	Contribution string `json:"contribution"`
+	Contribution AgentRulesContributionID `json:"contribution"`
 	// The agent type the resolved launcher starts (claude, codex, agy, pi, opencode, or a runtime's own type).
 	Agent string `json:"agent"`
 	// The launcher's name on that computer.

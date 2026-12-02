@@ -12,7 +12,7 @@
       "description": "agent_rules.for_start: the rules for one new task Agent. Read-only: answering changes nothing the manager can see; the program may record that it was asked.",
       "type": "object",
       "properties": {
-        "contribution": {"$ref": "manifest.schema.json#/$defs/ID", "description": "The agent_rules item's id."},
+        "contribution": {"$ref": "manifest.schema.json#/$defs/AgentRulesContributionID", "description": "The agent_rules item's id."},
         "agent": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z][a-z0-9_-]{0,31}$", "description": "The agent type the resolved launcher starts (claude, codex, agy, pi, opencode, or a runtime's own type)."},
         "launcher": {"type": "string", "maxLength": 128, "description": "The launcher's name on that computer."},
         "model": {"type": "string", "maxLength": 256, "description": "The model id the Agent starts on, as the start names it (it may carry a context-window suffix such as [1m]); empty when the start uses the launcher's own default and the manager cannot tell which model that is."},

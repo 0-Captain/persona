@@ -38,6 +38,9 @@ func TestExtensionCallsWire(t *testing.T) {
 	checkMethodWire[wire.MemoryEntriesParams, json.RawMessage](t, extwire.MemoryEntriesMethod, "memory.entries",
 		`{"contribution":"library","limit":200,"after":"example-cursor"}`,
 		`{"entries":[],"tagged":true,"has_more":true,"after":"next-page","standing_bytes":4096}`)
+	checkMethodWire[wire.AgentRulesForStartParams, json.RawMessage](t, extwire.AgentRulesForStartMethod, "agent_rules.for_start",
+		`{"contribution":"rules","agent":"claude","launcher":"claude","model":"example-model","cwd":"/code/example","machine":"example-machine"}`,
+		`{"text":"Run the tests before you finish.","rev":"r1"}`)
 	checkMethodWire[buswire.None, wire.AuthStatus](t, extwire.AuthStatusMethod, "auth.status",
 		`{}`, `{"state":"signed_in","account":"me@example.com","message":"Signed in","expires_at":"2030-01-02T03:04:05Z"}`)
 	checkMethodWire[wire.AuthStepParams, wire.AuthPrompt](t, extwire.AuthStepMethod, "auth.step",

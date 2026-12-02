@@ -23,7 +23,7 @@ import (
 func serveAgentRulesExtensionForTest() {
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: "qa-rules", Version: "1.0.0",
 		Namespaces: map[string]pserve.Handler{
-			"agent_rules": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+			"agent_rules": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 				if method != "for_start" {
 					return nil, pserve.UnknownMethod(method)
 				}
@@ -32,8 +32,12 @@ func serveAgentRulesExtensionForTest() {
 				switch p.Model {
 				case "":
 					return wire.AgentRulesForStartResult{}, nil
-				case "slow-model":
-					time.Sleep(3 * time.Second)
+				case "slow-model": // answers only past the start's bound, or not at all once the call is given up
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(3 * time.Second):
+					}
 				}
 				return wire.AgentRulesForStartResult{Text: fmt.Sprintf("qa rules for %s %s %s in %s on %s", p.Contribution, p.Agent, p.Model,
 					p.Cwd, p.Machine), Rev: "rev-1"}, nil

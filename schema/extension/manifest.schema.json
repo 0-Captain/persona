@@ -782,12 +782,18 @@
       "type": "string",
       "enum": ["file", "dir", "app"]
     },
+    "AgentRulesContributionID": {
+      "type": "string",
+      "x-id": "AgentRulesContributionID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Identifies one agent_rules contribution within its extension."
+    },
     "AgentRulesItem": {
       "description": "Rules for a new task Agent, asked by the manager when it starts one (agent_rules.for_start; agent_rules.schema.json) with the Agent's agent type, launcher, model, directory and computer; a non-empty answer goes in with the task's other framework rules. Needs the program to speak the protocol. Being asked about every new Agent and adding to its instructions is agreed to like a permission (in the permission digest).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "id": {"$ref": "#/$defs/ID"},
+        "id": {"$ref": "#/$defs/AgentRulesContributionID"},
         "name": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\\x00-\\x1f\\x7f-\\x9f]*$",
           "description": "What the install page and the extension's contributions call the rules (Validated rules). Not only spaces, no control characters."}
       },

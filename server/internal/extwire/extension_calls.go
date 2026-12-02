@@ -12,18 +12,19 @@ import (
 
 // These methods run in the extension process.
 const (
-	MethodAuthRelayComplete = "auth_relay.complete"
-	MethodSecretsDescribe   = "secrets.describe"
-	MethodSecretsResolve    = "secrets.resolve"
-	MethodSecretsStore      = "secrets.store"
-	MethodUIImage           = "ui.image"
-	MethodSettingsCheck     = "settings.check"
-	MethodShortcutRun       = "shortcut.run"
-	MethodOffloadCancel     = "offload.cancel"
-	MethodMemoryEntries     = "memory.entries"
-	MethodAuthStatus        = "auth.status"
-	MethodAuthStep          = "auth.step"
-	MethodAuthLogout        = "auth.logout"
+	MethodAuthRelayComplete  = "auth_relay.complete"
+	MethodSecretsDescribe    = "secrets.describe"
+	MethodSecretsResolve     = "secrets.resolve"
+	MethodSecretsStore       = "secrets.store"
+	MethodUIImage            = "ui.image"
+	MethodSettingsCheck      = "settings.check"
+	MethodShortcutRun        = "shortcut.run"
+	MethodOffloadCancel      = "offload.cancel"
+	MethodMemoryEntries      = "memory.entries"
+	MethodAgentRulesForStart = "agent_rules.for_start"
+	MethodAuthStatus         = "auth.status"
+	MethodAuthStep           = "auth.step"
+	MethodAuthLogout         = "auth.logout"
 
 	MethodUIPageDispose        = "ui.page.dispose"
 	MethodUIPageSuspend        = "ui.page.suspend"
@@ -55,6 +56,8 @@ var (
 	OffloadCancelMethod     = buswire.Method[wire.OffloadJobParams, buswire.None]{Name: MethodOffloadCancel}
 	// The caller checks the raw page size and shape before decoding entries.
 	MemoryEntriesMethod = buswire.Method[wire.MemoryEntriesParams, json.RawMessage]{Name: MethodMemoryEntries}
+	// The caller holds the raw answer to its limits and shape before it takes any text (extmgr/agent_rules.go).
+	AgentRulesForStartMethod = buswire.Method[wire.AgentRulesForStartParams, json.RawMessage]{Name: MethodAgentRulesForStart}
 
 	AuthStatusMethod = buswire.Method[buswire.None, wire.AuthStatus]{Name: MethodAuthStatus}
 	AuthStepMethod   = buswire.Method[wire.AuthStepParams, wire.AuthPrompt]{Name: MethodAuthStep}

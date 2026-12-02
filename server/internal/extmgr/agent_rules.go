@@ -12,8 +12,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -35,9 +37,10 @@ const (
 
 // agentRulesAnswer is what one contribution answered for a start, or why nothing (err).
 type agentRulesAnswer struct {
-	extension, contribution string
-	text, rev               string
-	err                     error
+	extension    string
+	contribution wire.AgentRulesContributionID
+	text, rev    string
+	err          error
 }
 
 // AgentRulesFor are the rules the agent_rules contributions that are on answered for start (its contribution is
@@ -71,7 +74,7 @@ func (ps *extensions) askAgentRulesAll(ctx context.Context, start wire.AgentRule
 		}
 		on := p.Manifest.Items("agent_rules")
 		for _, it := range p.Manifest.AgentRules() {
-			if slices.Contains(on, it.ID) {
+			if slices.Contains(on, it.ID.String()) {
 				out = append(out, agentRulesAnswer{extension: p.Record.ID, contribution: it.ID})
 			}
 		}
@@ -113,8 +116,8 @@ var _ agentRulesCaller = (*host.Proc)(nil)
 func askAgentRules(ctx context.Context, proc agentRulesCaller, params wire.AgentRulesForStartParams, timeout time.Duration) (text, rev string, err error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var raw json.RawMessage
-	if err := proc.Call(cctx, "agent_rules.for_start", params, &raw); err != nil {
+	raw, err := buswire.Call(cctx, proc, extwire.AgentRulesForStartMethod, params)
+	if err != nil {
 		var re *rpc.Error
 		switch {
 		case ctx.Err() != nil:

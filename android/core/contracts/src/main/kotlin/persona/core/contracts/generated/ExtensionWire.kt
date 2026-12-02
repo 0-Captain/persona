@@ -1209,6 +1209,15 @@ object ExtensionDiskOffloadKind {
 }
 
 /**
+ * Identifies one agent_rules contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionAgentRulesContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * Rules for a new task Agent, asked by the manager when it starts one (agent_rules.for_start;
  * agent_rules.schema.json) with the Agent's agent type, launcher, model, directory and computer; a non-empty answer
  * goes in with the task's other framework rules. Needs the program to speak the protocol. Being asked about every new
@@ -1216,7 +1225,7 @@ object ExtensionDiskOffloadKind {
  */
 @Serializable
 data class ExtensionAgentRulesItem(
-    val id: String = "",
+    val id: ExtensionAgentRulesContributionID = ExtensionAgentRulesContributionID(""),
     /**
      * What the install page and the extension's contributions call the rules (Validated rules). Not only spaces, no
      * control characters.
