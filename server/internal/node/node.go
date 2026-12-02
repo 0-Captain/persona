@@ -47,6 +47,7 @@ type Node struct {
 	agyModelPool        *agyModelRunPool
 	segmentStarts       segmentStarts
 	segmentInputs       segmentInputs
+	segmentAuth         segmentAuthLocks
 	runtimeUsage        runtimeUsageReports
 	runtimeItemsFlights runtimeItemsFlightGroup
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
@@ -153,6 +154,8 @@ type Node struct {
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
 	startOps startOpLog
+	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
+	workspaceStarts workspaceStartGuard
 
 	hosts    *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
 	eng      engineState    // which engine, and its change stream (engine.go)
@@ -231,6 +234,8 @@ type Node struct {
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 	akeys               map[string]*assistantProc         // the key a Codex conversation's MCP server reports until its thread exists
 	lastList            string                            // serialized last sessions.changed payload
+	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
+	sessionProbeAt      time.Time                         // when sessionProbeList finished building
 	sent                sentList                          // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
@@ -238,6 +243,7 @@ type Node struct {
 	goneDirs            map[string]time.Time              // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
 	bgScans             map[string]*bgScan                // transcript path -> incremental background-task scan
 	panePIDs            map[string]panePID                // pane -> its claude pid (machines without herdr's claude integration)
+	processSessions     map[string]string                 // pane -> session its claude process last named (panes_bind.go)
 	codexPanePIDs       map[string]codexPanePID           // pane -> its running codex pid (codex_terminal_modes.go)
 	paneSeen            map[string]time.Time              // claude pane without a host session id -> first seen (zero: there when node started)
 	modes               map[string]sessionModes           // session id -> mode / effort set from the app (modes.go)
@@ -859,6 +865,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
+	n.restoreBackendOrcaStarts(res.Sessions)
 	n.state.merge(res.Sessions)
 	n.state.rememberOlderStarts(res.OlderStarts)
 	forgetOfflineScan()
@@ -905,7 +912,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
+		if method == "assistant.send" || method == "assistant.segment.prepare" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -927,6 +934,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
+		case "assistant.segment.turn", "assistant.segment.interrupt":
+			return n.assistantSegmentTurn(ctx, method, params)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -1019,6 +1028,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		CreationID              string             `json:"creation_id"`
 		Incarnation             string             `json:"incarnation"`
 		OpID                    string             `json:"op_id"`
+		ExclusiveWorkspace      bool               `json:"exclusive_workspace"`
 		CodexEffortFallback     string             `json:"codex_effort_fallback"`
 		TaskTerminalToken       string             `json:"task_terminal_token"`
 		Cwd                     string             `json:"cwd"`
@@ -1180,8 +1190,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
 		id := n.resolveSessionAlias("session.send", p.SessionID)
-		if !n.a2aIdleSession(ctx, id, p.A2AWakeOnSend, true) {
-			return nil, a2aBusy()
+		if err := n.a2aSessionReady(ctx, id, p.A2AWakeOnSend, true); err != nil {
+			return nil, err
 		}
 		return n.handleMethod(context.WithValue(ctx, a2aIdleKey{}, p.A2AWakeOnSend), "session.send", params)
 	}
@@ -1926,9 +1936,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		list := n.sessionList(ctx, true)
+		visible := n.visibleSessions(list)
+		n.rememberSessionProbeList(visible)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
 		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
+		return map[string]any{"sessions": visible, "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -1973,6 +1985,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 				finishOp(sess)
 			}()
+		}
+		if p.ResumeSessionID == "" && (p.ExclusiveWorkspace || backendLaunchFrom(ctx) != nil) && strings.TrimSpace(p.Cwd) != "" {
+			releaseWS, ok := n.beginWorkspaceStart(p.Cwd)
+			if !ok {
+				return nil, refusal(proto.CodeWorkspaceStartInFlight, "Another task session is already starting in this workspace.", map[string]any{"retryable": true})
+			}
+			defer releaseWS()
+			if p.ExclusiveWorkspace {
+				if existing, active := n.liveSessionInWorkspace(p.Cwd); active {
+					return nil, refusal(proto.CodeWorkspaceSessionActive, "A live session is already running in this workspace.", map[string]any{"session_id": existing.SessionID})
+				}
+			}
 		}
 		if subagentStart {
 			parentSID := strings.TrimSpace(p.ParentSessionID)
@@ -2157,7 +2181,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			tab = *p.TabName
 		}
 		rp := runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, PlanThen: p.PlanThen, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.

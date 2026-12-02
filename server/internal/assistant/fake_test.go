@@ -53,12 +53,15 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	afterList        map[string]func()
-	sendHangs        bool
-	hello            Hello
-	settings         *Settings
-	launcherList     []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
-	zshrc            map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
+	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
+	// with no fake lock held.
+	beforeSessionGetCall func(machine, sessionID string)
+	afterList            map[string]func()
+	sendHangs            bool
+	hello                Hello
+	settings             *Settings
+	launcherList         []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
+	zshrc                map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
 	// hostLaunchers: a machine's launchers.list for a start in its engine host (the call names a host), answered as an
 	// engine that runs only its own launchers would (host_runtime, #8140).
 	hostLaunchers       map[string][]proto.Launcher
@@ -344,9 +347,17 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		f.mu.Lock()
 		hook := f.beforeSessionGet
 		f.beforeSessionGet = nil
+		onGet := f.beforeSessionGetCall
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if onGet != nil {
+			var args struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(p.Params, &args)
+			onGet(p.Device, args.SessionID)
 		}
 	}
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList {
@@ -1566,10 +1577,26 @@ func storelessService(t testing.TB, f *fakeHub) *Service {
 // newServiceOn is an assistant on f with st as its database.
 func newServiceOn(t testing.TB, f *fakeHub, st Store) *Service {
 	t.Helper()
+	return newServiceOnOpts(t, f, st, Options{})
+}
+
+// newServiceOnOpts is newServiceOn with caller-supplied Options (such as Hub or Devices) installed before New starts
+// any background work.
+func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service {
+	t.Helper()
 	if database, ok := st.(*db.DB); ok {
 		st = repositorystore.New(database)
 	}
-	return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	if opts.Hub == nil {
+		opts.Hub = f
+	}
+	if opts.Store == nil && st != nil {
+		opts.Store = func() Store { return st }
+	}
+	if opts.Logf == nil {
+		opts.Logf = testLogf(t)
+	}
+	return withSettings(t, f, New(opts))
 }
 
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.

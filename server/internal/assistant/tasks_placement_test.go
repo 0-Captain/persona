@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"regexp"
 	"strings"
@@ -161,23 +162,24 @@ func TestFixedTaskAsyncAuthenticationFailureIsNotMoved(t *testing.T) {
 	if todo.DoneAt == nil || len(todo.Agents) != 0 || !strings.Contains(todo.StartError, "Not logged in") {
 		t.Fatalf("failure hidden: %+v", todo)
 	}
-	items, _, err := s.feed(context.Background(), "conv9", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, item := range items {
-		if item.Kind == feedReceipt {
-			var receipt receiptBody
-			if err := json.Unmarshal(item.Body, &receipt); err != nil {
-				t.Fatal(err)
-			}
-			found = found || receipt.State == "failed"
+	waitFor(t, "asynchronous failure receipt", func() bool {
+		items, _, err := s.feed(context.Background(), "conv9", time.Time{})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !found {
-		t.Fatal("missing asynchronous failure receipt")
-	}
+		for _, item := range items {
+			if item.Kind == feedReceipt {
+				var receipt receiptBody
+				if err := json.Unmarshal(item.Body, &receipt); err != nil {
+					t.Fatal(err)
+				}
+				if receipt.State == "failed" {
+					return true
+				}
+			}
+		}
+		return false
+	})
 }
 
 func TestFixedTaskRejectsUnknownPoliciesAndPreservesEdits(t *testing.T) {
@@ -403,8 +405,9 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 func TestStartTakesASavedWritablePlanWithoutPermission(t *testing.T) {
 	s, f := newTaskService(t)
 	ctx := context.Background()
-	for _, saved := range []string{"", "default", "acceptEdits"} {
-		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Fix","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`))
+	for i, saved := range []string{"", "default", "acceptEdits"} {
+		// Each round is its own task: one title for all of them would be one task planned again (#20861).
+		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Fix %d","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`, i)))
 		if err != nil {
 			t.Fatal(err)
 		}
