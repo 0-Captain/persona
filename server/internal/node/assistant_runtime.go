@@ -209,7 +209,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		policy = ""
 	}
 	if origin == originInbox && !isGuest {
-		if !n.runtimeSupportsInbox(h) {
+		if !n.runtimeAcceptsInboxCall(ctx, h) {
 			return "", refusal(
 				proto.CodeLauncherIncompatible,
 				i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),

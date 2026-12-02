@@ -610,7 +610,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			modeParams["orchestrator"] = orch
 		}
 		if isInbox {
-			if !n.runtimeSupportsInbox(h) {
+			if !n.runtimeAcceptsInbox(h) {
 				return nil, refusal(
 					proto.CodeLauncherIncompatible,
 					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
