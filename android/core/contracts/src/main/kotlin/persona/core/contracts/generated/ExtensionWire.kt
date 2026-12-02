@@ -2107,6 +2107,10 @@ data class ExtensionUIParams(
     val machine: ExtensionUIMachine? = null,
     val launcher: ExtensionUILauncher? = null,
     val item: ExtensionUIInboxItem? = null,
+    /**
+     * session_section only (UI version 14): the Agent session it is drawn for.
+     */
+    val session: ExtensionUISession? = null,
 )
 
 /**
@@ -2140,6 +2144,113 @@ data class ExtensionUIMachine(
     val name: String = "",
     val os: String? = null,
     val online: Boolean = false,
+)
+
+/**
+ * The Agent session a session_section is drawn for, or one a session_badge is asked about (UI version 14, #21056):
+ * the fields the Agents list shows of it, as the computer lists it now. Never a session hidden from extensions (an
+ * assistant or guest conversation, a space's such as the health space's, one in a folder set to Hide, a deleted one).
+ */
+@Serializable
+data class ExtensionUISession(
+    /**
+     * The computer's id.
+     */
+    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    val title: String = "",
+    /**
+     * The coding agent: claude, codex, or a runtime's own name.
+     */
+    val agent: String = "",
+    /**
+     * The session's working directory on its computer.
+     */
+    val cwd: String = "",
+    /**
+     * Its unified state (docs/protocol/agent-states.md): needs_you, working, unread, idle, offline or unknown; an
+     * unknown one reads as unknown.
+     */
+    val state: String = "",
+)
+
+/**
+ * One session an app asks the badges of: its computer's id and its id.
+ */
+@Serializable
+data class ExtensionUISessionRef(
+    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+)
+
+/**
+ * ui.session_badges's parameters (UI version 14): the hub asks a session_badge contribution once for the sessions of
+ * one list on screen, at most 100, every one already shown to extensions; locale is the asking app's language.
+ */
+@Serializable
+data class ExtensionUISessionBadgesParams(
+    val contribution: String = "",
+    val sessions: List<ExtensionUISession> = emptyList(),
+    val locale: String? = null,
+)
+
+/**
+ * One session's badge as an extension answers it: short text (at most 24 characters), an optional tone and an
+ * optional tooltip (at most 120 characters). A session it has nothing for is left out.
+ */
+@Serializable
+data class ExtensionUISessionBadge(
+    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    val text: String = "",
+    val tone: String? = null,
+    val tooltip: String? = null,
+)
+
+/**
+ * What ui.session_badges answers: a badge for each session it has one for, at most one each; a session the hub did
+ * not ask about is dropped.
+ */
+@Serializable
+data class ExtensionUISessionBadgesResult(
+    val badges: List<ExtensionUISessionBadge> = emptyList(),
+)
+
+/**
+ * An app's POST /api/v1/extensions/-/session-badges: the sessions of one list on screen, at most 100 (more answers
+ * 400 bad_request).
+ */
+@Serializable
+data class ExtensionSessionBadgesRequest(
+    val sessions: List<ExtensionUISessionRef> = emptyList(),
+)
+
+/**
+ * One badge an extension's session_badge puts on a session's row and header, as the hub answers the apps.
+ */
+@Serializable
+data class ExtensionSessionBadge(
+    val extension: String = "",
+    /**
+     * The extension's name in the request's language, for an accessibility label or a tooltip's source.
+     */
+    @SerialName("extension_name") val extensionName: String? = null,
+    val contribution: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    val text: String = "",
+    val tone: String? = null,
+    val tooltip: String? = null,
+)
+
+/**
+ * POST /api/v1/extensions/-/session-badges's answer: the badges of the sessions asked about, by extension (in the
+ * hub's order) then session (in the request's order). A session hidden from extensions, unknown, or one no extension
+ * answered in time has none.
+ */
+@Serializable
+data class ExtensionSessionBadges(
+    val badges: List<ExtensionSessionBadge> = emptyList(),
 )
 
 @Serializable
@@ -2193,6 +2304,10 @@ data class ExtensionUIContext(
     val launcher: String? = null,
     val machine: String? = null,
     val item: String? = null,
+    /**
+     * session_section (UI version 14): the session's id; machine names its computer.
+     */
+    val session: String? = null,
     val size: String? = null,
     val tz: String? = null,
     val locale: String? = null,
@@ -2950,7 +3065,9 @@ object ExtensionButtonRole {
 
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
- * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+ * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. session_section
+ * and session_badge are UI version 14 (#21056): an Agent session's page and its row; the hub lists them only when
+ * asked for by placement.
  */
 object ExtensionPlacement {
     const val PLUGIN_PAGE = "plugin_page"
@@ -2962,7 +3079,9 @@ object ExtensionPlacement {
     const val EXTENSION_PAGE = "extension_page"
     const val WIDGET = "widget"
     const val CAPSULE_CARD = "capsule_card"
-    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card")
+    const val SESSION_SECTION = "session_section"
+    const val SESSION_BADGE = "session_badge"
+    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "session_section", "session_badge")
 }
 
 /**

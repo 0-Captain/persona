@@ -266,6 +266,8 @@ type extensions struct {
 	dev devTaps
 	// badges are the plugins' badges on their nav_pages' entries ("<plugin>/<ui>" → extension.Badge; extension_ui.go).
 	badges sync.Map
+	// sessionBadges keeps the session_badge contributions' answers a short while (extension_session_slots.go).
+	sessionBadges sessionBadgeCache
 	// events, todoEvents and larkEvents keep slow extension programs out of the assistant bus read loop and sync runs:
 	// separate queues so a flood of one does not push out another's.
 	events     extensionEvents

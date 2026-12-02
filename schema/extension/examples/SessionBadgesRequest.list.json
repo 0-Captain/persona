@@ -1,0 +1,6 @@
+{
+  "sessions": [
+    {"machine_id": "m1", "session_id": "s1"},
+    {"machine_id": "m1", "session_id": "s2"}
+  ]
+}

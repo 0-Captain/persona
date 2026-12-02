@@ -1,0 +1,18 @@
+{
+  "contribution": "review",
+  "state": "",
+  "placement": "session_section",
+  "size": "full",
+  "ui_version": 14,
+  "tz": "Asia/Shanghai",
+  "locale": "en",
+  "platform": "web",
+  "session": {
+    "machine_id": "m1",
+    "session_id": "s1",
+    "title": "Fix the build",
+    "agent": "codex",
+    "cwd": "/home/example/project",
+    "state": "working"
+  }
+}

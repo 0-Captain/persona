@@ -14,6 +14,9 @@
   "open_not_settings": "扩展只能预填自己设置里的普通配置项（不能包含密钥、条目列表、其他字段、格式错误或过大的内容）",
   "no_machine": "没有这台机器",
   "no_item": "收件箱里没有这一条",
+  "no_session": "没有这个会话",
+  "use_session_badges": "会话标签请用 /api/v1/extensions/-/session-badges 获取",
+  "too_many_sessions": "一次最多查询 {max} 个会话",
   "not_its_item": "这一条不是这个扩展的连接器收进来的",
   "not_served": "这个扩展现在不管这个连接器"
 }

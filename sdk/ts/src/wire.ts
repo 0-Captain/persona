@@ -1498,6 +1498,8 @@ export interface UIParams {
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
+  /** session_section only (UI version 14): the Agent session it is drawn for. */
+  session?: UISession;
 }
 
 /**
@@ -1528,6 +1530,97 @@ export interface UIMachine {
   name: string;
   os?: string;
   online: boolean;
+}
+
+/**
+ * The Agent session a session_section is drawn for, or one a session_badge is asked about (UI version 14, #21056):
+ * the fields the Agents list shows of it, as the computer lists it now. Never a session hidden from extensions (an
+ * assistant or guest conversation, a space's such as the health space's, one in a folder set to Hide, a deleted one).
+ */
+export interface UISession {
+  /** The computer's id. */
+  machine_id: string;
+  session_id: string;
+  title: string;
+  /** The coding agent: claude, codex, or a runtime's own name. */
+  agent: string;
+  /** The session's working directory on its computer. */
+  cwd: string;
+  /**
+   * Its unified state (docs/protocol/agent-states.md): needs_you, working, unread, idle, offline or unknown; an
+   * unknown one reads as unknown.
+   */
+  state: string;
+}
+
+/**
+ * One session an app asks the badges of: its computer's id and its id.
+ */
+export interface UISessionRef {
+  machine_id: string;
+  session_id: string;
+}
+
+/**
+ * ui.session_badges's parameters (UI version 14): the hub asks a session_badge contribution once for the sessions of
+ * one list on screen, at most 100, every one already shown to extensions; locale is the asking app's language.
+ */
+export interface UISessionBadgesParams {
+  contribution: string;
+  sessions: UISession[];
+  locale?: string;
+}
+
+/**
+ * One session's badge as an extension answers it: short text (at most 24 characters), an optional tone and an
+ * optional tooltip (at most 120 characters). A session it has nothing for is left out.
+ */
+export interface UISessionBadge {
+  machine_id: string;
+  session_id: string;
+  text: string;
+  tone?: Tone;
+  tooltip?: string;
+}
+
+/**
+ * What ui.session_badges answers: a badge for each session it has one for, at most one each; a session the hub did
+ * not ask about is dropped.
+ */
+export interface UISessionBadgesResult {
+  badges: UISessionBadge[];
+}
+
+/**
+ * An app's POST /api/v1/extensions/-/session-badges: the sessions of one list on screen, at most 100 (more answers
+ * 400 bad_request).
+ */
+export interface SessionBadgesRequest {
+  sessions: UISessionRef[];
+}
+
+/**
+ * One badge an extension's session_badge puts on a session's row and header, as the hub answers the apps.
+ */
+export interface SessionBadge {
+  extension: string;
+  /** The extension's name in the request's language, for an accessibility label or a tooltip's source. */
+  extension_name?: string;
+  contribution: string;
+  machine_id: string;
+  session_id: string;
+  text: string;
+  tone?: Tone;
+  tooltip?: string;
+}
+
+/**
+ * POST /api/v1/extensions/-/session-badges's answer: the badges of the sessions asked about, by extension (in the
+ * hub's order) then session (in the request's order). A session hidden from extensions, unknown, or one no extension
+ * answered in time has none.
+ */
+export interface SessionBadges {
+  badges: SessionBadge[];
 }
 
 export interface UILauncher {
@@ -1574,6 +1667,8 @@ export interface UIContext {
   launcher?: string;
   machine?: string;
   item?: string;
+  /** session_section (UI version 14): the session's id; machine names its computer. */
+  session?: string;
   size?: Size;
   tz?: string;
   locale?: string;
@@ -2154,10 +2249,12 @@ export const BUTTON_ROLES = ["normal", "destructive"] as const;
 
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
- * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+ * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. session_section
+ * and session_badge are UI version 14 (#21056): an Agent session's page and its row; the hub lists them only when
+ * asked for by placement.
  */
-export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | (string & {});
-export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card"] as const;
+export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "session_section" | "session_badge" | (string & {});
+export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "session_section", "session_badge"] as const;
 
 /**
  * How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for

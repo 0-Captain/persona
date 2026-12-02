@@ -131,7 +131,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `api` (version 1) | `api.` | `id`, `prefix` (one path segment), `features?`, `events?`, `receipts?` (`[{method, path, kind}]`: writes that need send receipts) | `runtime.http`, `on_startup`; with `events`, the process must speak the protocol | A block of App-facing API `/api/v1/<prefix>/…`, see "App API" below |
 | `assistant` (version 1) | `assistant.` | `id`, `title?` (≤ 40 characters, for the contribution switch), `skills?` (directories in the package, each with `SKILL.md`), `instructions?` (an `.md` in the package), `gate?` (a `.json` in the package: the gate for one command in a skill) | These files exist in the package; `gate` requires `skills`, and when credentials are needed the process speaks the protocol | The assistant's skills, instructions and command gates, see "Assistant" below |
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
-| `ui` (version 13) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 14) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget` / `session_section` / `session_badge`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, an Agent session's page and a short label on its row, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "Session slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -437,7 +437,7 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | Sends messages as you (implied by `contributes.connectors[].sends_as_user`) | — | A connector of this extension sends messages in your name on its own, without the hub's confirmation card (#5278); shown with the connector's name | Not written in `permissions`; shown on install, and an upgrade that makes another connector send as you needs your consent again (it is part of the digest you agree to). It lets the connector report its sends with `sent.record`; it does not check the sends themselves |
 | Give skills to the Agents on all your computers (implied by `contributes.skills[].agents`) | — | The Agents Persona starts on each of your computers get these skills beside Persona's own (listing each skill's title) | Not written in `permissions`; shown on install, and an upgrade that gives the Agents another skill needs your consent again (it is part of the digest you agree to). Takes effect only for a package from the official market or one under `personad extension dev`, see "Skills for Agents on every computer" |
 | Take back messages it sent in your name (implied by `contributes.connectors[].capabilities` having `recall`) | — | A connector of this extension can take back a message it sent in your name, when you ask for that in the App and confirm (#5278); shown with the connector's name | Not written in `permissions`; **shown on install and in its details, but not asked for**: it is not in the digest you agree to and an upgrade that adds it does not ask again, because the hub asks the program only after you asked for that recall, and it gives the program nothing it can start itself. See "Taking back what it sent: `recall`" below |
-| Shown in the App (implied by `ui` with `nav_page` / `overview_card` / `machine_section` / `inbox_item`) | — | Shows its own UI in the main navigation, the overview, machine details and Inbox item details (listing each place's title) | Like events, not written in `permissions`; counted per contribution into the "It can" list and permission summary shown before install; an upgrade that adds a place needs consent again, see "UI slots", "Permissions" |
+| Shown in the App (implied by `ui` with `nav_page` / `overview_card` / `machine_section` / `inbox_item` / `session_section` / `session_badge`) | — | Shows its own UI in the main navigation, the overview, machine details, Inbox item details, an Agent session's page and a short label on Agent sessions in the list (listing each place's title) | Like events, not written in `permissions`; counted per contribution into the "It can" list and permission summary shown before install; an upgrade that adds a place needs consent again, see "UI slots", "Permissions" |
 | Secrets (implied by `secrets`) | — | Uses the secrets you fill in | Each extension gets only its own |
 | Run a program on computers you pick (implied by `node`) | — | Runs on the listed systems (Mac, Linux computers) as the node's system user; asked again each time it is turned on for a computer | Shown only: **no sandbox** |
 | `node.permissions.network` | A list of host names, same as `network` | Which places it will reach from those computers | Shown and logged only |
@@ -1358,6 +1358,10 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   conversation's space to filter their targets. `GET /api/v1/assistant` lists none of them (`?space=health` lists
   nothing, and no `?space=` lists a space's conversations to an extension; with the `spaces` scope, only `GET /api/v1/assistant/tracks/{slug}/conversations` does, never the health space's, and row by row by its policy), and a chat's feed (`GET …/conversations/{id}/feed`) answers 404 for one of them, or for one whose space
   cannot be told. `agent.finished` and `agent.changed` are not sent of such a chat either.
+- **The session slots' hidden sessions** ("Session slots"): `session_section` and `session_badge` are never given an
+  assistant or guest conversation, a space's conversation, a session in a folder set to Hide or one the manager marks
+  deleted; the manager decides on the session as the apps get it, never on the computer's own row, and a section for
+  one answers 404 as for a session that does not exist, and a badge batch drops it before any extension is asked.
 - **Private and health cards**: a card a Just me turn raised (`private`, `docs/assistant/meeting-minutes.md` "Just me"), a card of
   the health space (by its directory or its conversation's space), and a card without a directory whose conversation cannot be found
   are left out of `GET /api/v1/interactions` and `/interactions/history`, and `agent.needs_you` and `agent.changed` are not sent of them. An extension
@@ -3087,15 +3091,17 @@ cards (`overview_card`, `capsule_card`) keep no `open` at all.
 **The hub's endpoints** (full-access devices):
 
 - `GET /api/v1/extensions/-/ui?placement=<p>[&launcher=<name>&machine=<machine>]` → `{ui: [{extension, extension_name, id, title, placement, size, icon?, nav_icon_url?, icon_color?, opens?, badge?}]}`: what enabled, running extensions draw here;
-  `launcher_section` needs `launcher` and only lists those whose gateway matches; without `placement`, all slots except `launcher_section` (main navigation, overview and machine details in one go).
+  `launcher_section` needs `launcher` and only lists those whose gateway matches; without `placement`, all slots except `launcher_section`, `widget`, `session_section` and `session_badge` (main navigation, overview and machine details in one go); the session slots are listed only with their own `placement` ("Session slots").
   Extension details also have `ui` (its `plugin_page` and `nav_page`, both full pages reachable from settings).
   The hub sets `UIPlace.nav_icon_url` only for `nav_page` places backed by a valid `assets/nav-icon.png` in the installed package.
   Synthetic `-pages` places omit it. The legacy `GET /api/v1/plugins/-/ui` returns the same optional URL alongside `plugin` and `plugin_name`.
+- `POST /api/v1/extensions/-/session-badges` `{sessions: [{machine_id, session_id}]}` (at most 100; more is 400 `bad_request`) → `{badges: [{extension, extension_name?, contribution, machine_id, session_id, text, tone?, tooltip?}]}`: the `session_badge` labels of one list on screen, full devices only ("Session slots").
 - `GET /api/v1/extensions/{id}/-/nav-icon?v=<installed version>` serves the monochrome template PNG from the installed extension.
   Missing, stale or invalid artwork returns 404 with `Cache-Control: no-store`.
-- `POST /api/v1/extensions/{id}/-/ui/{ui}` `{context?: {launcher, machine, item, tz, locale, platform, size, ui_version}, state?, action?, values?}` (for the items of `context` see "UI slots", "Context"): without `action` it draws (returns `{view}`),
+- `POST /api/v1/extensions/{id}/-/ui/{ui}` `{context?: {launcher, machine, item, session, tz, locale, platform, size, ui_version}, state?, action?, values?}` (for the items of `context` see "UI slots", "Context"): without `action` it draws (returns `{view}`),
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
+  `session_section` without `machine` and `session`, for a session neither its computer lists nor its archive keeps, or for one hidden from extensions returns 404 `not_found` (the same answer: a hidden session is not told from a missing one); a `session_badge` is never drawn here: 400 `bad_request`;
   if its connector does not currently belong to this extension (not registered), 404 `unsupported`; if the extension errors or the View cannot be drawn, 502 `plugin_failed`.
 
 For a custom navigation silhouette, bundle `assets/nav-icon.png` as a regular file in the package's `assets` directory.
@@ -3164,6 +3170,8 @@ positions not in the table fail to install. Extensions still do not run code in 
 | `machine_section` | **A section in the machine detail page**, after the machine's own sections | full | `machine` | — | A section in the machine detail page (knows which machine) | 2 |
 | `inbox_item` | **The detail body of one Inbox item**: items collected by `connector`, below the app's own header (see "Inbox items" below) | full | `item` | — | Item details for its connector's items in the Inbox (reads that item's title, summary and priority) | 2 |
 | `widget` | **Outside the app**: Home Screen widgets, Lock Screen and watch face complications (see "System-level placements" below); not in `GET …/-/ui`, listed separately | One of `families` | — | — | Home Screen widgets and watch faces (shown outside the app) | 3 |
+| `session_section` | **A section on an Agent session's page**, after the session's own content (see "Session slots" below); listed only with `?placement=session_section` | full | `session` | — | A section on an Agent session's page (reads the session's title, agent, folder and state) | 14 |
+| `session_badge` | **A short label on an Agent session's row in the list and on its header**: never drawn with `ui.render`, asked for in one batch (`ui.session_badges`, see "Session slots"); listed only with `?placement=session_badge` | compact | `session` | — | A short label on Agent sessions in the list (reads each listed session's title, agent, folder and state) | 14 |
 
 Where each client puts them:
 
@@ -3172,6 +3180,8 @@ Where each client puts them:
 | `nav_page` | In the sidebar's **Overview / Machines / Settings** group, before Settings, one row per page (icon, title, badge); at most 3 in the sidebar, later ones go first under **More** at the end of the group, and the user can reorder, show or put away pages in settings (web.md "The sidebar's pages") and choose one as the page the app opens on (web.md "Start page", #9071); a page that names a `group` comes in under that group's heading, a foldable section of its own after **Pages** (web.md "The sidebar's pages"); with **Colored** sidebar icons its icon is in its `icon_color` (#10822); after a reload the entries and an open page's last view are drawn from this browser's cache until the hub answers (web.md "Extension pages on reload") | The left section column, same group and position as the web | In the new shell's drawer (iPhone) and iPad sidebar, after the **Machines** group, one row per page (icon, title, badge), opening directly when tapped (#2961); also above the installed list on **Settings › Extensions**; the Settings tab badge adds these badges (numbers summed; a dot when there are only text badges), and when the drawer already lists these entries, the Settings button at the bottom of the drawer does not add them again | Same as iOS: in the drawer after Machines, and above the list on **Settings › Extensions**; the Settings tab badge adds these badges |
 | `overview_card` | On the Overview page (`/overview`), a row of cards at the end of the page, under the Agent sections and the computers, in the hub's order (by extension, then the manifest's) unless the user arranged them: order, hidden, half or full row, and their place among Overview's own sections (#10905), kept per user on the hub (web.md "Overview's extension cards", #9745) | No Overview page: above the list in **Settings › Extensions** | No Overview page: above the list in **Settings › Extensions** | Same as iOS |
 | `machine_section` | Machine detail page | Machine detail page | Machine detail page | Machine detail page |
+| `session_section` | The Agent session page, after its own content (web client: its own PR on this protocol) | Not yet | Not yet (its own PR) | Not yet (its own PR) |
+| `session_badge` | The session's row in the Agents list and the session page's header (web client: its own PR on this protocol) | Not yet | Not yet (its own PR) | Not yet (its own PR) |
 | `inbox_item` | The Inbox detail pane: the header (title, source, **Done**, ✦ summary, **AI draft reply** / **Hand to AI**) stays, and the conversation / body below is replaced by what the extension draws | When an item from this connector's source is opened in the Inbox, the right column (✦ summary and buttons, **Done**) stays, and the conversation / body on the left is replaced by the extension's View | When an item from this connector's source is opened in the Inbox, the action bar under the navigation bar (✦ summary, **AI Draft Reply** / **Hand to AI**) and **Done** stay, and the conversation / body below is replaced by the extension's View | Same as web (Android's own PR) |
 
 In the manifest:
@@ -3197,7 +3207,7 @@ In the manifest:
 - Chat toolbar actions (`session_action`): the chat page is the most used page and the one where opening speed matters most, and every chat opened would have to list the extensions' actions; the toolbar on phones is already full and buttons cannot wrap,
   so they could only go into a menu, which is of little value; the actions act on an Agent's session, so an extension would need to read the session and drive the Agent to be useful, and those permissions (reading sessions, `agents.control`) do not exist yet.
   To react to what Agents do, use "Events" (`agent.finished`, `agent.needs_you`) plus your own `nav_page` first.
-- An Agent detail section (`agent_section`): clients have no unified "Agent details" (on iOS it is the chat page's info panel, on the web the right-side panel), and it too would hand the session to the extension; it waits until there is a permission to read sessions.
+- An Agent detail section (`agent_section`): built as `session_section` (UI version 14, #21056; "Session slots" below), a section on the session's page that is handed only the fields the Agents list shows, never a session hidden from extensions, and stated on the install screen.
 
 ### Context
 
@@ -3214,6 +3224,60 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
+| `session` | `session_section`: the session's id, with `machine` its computer's id (or name) | `session: {machine_id, session_id, title, agent, cwd, state}`, see "Session slots" below; without it, for an unknown session or one hidden from extensions, 404 |
+
+### Session slots
+
+Two slots (UI version 14, #21056) put an extension next to an Agent session: an outside system's status of the session,
+its links, a review's result. With no extension contributing them, every client looks exactly as before.
+
+```json
+"contributes": {"ui": [
+  {"id": "review", "title": "Review", "placement": "session_section"},
+  {"id": "ci", "title": "CI", "placement": "session_badge"}
+]}
+```
+
+- **What an extension is told of a session** (`UISession`, `schema/extension/protocol.schema.json`):
+  `{machine_id, session_id, title, agent, cwd, state}`, the fields the Agents list shows, read from the session as the
+  apps get it (the manager's row, never the computer's own, which lacks what hides a session): `agent` is `claude`,
+  `codex` or a runtime's own name (`claude` when the computer says none), `cwd` the working directory, `state` the
+  unified state (`docs/protocol/agent-states.md`; `unknown` when there is none). Nothing more: no transcript, no
+  messages. When the manager cannot read that row, the slots are given no session at all.
+- **Never a session hidden from extensions** ("Never shown to extensions"): an assistant or guest conversation, a
+  space's conversation (the health space's or any other, by its space or its directory), a session in a folder set to
+  Hide, or one the manager marks deleted. They are left out before any extension is asked, whatever scopes the
+  extension was granted. An offline Agent session deleted from the Agents list is noted by the hub alone: the apps no
+  longer list it, so they do not ask for it, but the manager still treats it as an Agent session.
+- **`session_section`** (full) is drawn like a `machine_section`: the app lists the places with
+  `GET /api/v1/extensions/-/ui?placement=session_section` and draws each with
+  `POST /api/v1/extensions/{id}/-/ui/{ui}` and `context: {machine: <computer id>, session: <session id>, …}`; the
+  extension's `ui.render` and `ui.action` get `session`. A missing `machine` or `session`, a session neither the computer
+  lists nor its archive keeps, and a hidden session all answer 404 `not_found`, so a caller cannot tell a hidden session from a missing one.
+- **`session_badge`** (compact) is never drawn with `ui.render` (`POST …/-/ui/{ui}` answers 400 `bad_request`). The app
+  asks for the labels of one list on screen at once, never once per row:
+  `POST /api/v1/extensions/-/session-badges` `{sessions: [{machine_id, session_id}]}` (at most 100; 101 or more is 400
+  `bad_request`) → `{badges: [{extension, extension_name?, contribution, machine_id, session_id, text, tone?, tooltip?}]}`
+  (`SessionBadgesRequest`, `SessionBadges`), by extension in the hub's order, then by session in the request's order;
+  `extension_name` is in the request's language. Only a full device calls it: an answer-only, read-only or scoped device
+  and an extension's token are refused (the hub's `route_scopes.txt` lists it as full credentials only). The manager drops
+  the unknown and hidden sessions, then asks each `session_badge` contribution once for the rest:
+  `ui.session_badges` `{contribution, sessions: [UISession], locale?}` → `{badges: [{machine_id, session_id, text, tone?, tooltip?}]}`
+  (`UISessionBadgesParams`, `UISessionBadgesResult`). `text` is 1–24 characters, `tone` one of the closed `Tone` set
+  (`neutral`, `positive`, `caution`, `danger`), `tooltip` at most 120 characters; a badge breaking these, one for a
+  session it was not asked about, or a second one for the same session is left out and logged. Each contribution has 800
+  ms and the whole batch 1 second: a slow or failing extension shows nothing rather than delaying the list, and a
+  contribution whose call failed (an error, no `ui.session_badges`, too late) is not asked again for 30 seconds, so the
+  lists after it do not wait for it either. Each answer, a session it has nothing for included, is kept 30 seconds per
+  extension version, contribution, language and session, while the session's title, agent, folder and state stay the
+  same; `ui.invalidate` naming that `session_badge` contribution or naming none, a restart or an upgrade of the
+  extension drops what was kept (and ends the 30-second pause), and an answer that was on its way at that moment is
+  drawn once but not kept. `ui.invalidate` of another contribution keeps the badges. A session's row draws the badge text beside its title in the `tone`'s role color
+  (neutral without one), with `tooltip` on hover or long press.
+- **Rolling upgrades**: an app from before never meets the slots, since `GET …/-/ui` without `placement` leaves them out;
+  an app lists them by placement, and an older hub answers an empty list there, so the app makes no badge call and
+  draws no section. A hub from before refuses a manifest naming either slot (an unknown placement); the `ui` point's
+  version (14) says which hub knows them.
 
 ### Android floating capsule (#2124)
 
@@ -3344,13 +3408,14 @@ Putting things into the main navigation, Overview or the machine detail page doe
 - The "It can" list before install gets one more line, "show its own UI in the app", listing each place and title ("Entry in the main navigation: Usage; Card on Overview: Today's usage");
 - These slots count toward the permission summary: an upgrade that adds a place (say a new `nav_page`) needs consent again (the preview's `more_permissions`, with "show its own UI in more places in the app" in `added_permissions`); one more page in the same place does not;
 - `machine_section` lets the extension know which machine (id, name, OS, online or not), so that line says so; `inbox_item` lets the extension read the title, summary and priority (the AI's triage result) of its own connector's items, which is stated too;
+  `session_section` and `session_badge` let the extension read the title, agent, folder and state of the sessions they are drawn for (never one hidden from extensions), which their lines state;
   `launcher_section` already requires `launcher_keys`; `plugin_page` is only in the extension's own settings and is not shown.
 
 If you do not want to see an extension's entries and cards: disable the extension.
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". The version of the `ui` extension point changes with it (`hub.extension_points.ui` in `initialize`, currently 13).
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition"; 14 adds the slots `session_section` and `session_badge` and no component ("Session slots"). The version of the `ui` extension point changes with it (`hub.extension_points.ui` in `initialize`, currently 14).
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 

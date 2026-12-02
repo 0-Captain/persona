@@ -118,6 +118,11 @@ type Options struct {
 	AssistantMachine func() string
 	// AssistantTools are the assistant's tools now (a connector's tool may not shadow one).
 	AssistantTools func() []proto.Tool
+	// SessionsAsShown are those of computer machine's sessions whose id is in ids, each as the apps get it (the
+	// assistant's decorated rows: Assistant, Space, State, a folder's Hide, deleted), for the session slots
+	// (extension_session_slots.go); one it does not know is left out. The devices' own rows lack those marks, so nil
+	// shows the slots no session at all.
+	SessionsAsShown func(ctx context.Context, machine string, ids []string) []proto.Session
 	// LauncherReferences are the model providers' keys that hold references, for their providers' details (nil: none).
 	LauncherReferences func(ctx context.Context) []LauncherReference
 	// Lang and Timezone are the user's language and zone ("" when not known).

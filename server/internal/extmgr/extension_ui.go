@@ -114,8 +114,8 @@ func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
 			switch {
 			case !known:
 				continue
-			case placement == "" && (u.Placement == "launcher_section" || u.Placement == "widget"):
-				continue // a launcher's sections are asked for with the launcher; widgets are listed on their own
+			case placement == "" && (u.Placement == "launcher_section" || u.Placement == "widget" || extension.SessionSlot(u.Placement)):
+				continue // a launcher's sections are asked for with the launcher; widgets are listed on their own; the session slots only by placement (an older app never meets them)
 			case placement != "" && u.Placement != placement && !(extension.PageSlot(placement) && extension.PageSlot(u.Placement)):
 				continue
 			case u.Placement == "launcher_section" && (host == "" || (len(u.Hosts) > 0 && !hostMatches(host, u.Hosts)) || !p.Record.Granted.LauncherKeys):
@@ -210,7 +210,9 @@ type uiRequest struct {
 		Launcher string `json:"launcher,omitempty"`
 		Machine  string `json:"machine,omitempty"`
 		// Item is the inbox item an inbox_item is drawn for.
-		Item     string `json:"item,omitempty"`
+		Item string `json:"item,omitempty"`
+		// Session is the session a session_section is drawn for (Machine is its computer).
+		Session  string `json:"session,omitempty"`
 		TZ       string `json:"tz,omitempty"`
 		Locale   string `json:"locale,omitempty"`
 		Platform string `json:"platform,omitempty"`
@@ -301,6 +303,9 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 	if item.Placement == "widget" {
 		return res, errUseWidget
 	}
+	if item.Placement == "session_badge" {
+		return res, errUseSessionBadges
+	}
 	params := h.uiParams(*item, slot, in)
 	// Older clients may send their system locale in the body. The request's UI language wins when supplied.
 	if l := in.lang; i18n.Valid(l) && !uiLocaleMatches(l, params.Locale) {
@@ -356,6 +361,12 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 			return res, errNotItsItem
 		}
 		params.Item = it
+	case "session_section":
+		s, ok := h.uiSession(ctx, in.Context.Machine, in.Context.Session)
+		if !ok {
+			return res, errNoSession // unknown or hidden from extensions alike
+		}
+		params.Session = s
 	}
 	return call(p, hp, *item, slot, params)
 }
@@ -622,6 +633,7 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
 		writeJSON(w, map[string]any{"ui": uiPlacesOut(r, places)})
 	})
+	api.HandleFunc("POST /api/v1/extensions/-/session-badges", h.sessionBadgesRoute) // extension_session_slots.go
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/ui/{ui}", func(w http.ResponseWriter, r *http.Request) {
 		if principalOf(r.Context()).Role != roleFull {
 			writeExtensionResponseErr(w, r, http.StatusForbidden, i18n.ErrEnglish("extension-status.read_only_device"))
@@ -640,13 +652,13 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 		in.nativeResult = &nativeResult
 		res, err := h.uiCall(r.Context(), r.PathValue("id"), r.PathValue("ui"), in)
 		switch {
-		case errors.Is(err, errNoExtension), errors.Is(err, errNoMachine), errors.Is(err, errNoItem):
+		case errors.Is(err, errNoExtension), errors.Is(err, errNoMachine), errors.Is(err, errNoItem), errors.Is(err, errNoSession):
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", err)
 		case errors.Is(err, errUnsupportedGateway), errors.Is(err, errNotServed):
 			writeExtensionResponseError(w, r, http.StatusNotFound, "unsupported", err)
 		case errors.Is(err, errNotItsItem):
 			writeExtensionResponseError(w, r, http.StatusForbidden, "forbidden", err)
-		case errors.Is(err, errUseWidget):
+		case errors.Is(err, errUseWidget), errors.Is(err, errUseSessionBadges):
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 		case errors.Is(err, errOffline):
 			writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "offline", err)
@@ -746,6 +758,11 @@ func (ps *extensions) invalidate(hp *hubExtension, p *extension.Extension, param
 			return
 		}
 	}
+	if ev.Contribution == "" || slices.ContainsFunc(p.Manifest.UIs(), func(u extension.UIItem) bool {
+		return u.ID == ev.Contribution && u.Placement == "session_badge"
+	}) {
+		ps.sessionBadges.forget(p.Record.ID, ev.Contribution) // the badges it answers changed: everything, or that contribution
+	}
 	if in.pending == nil {
 		in.pending = map[string]bool{}
 		in.timer = time.AfterFunc(invalidateWait, func() { ps.tellInvalid(hp, p) })
@@ -778,6 +795,7 @@ func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
 
 // clearBadges forgets a plugin's badges: it (re)starts, and says them again.
 func (ps *extensions) clearBadges(id string) {
+	ps.sessionBadges.forget(id, "")
 	ps.badges.Range(func(k, _ any) bool {
 		if strings.HasPrefix(k.(string), id+"/") {
 			ps.badges.Delete(k)

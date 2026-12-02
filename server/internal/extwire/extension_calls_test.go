@@ -26,6 +26,9 @@ func TestExtensionCallsWire(t *testing.T) {
 	checkMethodWire[wire.UIImageParams, wire.UIImage](t, extwire.UIImageMethod, "ui.image",
 		`{"contribution":"camera","ref":"snapshot","width":640,"placement":"nav_page"}`,
 		`{"mime":"image/png","data":"AAE=","max_age":10}`)
+	checkMethodWire[wire.UISessionBadgesParams, wire.UISessionBadgesResult](t, extwire.UISessionBadgesMethod, "ui.session_badges",
+		`{"contribution":"ci","sessions":[{"machine_id":"example-machine","session_id":"example-session","title":"Example","agent":"claude","cwd":"/home/example/project","state":"working"}],"locale":"en"}`,
+		`{"badges":[{"machine_id":"example-machine","session_id":"example-session","text":"CI passed","tone":"positive","tooltip":"All checks passed"}]}`)
 	checkMethodWire[wire.SettingsCheckParams, wire.SettingsCheckResult](t, extwire.SettingsCheckMethod, "settings.check",
 		`{"config":{"endpoint":"https://example.com"},"secrets":{"example":"EXAMPLE_VALUE"},"proxy":"http://example.com:8080"}`,
 		`{"ok":false,"error":"Please check the endpoint"}`)

@@ -26,7 +26,7 @@ type UIItem struct {
 	// name, the extension is told the one it wrote), launcher_section (a section
 	// on the page of a launcher whose gateway is one of Hosts, or of any launcher when there are none: the plugin then
 	// answers unsupported for gateways not its own; it may send requests there with the key, as quota does), nav_page,
-	// overview_card, capsule_card, machine_section, inbox_item.
+	// overview_card, capsule_card, machine_section, inbox_item, session_section, session_badge.
 	Placement string   `json:"placement"`
 	Hosts     []string `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
@@ -67,7 +67,7 @@ type UISlot struct {
 	Name string
 	// Size is what the plugin is asked to draw there: compact (a card) or full (a page, a section).
 	Size string
-	// Context is what the apps say about where it is drawn: launcher, machine, item.
+	// Context is what the apps say about where it is drawn: launcher, machine, item, session.
 	Context string
 	// Badge: the plugin may put a badge (ui.badge) on its entry.
 	Badge bool
@@ -96,6 +96,18 @@ var UISlots = []UISlot{
 	// face complication. The size it is asked for is the family (FitWidget holds the view to it); the apps list
 	// widgets on their own (GET /api/v1/extensions/-/widgets), not with the slots drawn in the app.
 	{Name: "widget", Size: WidgetFamilySmall, Shown: true, Since: 3},
+	// session_section is a section on an Agent session's page, drawn for that session (UISession); session_badge a short
+	// text on the session's row and header, asked for in one batch per list on screen (ui.session_badges,
+	// POST /api/v1/extensions/-/session-badges), never drawn with ui.render. Neither is given a session hidden from
+	// extensions (docs/extensions/extensions.md "Never shown to extensions"), and both are listed only when asked for
+	// by placement, so an app from before never meets them (#21056).
+	{Name: "session_section", Size: SizeFull, Context: "session", Shown: true, Since: 14},
+	{Name: "session_badge", Size: SizeCompact, Context: "session", Shown: true, Since: 14},
+}
+
+// SessionSlot says whether placement is one of the session slots: listed only when asked for by placement.
+func SessionSlot(placement string) bool {
+	return placement == "session_section" || placement == "session_badge"
 }
 
 // Widgets: the families a widget is drawn at and how often it is drawn again (docs/extensions/extensions.md "System-level placements").
@@ -141,10 +153,10 @@ var (
 // charts and sparks, a row's extra actions, grids and carousels, date, time, multiple choice and multi-line fields,
 // title styles, named colors and more icons (#5464); 7 a section's key for the native stream (#5956), which needs no
 // downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
-// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition. An app says which it
-// draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View what the app does not know, or
-// draws it with what it knows (Fit).
-const UIVersion = 13
+// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 the session slots
+// session_section and session_badge (#21056), which add no component. An app says which it draws (context.ui_version, 1
+// when it says nothing); the hub leaves out of a View what the app does not know, or draws it with what it knows (Fit).
+const UIVersion = 14
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -160,6 +172,38 @@ type UIMachine struct {
 	Name   string `json:"name"`
 	OS     string `json:"os,omitempty"`
 	Online bool   `json:"online"`
+}
+
+// UISession is the Agent session a session_section is drawn for, or one a session_badge is asked about.
+type UISession = wire.UISession
+
+// Session badges (ui.session_badges): what one is, and how many sessions one batch asks about.
+type (
+	SessionBadgesParams = wire.UISessionBadgesParams
+	SessionBadgesResult = wire.UISessionBadgesResult
+	SessionBadgeAnswer  = wire.UISessionBadge
+)
+
+// Limits of a session badge: its text and tooltip in characters, and the sessions one batch asks about.
+const (
+	SessionBadgeTextMost    = 24
+	SessionBadgeTooltipMost = 120
+	SessionBadgesMost       = 100
+)
+
+// CheckSessionBadge holds a session badge to what the apps draw: 1 to SessionBadgeTextMost characters of text, a known
+// tone or none, a tooltip of at most SessionBadgeTooltipMost.
+func CheckSessionBadge(b SessionBadgeAnswer) error {
+	if n := utf8.RuneCountInString(b.Text); n == 0 || n > SessionBadgeTextMost {
+		return fmt.Errorf("a session badge has 1 to %d characters", SessionBadgeTextMost)
+	}
+	if utf8.RuneCountInString(b.Tooltip) > SessionBadgeTooltipMost {
+		return fmt.Errorf("a session badge's tooltip has at most %d characters", SessionBadgeTooltipMost)
+	}
+	if !slices.Contains(tones, b.Tone) {
+		return errors.New("tone is neutral, positive, caution or danger")
+	}
+	return nil
 }
 
 // UIInboxItem is the inbox item an inbox_item is drawn for: the row as the hub keeps it. Meta is the connector's own
@@ -207,6 +251,7 @@ type UIParams struct {
 	Machine   *UIMachine   `json:"machine,omitempty"`
 	Launcher  *UILauncher  `json:"launcher,omitempty"`
 	Item      *UIInboxItem `json:"item,omitempty"`
+	Session   *UISession   `json:"session,omitempty"`
 }
 
 // BadgeEvent is ui.badge, sent by a plugin: the badge on its nav_page's entry (no text clears it).

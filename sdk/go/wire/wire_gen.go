@@ -1466,6 +1466,8 @@ type UIParams struct {
 	Machine      *UIMachine   `json:"machine,omitempty"`
 	Launcher     *UILauncher  `json:"launcher,omitempty"`
 	Item         *UIInboxItem `json:"item,omitempty"`
+	// session_section only (UI version 14): the Agent session it is drawn for.
+	Session *UISession `json:"session,omitempty"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -1492,6 +1494,82 @@ type UIMachine struct {
 	Name   string `json:"name"`
 	OS     string `json:"os,omitempty"`
 	Online bool   `json:"online"`
+}
+
+// UISession: the Agent session a session_section is drawn for, or one a session_badge is asked about (UI version 14,
+// #21056): the fields the Agents list shows of it, as the computer lists it now. Never a session hidden from
+// extensions (an assistant or guest conversation, a space's such as the health space's, one in a folder set to Hide,
+// a deleted one).
+type UISession struct {
+	// The computer's id.
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	// The coding agent: claude, codex, or a runtime's own name.
+	Agent string `json:"agent"`
+	// The session's working directory on its computer.
+	Cwd string `json:"cwd"`
+	// Its unified state (docs/protocol/agent-states.md): needs_you, working, unread, idle, offline or unknown; an
+	// unknown one reads as unknown.
+	State string `json:"state"`
+}
+
+// UISessionRef: one session an app asks the badges of: its computer's id and its id.
+type UISessionRef struct {
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+}
+
+// UISessionBadgesParams: ui.session_badges's parameters (UI version 14): the hub asks a session_badge contribution
+// once for the sessions of one list on screen, at most 100, every one already shown to extensions; locale is the
+// asking app's language.
+type UISessionBadgesParams struct {
+	Contribution string      `json:"contribution"`
+	Sessions     []UISession `json:"sessions"`
+	Locale       string      `json:"locale,omitempty"`
+}
+
+// UISessionBadge: one session's badge as an extension answers it: short text (at most 24 characters), an optional
+// tone and an optional tooltip (at most 120 characters). A session it has nothing for is left out.
+type UISessionBadge struct {
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+	Text      string `json:"text"`
+	Tone      string `json:"tone,omitempty"`
+	Tooltip   string `json:"tooltip,omitempty"`
+}
+
+// UISessionBadgesResult: what ui.session_badges answers: a badge for each session it has one for, at most one each; a
+// session the hub did not ask about is dropped.
+type UISessionBadgesResult struct {
+	Badges []UISessionBadge `json:"badges"`
+}
+
+// SessionBadgesRequest: an app's POST /api/v1/extensions/-/session-badges: the sessions of one list on screen, at
+// most 100 (more answers 400 bad_request).
+type SessionBadgesRequest struct {
+	Sessions []UISessionRef `json:"sessions"`
+}
+
+// SessionBadge: one badge an extension's session_badge puts on a session's row and header, as the hub answers the
+// apps.
+type SessionBadge struct {
+	Extension string `json:"extension"`
+	// The extension's name in the request's language, for an accessibility label or a tooltip's source.
+	ExtensionName string `json:"extension_name,omitempty"`
+	Contribution  string `json:"contribution"`
+	MachineID     string `json:"machine_id"`
+	SessionID     string `json:"session_id"`
+	Text          string `json:"text"`
+	Tone          string `json:"tone,omitempty"`
+	Tooltip       string `json:"tooltip,omitempty"`
+}
+
+// SessionBadges: POST /api/v1/extensions/-/session-badges's answer: the badges of the sessions asked about, by
+// extension (in the hub's order) then session (in the request's order). A session hidden from extensions, unknown, or
+// one no extension answered in time has none.
+type SessionBadges struct {
+	Badges []SessionBadge `json:"badges"`
 }
 
 type UILauncher struct {
@@ -1530,9 +1608,11 @@ type InvalidateEvent struct {
 // UIContext: what an app says when it draws a slot: for whom and where (the hub checks it and hands the extension
 // UIParams).
 type UIContext struct {
-	Launcher  string `json:"launcher,omitempty"`
-	Machine   string `json:"machine,omitempty"`
-	Item      string `json:"item,omitempty"`
+	Launcher string `json:"launcher,omitempty"`
+	Machine  string `json:"machine,omitempty"`
+	Item     string `json:"item,omitempty"`
+	// session_section (UI version 14): the session's id; machine names its computer.
+	Session   string `json:"session,omitempty"`
 	Size      string `json:"size,omitempty"`
 	TZ        string `json:"tz,omitempty"`
 	Locale    string `json:"locale,omitempty"`
@@ -2126,6 +2206,8 @@ var ButtonRoles = []string{"normal", "destructive"}
 
 // Placement: A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI
 // version 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+// session_section and session_badge are UI version 14 (#21056): an Agent session's page and its row; the hub lists
+// them only when asked for by placement.
 const (
 	PlacementPluginPage      = "plugin_page"
 	PlacementLauncherSection = "launcher_section"
@@ -2136,10 +2218,12 @@ const (
 	PlacementExtensionPage   = "extension_page"
 	PlacementWidget          = "widget"
 	PlacementCapsuleCard     = "capsule_card"
+	PlacementSessionSection  = "session_section"
+	PlacementSessionBadge    = "session_badge"
 )
 
 // Placements are the values of Placement, in order.
-var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card"}
+var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "session_section", "session_badge"}
 
 // Size: how much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn
 // for (WidgetFamily).
@@ -10037,6 +10121,14 @@ var newDef = map[string]func() any{
 	"UIImageParams":                  func() any { return new(UIImageParams) },
 	"UIImage":                        func() any { return new(UIImage) },
 	"UIMachine":                      func() any { return new(UIMachine) },
+	"UISession":                      func() any { return new(UISession) },
+	"UISessionRef":                   func() any { return new(UISessionRef) },
+	"UISessionBadgesParams":          func() any { return new(UISessionBadgesParams) },
+	"UISessionBadge":                 func() any { return new(UISessionBadge) },
+	"UISessionBadgesResult":          func() any { return new(UISessionBadgesResult) },
+	"SessionBadgesRequest":           func() any { return new(SessionBadgesRequest) },
+	"SessionBadge":                   func() any { return new(SessionBadge) },
+	"SessionBadges":                  func() any { return new(SessionBadges) },
 	"UILauncher":                     func() any { return new(UILauncher) },
 	"UIInboxItem":                    func() any { return new(UIInboxItem) },
 	"BadgeEvent":                     func() any { return new(BadgeEvent) },

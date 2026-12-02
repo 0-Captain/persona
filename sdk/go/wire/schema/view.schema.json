@@ -29,9 +29,9 @@
     },
     "ButtonRole": {"type": "string", "enum": ["normal", "destructive"]},
     "Placement": {
-      "description": "A slot in the apps an extension draws at (docs \"UI slots\"). extension_page is plugin_page's new name (UI version 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.",
+      "description": "A slot in the apps an extension draws at (docs \"UI slots\"). extension_page is plugin_page's new name (UI version 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. session_section and session_badge are UI version 14 (#21056): an Agent session's page and its row; the hub lists them only when asked for by placement.",
       "type": "string",
-      "enum": ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card"]
+      "enum": ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "session_section", "session_badge"]
     },
     "Size": {
       "description": "How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for (WidgetFamily).",

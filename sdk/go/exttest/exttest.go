@@ -146,6 +146,10 @@ func Check(t testing.TB, manifest []byte, run Run, config ...json.RawMessage) wi
 	}
 
 	for _, u := range m.Contributes.UI {
+		if u.Placement == wire.PlacementSessionBadge { // never drawn: asked for its badges (UI version 14)
+			checkSessionBadges(ctx, t, h, u.ID)
+			continue
+		}
 		size := wire.SizeFull
 		if u.Placement == wire.PlacementOverviewCard {
 			size = wire.SizeCompact
@@ -165,6 +169,8 @@ func Check(t testing.TB, manifest []byte, run Run, config ...json.RawMessage) wi
 			case wire.PlacementInboxItem:
 				params.Item = &wire.UIInboxItem{ID: u.Connector + ":exttest", Title: "示例", Summary: "一件示例的事", Tier: "fyi",
 					Meta: json.RawMessage("null")}
+			case wire.PlacementSessionSection:
+				params.Session = &exampleSession
 			}
 			var raw json.RawMessage
 			err := h.call(ctx, "ui.render", params, &raw)
@@ -266,6 +272,36 @@ func checkImages(ctx context.Context, t testing.TB, h *hub, ui, placement string
 		}
 		if _, err := wire.CheckImage(&img); err != nil {
 			t.Fatalf("ui %s: ref %q: %v", ui, ref, err)
+		}
+	}
+}
+
+// exampleSession is the session a session_section is drawn for and a session_badge asked about.
+var exampleSession = wire.UISession{MachineID: "example-machine", SessionID: "example-session", Title: "示例会话", Agent: "claude",
+	Cwd: "/home/example/project", State: "working"}
+
+// checkSessionBadges asks a session_badge contribution about one session (ui.session_badges): it may refuse in words,
+// never not know the method or the contribution, and every badge it answers is one the hub keeps (1 to 24 characters of
+// text, a known tone, a tooltip of at most 120, for the session asked about).
+func checkSessionBadges(ctx context.Context, t testing.TB, h *hub, id string) {
+	var raw json.RawMessage
+	err := h.call(ctx, "ui.session_badges", wire.UISessionBadgesParams{Contribution: id, Sessions: []wire.UISession{exampleSession},
+		Locale: "zh-Hans-CN"}, &raw)
+	switch c := code(err); {
+	case c == wire.ErrorCodeUnknownMethod || c == wire.ErrorCodeNoContribution:
+		t.Fatalf("ui %s: ui.session_badges answered %v", id, err)
+	case err != nil:
+		return
+	}
+	snakeKeys(t, "ui "+id, raw, 0)
+	if err := wire.ValidateJSON("UISessionBadgesResult", raw); err != nil {
+		t.Fatalf("ui %s: ui.session_badges: %v", id, err)
+	}
+	var res wire.UISessionBadgesResult
+	_ = json.Unmarshal(raw, &res)
+	for _, b := range res.Badges {
+		if b.MachineID != exampleSession.MachineID || b.SessionID != exampleSession.SessionID {
+			t.Fatalf("ui %s: a badge for a session it was not asked about: %s/%s", id, b.MachineID, b.SessionID)
 		}
 	}
 }

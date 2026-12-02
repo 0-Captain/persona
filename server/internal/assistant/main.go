@@ -472,6 +472,13 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			}
 		},
 		AssistantTools: func() []proto.Tool { return svc.toolsNow() },
+		// The rows the extensions' session slots decide on (extension_sessions.go).
+		SessionsAsShown: func(ctx context.Context, machine string, ids []string) []proto.Session {
+			if svc == nil {
+				return nil
+			}
+			return svc.SessionsAsShown(ctx, machine, ids)
+		},
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: func(ctx context.Context) []extmgr.LauncherReference { return svc.launcherReferences(ctx) },
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },

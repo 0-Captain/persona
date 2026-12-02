@@ -40,6 +40,9 @@ func uiRequestFromParams(p extension.UIParams) uiRequest {
 	if p.Launcher != nil {
 		in.Context.Launcher = p.Launcher.Name
 	}
+	if p.Session != nil {
+		in.Context.Machine, in.Context.Session = p.Session.MachineID, p.Session.SessionID
+	}
 	return in
 }
 func (h *Manager) pageOpen(ctx context.Context, who extwire.UIPrincipal, req wire.UIStreamRequest) (json.RawMessage, error) {

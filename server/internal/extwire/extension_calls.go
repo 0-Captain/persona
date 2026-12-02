@@ -17,6 +17,7 @@ const (
 	MethodSecretsResolve    = "secrets.resolve"
 	MethodSecretsStore      = "secrets.store"
 	MethodUIImage           = "ui.image"
+	MethodUISessionBadges   = "ui.session_badges" // a session_badge's badges of one list (UI version 14)
 	MethodSettingsCheck     = "settings.check"
 	MethodShortcutRun       = "shortcut.run"
 	MethodOffloadCancel     = "offload.cancel"
@@ -50,6 +51,7 @@ var (
 	SecretsResolveMethod    = buswire.Method[wire.SecretsResolveParams, wire.SecretsResolveResult]{Name: MethodSecretsResolve}
 	SecretStoreMethod       = buswire.Method[wire.SecretStoreParams, wire.SecretStoreResult]{Name: MethodSecretsStore}
 	UIImageMethod           = buswire.Method[wire.UIImageParams, wire.UIImage]{Name: MethodUIImage}
+	UISessionBadgesMethod   = buswire.Method[wire.UISessionBadgesParams, wire.UISessionBadgesResult]{Name: MethodUISessionBadges}
 	SettingsCheckMethod     = buswire.Method[wire.SettingsCheckParams, wire.SettingsCheckResult]{Name: MethodSettingsCheck}
 	ShortcutRunMethod       = buswire.Method[wire.ShortcutRunParams, wire.ShortcutResult]{Name: MethodShortcutRun}
 	OffloadCancelMethod     = buswire.Method[wire.OffloadJobParams, buswire.None]{Name: MethodOffloadCancel}

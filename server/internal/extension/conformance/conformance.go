@@ -167,6 +167,29 @@ func Check(t T, m *extension.Manifest, run Run, init extension.InitializeParams)
 		if !ok {
 			continue
 		}
+		if u.Placement == "session_badge" {
+			// never drawn: asked for the badges of the sessions of a list (ui.session_badges, UI version 14); it may
+			// refuse in words, never not know the method, and what it answers is held to what the hub keeps
+			session := conformanceSession
+			var res extension.SessionBadgesResult
+			err := hub.Call(ctx, "ui.session_badges", extension.SessionBadgesParams{Contribution: u.ID,
+				Sessions: []extension.UISession{session}, Locale: "zh-Hans-CN"}, &res)
+			switch c := code(err); {
+			case c == extension.CodeUnknownMethod || c == extension.CodeNoContribution:
+				t.Fatalf("ui %s: ui.session_badges answered %v", u.ID, err)
+			case err != nil:
+				continue
+			}
+			for _, b := range res.Badges {
+				if b.MachineID != session.MachineID || b.SessionID != session.SessionID {
+					t.Fatalf("ui %s: a badge for a session it was not asked about: %s/%s", u.ID, b.MachineID, b.SessionID)
+				}
+				if err := extension.CheckSessionBadge(b); err != nil {
+					t.Fatalf("ui %s: %v", u.ID, err)
+				}
+			}
+			continue
+		}
 		params := extension.UIParams{Contribution: u.ID, Placement: u.Placement, Size: slot.Size, UIVersion: extension.UIVersion,
 			TZ: "Asia/Shanghai", Locale: "zh-Hans-CN", Platform: "web"}
 		switch slot.Context {
@@ -174,6 +197,9 @@ func Check(t T, m *extension.Manifest, run Run, init extension.InitializeParams)
 			params.Machine = &extension.UIMachine{ID: "example-machine", Name: "Example", OS: "darwin", Online: true}
 		case "launcher":
 			params.Launcher = &extension.UILauncher{Name: "example", BaseURL: "https://gateway.example.com", QueryID: "conformance"}
+		case "session":
+			session := conformanceSession
+			params.Session = &session
 		case "item":
 			params.Item = &extension.UIInboxItem{ID: u.Connector + ":conformance", Title: "示例", Summary: "一件示例的事", Tier: "fyi",
 				Meta: json.RawMessage("null")}
@@ -300,3 +326,7 @@ func snakeKeys(t T, at string, raw json.RawMessage, depth int) {
 		}
 	}
 }
+
+// conformanceSession is the session a session_section is drawn for and a session_badge asked about.
+var conformanceSession = extension.UISession{MachineID: "example-machine", SessionID: "example-session", Title: "示例会话",
+	Agent: "claude", Cwd: "/home/example/project", State: "working"}

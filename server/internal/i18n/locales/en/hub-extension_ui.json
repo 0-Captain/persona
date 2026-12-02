@@ -14,6 +14,9 @@
   "open_not_settings": "The extension can only prefill ordinary configuration fields of its own settings (no secrets, entry lists, other fields, malformed values or oversized patches)",
   "no_machine": "No such machine",
   "no_item": "This item isn’t in the inbox",
+  "no_session": "No such session",
+  "use_session_badges": "Session badges come from /api/v1/extensions/-/session-badges",
+  "too_many_sessions": "Ask about at most {max} sessions at a time",
   "not_its_item": "This item didn’t come from this extension’s connector",
   "not_served": "This extension doesn’t handle this connector now"
 }

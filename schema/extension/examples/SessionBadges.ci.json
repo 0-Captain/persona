@@ -1,0 +1,5 @@
+{
+  "badges": [
+    {"extension": "example-ci", "extension_name": "Example CI", "contribution": "ci", "machine_id": "m1", "session_id": "s1", "text": "CI failing", "tone": "danger", "tooltip": "2 of 14 checks failed"}
+  ]
+}

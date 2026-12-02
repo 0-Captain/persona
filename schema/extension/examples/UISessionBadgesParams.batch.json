@@ -1,0 +1,8 @@
+{
+  "contribution": "ci",
+  "sessions": [
+    {"machine_id": "m1", "session_id": "s1", "title": "Fix the build", "agent": "codex", "cwd": "/home/example/project", "state": "working"},
+    {"machine_id": "m1", "session_id": "s2", "title": "Write docs", "agent": "claude", "cwd": "/home/example/docs", "state": "idle"}
+  ],
+  "locale": "en"
+}

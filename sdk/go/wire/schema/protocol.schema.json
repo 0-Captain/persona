@@ -196,7 +196,8 @@
         "platform": {"$ref": "view.schema.json#/$defs/Platform"},
         "machine": {"$ref": "#/$defs/UIMachine"},
         "launcher": {"$ref": "#/$defs/UILauncher"},
-        "item": {"$ref": "#/$defs/UIInboxItem"}
+        "item": {"$ref": "#/$defs/UIInboxItem"},
+        "session": {"$ref": "#/$defs/UISession", "description": "session_section only (UI version 14): the Agent session it is drawn for."}
       },
       "required": ["contribution", "state", "placement", "size", "ui_version"]
     },
@@ -230,6 +231,89 @@
         "online": {"type": "boolean"}
       },
       "required": ["id", "name", "online"]
+    },
+    "UISession": {
+      "description": "The Agent session a session_section is drawn for, or one a session_badge is asked about (UI version 14, #21056): the fields the Agents list shows of it, as the computer lists it now. Never a session hidden from extensions (an assistant or guest conversation, a space's such as the health space's, one in a folder set to Hide, a deleted one).",
+      "type": "object",
+      "properties": {
+        "machine_id": {"type": "string", "description": "The computer's id."},
+        "session_id": {"type": "string"},
+        "title": {"type": "string"},
+        "agent": {"type": "string", "description": "The coding agent: claude, codex, or a runtime's own name."},
+        "cwd": {"type": "string", "description": "The session's working directory on its computer."},
+        "state": {"type": "string", "description": "Its unified state (docs/protocol/agent-states.md): needs_you, working, unread, idle, offline or unknown; an unknown one reads as unknown."}
+      },
+      "required": ["machine_id", "session_id", "title", "agent", "cwd", "state"]
+    },
+    "UISessionRef": {
+      "description": "One session an app asks the badges of: its computer's id and its id.",
+      "type": "object",
+      "properties": {
+        "machine_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 256}
+      },
+      "required": ["machine_id", "session_id"]
+    },
+    "UISessionBadgesParams": {
+      "description": "ui.session_badges's parameters (UI version 14): the hub asks a session_badge contribution once for the sessions of one list on screen, at most 100, every one already shown to extensions; locale is the asking app's language.",
+      "type": "object",
+      "properties": {
+        "contribution": {"type": "string"},
+        "sessions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/UISession"}},
+        "locale": {"type": "string"}
+      },
+      "required": ["contribution", "sessions"]
+    },
+    "UISessionBadge": {
+      "description": "One session's badge as an extension answers it: short text (at most 24 characters), an optional tone and an optional tooltip (at most 120 characters). A session it has nothing for is left out.",
+      "type": "object",
+      "properties": {
+        "machine_id": {"type": "string"},
+        "session_id": {"type": "string"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 24},
+        "tone": {"$ref": "view.schema.json#/$defs/Tone"},
+        "tooltip": {"type": "string", "maxLength": 120}
+      },
+      "required": ["machine_id", "session_id", "text"]
+    },
+    "UISessionBadgesResult": {
+      "description": "What ui.session_badges answers: a badge for each session it has one for, at most one each; a session the hub did not ask about is dropped.",
+      "type": "object",
+      "properties": {
+        "badges": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/UISessionBadge"}}
+      },
+      "required": ["badges"]
+    },
+    "SessionBadgesRequest": {
+      "description": "An app's POST /api/v1/extensions/-/session-badges: the sessions of one list on screen, at most 100 (more answers 400 bad_request).",
+      "type": "object",
+      "properties": {
+        "sessions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/UISessionRef"}}
+      },
+      "required": ["sessions"]
+    },
+    "SessionBadge": {
+      "description": "One badge an extension's session_badge puts on a session's row and header, as the hub answers the apps.",
+      "type": "object",
+      "properties": {
+        "extension": {"type": "string"},
+        "extension_name": {"type": "string", "description": "The extension's name in the request's language, for an accessibility label or a tooltip's source."},
+        "contribution": {"type": "string"},
+        "machine_id": {"type": "string"},
+        "session_id": {"type": "string"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 24},
+        "tone": {"$ref": "view.schema.json#/$defs/Tone"},
+        "tooltip": {"type": "string", "maxLength": 120}
+      },
+      "required": ["extension", "contribution", "machine_id", "session_id", "text"]
+    },
+    "SessionBadges": {
+      "description": "POST /api/v1/extensions/-/session-badges's answer: the badges of the sessions asked about, by extension (in the hub's order) then session (in the request's order). A session hidden from extensions, unknown, or one no extension answered in time has none.",
+      "type": "object",
+      "properties": {
+        "badges": {"type": "array", "items": {"$ref": "#/$defs/SessionBadge"}}
+      },
+      "required": ["badges"]
     },
     "UILauncher": {
       "type": "object",
@@ -278,6 +362,7 @@
         "launcher": {"type": "string"},
         "machine": {"type": "string"},
         "item": {"type": "string"},
+        "session": {"type": "string", "description": "session_section (UI version 14): the session's id; machine names its computer."},
         "size": {"$ref": "view.schema.json#/$defs/Size"},
         "tz": {"type": "string"},
         "locale": {"type": "string"},

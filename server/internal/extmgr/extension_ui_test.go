@@ -119,6 +119,9 @@ func serveUIExtensionForTest() {
 				items = append(items, map[string]any{"type": "divider"})
 			}
 			return map[string]any{"sections": []any{map[string]any{"items": items}}}, nil
+		case p.Contribution == "sess" && c.Session != nil:
+			said := strings.Join([]string{c.Session.MachineID, c.Session.SessionID, c.Session.Title, c.Session.Agent, c.Session.Cwd, c.Session.State}, "|")
+			return map[string]any{"sections": []any{map[string]any{"items": []any{map[string]any{"type": "text", "text": said}}}}}, nil
 		case p.Contribution == "box":
 			return map[string]any{"sections": []any{map[string]any{"items": []any{map[string]any{"type": "text", "text": c.Machine.Name + " " + c.Machine.ID}}}}}, nil
 		case p.Contribution == "panel":
@@ -177,6 +180,9 @@ func serveUIExtensionForTest() {
 				return nil, pserve.UnknownMethod(method)
 			},
 			"ui": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+				if method == "session_badges" {
+					return sessionBadgesForTest(params)
+				}
 				if method != "render" && method != "action" {
 					return nil, pserve.UnknownMethod(method)
 				}

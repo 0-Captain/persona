@@ -117,6 +117,8 @@
   "slot_capsule_card": "Card in Android’s cross-app floating capsule (outside the app)",
   "slot_machine_section": "Section on computer details (receives the computer identity)",
   "slot_inbox_item": "Details of items from its connector in the inbox (receives the item title, summary, and tier)",
+  "slot_session_section": "Section on an Agent session’s page (receives the session’s title, agent, folder and state)",
+  "slot_session_badge": "Short label on Agent sessions in the list (receives each listed session’s title, agent, folder and state)",
   "slot_widget": "Home screen widgets and watch complications (outside the app)",
   "event_kb_changed": "Knowledge base entries changed (type, ID, changed fields; requires knowledge base read access)",
   "event_kb_forgotten": "A source was removed from the knowledge base (source; requires knowledge base read access)",
