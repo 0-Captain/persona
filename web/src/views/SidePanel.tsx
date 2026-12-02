@@ -301,6 +301,7 @@ export function SidePanelView({
       ref={asideRef}
       id={asideId}
       data-side-panel=""
+      enable-xr=""
       aria-label={panelLabel(panel)}
       onKeyDown={handleKeyDown}
       // narrow: over the visible part of the page (--kb-top / --kb-h, lib/viewport.ts), so on iOS the terminal's key

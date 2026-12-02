@@ -103,7 +103,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
     );
   };
   return (
-    <aside data-sidebar-rail className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
+    <aside data-sidebar-rail enable-xr="" className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
       {!hideCollapse && (
         <div data-rail-top-controls className="flex flex-col items-center">
           <CollapseButton collapsed chord={bindings["left-sidebar"]} />
