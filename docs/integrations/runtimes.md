@@ -529,16 +529,26 @@ on under Settings › discovered tools.
 receives `origin: "inbox"`, a one-time `origin_token` and `inbox_policy {deny_read_paths, forbid_elicitation,
 force_command_ask}`, the same policy the built-in companion gets. Before it loads tools into a new or restarted worker
 it must call `session.attest_origin {session_id, origin, origin_token, worker_pid}` (the SDK's `attestOrigin`), where
-`worker_pid` strictly descends from the runtime's own process; otherwise the node closes the session. It must not
+`worker_pid` strictly descends from the runtime's own process and is the process that runs the conversation's tools,
+not a stand-in; otherwise the node closes the session. A conversation that changes between ordinary and Inbox use is
+sent `restart_worker: true` (with `origin: "inbox"` and a new `origin_token` when it becomes an Inbox one, with
+`origin: ""` when it stops being one): replace the worker, and attest the new one before it loads tools when the
+origin is `inbox`, or the node closes the session. It must not
 report `auto`, `plan` or an unrequested `bypassPermissions` mode for the conversation, and the manager never saves
 `auto` for it. The `runtime.hello` feature `inbox_policy` stays built-in only, because features are fixed when the
 runtime connects and the owner's list usually arrives later: key the Inbox handling on the per-call `origin`,
 `origin_token` and `inbox_policy` instead.
 
-**What the node still enforces.** Question cards from the conversation are dismissed, permission cards for secret
-paths are hard-denied, the assistant command gate (including the Inbox's outbound-message deny) applies to its
-commands through the generated assistant `PATH`, a mode escalation closes the session, and a direct `session.send` to
-an Inbox session is refused. Prompt file references in an Inbox task stay built-in only
+**What the node still enforces, and the card shape it needs.** Question cards from the conversation are dismissed.
+A permission card is hard-denied for a secret path only when the node can read the path from it: the card's `cwd`, or
+a `tool_name` that is one of the file and search tools the node knows with its paths as structured `tool_input`
+(a card whose input is not valid JSON, or is nested too deeply, is denied). The assistant command gate (including
+the Inbox's outbound-message deny) runs only for a card with `tool_name` `Bash` and the whole command in
+`tool_input.command`; a command card under another tool name, or with a cut or empty command, is an ordinary
+confirmation the gate never saw. So ask for every command with `interaction.create` in that shape, and for file
+access with a known file tool's name and structured paths. A mode escalation reported from `session.start` closes the
+session; one reported from `session.modes` is refused and dropped. A direct `session.send` to an Inbox session is
+refused. Prompt file references in an Inbox task stay built-in only
 (`assistant-schedule.file_runtime_unsupported`).
 
 **What the owner is trusting.** Enforcing `deny_read_paths`, no elicitation and asking before commands inside the

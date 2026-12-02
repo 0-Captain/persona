@@ -383,13 +383,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				if attestedID != "" && attestedID != s.SessionID {
 					n.closeUnattestedRuntimeSession(ctx, h, attestedID)
 				}
-				return "", errors.New("antigravity inbox session failed origin attestation")
+				return "", errors.New("runtime inbox session failed origin attestation")
 			}
 			if s.PermissionMode == "auto" || s.PermissionMode == proto.ModePlan ||
 				(requestedStartMode != proto.ModeBypass && s.PermissionMode == proto.ModeBypass) {
 				releaseEnv()
 				n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
-				return "", errors.New("antigravity inbox session escalated permission mode")
+				return "", errors.New("runtime inbox session escalated permission mode")
 			}
 		}
 		if isGuest {
@@ -653,7 +653,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if err == nil && origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 		if attestedID, attested := n.runtimes.attestedSessionOf(resumePendingOrigin); !attested || attestedID != id {
 			n.closeUnattestedRuntimeSession(ctx, h, id)
-			return "", errors.New("antigravity inbox session failed origin re-attestation")
+			return "", errors.New("runtime inbox session failed origin re-attestation")
 		}
 	}
 	if err != nil {
