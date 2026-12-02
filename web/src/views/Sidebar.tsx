@@ -53,6 +53,7 @@ import { isInFlightLaunch } from "../lib/launch-handoff";
 import { getState, refresh, refreshTodos, useHubUnreachable, useStore } from "../lib/store";
 import { SESSIONS_SIDE_FOLD_FEATURE } from "../lib/side-fold";
 import { conversationTitle } from "./assistant/conversations";
+import { holdArrangeDown, preloadHoldArrange } from "./assistant/hold-arrange-trigger";
 import { useShownManager } from "../lib/manager-choice";
 import { agentGroupLabel, agentTreeState, buildTodoTree, shareTree, worstTreeState, type TodoTree } from "../lib/todo-tree";
 import { openTodoFromTag, sortTodos, TODO_STATUS_INFO, TODO_TONE_CLASS, type TodoStatus } from "../lib/todos";
@@ -142,7 +143,6 @@ const AllChatsPopover = lazyDialog(() => import("./assistant/AllChatsPopover").t
 const BotmuxModeChip = lazy(() => import("./BotmuxModeChip"));
 // Menus and edit controls load on intent; the ordinary sidebar keeps its first-screen budget (#12017).
 const ConversationRowMenu = lazy(() => import("./ConversationRowMenu"));
-const SidebarConversationArrange = lazy(() => import("./assistant/SidebarConversationArrange"));
 const ClearSeenButton = lazy(() => import("./agents/ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
@@ -402,7 +402,8 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = useRecentCount();
   const ownChats = recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order);
-  const [arranging, setArranging] = useState(false);
+  // a press and hold on a Recent row moves it (hold-arrange-trigger.ts), in the order the list is drawn from
+  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
   // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
   // row repeating what that row says
   const recent = ownChats.slice(0, recentCount);
@@ -461,7 +462,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // a chat's counts (in progress, waiting on you) stay beside its ⋯ (#6214); a plain chat's time gives way to it on hover
   const recentRow = (c: Session) => {
     const hint = directionHint(counts.get(c.session_id), t) || undefined;
-    return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={conversationTitle(c)} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} />;
+    return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={conversationTitle(c)} arrangeId={c.session_id} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} />;
   };
 
   // All Persona chats: the last row of the recent chats' fill, or a row of its own beside the 常驻 groups
@@ -554,15 +555,11 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             {/* one list of chats starts at the title's edge; with 常驻 chats the two subgroups sit a level in */}
             <div className={directions.length > 0 ? "sidebar-indent" : undefined}>
               <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
-              {arranging ? ownChats.length > 0 && (
-                <Suspense fallback={null}>
-                  <SidebarConversationArrange rows={ownChats} row={recentRow} onClose={() => setArranging(false)} />
-                </Suspense>
-              ) : recent.length > 0 && (directions.length === 0 ? (
+              {recent.length > 0 && (directions.length === 0 ? (
                 // with no 常驻 chats there is one list, on a group's fill as the Agents' groups are; All Persona chats is its
                 // last row
                 <InGroupFill.Provider value>
-                  <div className={GROUP_FILL}>
+                  <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
                     {recent.map(recentRow)}
                     {allChatsRow}
                   </div>
@@ -571,7 +568,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 <>
                   <SubHeading label={t("sidebar.recent_chats")} folded={recentFolded} onToggle={toggleRecent} help={t("sidebar.recent_chats_help")} tally={recentFolded && <UnreadTally n={unreadRecent} />} />
                   <Collapse open={!recentFolded} sidebarFold>
-                    <div className="sidebar-indent" inert={recentFolded || undefined}>
+                    <div className="sidebar-indent" inert={recentFolded || undefined} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
                       {recent.map(recentRow)}
                     </div>
                   </Collapse>
@@ -606,7 +603,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               at={convMenu.at}
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
-              onArrange={ownChats.includes(activeSession) ? () => setArranging(true) : undefined}
+              order={ownChats.includes(activeSession) ? ownChats : undefined}
             />
           </Suspense>
         );
