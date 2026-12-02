@@ -917,9 +917,20 @@
         "id": {"type": "string"},
         "meta": {"description": "An event's own state, kept and handed back by the hub as it is."},
         "parent": {"$ref": "#/$defs/ConnectorThingParent"},
-        "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"}
+        "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"},
+        "channel": {"$ref": "#/$defs/ConnectorThingChannel"}
       },
       "required": ["thread", "kind"]
+    },
+    "ConnectorThingChannel": {
+      "description": "The conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one connector fronts several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id (docs \"Channels and scopes\"). One that does not hold (an id past 128 bytes, a kind that is not a lowercase word) is left out; the thing is still taken.",
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Stable for the conversation within this connector."},
+        "kind": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "What it is, a lowercase word: direct, group, topic, mail, webhook, schedule, repo, doc, other. An open set; the apps draw one they do not know generically."},
+        "name": {"type": "string", "maxLength": 80, "description": "What people read; the apps show the id without one."}
+      },
+      "required": ["id", "kind"]
     },
     "ConnectorOwnerPromise": {
       "description": "A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of kind owner_promise (docs/assistant/inbox.md \"Owner promise reminders in selected Lark groups\"). Only the built-in lark-cli source sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do covers the promise.",

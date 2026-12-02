@@ -1175,6 +1175,42 @@ The same rules on the web (`web/src/lib/inbox-groups.ts`) and iOS / iPad (`Perso
   `-showInboxJump <group>` (Done jumped to that group, `week` or `month`, its first page loaded). Mock hub: `MOCK_INBOX_HISTORY=busy` (36 done a day for two months), `MOCK_INBOX_DAYS=none`.
 - Tests: web `lib/inbox-groups.test.ts`, `views/inbox/Inbox.groups.test.tsx`, `views/inbox/Inbox.select.test.tsx`; Apple `InboxGroupsTests`, `InboxBulkTests`, `InboxFilteredEmptyTests`, and for the section bar `InboxBarFixtureTests` (the three shared files), `InboxBarTests` and `InboxSectionBarUITests`.
 
+## Channels and scopes
+
+Two opt-in extension points for setups where one connector fronts several conversations and several Agents each handle
+some of them. Who it serves: people on the Agents side and advanced setups. With no extension using them the Inbox has no
+new control and its list is the same bytes as before.
+
+- **Channel**: a connector's thing may say which of its conversations it came from, `channel: {id, kind, name?}`
+  (`docs/protocol/connector-protocol.md`, "Hub calls the program"). `id` is stable within the connector (1 to 128 bytes),
+  `kind` a lowercase word (`direct`, `group`, `topic`, `mail`, `webhook`, `schedule`, `repo`, `doc`, `other`; an open set,
+  drawn generically when unknown) and `name` what people read (at most 80 characters). The item keeps it on its connector
+  block and lists it as `connector.channel`; the newest move's wins, and a move without one clears it. A channel that
+  does not hold is left out and the thing is still taken. Two connectors may use the same id: a channel is its item's
+  `source` and the id together.
+- **By channel** is a grouping the apps may offer beside By source and By time ("Grouping and selection"): one group per
+  `source` and `connector.channel.id`, titled by the channel's name (its id without one). Items without a channel stay in
+  their source's group as By source draws them.
+- **Scopes**: an extension contributes `inbox_scopes` (`docs/extensions/extensions.md`, "Inbox scopes") and offers named
+  sets of channels, such as what one Agent handles. `GET /api/v1/inbox/scopes` lists them (`{scopes: [{id, name, provider,
+  session?}]}`; `id` is opaque, `provider` the contribution's name, `session` the Agent session a scope stands for), and
+  `GET /api/v1/inbox?scope=<id>` answers the list narrowed to the scope, with `scope: {id, name, channels}` beside it.
+  No scopes, or an older hub's 404, means no switcher.
+- **The filter is the server's** (`server/internal/assistant/inbox_scope.go`). The provider says which channels a scope
+  covers, `{source, id?}` each; without an id it is every item of that source. It is never handed an item. An item
+  matches through its own channel or a whole-source entry, so built-in sources match only the second way.
+- **Failure is explicit** (principle 7). A scope nobody offers any more is `404 not_found`: the apps go back to
+  everything and read the scopes again. A provider that is off, restarting or slower than 2 seconds is
+  `503 scope_unavailable` with no list: the apps keep the rows they show and offer Retry and everything. Neither is ever
+  answered as an empty or an unfiltered list. A provider that fails is left out of `/inbox/scopes`; the others still list.
+- **Kept briefly**: the scopes and each asked scope's channels are kept 15 seconds, so a list polled every few seconds
+  asks the provider once in that time. A failure is not kept.
+- **What is not scoped**: `?since` (a scoped list is always whole and carries no cursor), Done's history and day counts,
+  folders, bulk actions and the sidebar's count. With several managers the scopes are the default manager's (or the one
+  the request names), and each manager filters its own items: one that does not know the scope is left out of the merge.
+- Tests: `server/internal/assistant/inbox_scope_test.go`, `server/internal/extmgr/inbox_scopes_test.go`,
+  `server/internal/connectorwire/inbox_channel_test.go`.
+
 ## Group titles (2026-11-18, #10422)
 
 A group's title in **FYI** offers **Mark all seen ⌄**, and in **Collapsed** **Clear all ⌄**: a pull-down with two choices, the

@@ -423,6 +423,7 @@ export interface Contributes {
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
   routine_facts?: RoutineFactsItem[];
+  inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
   secret_providers?: SecretProviderItem[];
@@ -867,6 +868,24 @@ export function routineContributionID(raw: string): RoutineContributionID {
 export interface RoutineFactsItem {
   id: RoutineContributionID;
   title: string;
+}
+
+/**
+ * Identifies one Inbox scope provider within its extension.
+ */
+export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
+/** A InboxScopeContributionID from its raw string. */
+export function inboxScopeContributionID(raw: string): InboxScopeContributionID {
+  return raw as InboxScopeContributionID;
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+export interface InboxScopeItem {
+  id: InboxScopeContributionID;
+  name: string;
 }
 
 /**
@@ -5255,6 +5274,25 @@ export interface ConnectorInboxThing {
   meta?: unknown;
   parent?: ConnectorThingParent;
   owner_promise?: ConnectorOwnerPromise;
+  channel?: ConnectorThingChannel;
+}
+
+/**
+ * The conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one connector fronts
+ * several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id (docs "Channels
+ * and scopes"). One that does not hold (an id past 128 bytes, a kind that is not a lowercase word) is left out; the
+ * thing is still taken.
+ */
+export interface ConnectorThingChannel {
+  /** Stable for the conversation within this connector. */
+  id: string;
+  /**
+   * What it is, a lowercase word: direct, group, topic, mail, webhook, schedule, repo, doc, other. An open set; the
+   * apps draw one they do not know generically.
+   */
+  kind: string;
+  /** What people read; the apps show the id without one. */
+  name?: string;
 }
 
 /**
@@ -9944,6 +9982,54 @@ export interface RoutineFactsResult {
   sections?: RoutineReportSection[];
 }
 
+export interface InboxScopeListParams {
+  contribution: InboxScopeContributionID;
+}
+
+/**
+ * The Agent session a scope stands for, so an app that has the session selected can choose its scope.
+ */
+export interface InboxScopeSession {
+  machine_id: string;
+  session_id: string;
+}
+
+export interface InboxScope {
+  /** The provider's own id of the scope, without a slash. */
+  id: string;
+  name: string;
+  session?: InboxScopeSession;
+}
+
+/**
+ * The scopes the provider offers now. An empty object when it has none.
+ */
+export interface InboxScopeListResult {
+  scopes?: InboxScope[];
+}
+
+export interface InboxScopeChannelsParams {
+  contribution: InboxScopeContributionID;
+  scope: string;
+}
+
+/**
+ * Items of one connector the scope covers: one channel of it (the id its things carry), or all of it without an id.
+ */
+export interface InboxScopeChannel {
+  /** The connector's id, as the Inbox item's source. */
+  source: string;
+  /** The channel's id. Omitted: every item of the source. */
+  id?: string;
+}
+
+/**
+ * What the scope covers now. An unknown scope is the error not_found.
+ */
+export interface InboxScopeChannelsResult {
+  channels?: InboxScopeChannel[];
+}
+
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
  * its answer hold to (no result: any JSON; an event has no answer). */
 export interface Call {
@@ -10077,4 +10163,6 @@ export const CALLS: Record<string, Call> = {
   "cloud.action": { from: "hub", params: "CloudActionParams", result: "CloudActionResult" },
   "cloud.snapshots": { from: "hub", params: "CloudSnapshotsParams", result: "CloudSnapshotList" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
+  "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },
+  "inbox_scope.channels": { from: "hub", params: "InboxScopeChannelsParams", result: "InboxScopeChannelsResult" },
 };
