@@ -839,9 +839,11 @@ function MenuPanel({
       {more.up && <div aria-hidden data-menu-more="up" className="pointer-events-none sticky top-0 z-20 -mb-6 h-6 bg-linear-to-b from-surface to-transparent" />}
       {header && <div className={cx("px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
       <div className="relative">
+        {/* the highlight and the rows: the menu's 14 px corner less its 4 px padding (10 px), so a lit end row's
+            corners run parallel to the menu's */}
         <span
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 rounded-[6px] bg-hover"
+          className="pointer-events-none absolute inset-x-0 rounded-[10px] bg-hover"
           style={{ top: box?.top ?? 0, height: box?.height ?? 0, opacity: box ? 1 : 0, transition: `top 200ms ${EASE}, height 200ms ${EASE}, opacity 120ms ease` }}
         />
         {loading && (
@@ -929,7 +931,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       onMouseEnter={onHover}
       onClick={onChoose}
       className={cx(
-        "relative z-10 flex w-full items-center gap-2 rounded-[6px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
+        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
         it.danger ? "text-red" : "text-ink",
         asking && "bg-red-tint font-medium",
@@ -1237,7 +1239,7 @@ export function Dialog({
 
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean };
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1285,6 +1287,10 @@ function pauseToasts(on: boolean) {
 
 const gate = new FeedbackGate();
 
+/** The least a toast with a button (Undo) stays (#18014, HIG-005): long enough to reach it with a keyboard or a screen
+ *  reader. A caller's `durationMs` can lengthen it, never shorten it. Pointer or focus on it holds it (pauseToasts). */
+export const UNDO_TOAST_MS = 8000;
+
 /** Shows a line at the bottom. While the hub is out of reach an error that is about it (lib/feedback.ts
  *  isOfflineError) is one calm "didn't go through" at most every few seconds; any other error keeps its words. The
  *  same line again within a few seconds is folded; one with a button always shows. At most three at a time: a fourth
@@ -1296,7 +1302,7 @@ export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast
   toasts.filter((t) => !t.leaving).slice(0, -2).forEach((t) => dropToast(t.id));
   toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
   // One with a button stays long enough to reach it.
-  const ms = action ? 6000 : shown.tone === "error" ? 5200 : 2800;
+  const ms = action ? Math.max(UNDO_TOAST_MS, action.durationMs ?? 0) : shown.tone === "error" ? 5200 : 2800;
   if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(() => dropToast(id), ms) });
   toastsChanged();
 }

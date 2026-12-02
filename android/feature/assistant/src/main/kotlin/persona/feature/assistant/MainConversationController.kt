@@ -27,9 +27,11 @@ import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.MainConversationSender
 import persona.core.designsystem.AppFeedback
+import persona.core.designsystem.FeedbackAction
 import persona.core.designsystem.FeedbackNotice
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.JToastState
+import persona.core.designsystem.UndoToastMillis
 import persona.core.designsystem.operationFeedback
 
 /** Compact the selected Assistant conversation; replace and clear only the manager's main conversation. */
@@ -151,10 +153,11 @@ internal class MainConversationController(
         clearedMain.value = previous
         scope.launch {
             try {
-                api.clearMainConversation(previous.sessionId)
+                val archived = api.clearMainConversation(previous.sessionId)
                 replaced(previous)
-                val now = main()
                 if (this@MainConversationController.active.value == previous) onCleared()
+                val archivedKey = previous.copy(sessionId = archived.ifBlank { previous.sessionId })
+                toast.show(clearSuccessNotice(resources, archivedKey, onOpen))
             } catch (cancelled: CancellationException) {
                 clearedMain.value = null
                 throw cancelled
@@ -175,6 +178,15 @@ internal class MainConversationController(
         }
     }
 }
+
+/** The post-clear toast keeps its archive action reachable for at least eight seconds. */
+internal fun clearSuccessNotice(resources: Resources, archived: SessionKey, onOpen: (SessionKey) -> Unit): FeedbackNotice =
+    FeedbackNotice(
+        message = resources.getString(R.string.assistant_context_cleared),
+        style = FeedbackStyle.Success,
+        action = FeedbackAction(resources.getString(R.string.assistant_proactive_open_chat)) { onOpen(archived) },
+        durationMillis = UndoToastMillis,
+    )
 
 /** Value-returning set-up keeps these state reads and effects in AssistantScreen's recomposition scope. */
 @Composable

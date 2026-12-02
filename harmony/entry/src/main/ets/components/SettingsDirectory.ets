@@ -36,6 +36,8 @@ function settingIcon(id:string):Resource {
     case 'models': return $r('sys.symbol.square_stack_3d');
     case 'assistant': return Symbols.persona;
     case 'standing_authorizations': return $r('sys.symbol.checkmark_shield');
+    case 'owner_approval': return $r('sys.symbol.checkmark_shield');
+    case 'push_intercepts': return $r('sys.symbol.bell_slash');
     case 'channels': return $r('sys.symbol.ellipsis_bubble');
     case 'connectors': return $r('sys.symbol.link');
     case 'extensions': return Symbols.apps;
@@ -83,6 +85,7 @@ function settingIcon(id:string):Resource {
 function settingTint(id:string):ResourceColor {
   switch (id) {
     case 'notifications':
+    case 'push_intercepts':
     case 'phone_native_alarms':
     case 'phone_health_reports':
       return Colors.danger;
@@ -92,6 +95,7 @@ function settingTint(id:string):ResourceColor {
     case 'models':
     case 'assistant':
     case 'standing_authorizations':
+    case 'owner_approval':
     case 'privacy':
     case 'phone_xiaoyi':
       return Colors.ai;
@@ -142,6 +146,8 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'models') return tr('phone_settings_models');
   if (id === 'assistant') return tr('phone_settings_profile');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
+  if (id === 'owner_approval') return tr('owner_approval_title');
+  if (id === 'push_intercepts') return tr('push_intercepts_title');
   if (id === 'appearance') return tr('phone_settings_display');
   if (id === 'phone_meeting_options') return tr('meetings');
   if (id === 'machines') return tr('phone_machines');
@@ -238,7 +244,7 @@ export struct SettingsDirectory {
     const ui=this.getUIContext();
     setTimeout(() => {
       if (!this.mounted || scope!==this.model.scope() || query!==this.query) return;
-      ui.getFocusController().requestFocus('settings.search');
+      try { ui.getFocusController().requestFocus('settings.search'); } catch (_) {}
       this.field.caretPosition(this.query.length);
     },0);
   }
@@ -313,7 +319,7 @@ export struct SettingsDirectory {
           ForEach(entries ?? this.results,(id:string,ix:number) => {
             PhoneSettingsRow({elevated:this.elevated,label:settingLabel(id,this.label),detail:this.subtitle(id),symbol:settingIcon(id),artwork:settingArtwork(id),tint:settingTint(id),
               identity:id==='phone_settings_advanced' ? 'settings.advanced' : 'settings.'+id,last:ix+1===(entries ?? this.results).length,action:() => this.openEntry(id)})
-          },(id:string,ix:number) => JSON.stringify([id,ix,this.subtitle(id),(entries ?? this.results).length]))
+          },(id:string,ix:number) => id + ':' + String(ix) + ':' + this.subtitle(id) + ':' + String((entries ?? this.results).length))
           if (!(entries ?? this.results).length) Text(tr('no_results')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.secondary).width('100%').padding(15).id('settings.no_results')
         }.width('100%').clip(true).backgroundColor(Colors.card(this.elevated)).borderRadius(PhoneStyle.cardRadius)
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
@@ -341,7 +347,7 @@ export struct SettingsDirectory {
       }.accessibilityLevel('no')
     }.width(PhoneStyle.bar).height(PhoneStyle.bar).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(tr('clear')).onClick(()=>{
-        this.query=''; this.onQueryChange(''); this.getUIContext().getFocusController().requestFocus('settings.search'); this.field.caretPosition(0);
+        this.query=''; this.onQueryChange(''); try { this.getUIContext().getFocusController().requestFocus('settings.search'); } catch (_) {} this.field.caretPosition(0);
       }).id('settings.search.clear')
   }
   build() {

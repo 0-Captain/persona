@@ -25,6 +25,7 @@
   "waiting_for_hub": "等待 hub 恢复连接",
   "view_only": "此会话仅可查看",
   "ask_placeholder": "今天想让 {name} 帮你做些什么？",
+  "reply_placeholder": "回复 {name}…",
   "resume_placeholder": "发送消息将在电脑上恢复此会话…",
   "agent_placeholder": "今天我们来做些什么？",
   "queue_placeholder": "补充说明（将在当前回复完成后发送）",
@@ -65,7 +66,10 @@
   "same_space_count": "同空间 {count}",
   "space_header": "空间 {name}",
   "chat": "对话",
-  "route_no_images": "暂不支持将图片直接发送给任务，请移除图片后重试。",
+  "route_attachment_title": "向「{title}」发送附件",
+  "route_attachment_body": "暂时还不能把附件直接发给任务。可以发给 Persona 转发，或打开任务对话后在那里添加附件。",
+  "route_attachment_persona": "发给 Persona",
+  "route_attachment_task": "打开任务对话",
   "not_live": "非实时状态",
   "not_live_reload": "重新加载",
   "not_live_reloading": "重新加载中…",
@@ -105,5 +109,7 @@
   "export": "导出对话…",
   "side_sessions_count": "分支会话（{count}）",
   "side_sessions_needs_you": "有分支会话需要你处理",
-  "open_agent_page": "打开 Agent 会话"
+  "open_agent_page": "打开 Agent 会话",
+  "ask_on_side": "在分支会话里提问…",
+  "readonly_session_notice": "当前为临时只读查看，登录后可发送消息。"
 }

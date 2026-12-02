@@ -23,7 +23,7 @@ export function projectionStatus(
   }
   switch (state) {
     case "available": return { text: t("settings-integrations.projection_available"), tone: "green" };
-    case "needs_setup": return { text: t("settings-integrations.status_not_configured"), tone: "orange" };
+    case "needs_setup": return { text: t("settings-integrations.status_not_configured"), tone: "idle" };
     case "disabled": return { text: t("settings-integrations.status_off"), tone: "idle" };
     case "module_off": return { text: t("settings-integrations.projection_module_off"), tone: "idle" };
     case "read_only": return { text: t("settings-integrations.projection_read_only"), tone: "idle" };
@@ -53,13 +53,16 @@ export function projectionSourceErrors(sources: readonly IntegrationSourceAvaila
   });
 }
 
+export function projectedIntegrationView({ kind, id }: IntegrationRef): IntegrationView {
+  return kind === "push_source" || kind === "subscription" ? { kind: "source", state: subscriptionSourceState(id) }
+    : { kind: kind === "service" ? "builtin" : kind, id };
+}
+
 /** Keeps the existing row layout and translates the typed server resource to a Settings address. */
 export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationItem {
   const { ref, origin, name, availability, capabilities, capability_availability } = item;
   const { id, manager } = ref;
-  const kind = ref.kind;
-  const view: IntegrationView = kind === "push_source" || kind === "subscription" ? { kind: "source", state: subscriptionSourceState(id) }
-    : { kind: kind === "service" ? "builtin" : kind, id };
+  const view = projectedIntegrationView(ref);
   const sourceState = view.kind === "source" ? view.state : undefined;
   const status = projectionStatus(availability, ref);
   const subjectProblems = capability_availability?.filter((cap) => cap.availability.state !== "available") ?? [];

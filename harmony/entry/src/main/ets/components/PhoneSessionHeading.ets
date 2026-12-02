@@ -10,6 +10,7 @@ import { AgentHeaderWords, AgentSessionInfo, agentHeaderWords, sessionInfoPath }
 import { ClientModel } from '../models/ClientModel';
 import { SessionSpace } from '../models/SessionSpace';
 import { Wire } from '../models/Wire';
+import { TokenFormat } from '../core/TokenFormat';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
 import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
@@ -49,7 +50,8 @@ export struct PhoneSessionHeading {
   }
   private tone(): ResourceColor {
     const state = this.words.state;
-    return state === 'needs_you' ? Colors.needs : state === 'working' ? Colors.working : state === 'unread' ? Colors.unread : Colors.secondary;
+    return state === 'needs_you' ? Colors.needs : state === 'error' ? Colors.danger : state === 'working' ? Colors.working :
+      state === 'unread' ? Colors.unread : Colors.secondary;
   }
   @Computed get visibleSubtitle(): string {
     if (!this.model.connected) return tr('offline');
@@ -57,7 +59,7 @@ export struct PhoneSessionHeading {
     const ui = this.getUIContext(), scale = nativeEnvironment.fontScale;
     const width = ui.px2vp(ui.getMeasureUtils().measureText({textContent:this.words.full,fontSize:Tokens.interfaceFontVp(12,scale)}));
     // A quiet compact title keeps the place first. An expanded or accessibility-size bar can also name its machine.
-    const compactQuiet = ['idle','offline','unknown'].includes(this.words.state) && this.available <= 270 && scale <= 1.1;
+    const compactQuiet = this.words.state === 'idle' && this.available <= 270 && scale <= 1.1;
     return compactQuiet || width + 30 > this.available ? this.words.short : this.words.full;
   }
   private markSize(): number { return 12*Math.min(nativeEnvironment.fontScale,Tokens.navigationTextMaxScale); }
@@ -77,8 +79,7 @@ export struct PhoneSessionHeading {
   private tokenCount(key: string): string {
     const n = this.info.detail[key];
     if (typeof n !== 'number' || !Number.isFinite(n)) return '';
-    const text = n >= 1000000 ? String(Math.round(n/100000)/10)+'M' : n >= 1000 ? String(Math.round(n/100)/10)+'K' : String(n);
-    return text + ' tokens';
+    return TokenFormat.count(n) + ' tokens';
   }
   private started(): string {
     const date = new Date(this.raw('started_at'));
@@ -235,7 +236,7 @@ export struct PhoneSessionHeading {
         this.emblem()
         this.statusDot()
         Text() {
-          if (this.model.connected && ['needs_you','working','unread'].includes(this.words.state)) {
+          if (this.model.connected && this.words.state !== 'idle') {
             Span(this.words.status).fontColor(this.tone()).fontWeight(600)
             Span(this.visibleSubtitle.slice(this.words.status.length)).fontColor(Colors.secondary)
           } else Span(this.visibleSubtitle).fontColor(Colors.secondary)

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var errOffline = apierr.ErrOffline
@@ -259,11 +260,15 @@ func (m *Machine) snapshot() proto.Machine {
 	return s
 }
 
-// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none. Whether
-// its screen may be opened is the report's ScreenPort (screenAllowed), which follows whether the VNC answers, so a
-// change the apps must see goes out with that.
+// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none.
 func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
-	return decodeExtra[proto.Desktop](h.extReport().Machines[m.cfg.ID].Desktop)
+	d := h.extReport().Machines[m.cfg.ID].Desktop
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.SecurityTypes = slices.Clone(d.SecurityTypes)
+	return &cp
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,
@@ -812,7 +817,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		m.mu.Unlock()
 		// Every app, not only those watching: this is what lets them pull a session before it is opened.
-		m.hub.broadcast(map[string]any{"type": "revs", "machine_id": m.cfg.ID, "revs": p.Revs})
+		m.hub.broadcast(proto.NewRevsEvent(wireids.MachineID(m.cfg.ID), p.Revs))
 		m.hub.reindexSessions(m)
 	case "session.items":
 		var p struct {
@@ -886,12 +891,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			Error     string `json:"error"`
 			Control   bool   `json:"control"`
 			Taken     bool   `json:"taken"`
+			TakenBack bool   `json:"taken_back"` // someone at the computer took a fitted terminal back
 		}
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
 		if p.Control {
-			m.hub.terminalControlEnded(m.cfg.ID, p.SessionID, p.Error, p.Taken)
+			m.hub.terminalControlEndedBy(m.cfg.ID, p.SessionID, p.Error, p.Taken, p.TakenBack)
 		} else {
 			m.hub.terminalEnded(m.cfg.ID, p.SessionID, p.Error, nil)
 		}

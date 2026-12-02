@@ -2,7 +2,6 @@
 // (GET/PUT /api/v1/machines/{mid}/computer, POST …/computer/{install|grant|cancel}), and what the section shows for it.
 import { BASE } from "./base";
 import { formatList, t } from "../i18n";
-import { DEFAULT_VNC_PORT, desktopEntry, desktopVNCPort, showsDesktop, WEB_SIGN_IN_TYPES, type DesktopEntry, type MachineDesktop } from "./desktop";
 
 export interface ComputerJob {
   /** install | grant */
@@ -103,16 +102,11 @@ interface ScreenStatus {
  * (extmgr portAllowed); Cua Driver plays no part, so its install, permissions and daemon do not matter. The same checks,
  * in the same order, as the screen page makes before it connects (ScreenView), plus online.
  */
-export function showsScreen(m: { online: boolean; computer?: ScreenStatus; browser?: ScreenStatus; desktop?: MachineDesktop }): boolean {
+export function showsScreen(m: { online: boolean; computer?: ScreenStatus; browser?: ScreenStatus }): boolean {
   if (!m.online) return false;
-  if (showsDesktop(m)) return true; // a Linux computer's own VNC (#18142)
   const on = m.computer?.enabled ? m.computer : m.browser?.enabled ? m.browser : undefined;
   return !!on?.screen_sharing;
 }
-
-// A Linux computer's own desktop over VNC (#18142) lives in lib/desktop.ts, free of words, so the live screen's first
-// code can read it without this module's catalog.
-export { DEFAULT_VNC_PORT, desktopEntry, desktopVNCPort, showsDesktop, WEB_SIGN_IN_TYPES, type DesktopEntry, type MachineDesktop };
 
 /** The live screen's address segment: the screen-share module's page of its own (web/src/modules/screen-share). */
 export const SCREEN_PAGE = "screen";

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -124,8 +125,17 @@ func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, 
 
 // Discovery with a cursor must distinguish a denied/empty list from a failed
 // state read. Otherwise the failed list is cached until an unrelated link changes.
-func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) (result []proto.Tool, resultErr error) {
-	defer func() { result = localizedMCPTools(result, s.toolLanguage(ctx)) }()
+func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) ([]proto.Tool, error) {
+	return s.sessionMCPToolsVisible(ctx, machine, session, assistant, guestHint, s.toolVisibilityDecision(ctx, machine, session, true))
+}
+
+func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session string, assistant, guestHint bool, visibility assistantwire.ToolVisibilityDecision) (result []proto.Tool, resultErr error) {
+	if visibility.Mode == assistantwire.ToolVisibilityFailClosed {
+		return []proto.Tool{}, nil
+	}
+	defer func() {
+		result = localizedMCPTools(visibility.Filter(result, compat.MCPToolIdentity), s.toolLanguage(ctx))
+	}()
 	if assistant && !s.assistantDiscovery(ctx, machine, session) {
 		s.logf("mcp tools: assistant discovery denied for machine %s session %s (tool_set=%q); falling back to agent tools", machine, short(session), toolSetOf(ctx))
 		s.noteAssistantDenied(ctx, machine, session, "mcp.tools")
@@ -138,17 +148,11 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 	// A proxy reply's guest lists only its one tool, before any other guest's list (bot_handoff.go).
 	if id, handoff, err := s.handoffOf(ctx, machine, session); guest && err == nil && handoff {
 		_ = id
-		if s.isWorkMachine(machine) {
-			return []proto.Tool{}, nil
-		}
 		return guestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
 	// A group guest lists the reply tool and the owner-listed connector tools (bot_guest.go).
 	if key, group, err := s.groupGuestOf(ctx, machine, session); guest && err == nil && group {
 		_ = key
-		if s.isWorkMachine(machine) {
-			return []proto.Tool{}, nil
-		}
 		// The connector tools come from the extensions' own list, agent-facing and assistant-only. mcpTools builds its
 		// list from the built-in catalog and panics on a connector's name.
 		var connectorTools []proto.Tool
@@ -164,17 +168,11 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 		return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 	}
 	if _, room, err := s.roomOf(ctx, machine, session); guest && err == nil && room {
-		if s.isWorkMachine(machine) {
-			return []proto.Tool{}, nil
-		}
 		return guestTools(s.meetingRoomTools(), allowed), nil
 	}
 	if !guest {
 		if guestHint {
 			return []proto.Tool{}, nil
-		}
-		if s.isWorkMachine(machine) {
-			return s.AgentTools(), nil
 		}
 		if !assistant && session != "" {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -206,9 +204,6 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 		}
 		return tools, nil
 	}
-	if s.isWorkMachine(machine) {
-		return []proto.Tool{}, nil
-	}
 	tools := guestTools(s.mcpTools(ctx, assistant), allowed)
 	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 }
@@ -232,6 +227,10 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 // mcpCall runs one: a connector's, Cua's or ego's at the hub (it says whether it is one of them), else the
 // assistant's own (for its conversations), else the phone's.
 func (s *Service) mcpCall(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) proto.ToolResult {
+	name = compat.MCPToolIdentity(name)
+	if err := s.toolVisibilityRefusal(ctx, machine, session, name); err != nil {
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
+	}
 	return s.mcpCallWithOrigin(ctx, machine, session, name, args, assistant, "")
 }
 
@@ -240,12 +239,6 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
 	if res, refused := s.meetingRefuses(ctx, machine, session, name, assistant); refused {
 		return res // a meeting's batch started this turn: only reading tools (meeting_turns.go)
-	}
-	if s.isWorkMachine(machine) {
-		if isAgentTool(name) {
-			return s.agentTool(ctx, machine, session, name, args)
-		}
-		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.tool_denied"), true)
 	}
 	if assistant && !s.assistantCaller(ctx, machine, session) {
 		s.noteAssistantDenied(ctx, machine, session, name)
@@ -267,7 +260,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.resourceTool(ctx, machine, session, name, args)
 	}
 	if name == "secret_store" {
-		return s.toolSecretStore(ctx, machine, session, args)
+		return s.toolSecretStoreFor(ctx, machine, session, args, assistant)
 	}
 	if assistantwire.IsA2ATool(name) {
 		return s.a2aTool(ctx, a2aRef{s.canonical(machine), session}, name, args)
@@ -286,22 +279,28 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
 		if s.ext.ConnectorTool(name) { // a connector is told where the call comes from (connector_context.go)
-			ctx = connector.WithCallContext(ctx, s.connectorCallContext(ctx, session))
-			if assistant && machine != "" && session != "" && !s.isWorkMachine(machine) && !s.isRoom(session) {
+			cc := s.connectorCallContext(ctx, session)
+			ownerCaller := false
+			if assistant && machine != "" && session != "" && !s.isRoom(session) {
 				if _, guest, err := s.guestOf(ctx, machine, session); err == nil && !guest {
-					ctx = connector.WithOwnerCaller(ctx)
-				} else {
-					ctx = connector.WithoutOwnerCaller(ctx)
+					ownerCaller = true
 				}
+			}
+			if ownerCaller {
+				if !s.isBackgroundSession(ctx, session) {
+					cc.ConversationID = session
+				}
+				ctx = connector.WithOwnerCaller(ctx)
 			} else {
 				ctx = connector.WithoutOwnerCaller(ctx)
 			}
+			ctx = connector.WithCallContext(ctx, cc)
 		}
 		callerMachine := machine
 		if name == "browser_fetch_download" {
 			// The file belongs on the machine running this turn. Approval still belongs to the logical conversation.
 			if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok &&
-				caller.Machine == machine && caller.Session == session && caller.Lease != nil && caller.Lease.Load() {
+				caller.Machine == machine && caller.Session == session && caller.current() {
 				callerMachine = caller.PhysicalMachine
 			}
 		}
@@ -422,8 +421,8 @@ func (s *Service) mailAttachment(ctx context.Context, machine string, req proto.
 	// Not named "name": the i18n key check resolves constants by name across the package, and a constant called
 	// name would turn every "prefix."+name text wrapper into one whole key.
 	const saveAttachmentTool = "mail_save_attachment"
-	if s.isWorkMachine(machine) {
-		return proto.MailAttachment{}, errors.New(i18n.T(s.lang(ctx), "assistant-privacy.tool_denied"))
+	if err := s.toolVisibilityRefusal(ctx, machine, req.SessionID, saveAttachmentTool); err != nil {
+		return proto.MailAttachment{}, err
 	}
 	if req.Assistant && !s.assistantCaller(ctx, machine, req.SessionID) {
 		return proto.MailAttachment{}, errors.New(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"))
@@ -457,9 +456,9 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 
 // assistantLark is what the assistant's machine gets for its skills' commands (proto.AssistantLark): lark-cli's
 // settings and rules, and the plugins' command gates (the hub's, app.call hub). The credentials go to the assistant's
-// machine only (its process runs them): another personal machine gets otherMachineLark, a work machine nothing.
+// machine only (its process runs them): another machine gets otherMachineLark.
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
-	if s.isWorkMachine(machine) || s.ext == nil {
+	if s.ext == nil {
 		return proto.AssistantLark{}, nil
 	}
 	cfg, err := s.ext.AssistantLark(ctx)

@@ -21,6 +21,7 @@ import { supportsPagedAgents } from "../lib/runtime-list";
 import { SESSIONS_TODO_FEATURE } from "../lib/session-groups";
 import { GROUPING_KEY, pagedAgentList } from "../lib/sidebar-api";
 import { filterAgentList } from "../lib/agent-list-filters";
+import { noteArchived } from "../lib/agent-archives";
 import { conversationPage } from "../lib/conversation-page";
 import { conversationTitle } from "./assistant/conversations";
 import { href, navigate, type Route } from "../lib/router";
@@ -162,7 +163,7 @@ function markSnippetParts(snippet: string, ranges: readonly [number, number][]):
   return out.length ? out : [[snippet, false]];
 }
 
-export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "iconUrl" | "to">;
+export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "navIconUrl" | "to">;
 export type PaletteRecentChats = { entries: string[]; current: string };
 export type PaletteSavedSearches = ReturnType<typeof useSavedSearches>;
 export type PaletteRuntimeSearch = ReturnType<typeof useRuntimeSearch>;
@@ -256,7 +257,7 @@ export interface PaletteProps {
   resolveInboxRoute?: (item: InboxItem) => Route;
   /** Controlled Agents-list filter callback replacing `filterAgentList(query)`. */
   onFilterAgentList?: (query: string) => void;
-  /** Controlled visibility of "Filter Agents list"; skips `useShowFilter()`. */
+  /** Controlled visibility of "Filter Agents list"; defaults to shown. */
   showAgentsFilter?: boolean;
   /** Controlled notification callback replacing `toast(message)`. */
   onNotify?: (message: string) => void;
@@ -673,11 +674,11 @@ function PaletteView({
   const applyAgentListFilter = onFilterAgentList ?? filterAgentList;
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
-  const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.iconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
+  const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.navIconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
   const places = useMemo<PlaceInput[]>(
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
-      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.iconUrl ? { iconUrl: p.iconUrl } : {}), to: p.to })),
+      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
       // the Sessions and Terminal page's Terminals list (#4754): every plain terminal, to open one and type
       ...(panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
     ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
@@ -890,7 +891,10 @@ function PaletteView({
     else if (r.kind === "file") openFile(r);
     else if (r.kind === "inbox") go(inboxRouteFor(r.hit.item));
     else if (r.kind === "place") go(r.hit.place.to);
-    else go(r.hit.to);
+    else {
+      if (r.kind === "session" && r.hit.s.archived && !r.hit.assistant) noteArchived(r.hit.s, true);
+      go(r.hit.to);
+    }
   };
   const manage = (save = false) => {
     if (!saved.module || !saved.model) return;
@@ -901,7 +905,7 @@ function PaletteView({
   const label = command ? t("palette.command_palette") : t("palette.search_sessions");
   // "Filter Agents list" (#6589): what was typed narrows the Agents list in place, as its own field did, while it finds an
   // Agent; on a narrow screen or beside the rail the list is the Agents page
-  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant);
+  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant && !r.hit.s.archived);
   const filterList = () => {
     onClose();
     applyAgentListFilter(text);
@@ -1013,13 +1017,12 @@ function PaletteView({
                   </>
                 ) : (
                   <>
-                    <span className="flex size-5 shrink-0 items-center justify-center">
+                    <span className="flex size-5 shrink-0 items-center justify-center text-ink-3">
                       <NavPageIcon
                         icon={r.hit.place.icon}
-                        iconUrl={r.hit.place.iconUrl}
+                        navIconUrl={r.hit.place.navIconUrl}
                         size={13}
-                        logoClassName="size-4 rounded-[4px]"
-                        fallbackClassName="text-ink-3"
+                        templateSize={15}
                       />
                     </span>
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{r.hit.place.title}</span>
@@ -1080,6 +1083,7 @@ function PaletteView({
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium text-ink" title={cli || undefined}>{chatTitle(h.s, Boolean(h.assistant), isMain, preferTab)}</span>
+                    {h.s.archived && <span data-archived-badge className="shrink-0 rounded-[5px] bg-field px-1.5 text-xs text-ink-3 shadow-hairline">{t("palette.archived")}</span>}
                     {r.previous && <span className="shrink-0 rounded-[5px] bg-field px-1.5 text-[10.5px] text-ink-3 shadow-hairline">{t("palette.previous")}</span>}
                   </span>
                   {h.evidence ? (

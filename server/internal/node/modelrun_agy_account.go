@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The agy CLI reads its account once when a process starts, keeps it in memory and writes that account's token back at
@@ -26,6 +30,39 @@ const (
 	agyKeychainMissing = 44 // `security` exits 44 when the item does not exist
 	agyKeychainWait    = 5 * time.Second
 )
+
+// agyFileSignInEnv is the agy setting that keeps its sign-in in the token file of its data directory, never the OS
+// keyring.
+const agyFileSignInEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+
+// agyKeepsFileSignIn reports whether an agy using dataDir must stay on its token file (#19904). agy keeps its sign-in
+// in the OS keyring, or in antigravity-oauth-token where it can't use the keyring (an SSH session, say). After saving a
+// token to the keyring it deletes that file as a leftover copy, so an agy the node starts from the login session would
+// sign out every agy that uses the file. A value env already sets wins.
+func agyKeepsFileSignIn(env []string, dataDir string) bool {
+	if slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, agyFileSignInEnv+"=") }) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dataDir, "antigravity-oauth-token"))
+	return err == nil
+}
+
+// agyFileSignInAssignment is the shell assignment that keeps an agy a script starts on dataDir's token file, or ""
+// without the file. A value the environment or the shell's startup files set wins.
+func agyFileSignInAssignment(dataDir string) string {
+	if !agyKeepsFileSignIn(nil, dataDir) {
+		return ""
+	}
+	return agyFileSignInEnv + `="${` + agyFileSignInEnv + `-1}"`
+}
+
+// withAgyFileSignIn is env with agyFileSignInEnv set when agyKeepsFileSignIn says so.
+func withAgyFileSignIn(env []string, dataDir string) []string {
+	if !agyKeepsFileSignIn(env, dataDir) {
+		return env
+	}
+	return append(slices.Clip(env), agyFileSignInEnv+"=1")
+}
 
 // agyKeychainStampFn is replaced in tests.
 var agyKeychainStampFn = agyKeychainStamp
@@ -76,20 +113,9 @@ func parseAgyKeychainStamp(out []byte) string {
 	return "keychain:" + dates["cdat"] + ":" + dates["mdat"]
 }
 
-// agy streams an account error as its whole answer, one line, and ends the turn normally (the same shape the
-// Antigravity runtime reads in integrations/antigravity/lib/errors.js).
-var agyStreamedErrorLine = lazyre.New(`^⚠ ([A-Z][A-Z_]*) \(code (\d{3})\): ([^\n]+)$`)
-
-// agyAccountTrouble reports whether a turn's whole answer is agy's quota or sign-in error line: the worker that gave it
-// may hold an account the CLI has since left, so it is not kept for the next request.
+// agyAccountTrouble reports whether a turn's whole answer is agy's quota or sign-in error line (proto.CLIErrorKind):
+// the worker that gave it may hold an account the CLI has since left, so it is not kept for the next request.
 func agyAccountTrouble(text string) bool {
-	m := agyStreamedErrorLine.FindStringSubmatch(strings.TrimSpace(text))
-	if m == nil {
-		return false
-	}
-	switch {
-	case m[1] == "RESOURCE_EXHAUSTED", m[1] == "UNAUTHENTICATED", m[2] == "429", m[2] == "401":
-		return true
-	}
-	return strings.Contains(strings.ToLower(m[3]), "quota")
+	kind, _ := proto.CLIErrorKind(text)
+	return kind == proto.CLIErrorQuota || kind == proto.CLIErrorSignedOut
 }
