@@ -29,7 +29,7 @@ vi.mock("../../lib/store", async (orig) => {
 import { InboxList } from "./InboxList";
 import { barFade } from "./InboxBar";
 import { t } from "../../i18n";
-import { reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
+import { reloadInbox, resetInboxForTests, type InboxChannelKind, type InboxItem } from "../../lib/inbox";
 import { resetMailForTests } from "../../lib/mail";
 import { edgeMask } from "../chat/edge-fade";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -308,7 +308,7 @@ describe("the Inbox's section bar (#9053)", () => {
 // docs/assistant/inbox.md "Channels and scopes" (#21259): By channel is a grouping the menu offers once some item names its
 // connector's channel; kept on this device as the others, and drawn as By source while no item has one.
 describe("By channel in the grouping menu", () => {
-  const conn = (id: string, channel?: { id: string; kind: string; name?: string }) =>
+  const conn = (id: string, channel?: { id: string; kind: InboxChannelKind; name?: string }) =>
     item(id, { source: "examplechat", account: "examplechat", account_name: "Example chat", lark: undefined, connector: { thread: id, ...(channel && { channel }) } });
   const grouping = () => host.querySelector<HTMLButtonElement>(`[data-inbox-bar] button[aria-label="${t("inbox-inboxlist.grouping")}"]`)!;
   const radios = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];

@@ -85,7 +85,7 @@ describe("By channel", () => {
     item(id, { source, account: source, account_name: names[source] ?? source, connector: { thread: id, ...(channel && { channel }) }, ...patch });
   const order = ["lark", "c:examplechat", "c:otherchat"];
   const mailName = (a: string) => a;
-  const release = { id: "oc_release", kind: "group", name: "Release room" };
+  const release: Channel = { id: "oc_release", kind: "group", name: "Release room" };
   const rows = (groups: { key: string; title: string; items: InboxItem[] }[]) => groups.map((g) => [g.key, g.title, g.items.map((it) => it.id)]);
 
   it("a group per channel, titled by its name (its id without one); items without one stay in their source's group", () => {
