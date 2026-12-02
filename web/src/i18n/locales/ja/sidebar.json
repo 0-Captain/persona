@@ -202,5 +202,9 @@
   "undelivered_waiting_other": "{count} 件のメッセージが未配信",
   "undelivered_expired_one": "{count} 件のメッセージが届いていません。確認が必要です",
   "undelivered_expired_other": "{count} 件のメッセージが届いていません。確認が必要です",
-  "delete_group_title": "グループを削除しますか？"
+  "delete_group_title": "グループを削除しますか？",
+  "tag_groups_customize": "タググループを固定…",
+  "tag_group_count_one": "「{tag}」：{count}件のチャット",
+  "tag_group_count_other": "「{tag}」：{count}件のチャット",
+  "tag_group_empty": "このタグのチャットはありません"
 }

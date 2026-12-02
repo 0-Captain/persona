@@ -39,6 +39,7 @@ import { cardState } from "../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../lib/pins";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { recentConversations } from "../lib/conversation-origins";
+import { groupConversationsByPinnedTags, pinnedConversationTags, tagGroupFoldKey } from "../lib/conversation-tag-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
@@ -143,6 +144,7 @@ const BotmuxModeChip = lazy(() => import("./BotmuxModeChip"));
 // Menus and edit controls load on intent; the ordinary sidebar keeps its first-screen budget (#12017).
 const ConversationRowMenu = lazy(() => import("./ConversationRowMenu"));
 const SidebarConversationArrange = lazy(() => import("./assistant/SidebarConversationArrange"));
+const SidebarTagGroupsEditor = lazy(() => import("./assistant/SidebarTagGroupsEditor"));
 const ClearSeenButton = lazy(() => import("./agents/ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
@@ -331,6 +333,55 @@ function UnreadTally({ n }: { n: number }) {
   return n > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: n }} /> : null;
 }
 
+function TagGroupFoldedTally({ items, counts }: { items: readonly Session[]; counts: ReadonlyMap<string, { needs_you: number; running?: boolean }> }) {
+  let needs_you = 0, working = 0, unread = 0;
+  for (const c of items) {
+    const st = stateOf(c);
+    const dc = counts.get(c.session_id);
+    if (st === "needs_you" || (dc?.needs_you ?? 0) > 0) needs_you++;
+    else if (st === "working" || dc?.running) working++;
+    if (unreadShown(c)) unread++;
+  }
+  return needs_you + working + unread > 0 ? <StateTally chats counts={{ needs_you, working, bg_waiting: 0, unread }} /> : null;
+}
+
+function SidebarTagGroup({ tag, items, activeKey, counts, renderRow, onFolded }: {
+  tag: string;
+  items: readonly Session[];
+  activeKey: string;
+  counts: ReadonlyMap<string, { needs_you: number; running?: boolean }>;
+  renderRow: (s: Session) => React.ReactNode;
+  onFolded: (tag: string, folded: boolean) => void;
+}) {
+  const [folded, toggle] = useFolded(tagGroupFoldKey(tag), items.length === 0, {
+    follow: true,
+    holds: items.some((c) => activeKey === `j:${c.session_id}`),
+  });
+  useLayoutEffect(() => {
+    onFolded(tag, folded);
+    return () => onFolded(tag, false);
+  }, [tag, folded, onFolded]);
+  return (
+    <div data-tag-group={tag}>
+      <SubHeading
+        icon="tag"
+        label={tag}
+        folded={folded}
+        onToggle={toggle}
+        tally={folded ? <TagGroupFoldedTally items={items} counts={counts} /> : undefined}
+        count={{ n: items.length, label: t("sidebar.tag_group_count", { tag, count: items.length }) }}
+      />
+      <Collapse open={!folded} sidebarFold>
+        <div className="sidebar-indent" inert={folded || undefined}>
+          {items.length > 0
+            ? items.map(renderRow)
+            : <p className="px-2 py-1 text-submeta text-ink-3">{t("sidebar.tag_group_empty")}</p>}
+        </div>
+      </Collapse>
+    </div>
+  );
+}
+
 export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; onNavigate?: () => void; workspaceActions?: WorkspaceTreeActions; active?: boolean; hideCollapse?: boolean }) {
   const bindings = useBindings();
   const searchHint = jumpHint(bindings);
@@ -401,11 +452,22 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main && !isBackgroundSupervisor(assistant, c.session_id)), [allConversations, assistant]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = useRecentCount();
-  const ownChats = recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order);
+  const ownChats = useMemo(
+    () => recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order),
+    [allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats, assistant?.conversation_order],
+  );
+  const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
+  const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
+  const pinnedTags = useMemo(() => pinnedConversationTags(assistant?.conversation_tag_filters), [assistant?.conversation_tag_filters]);
+  const { groups: tagGroups, ungrouped: ungroupedChats } = useMemo(
+    () => groupConversationsByPinnedTags(ownChats, assistant?.conversation_tag_filters),
+    [ownChats, assistant?.conversation_tag_filters],
+  );
+  const groupedChats = useMemo(() => tagGroups.flatMap((g) => g.items), [tagGroups]);
   const [arranging, setArranging] = useState(false);
-  // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
-  // row repeating what that row says
-  const recent = ownChats.slice(0, recentCount);
+  const [editingTagGroups, setEditingTagGroups] = useState(false);
+  // the newest few ungrouped chats (the setting's count); the rest are one click away under All chats, with its count
+  const recent = ungroupedChats.slice(0, recentCount);
   const plans = useFeed((s) => s.plans);
   useEffect(() => { if (active && assistant?.main) void loadFeed(assistant.main); }, [active, assistant?.main, manager]);
   const counts = useMemo(() => {
@@ -421,17 +483,37 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const onConvMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at })), []);
   const onMainMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, main: true })), []);
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const [personaFolded, togglePersona] = useFolded("persona", false, { holds: activeKey === "history" || activeKey === "j:new" || directions.some((d) => activeKey === `j:${d.id}`) || recent.some((c) => activeKey === `j:${c.session_id}`) });
+  const [personaFolded, togglePersona] = useFolded("persona", false, {
+    holds: activeKey === "history"
+      || activeKey === "j:new"
+      || directions.some((d) => activeKey === `j:${d.id}`)
+      || groupedChats.some((c) => activeKey === `j:${c.session_id}`)
+      || recent.some((c) => activeKey === `j:${c.session_id}`),
+  });
   // 最近 folds on its own too (#6228): the choice is kept in this browser, and it opens by itself while it holds the
   // open conversation, so folding never hides where a message lands. The Agents block's Recent uses another key.
   const [recentFolded, toggleRecent] = useFolded("recent-chats", false, { holds: recent.some((c) => activeKey === `j:${c.session_id}`) });
+  const [foldedTagGroups, setFoldedTagGroups] = useState<Record<string, boolean>>({});
+  const onTagGroupFolded = useCallback((tag: string, folded: boolean) => {
+    setFoldedTagGroups((prev) => (Boolean(prev[tag]) === folded ? prev : { ...prev, [tag]: folded }));
+  }, []);
   // Folded, the Persona chats heading and Recent's still say how many of the chats they hide are Unread (#13425), with
   // the folded tally the Agents list's groups use (StateTally); open, each row marks its own. The rows are the store's,
   // which the seen outbox already holds seen (lib/store.ts holdSeen), so a chat just opened is not counted
   // A pinned direction counts through its conversation; an external one (#12557) has no chat row, so no Unread mark.
   const unreadPinned = directions.filter((d) => d.conversation !== undefined && unreadShown(d.conversation)).length;
+  const unreadGrouped = groupedChats.filter(unreadShown).length;
   const unreadRecent = recent.filter(unreadShown).length;
-  const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), recentFolded ? [] : recent.map((c) => c.session_id));
+  const visibleChatIds = [
+    ...tagGroups.flatMap((g) => (foldedTagGroups[g.tag] ? [] : g.items.map((c) => c.session_id))),
+    ...(recentFolded ? [] : recent.map((c) => c.session_id)),
+  ];
+  const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), visibleChatIds);
+  const hasSubgroups = directions.length > 0 || tagGroups.length > 0;
+  const openTagGroupsEditor = useCallback(() => {
+    setArranging(false);
+    setEditingTagGroups((v) => !v);
+  }, []);
   const { nav, track, reg, hover, highlight } = useGlide(activeKey);
   const go = useGo(onNavigate);
 
@@ -546,38 +628,69 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     {userCheckLabel(leaderTotal, t) && <span data-direction-user-check className="truncate">{userCheckLabel(leaderTotal, t)}</span>}
                   </span>
                 )}
-                {personaFolded && <UnreadTally n={unreadPinned + unreadRecent} />}
+                {personaFolded && <UnreadTally n={unreadPinned + unreadGrouped + unreadRecent} />}
+                {tagFiltersSupported && (
+                  <SectionAdd
+                    icon="tag"
+                    label={t("sidebar.tag_groups_customize")}
+                    active={editingTagGroups}
+                    className={tagGroups.length === 0 && !editingTagGroups ? "opacity-0 group-hover/sec:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" : undefined}
+                    onClick={() => {
+                      if (personaFolded) togglePersona();
+                      openTagGroupsEditor();
+                    }}
+                  />
+                )}
                 <SectionAdd icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
               </>
             }
           >
-            {/* one list of chats starts at the title's edge; with 常驻 chats the two subgroups sit a level in */}
-            <div className={directions.length > 0 ? "sidebar-indent" : undefined}>
+            {/* one list of chats starts at the title's edge; with 常驻 chats or pinned tag groups the subgroups sit a level in */}
+            <div className={hasSubgroups ? "sidebar-indent" : undefined}>
               <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+              {editingTagGroups && tagFiltersSupported && (
+                <Suspense fallback={null}>
+                  <SidebarTagGroupsEditor pinned={pinnedTags} chats={ownChats} customized={tagFiltersCustomized} onClose={() => setEditingTagGroups(false)} />
+                </Suspense>
+              )}
               {arranging ? ownChats.length > 0 && (
                 <Suspense fallback={null}>
                   <SidebarConversationArrange rows={ownChats} row={recentRow} onClose={() => setArranging(false)} />
                 </Suspense>
-              ) : recent.length > 0 && (directions.length === 0 ? (
-                // with no 常驻 chats there is one list, on a group's fill as the Agents' groups are; All Persona chats is its
-                // last row
-                <InGroupFill.Provider value>
-                  <div className={GROUP_FILL}>
-                    {recent.map(recentRow)}
-                    {allChatsRow}
-                  </div>
-                </InGroupFill.Provider>
               ) : (
                 <>
-                  <SubHeading label={t("sidebar.recent_chats")} folded={recentFolded} onToggle={toggleRecent} help={t("sidebar.recent_chats_help")} tally={recentFolded && <UnreadTally n={unreadRecent} />} />
-                  <Collapse open={!recentFolded} sidebarFold>
-                    <div className="sidebar-indent" inert={recentFolded || undefined}>
-                      {recent.map(recentRow)}
-                    </div>
-                  </Collapse>
+                  {tagGroups.map((group) => (
+                    <SidebarTagGroup
+                      key={group.tag}
+                      tag={group.tag}
+                      items={group.items}
+                      activeKey={activeKey}
+                      counts={counts}
+                      renderRow={recentRow}
+                      onFolded={onTagGroupFolded}
+                    />
+                  ))}
+                  {recent.length > 0 && (!hasSubgroups ? (
+                    // with no 常驻 chats or pinned tag groups there is one list, on a group's fill as the Agents' groups are; All Persona chats is its last row
+                    <InGroupFill.Provider value>
+                      <div className={GROUP_FILL}>
+                        {recent.map(recentRow)}
+                        {allChatsRow}
+                      </div>
+                    </InGroupFill.Provider>
+                  ) : (
+                    <>
+                      <SubHeading label={t("sidebar.recent_chats")} folded={recentFolded} onToggle={toggleRecent} help={t("sidebar.recent_chats_help")} tally={recentFolded && <UnreadTally n={unreadRecent} />} />
+                      <Collapse open={!recentFolded} sidebarFold>
+                        <div className="sidebar-indent" inert={recentFolded || undefined}>
+                          {recent.map(recentRow)}
+                        </div>
+                      </Collapse>
+                    </>
+                  ))}
+                  {(hasSubgroups || recent.length === 0) && allChatsRow}
                 </>
-              ))}
-              {(directions.length > 0 || recent.length === 0) && allChatsRow}
+              )}
             </div>
           </Section>
           </div>
@@ -606,7 +719,8 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               at={convMenu.at}
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
-              onArrange={ownChats.includes(activeSession) ? () => setArranging(true) : undefined}
+              onArrange={ownChats.includes(activeSession) ? () => { setEditingTagGroups(false); setArranging(true); } : undefined}
+              onEditTagGroups={tagFiltersSupported ? () => { if (personaFolded) togglePersona(); setArranging(false); setEditingTagGroups(true); } : undefined}
             />
           </Suspense>
         );

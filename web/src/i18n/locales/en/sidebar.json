@@ -211,5 +211,9 @@
   "undelivered_waiting_other": "{count} messages not delivered yet",
   "undelivered_expired_one": "{count} message not delivered: needs you",
   "undelivered_expired_other": "{count} messages not delivered: needs you",
-  "delete_group_title": "Delete group?"
+  "delete_group_title": "Delete group?",
+  "tag_groups_customize": "Pin tag groups…",
+  "tag_group_count_one": "{tag}: {count} chat",
+  "tag_group_count_other": "{tag}: {count} chats",
+  "tag_group_empty": "No chats with this tag"
 }

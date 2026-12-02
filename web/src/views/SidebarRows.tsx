@@ -130,18 +130,20 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
 /** A subgroup title. Its disclosure and help are separate controls; `tally` is what a folded group still says of the rows
  *  it hides (Recent's unread chats, #13425), at the end before the help. */
 const SUB_HEADING_TYPE = "text-[11px] font-semibold text-ink-3";
-export function SubHeading({ label, folded, onToggle, help, tally }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode }) {
+export function SubHeading({ label, folded, onToggle, help, tally, icon, count }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode; icon?: IconName; count?: { n: number; label: string } }) {
   return (
     <div className="flex items-center gap-1 px-2 py-0.5">
       <div role="heading" aria-level={3} className={cx("min-w-0 flex-1", !onToggle && "truncate", SUB_HEADING_TYPE)}>
         {onToggle ? (
           <button type="button" aria-expanded={!folded} onClick={onToggle} className="touch-hit relative flex w-full min-w-0 items-center gap-1 whitespace-nowrap rounded-[5px] text-left hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
+            {icon && <Icon name={icon} size={10} stroke={2.2} className="shrink-0 text-ink-3" />}
             <span className="min-w-0 truncate">{label}</span>
             <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
           </button>
         ) : label}
       </div>
       {tally}
+      {count && <GroupCount n={count.n} label={count.label} className="shrink-0" />}
       {help && <InfoTip name={label} text={help} className="[@media(pointer:coarse)]:size-11" />}
     </div>
   );
