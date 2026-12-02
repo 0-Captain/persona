@@ -487,8 +487,9 @@ func (s *Service) attachSessionStartLinks(ctx context.Context, sessRef proto.Ent
 
 // hiddenSessionRef says, for the token that sent r (not a full device's), whether an entity is a session it is not
 // shown (docs/extensions/extensions.md, "Never shown to extensions"), as the session and conversation lists decide it:
-// a conversation by its own categories, another session by its space, and one its computer does not list always (its
-// space cannot be told). The graph names sessions by id and carries notes about them, so it follows their rule.
+// a conversation by its own categories, another session by its space, and one its computer does not list (its space
+// cannot be told) or the owner deleted from the Agents list (the hub's lists leave it out) always. The graph names
+// sessions by id and carries notes about them, so it follows their rule.
 func (s *Service) hiddenSessionRef(r *http.Request) func(proto.EntityRef) bool {
 	ctx := r.Context()
 	extension := r.Header.Get(RoleHeader) == roleExtension
@@ -512,6 +513,8 @@ func (s *Service) hiddenSessionRef(r *http.Request) func(proto.EntityRef) bool {
 		c, ok := rows[sid]
 		switch {
 		case !ok:
+			return true
+		case s.sessionDeletedByOwner(machine, c): // out of the hub's lists too (owner_deleted_sessions.go)
 			return true
 		case !extension:
 			return runSpace(c) != "" // a scoped device's token is shown no space's conversation

@@ -159,6 +159,11 @@ type fleetBook struct {
 	pins   *assistantwire.Pins
 	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
 
+	// ownerDeleted are the sessions the owner deleted from the Agents list, as the hub noted them (#21216,
+	// owner_deleted_sessions.go): when, by "<machine>/<conversation id>". Empty from an older hub.
+	ownerDeletedMu sync.RWMutex
+	ownerDeleted   map[string]time.Time
+
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
 

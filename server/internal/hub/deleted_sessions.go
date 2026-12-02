@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,6 +21,12 @@ import (
 // message) it is listed again. A start that failed (start_error) goes the same way, right away instead of when the
 // node forgets it. A finished one that is still open (idle, seen) goes too. Running sessions and the assistant's
 // conversations (they archive) cannot be deleted.
+//
+// The notes are the hub's alone; each manager is handed those of its own computers (#21216), so it hides the same
+// sessions wherever it decides what is shown: all of them in its hello's answer (Hello.DeletedSessions), once more
+// when they could not be read then (deletedSessionsRetry), a computer's when it is handed to the manager
+// (deletedSessionsHandedOver), and each new note as it is made (fleet.deleted_sessions). The notes only grow, so
+// the manager adds what it is told to what it has and the order the sends arrive in does not matter.
 
 const deletedSessionsKey = "sessions.deleted"
 
@@ -27,6 +34,8 @@ type deletedBook struct {
 	mu     sync.Mutex
 	loaded bool
 	m      map[string]time.Time // "machine/session id" → when it was deleted, as saved
+	// sendMu is held around a retried send to a manager (deletedSessionsRetry, retryPreferenceSync).
+	sendMu sync.Mutex
 	// m split at the first "/": machine → session id → when. Every push looks up its machine here instead of going
 	// through all the notes, which never expire. The maps are replaced, never changed, so readers keep theirs.
 	byMachine map[string]map[string]time.Time
@@ -92,21 +101,11 @@ func (h *Hub) deletedAt(machine string) map[string]time.Time {
 	return out
 }
 
-// stillDeleted reports whether s stays out of the list given when it was deleted: it has not run or been used since.
-// Finished, seen (idle) and interrupted sessions count like offline: the user asked for it to go, and only new work
-// brings it back (#6433 follow-up). Status alone is no use: being looked at turns done into idle, a Codex App thread
-// reads done / idle for days after its last turn (codex_desktop.go), and a restart can mark an unchanged transcript
-// interrupted. What counts is a turn running (working, blocked) or a newer updated_at, the session's last real exchange.
-func stillDeleted(s proto.Session, at time.Time) bool {
-	finished := s.Status == proto.StatusOffline || s.Status == proto.StatusDone || s.Status == proto.StatusIdle ||
-		s.Status == proto.StatusUnknown || s.Status == proto.StatusInterrupted
-	return finished && !s.Starting && !s.Assistant && s.PendingInteractions == 0 && !s.UpdatedAt.After(at)
-}
-
-// sessionHiddenByDeletion applies the same precedence to normal and archived lists.
+// sessionHiddenByDeletion applies the same precedence to normal and archived lists: proto.Session.HiddenByOwnerDeletion,
+// the rule the managers decide with too (fleet.deleted_sessions, deletedSessionsFor).
 func sessionHiddenByDeletion(s proto.Session, deleted map[string]time.Time) bool {
 	at, ok := deleted[s.ConversationID()]
-	return ok && (s.ArchiveChangedAt == nil || !s.ArchiveChangedAt.After(at)) && stillDeleted(s, at)
+	return ok && s.HiddenByOwnerDeletion(at)
 }
 
 // shown is list (a machine's decorated sessions) without the ones the user deleted: what the apps get. When none is
@@ -180,7 +179,19 @@ func holdsMessages(s proto.Session) bool {
 // noteDeleted keeps deletion timestamps without expiry. A manager may retain
 // an archived/restored snapshot indefinitely, including across its downtime;
 // expiring a tombstone would unexpectedly revive that old conversation.
+// The computer's manager is told the new note (fleet.deleted_sessions).
 func (h *Hub) noteDeleted(ctx context.Context, machine, id string, at time.Time) error {
+	if err := h.recordDeleted(ctx, machine, id, at); err != nil {
+		return err
+	}
+	// Not connected: its next hello's answer has the note. An older manager ignores the event.
+	_ = h.notifyBus(h.machineOwner(machine), assistantwire.EventDeletedSessions,
+		assistantwire.FleetDeletedSessions{Deleted: map[string]time.Time{machine + "/" + id: at}})
+	return nil
+}
+
+// recordDeleted saves the note that machine's session id was deleted at at.
+func (h *Hub) recordDeleted(ctx context.Context, machine, id string, at time.Time) error {
 	if h.store == nil {
 		return errors.New("no database")
 	}
@@ -208,4 +219,76 @@ func (h *Hub) noteDeleted(ctx context.Context, machine, id string, at time.Time)
 	}
 	b.m, b.byMachine = next, byMachine
 	return nil
+}
+
+// deletedReadable reports whether the notes can be read (they are read once).
+func (h *Hub) deletedReadable() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := &h.deleted
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return h.deletedLocked(ctx)
+}
+
+// deletedSessionsFor is the notes of manager id's own computers (ownership.go), as Hello.DeletedSessions and
+// fleet.deleted_sessions carry them; false while they cannot be read. Owners are looked up with the book unlocked.
+func (h *Hub) deletedSessionsFor(id string) (assistantwire.FleetDeletedSessions, bool) {
+	if !h.deletedReadable() {
+		return assistantwire.FleetDeletedSessions{}, false
+	}
+	b := &h.deleted
+	b.mu.Lock()
+	all := b.m // replaced, never changed: read without the lock
+	b.mu.Unlock()
+	out := map[string]time.Time{}
+	owners := map[string]string{}
+	for k, at := range all {
+		mid, _, _ := strings.Cut(k, "/") // as mutesFor and pinsFor split their keys
+		owner, seen := owners[mid]
+		if !seen {
+			owner = h.machineOwner(mid)
+			owners[mid] = owner
+		}
+		if owner == id {
+			out[k] = at
+		}
+	}
+	return assistantwire.FleetDeletedSessions{Deleted: out}, true
+}
+
+// helloDeletedSessions is Hello.DeletedSessions for manager id: nil when it has none or they cannot be read, and
+// whether they could be (when not, managerHello starts deletedSessionsRetry, which sends them once they can).
+func (h *Hub) helloDeletedSessions(id string) (*assistantwire.FleetDeletedSessions, bool) {
+	d, ok := h.deletedSessionsFor(id)
+	if !ok || len(d.Deleted) == 0 {
+		return nil, ok
+	}
+	return &d, true
+}
+
+// deletedSessionsRetry hands manager id its computers' notes once they can be read (they were not when it
+// connected), while it is connected, as mutesRetry does for the mutes.
+func (h *Hub) deletedSessionsRetry(id string) {
+	h.retryPreferenceSync(id, "deleted sessions", &h.deleted.sendMu, func() bool {
+		d, ok := h.deletedSessionsFor(id)
+		if ok && len(d.Deleted) > 0 {
+			_ = h.notifyBus(id, assistantwire.EventDeletedSessions, d)
+		}
+		return ok
+	})
+}
+
+// deletedSessionsHandedOver tells manager to the notes of machine mid, just handed to it (machineHandedOver). The
+// manager it came from keeps the ones it had: they never show a session of another manager's.
+func (h *Hub) deletedSessionsHandedOver(mid, to string) {
+	notes := h.deletedAt(mid)
+	if len(notes) == 0 {
+		return
+	}
+	out := make(map[string]time.Time, len(notes))
+	for sid, at := range notes {
+		out[mid+"/"+sid] = at
+	}
+	_ = h.notifyBus(to, assistantwire.EventDeletedSessions, assistantwire.FleetDeletedSessions{Deleted: out})
 }

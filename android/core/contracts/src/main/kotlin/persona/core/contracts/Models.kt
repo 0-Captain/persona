@@ -1026,7 +1026,8 @@ data class Session(
     }
     /**
      * "Delete conversation" is offered: not running (offline, finished, seen or unknown), not still starting, not the assistant's (those
-     * archive). The hub accepts and then hides exactly these (server/internal/hub/deleted_sessions.go `stillDeleted`).
+     * archive). The hub accepts and then hides exactly these (server/internal/proto/session_owner_deletion.go
+     * `Session.StaysDeletedSince`).
      */
     val canDelete: Boolean get() = !assistant && !starting && status in setOf("offline", "done", "idle", "unknown", "interrupted")
     val updated: Instant? get() = parseTime(updatedAt)

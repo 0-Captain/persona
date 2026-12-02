@@ -513,7 +513,11 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 				"does not open; update it", c.ident.ID, assistantwire.CapabilityConfigOwn)
 		}
 	}
-	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Hello: h.assistantHelloFor(ctx, c.ident.ID),
+	hello, deletedRead := h.assistantHello(ctx, c.ident.ID)
+	if c.ident.Role == bus.RoleManager && !deletedRead { // not in the answer: handed over once they can be read (deleted_sessions.go)
+		go h.deletedSessionsRetry(c.ident.ID)
+	}
+	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Hello: hello,
 		Devices: h.devicesHello(c.ident.ID)}
 	if c.ident.ID == assistantwire.AssistantID && p.Deploy != "child" { // elsewhere, or a service of its own
 		reply.LegacyConfig = h.legacyConfig()

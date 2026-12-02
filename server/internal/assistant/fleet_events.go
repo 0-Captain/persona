@@ -566,6 +566,11 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 				s.publishSessions(m.ID)
 			}
 		}
+	case assistantwire.EventDeletedSessions:
+		var p assistantwire.FleetDeletedSessions
+		if json.Unmarshal(params, &p) == nil {
+			s.noteOwnerDeleted(p.Deleted) // added to the ones it has (owner_deleted_sessions.go)
+		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {

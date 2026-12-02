@@ -83,6 +83,9 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 			if reviewWorktrees[[2]string{m.ID, cmp.Or(sess.WorkspaceCwd, sess.Cwd)}] {
 				continue
 			}
+			if s.sessionDeletedByOwner(m.ID, sess) { // out of the hub's Agents list too (owner_deleted_sessions.go)
+				continue
+			}
 			if sess.MachineID == "" {
 				sess.MachineID = m.ID
 			}

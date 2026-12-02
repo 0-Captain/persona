@@ -10,7 +10,7 @@ struct DeleteSessionTests {
     }
 
     @Test func onlyConversationsThatAreNotRunningCanBeDeleted() throws {
-        // What the hub accepts and then hides (server/internal/hub/deleted_sessions.go `stillDeleted`).
+        // What the hub accepts and then hides (server/internal/proto/session_owner_deletion.go `Session.StaysDeletedSince`).
         // Idle (finished and seen) too; an "interrupted" from a newer hub reads as unknown.
         for status in ["offline", "done", "idle", "unknown", "interrupted"] {
             #expect(try session(status: status).canDelete, "\(status)")

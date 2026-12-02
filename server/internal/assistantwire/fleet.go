@@ -43,6 +43,13 @@ const (
 	// EventPins is the pinned spaces / agents (FleetPins), the hub's: once after each handshake (on the manager's
 	// first word: they are in the hello's answer too, Hello.Pins) and whenever the user changes them (#18806).
 	EventPins = "fleet.pins"
+	// EventDeletedSessions is sessions the owner deleted from the Agents list (FleetDeletedSessions, #21216), the
+	// hub's notes of its manager's own computers: all of them in the hello's answer (Hello.DeletedSessions) and, when
+	// they could not be read then, once they can; a machine's when it is handed to the manager; and each new note as
+	// the owner deletes a session. The notes only grow (the hub never takes one back; a session used again shows by
+	// proto.Session.HiddenByOwnerDeletion), so the manager adds each to what it has and nothing orders them. An older
+	// hub sends none, and an older manager ignores it.
+	EventDeletedSessions = "fleet.deleted_sessions"
 	// EventSeen: an app looked at a session (its WebSocket's seen) (FleetSeen).
 	EventSeen = "fleet.seen"
 	// EventInteractionSeen: an app displayed a pending interaction card to the user (FleetInteractionSeen).
@@ -329,6 +336,15 @@ type Mutes struct {
 	Spaces   []string `json:"spaces"`
 	Sessions []string `json:"sessions"`
 	Allowed  []string `json:"allowed,omitempty"`
+}
+
+// FleetDeletedSessions is fleet.deleted_sessions' params and Hello.DeletedSessions: the hub's deletion notes (its
+// settings sessions.deleted), of the receiving manager's own computers only. The hub owns them; the manager reads them
+// to hide those sessions wherever it decides what is shown (proto.Session.HiddenByOwnerDeletion).
+type FleetDeletedSessions struct {
+	// Deleted is when the owner deleted each session, by "<machine>/<proto.Session.ConversationID>". In an event it
+	// adds to the notes the manager has, never replaces them.
+	Deleted map[string]time.Time `json:"deleted"`
 }
 
 // FleetPins is fleet.pins' params. The hub keeps the pins (its settings; GET / PUT /api/v1/pins); the manager reads

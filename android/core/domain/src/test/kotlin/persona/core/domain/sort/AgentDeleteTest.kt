@@ -11,7 +11,7 @@ import org.junit.Test
 /** "Delete conversation" (issue #1749): which conversations offer it, and what the confirmation says. */
 class AgentDeleteTest {
     @Test fun onlyConversationsThatAreNotRunningCanBeDeleted() {
-        // What the hub accepts and then hides (server/internal/hub/deleted_sessions.go stillDeleted).
+        // What the hub accepts and then hides (server/internal/proto/session_owner_deletion.go Session.StaysDeletedSince).
         for (status in listOf("offline", "done", "idle", "unknown", "interrupted")) assertTrue(status, Session("m", "s", status = status).canDelete)
         for (status in listOf("working", "blocked")) assertFalse(status, Session("m", "s", status = status).canDelete)
         assertFalse(Session("m", "s", status = "offline", starting = true).canDelete)

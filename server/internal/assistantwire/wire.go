@@ -48,6 +48,11 @@ type Hello struct {
 	// Pins are the pinned spaces / agents (the hub's settings pins) of the manager's own machines only (as
 	// fleet.pins); nil from an older hub or while the hub cannot read them (fleet.pins brings them later).
 	Pins *Pins `json:"pins,omitempty"`
+	// DeletedSessions are the sessions the owner deleted from the Agents list, of the manager's own machines only (as
+	// fleet.deleted_sessions, #21216), so a manager hides them from the start; nil from an older hub or while the hub
+	// cannot read them (fleet.deleted_sessions brings them later). Only in the handshake's answer, never in
+	// manager.updated.
+	DeletedSessions *FleetDeletedSessions `json:"deleted_sessions,omitempty"`
 	// LegacyConfig is what of the hub's hub.json the hello carried before config.own (managerconf.HelloSections:
 	// owner, notes, Agents, kb, ai, a card's wait, the inbox's models and AI twin machine), raw. Only in the handshake's
 	// answer to a built-in manager the hub did not start (its hello's deploy is not "child"), which takes them over into

@@ -591,15 +591,24 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 
 // assistantHelloFor is manager.hello's answer for manager id, kept as what it last got.
 func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.Hello {
+	hello, _ := h.assistantHello(ctx, id)
+	return hello
+}
+
+// assistantHello is assistantHelloFor, and whether the deleted sessions' notes could be read for it: the handshake
+// reads them once, here, and starts deletedSessionsRetry when they could not (managerHello).
+func (h *Hub) assistantHello(ctx context.Context, id string) (assistantwire.Hello, bool) {
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
 	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
+	var deletedRead bool
+	hello.DeletedSessions, deletedRead = h.helloDeletedSessions(id) // its own machines' only (deleted_sessions.go)
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
 	a.lastHello = string(raw)
 	a.helloMu.Unlock()
-	return hello
+	return hello, deletedRead
 }
 
 // placedFor is hello's placement for manager id, which acts only on the machines it owns (#5760, ownership.go): the
@@ -696,11 +705,13 @@ func (h *Hub) managerUpdated(id string) {
 	}()
 }
 
-// updatedHello is hello as manager.updated sends it: without the mutes, which go by fleet.mutes after the handshake
-// (a change of them alone is no new hello: the manager would read its profile again for nothing).
+// updatedHello is hello as manager.updated sends it: without the mutes, the pins and the deleted sessions, which go by
+// their own events after the handshake (a change of them alone is no new hello: the manager would read its profile
+// again for nothing).
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
 	hello.Pins = nil
+	hello.DeletedSessions = nil // only in the handshake's answer; fleet.deleted_sessions brings each new note
 	return hello
 }
 

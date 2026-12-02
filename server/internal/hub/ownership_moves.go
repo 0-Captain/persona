@@ -232,13 +232,15 @@ func (h *Hub) readOwnersMoving(ctx context.Context) error {
 
 // machineHandedOver makes machine mid manager to's in what the hub shows and routes, offline until it reports it,
 // withdraws the other managers' cards on it, cuts the relays another manager has for it (Persona Link comes back to
-// to), tells the managers their mutes, and hands every manager its machines again.
+// to), tells the managers their mutes, hands to the machine's deleted sessions, and hands every manager its machines
+// again.
 func (h *Hub) machineHandedOver(mid, to string) {
 	h.agentChanges.handedOver(mid, to) // the extensions' agent.changed still waiting for another manager's (agent_changed.go)
 	h.withdrawCardsOn(mid, to)
 	h.cutRelays("", mid)
 	defer h.mutesChanged()
 	defer h.pinsChanged()
+	defer h.deletedSessionsHandedOver(mid, to)
 	if m := h.localMachine(mid); m != nil {
 		m.mu.Lock()
 		m.owner = to

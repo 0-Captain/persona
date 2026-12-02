@@ -474,6 +474,22 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### Sessions the owner deleted, told to their manager (#21216)
+
+The hub keeps the owner's deletions from the Agents list (settings `sessions.deleted`) and now hands each manager the
+notes of its own computers: `deleted_sessions` in the hello's answer, and the one-way `fleet.deleted_sessions
+{deleted}` for each new note, a computer handed to the manager, and notes that could not be read at the handshake
+(docs/protocol/protocol.md, "Bus"). The manager hides those sessions where it decides what is shown (Agents
+Highlights, the entity graph's session links for tokens that are not a full device's) by the hub's own rule
+(`proto.Session.HiddenByOwnerDeletion`). Deletion stays the hub's.
+
+| Pair | What happens |
+| --- | --- |
+| New hub, new manager | The manager hides the deleted sessions from the hello on; a session used, archived or restored after its deletion is shown again, as in the hub's lists. |
+| Older hub, new manager | No notes arrive; the manager shows what it showed before. The hub's own lists hide deleted sessions as before. |
+| New hub, older manager | The older manager ignores the hello field and logs the event as unknown, once per deletion; it shows what it showed before. |
+| Manager restarted without the hub | The notes are kept in memory only; whatever the manager shows goes out through a connected hub, whose next hello's answer brings them all again. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.

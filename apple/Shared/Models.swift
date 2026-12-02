@@ -1734,7 +1734,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     var canAttach: Bool { hasSource && capabilities?.attach == true && attached != true }
     /// Delete Chat (docs/protocol/protocol.md `DELETE /sessions`) only for one that is not running: offline, finished (seen or not) or unknown,
-    /// not still starting, and not the assistant's (those archive). What the hub hides once deleted (`stillDeleted`).
+    /// not still starting, and not the assistant's (those archive). What the hub hides once deleted
+    /// (server/internal/proto/session_owner_deletion.go `Session.StaysDeletedSince`).
     var canDelete: Bool { !assistant && starting != true && (status == .offline || status == .done || status == .idle || status == .unknown) }
     var sourceLabel: String? {
         switch sourceKind {

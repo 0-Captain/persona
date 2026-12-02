@@ -2551,7 +2551,8 @@ optimistic locking and explicit manager targeting). When enabled, a leading **Hi
 `GroupingBar` (which scrolls horizontally without truncating labels when more than five segments are shown) without switching
 away from the current grouping automatically; selecting it remembers the choice in `persona.agentGrouping` and lazy-loads
 the server-ranked projection (`GET /api/v1/agents/highlights`) with three mutually exclusive tiers (`needs_you`, `focused`,
-and `recent_quiet`), row-order locking while hovered or focused, and zero cold first-screen bundle growth. Turning the switch
+and `recent_quiet`; a session the owner deleted from the Agents list is left out as the list leaves it out, once the hub
+hands its manager the deletion, #21216), row-order locking while hovered or focused, and zero cold first-screen bundle growth. Turning the switch
 off—or connecting to an older hub that omits `agents_highlights` or answers 404—hides the tab and falls back cleanly to the
 previous ordinary grouping while preserving all session engagement data. Graduation or removal is tracked in #18803.
 
