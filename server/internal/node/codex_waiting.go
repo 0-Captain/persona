@@ -142,7 +142,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 // the folder is trusted (they chose it), an update offer is skipped — with Skip's own key only, never enter, which
 // would take the highlighted "Update now" and run the installer. true when it pressed a key.
 func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bool {
-	if d, keys := matchStartDialog(codexStartDialogs, text, false); d != nil { // startdialogs.go
+	if d, keys := matchStartDialog(codexStartDialogs, text, startDialogPolicy{}); d != nil { // startdialogs.go
 		_ = n.sendKeys(ctx, pane, keys...)
 		_ = sleepCtx(ctx, codexDialogPause)
 		return true
@@ -177,6 +177,7 @@ func codexSkipUpdateKeys(text string) []string {
 func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode string, execution modelExecution, began time.Time) *proto.Session {
 	w := &codexWait{id: codexWaitID(), pane: pane, cwd: cwd, began: began}
 	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier}
+	st.OrcaBackendWorkspace = backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
 	if mode == "plan" { // as a start with a message keeps it (codex_start.go), for the thread to take
 		st.AppMode = mode
 	}
@@ -191,10 +192,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 	}
 	n.logf("codex %s: open with no first message, row %s", pane, w.id)
 	_ = n.refreshHosts(ctx)
-	a, ok := n.agent(w.id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusIdle}
-	}
+	a := n.codexStartAgent(ctx, w.id, pane, cwd, proto.StatusIdle)
 	s := n.sessionFor(w.id, a)
 	codexWaitRow(s, a)
 	s.UpdatedAt = began.UTC()
@@ -354,9 +352,20 @@ func (n *Node) codexHeldThreads() codexHeld {
 	held.ok = listed && read
 	for _, p := range tuis {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		pane := ""
-		if p.pane != "" {
-			pane = n.herdrPaneIn(p.pane, p.herdrSession)
+		var pane string
+		switch {
+		case p.pane != "":
+			if n.hosts != nil {
+				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+			} else {
+				pane = p.pane
+			}
+		case p.herdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
+		case p.ternPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
+		case p.orcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
 		}
 		for _, path := range open[p.pid] {
 			if !pathWithin(path, home) {
@@ -697,7 +706,8 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 	if !w.manual {
 		st, _ := n.state.get(w.id)
 		n.state.put(thread, sessionState{Pane: w.pane, Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort, CodexStartTier: st.CodexStartTier,
-			StartedAt: st.StartedAt, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, CreationID: st.CreationID, Incarnation: st.Incarnation})
+			StartedAt: st.StartedAt, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, CreationID: st.CreationID, Incarnation: st.Incarnation,
+			OrcaBackendWorkspace: st.OrcaBackendWorkspace})
 	}
 	n.mu.Lock()
 	occupied := n.agents[thread].PaneID
@@ -865,10 +875,14 @@ func (n *Node) codexBoxFor(ctx context.Context, pane string) error {
 
 // codexWaitCalls answers what a waiting row has no thread for: an empty conversation, nothing to watch, no modes.
 // Its terminal calls are the pane's as usual (handled false).
-func (n *Node) codexWaitCalls(method, id string) (any, error, bool) {
+func (n *Node) codexWaitCalls(method, id string, userInputs bool) (any, error, bool) {
 	switch method {
 	case "session.items":
-		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": "codex-wait:" + id, "to_seq": 0}, nil, true
+		history := "codex-wait:" + id
+		if userInputs {
+			return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}, History: history}, nil, true
+		}
+		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": history, "to_seq": 0}, nil, true
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":

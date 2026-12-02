@@ -96,12 +96,20 @@ func TestMain(m *testing.M) {
 		serveAuthRelayExtensionForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "lookup" {
+		serveTextLookupExtensionForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "secrets" {
 		serveSecretProviderExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "routine" {
 		serveRoutineForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "modelchannel" {
+		serveModelChannelExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "memory" { // memory_sources_test.go
@@ -114,6 +122,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "offload" { // extension_offload_test.go
 		serveOffloadExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "cloud" { // extension_cloud_test.go
+		serveCloudExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "repos" {

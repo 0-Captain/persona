@@ -25,17 +25,18 @@ import (
 
 // runtimeHub is the hub end of a node under test: the events it got and how it answers interactions.
 type runtimeHub struct {
-	modeSets []proto.ModeSetEvent
-	mu       sync.Mutex
-	events   []string
-	lists    [][]proto.Session
-	items    []json.RawMessage
-	deltas   []json.RawMessage
-	cancels  []string
-	asked    []proto.Interaction
-	resolve  func(proto.Interaction) proto.Resolution
-	nodePeer *rpc.Peer
-	cancel   context.CancelFunc
+	modeSets     []proto.ModeSetEvent
+	mu           sync.Mutex
+	events       []string
+	lists        [][]proto.Session
+	items        []json.RawMessage
+	deltas       []json.RawMessage
+	cancels      []string
+	asked        []proto.Interaction
+	askedOrigins []string
+	resolve      func(proto.Interaction) proto.Resolution
+	nodePeer     *rpc.Peer
+	cancel       context.CancelFunc
 	// drop ends the link from the hub's side: the node's connection closes, as when the hub goes away.
 	drop func()
 	// answer takes the other hub calls (mcp.tools, assistant.context…); handled false: an unexpected call.
@@ -72,6 +73,10 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	// A launchers.list here fills the package's launcher cache from this test's home, where no claude is: a later test
+	// in the process would be answered that list for its own home until the cache expires, and refused its claude
+	// launcher (TestScheduledPromptDeliveryThroughNode after TestRuntimeLaunchers). The next list reads its own.
+	t.Cleanup(invalidateLauncherCache)
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
 	n.runtimes = newRuntimeRegistry()
@@ -128,10 +133,12 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		case "interaction.create":
 			var p struct {
 				Interaction proto.Interaction `json:"interaction"`
+				Origin      string            `json:"origin"`
 			}
 			_ = json.Unmarshal(params, &p)
 			end.mu.Lock()
 			end.asked = append(end.asked, p.Interaction)
+			end.askedOrigins = append(end.askedOrigins, p.Origin)
 			resolve := end.resolve
 			end.mu.Unlock()
 			return resolve(p.Interaction), nil
@@ -587,6 +594,23 @@ func TestRuntimeSendRefusedWithoutTheCap(t *testing.T) {
 	}
 }
 
+func TestRuntimeRowCanNarrowSendCapability(t *testing.T) {
+	n, _ := runtimeNode(t)
+	host := dialRuntime(t, n, map[string]any{"runtime": "dsh", "caps": map[string]any{"send": true}})
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+		{"session_id": "session-1", "capabilities": map[string]any{"read": true, "send": false}, "read_only_reason": "not_ready"},
+		{"session_id": "session-2", "capabilities": map[string]any{"read": true, "modes": false}},
+	}})
+	waitFor(t, "listed", func() bool { return len(listed(t, n)) == 2 })
+	rows := listed(t, n)
+	if s := rows["session-1"]; s.Capabilities == nil || s.Capabilities.Send || s.ReadOnlyReason == "" {
+		t.Fatalf("explicitly read-only row: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+	if s := rows["session-2"]; s.Capabilities == nil || !s.Capabilities.Send || s.ReadOnlyReason != "" {
+		t.Fatalf("row that only declares another cap: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+}
+
 // A row's modes capability (#1843): what the runtime declared, for a row whose agent takes Claude Code's modes or is the
 // runtime's own, never a subagent's. Rows of a runtime that did not declare it say false, not nothing.
 func TestRuntimeModesCapability(t *testing.T) {
@@ -712,6 +736,23 @@ func TestRuntimeRowListsItsPermissionModes(t *testing.T) {
 	_ = json.Unmarshal(h.got("session.modes")[0], &m)
 	if m["session_id"] != "grok" || m["permission_mode"] != "bypassPermissions" {
 		t.Fatalf("modes %v", m)
+	}
+}
+
+func TestAgyRowPreservesPermissionModesAlongsideClaudeModes(t *testing.T) {
+	n, _ := runtimeNode(t)
+	h := dialRuntime(t, n, map[string]any{
+		"runtime": "agy", "name": "Antigravity", "agent": "agy", "launcher": "agy",
+		"caps": map[string]any{"send": true, "modes": true, "assistant": true},
+	})
+	noAuto := []string{"default", "acceptEdits", "plan", "bypassPermissions"}
+	_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+		{"session_id": "agy-1", "status": "idle", "agent": "agy", "capabilities": map[string]any{"rewind": false, "permission_modes": noAuto}},
+	}})
+	waitFor(t, "agy row listed", func() bool { _, ok := listed(t, n)["agy-1"]; return ok })
+	got := listed(t, n)["agy-1"].Capabilities
+	if got == nil || got.Modes == nil || !*got.Modes || got.PermissionModes != proto.PermissionModeSetOf(noAuto...) {
+		t.Fatalf("agy caps = %+v, want modes=true and permission_modes=%v", got, noAuto)
 	}
 }
 

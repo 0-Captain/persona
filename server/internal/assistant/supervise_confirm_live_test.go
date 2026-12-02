@@ -70,19 +70,37 @@ func (st *logicalHistoryMemStore) LogicalConversation(_ context.Context, machine
 	return nil, nil
 }
 
-func (st *logicalHistoryMemStore) WithConversationEpoch(ctx context.Context, machine, session string, epoch int64, fn func(*db.LogicalConversation) error) error {
+func (st *logicalHistoryMemStore) CheckConversationEpoch(ctx context.Context, machine, session string, epoch int64) (*db.LogicalConversation, error) {
 	c, err := st.LogicalConversation(ctx, machine, session)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if c == nil || c.Epoch != epoch {
-		return db.ErrConversationEpoch
+		return nil, db.ErrConversationEpoch
 	}
-	return fn(c)
+	return c, nil
 }
 
-func (st *logicalHistoryMemStore) WithDrainedConversationEpoch(ctx context.Context, machine, session string, epoch int64, fn func(*db.LogicalConversation) error) error {
-	return st.WithConversationEpoch(ctx, machine, session, epoch, fn)
+func (st *logicalHistoryMemStore) AcquireConversationLease(ctx context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
+	c, err := st.CheckConversationEpoch(ctx, req.Machine, req.Session, req.Epoch)
+	if err != nil {
+		return nil, nil, err
+	}
+	return memConversationLease(req), c, nil
+}
+
+func (st *logicalHistoryMemStore) RenewConversationLease(_ context.Context, l *db.ConversationLease, ttl time.Duration) (time.Time, error) {
+	l.ExpiresAt = time.Now().Add(ttl)
+	return l.ExpiresAt, nil
+}
+
+func (st *logicalHistoryMemStore) ReleaseConversationLease(context.Context, *db.ConversationLease) error {
+	return nil
+}
+
+// memConversationLease is the lease an in-memory store grants: nothing else contends for it.
+func memConversationLease(req db.ConversationLeaseRequest) *db.ConversationLease {
+	return &db.ConversationLease{ID: "mem-lease", Token: "mem-token", Machine: req.Machine, Session: req.Session, Epoch: req.Epoch, Kind: req.Kind, InputMsgID: req.InputMsgID, ExpiresAt: time.Now().Add(req.TTL)}
 }
 
 func (st *logicalHistoryMemStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
@@ -91,7 +109,7 @@ func (st *logicalHistoryMemStore) AdoptConversationAliases(context.Context, stri
 func (st *logicalHistoryMemStore) BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error {
 	return nil
 }
-func (st *logicalHistoryMemStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, int) error {
+func (st *logicalHistoryMemStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 func (st *logicalHistoryMemStore) ActivateConversationSegment(context.Context, string, string, string, int64) error {
@@ -228,26 +246,17 @@ func TestDirectSupervisionConfirmBypassesStaleHistoryCache(t *testing.T) {
 
 	t.Run("logical_switched_agy_segment_keeps_retired_segment_cached", func(t *testing.T) {
 		frozenEnd := 2
+		retired := placeholderSegment("seg-1", 1, "server", "conv2", "claude", "retired")
+		retired.Launcher, retired.SourceHistory, retired.Offset, retired.FrozenEnd = "claude", "h-claude-1", 0, &frozenEnd
+		active := placeholderSegment("seg-2", 2, "server", "agy-seg2", "agy", "active")
+		active.Launcher, active.SourceHistory, active.Offset = "agy", "h-agy-2", 2
 		logicalConv := db.LogicalConversation{
 			MachineID: "server",
 			SessionID: "conv2",
 			Epoch:     2,
 			History:   "logical-h2",
 			Revision:  50,
-			Segments: []conversationlog.Segment{
-				{
-					ID: "seg-1", Ordinal: 1, State: "retired",
-					MachineID: "server", SessionID: "conv2",
-					Engine: "claude", Launcher: "claude",
-					SourceHistory: "h-claude-1", Offset: 0, FrozenEnd: &frozenEnd,
-				},
-				{
-					ID: "seg-2", Ordinal: 2, State: "active",
-					MachineID: "server", SessionID: "agy-seg2",
-					Engine: "agy", Launcher: "agy",
-					SourceHistory: "h-agy-2", Offset: 2,
-				},
-			},
+			Segments:  []conversationlog.Segment{retired, active},
 		}
 		store := newLogicalHistoryMemStore(logicalConv)
 		s, f := newQuietServiceOn(t, store)

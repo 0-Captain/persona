@@ -33,6 +33,8 @@ type fleetDevs struct {
 	capacity     proto.CapacitySnapshot // what CapacitySnapshot answers (capacity_test.go)
 	accounts     []proto.UsageAccount   // what UsageAccounts answers (candidate_headroom_test.go)
 	gatewayRetry func(source, provider string, now time.Time) time.Time
+	gateways     proto.GatewayAccounts
+	gatewayURLs  map[string]string // source id → gateway base URL (UsageGatewaySourceForURL)
 	// attention is every Persona Link summary handed over (SetAttention), in order.
 	attention []link.Attention
 	// linkDesktop: the manager has a Persona Link desktop; confirmed: the cards its app confirmed it handed to
@@ -152,10 +154,22 @@ func (d *fleetDevs) List() []devices.Summary {
 	var out []devices.Summary
 	for _, id := range d.order {
 		n := d.machines[id]
-		out = append(out, devices.Summary{ID: id, Name: n.name, Home: n.home, HomeReal: n.homeReal, Executable: n.executable, Trust: n.trust,
+		out = append(out, devices.Summary{ID: id, Name: n.name, Home: n.home, HomeReal: n.homeReal, Executable: n.executable,
 			Online: !n.away, Reachable: !n.away})
 	}
 	return out
+}
+
+func (d *fleetDevs) ConnectedNodeIDs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var ids []string
+	for _, id := range d.order {
+		if !d.machines[id].away {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (d *fleetDevs) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
@@ -172,7 +186,7 @@ func (d *fleetDevs) Summary(id string) (devices.Summary, bool) {
 	if n == nil || !slices.Contains(d.order, id) {
 		return devices.Summary{}, false
 	}
-	return devices.Summary{ID: id, Name: n.name, Home: n.home, HomeReal: n.homeReal, Executable: n.executable, Trust: n.trust,
+	return devices.Summary{ID: id, Name: n.name, Home: n.home, HomeReal: n.homeReal, Executable: n.executable,
 		Online: !n.away, Reachable: !n.away}, true
 }
 
@@ -274,6 +288,32 @@ func (d *fleetDevs) UsageAccounts(context.Context) []proto.UsageAccount {
 	return append([]proto.UsageAccount(nil), d.accounts...)
 }
 
+func (d *fleetDevs) UsageGatewayAccounts() proto.GatewayAccounts {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.gateways
+}
+
+func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
+	want := normalGatewayEndpoint(baseURL)
+	if want == "" {
+		return "", false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	matched := ""
+	for src, raw := range d.gatewayURLs {
+		if normalGatewayEndpoint(raw) != want {
+			continue
+		}
+		if matched != "" && matched != src {
+			return "", false
+		}
+		matched = src
+	}
+	return matched, matched != ""
+}
+
 func (d *fleetDevs) GatewayRetryAt(source, provider string, now time.Time) time.Time {
 	if d.gatewayRetry != nil {
 		return d.gatewayRetry(source, provider, now)
@@ -363,10 +403,21 @@ func (m *fleetMem) InsertInteraction(ctx context.Context, ix proto.Interaction) 
 	}
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
-	if _, ok := m.status[ix.ID]; !ok {
-		m.status[ix.ID] = "pending"
-		m.recs = append(m.recs, db.InteractionRecord{Interaction: ix, Status: "pending"})
+	for i := range m.recs {
+		if m.recs[i].Interaction.ID != ix.ID {
+			continue
+		}
+		same := sameDurableApprovalOccurrence(ix, m.recs[i].Interaction)
+		startupRelist := same && !ix.Resumable && m.recs[i].Status == "cancelled" && m.recs[i].Resolution == nil
+		if ix.CreatedAt.After(m.recs[i].Interaction.CreatedAt) || startupRelist {
+			m.recs[i] = db.InteractionRecord{Interaction: ix, Status: "pending"}
+			m.status[ix.ID], m.res[ix.ID] = "pending", nil
+			delete(m.endedBy, ix.ID)
+		}
+		return nil
 	}
+	m.status[ix.ID] = "pending"
+	m.recs = append(m.recs, db.InteractionRecord{Interaction: ix, Status: "pending"})
 	return nil
 }
 
@@ -413,6 +464,10 @@ func (m *fleetMem) InsertResolvedInteraction(ctx context.Context, ix proto.Inter
 	}
 	now := time.Now().UTC()
 	m.status[ix.ID], m.res[ix.ID] = "resolved", res
+	if m.endedBy == nil {
+		m.endedBy = map[string]string{}
+	}
+	m.endedBy[ix.ID] = db.EndedBy(ctx)
 	m.recs = append(m.recs, db.InteractionRecord{Interaction: ix, Status: "resolved", Resolution: res, ResolvedAt: &now})
 	return nil
 }
@@ -479,6 +534,35 @@ func (m *fleetMem) FinishInteraction(ctx context.Context, id, status string, res
 		}
 	}
 	return nil
+}
+
+func (m *fleetMem) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error) {
+	if err := m.InsertInteraction(ctx, ix); err != nil {
+		return false, false, err
+	}
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	for i := range m.recs {
+		if m.recs[i].Interaction.ID != ix.ID {
+			continue
+		}
+		if !sameDurableApprovalOccurrence(ix, m.recs[i].Interaction) {
+			return false, m.status[ix.ID] != "pending", nil
+		}
+		if m.status[ix.ID] == "pending" {
+			m.status[ix.ID], m.res[ix.ID] = status, res
+			if m.endedBy == nil {
+				m.endedBy = map[string]string{}
+			}
+			m.endedBy[ix.ID] = db.EndedBy(ctx)
+			m.recs[i].Status, m.recs[i].Resolution = status, res
+		}
+		if m.status[ix.ID] != status {
+			return false, true, errors.New("interaction occurrence already has a different terminal status")
+		}
+		return true, true, nil
+	}
+	return false, false, errors.New("interaction occurrence is missing after its insert")
 }
 
 // endedAs is who or what ended interaction id, as the history keeps it.
@@ -616,13 +700,13 @@ type fleetTest struct {
 }
 
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
-func newFleetTest(t *testing.T) *fleetTest {
+func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
 	st := newFleetMem()
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d, ModulesOff: modulesOff})
 	return &fleetTest{t: t, s: s, d: d, f: f, st: st}
 }
 

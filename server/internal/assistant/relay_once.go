@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -25,7 +24,8 @@ const (
 )
 
 // supervisionConfirmRetryLimit bounds how many transcript-confirmation failure cycles an unconfirmed supervision
-// relay undergoes before retiring the stuck queue head and alerting the owner so newer supervision can deliver.
+// relay undergoes before retiring the stuck queue head so newer supervision can deliver. The notice goes to another
+// conversation (reportSupervisionUnconfirmed); it is not an owner push.
 var supervisionConfirmRetryLimit = 3
 
 // supervisionConfirmDelays bounds brief post-send settle re-checks for a successful supervision RPC whose
@@ -38,12 +38,37 @@ var supervisionConfirmDelays = []time.Duration{
 
 // relayMsgID is the once_id every try of message msg to conversation to goes under: made from the message, so
 // the same after the manager restarts and for messages queued before ids existed, and different for any other one.
+// A detached continuation's text may change when its grant is consumed; its occurrence metadata, not that text,
+// identifies the delivery. relayLocked pins the old text hash on pre-upgrade queued continuations.
 func relayMsgID(to string, msg relayMsg) string {
 	if msg.OnceID != "" {
 		return msg.OnceID
 	}
+	text := msg.Text
+	if msg.Continuation {
+		text = "continuation\x00" + msg.ContinuationDigest
+	}
+	return relayMsgIDText(to, msg, text)
+}
+
+// legacyRelayMsgID is the identity used before continuation text became
+// non-identifying. It is retained only when loading an existing queue.
+func legacyRelayMsgID(to string, msg relayMsg) string {
+	return relayMsgIDText(to, msg, msg.Text)
+}
+
+// sameLegacyContinuationRelay recognizes the journal occurrence of a queued
+// pre-upgrade continuation even after its retry text becomes a no-retry notice.
+// Its pinned OnceID deliberately remains the old text hash, so comparing only
+// the newly computed ID would append the same journal result again.
+func sameLegacyContinuationRelay(a, b relayMsg) bool {
+	return a.Continuation && b.Continuation && a.ContinuationDigest == "" && b.ContinuationDigest == "" &&
+		a.From == b.From && a.Tool == b.Tool && a.State == b.State && a.At.Equal(b.At)
+}
+
+func relayMsgIDText(to string, msg relayMsg, text string) string {
 	h := sha256.New()
-	for _, part := range []string{to, msg.From, msg.Tool, msg.State, msg.At.UTC().Format(time.RFC3339Nano), msg.Text} {
+	for _, part := range []string{to, msg.From, msg.Tool, msg.State, msg.At.UTC().Format(time.RFC3339Nano), text} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
 	}
@@ -64,13 +89,9 @@ func relayInDoubt(err error) bool {
 // clock against the manager's.
 const relayClockSlack = 30 * time.Second
 
-// relayContextRe is any context block a line can carry before or around a relay's words: the live snapshot, the
-// message source the manager puts in front (prompts.MessageSourceText), the note on a message that came mid-turn.
-var relayContextRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `(?:\s[^>]*)?>.*?</` + compat.ContextPattern() + `>\s*`)
-
 // relayWords is a line's or a relay's own words: its context blocks left out.
 func relayWords(s string) string {
-	return strings.TrimSpace(relayContextRe.ReplaceAllString(s, ""))
+	return strings.TrimSpace(compat.StripContextBlocks(s, "", true))
 }
 
 // relayArrived checks the latest turns for the relay's text and source since the first try that may have gone in.
@@ -80,6 +101,10 @@ func relayWords(s string) string {
 func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	text := strings.TrimSpace(relayDeliveryText(msg))
 	want := relayWords(text)
+	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
+	if approvalResult {
+		want = relayWords(msg.Text)
+	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()
 	var res struct {
@@ -100,6 +125,18 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
 			continue
 		}
+		// New supervision sends carry a delivery ID. A different attempt
+		// with the same rendered words cannot confirm this one.
+		// Item.Queued is a Claude Code queued_command absorbed mid-turn: the prompt is already in the
+		// transcript, so a matching relay id is delivery. It is not the RPC queued:true flag, which has
+		// no transcript item yet and never reaches this comparison (#19292).
+		markedSupervision := msg.Tool == superviseTool && prompts.RelayMessageID(it.Text) != ""
+		if msg.TodoDeliveryID != "" || markedSupervision {
+			if prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
+				return true, nil
+			}
+			continue
+		}
 		if fromConversation {
 			if src := prompts.ItemSource(it); src == nil || src.Kind != proto.SourceConversation || src.ConversationID != msg.From {
 				continue
@@ -117,7 +154,15 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 				continue
 			}
 		}
-		if relayWords(it.Text) != want {
+		got := relayWords(it.Text)
+		if approvalResult {
+			if it.From != "" || prompts.UserAuthoredContext(it.Text) ||
+				it.ClientMsgID != "" && it.ClientMsgID != proto.SegmentOnceIDPrefix+relayMsgID(to, msg) {
+				continue
+			}
+			got = strings.TrimSpace(prompts.ApprovalResultBody(got))
+		}
+		if got != want {
 			continue
 		}
 		return true, nil
@@ -136,13 +181,19 @@ var errSupervisionConfirmExhausted = errors.New("supervision send unconfirmed af
 // lookForRelay notes a match as delivered. Otherwise it advances the relay's look schedule.
 func (s *Service) lookForRelay(machine, to string, msg *relayMsg) bool {
 	landed, err := s.relayArrived(machine, to, *msg)
-	if landed {
+	if landed && s.confirmTodoRelay(context.Background(), *msg) {
 		s.logf("relay to %s: a try in doubt is in the conversation, taken as delivered", short(to))
 		s.relayDelivered(context.Background(), to, *msg)
 		return true
 	}
 	if err != nil {
 		s.logf("relay to %s: transcript check failed: %v", short(to), err)
+	}
+	if msg.DeliveryQueued {
+		// The downstream queue owns this exact attempt. Recheck its transcript without resending or spending the
+		// unconfirmed-delivery budget while it waits for execution.
+		msg.LookAfter = time.Now().UTC().Add(relayLookGap)
+		return false
 	}
 	msg.Looks = min(msg.Looks+1, relayLookLimit)
 	msg.LookAfter = time.Now().UTC().Add(relayLookGap)
@@ -160,7 +211,7 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 		return landed, err
 	}
 	landed, err := check()
-	if !landed && err == nil && !inDoubt {
+	if !landed && err == nil && !inDoubt && !res.Queued && !msg.DeliveryQueued {
 		for _, wait := range supervisionConfirmDelays {
 			if wait > 0 {
 				t := time.NewTimer(wait)
@@ -180,7 +231,7 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 			}
 		}
 	}
-	if landed {
+	if landed && s.confirmTodoRelay(ctx, *msg) {
 		if inDoubt {
 			s.logf("relay to %s: a try in doubt is in the conversation, taken as delivered", short(to))
 		}
@@ -192,7 +243,16 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 	}
 	if err != nil {
 		s.logf("relay to %s: transcript check failed: %v", short(to), err)
-	} else if !inDoubt {
+	}
+	if res.Queued || msg.DeliveryQueued {
+		msg.DeliveryQueued = true
+		msg.LookAfter = time.Now().UTC().Add(relayLookGap)
+		if err == nil && !inDoubt {
+			s.logf("relay to %s: supervision send accepted for later delivery; waiting for its transcript item", short(to))
+		}
+		return false
+	}
+	if err == nil && !inDoubt {
 		s.logf("relay to %s: supervision send returned without a transcript item; waiting to confirm", short(to))
 	}
 	msg.Looks = min(msg.Looks+1, relayLookLimit)
@@ -241,8 +301,9 @@ func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
 				q[i].DoubtedAt = triedAt
 			}
 			q[i].Looks, q[i].LookAfter, q[i].ConfirmFails = msg.Looks, msg.LookAfter, msg.ConfirmFails
+			q[i].DeliveryQueued = msg.DeliveryQueued
 			b.st.Queue[to] = q
-			_ = s.saveRelayLocked()
+			s.saveRelayBestEffortLocked()
 			break
 		}
 	}
@@ -273,7 +334,7 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 	}
 	msg.DoubtedAt = tried
 	s.noteDoubt(to, *msg, tried)
-	s.releasePushes(context.Background(), to)
+	s.deferSupervisionHold(machine, to, relayMsgID(to, *msg), res.holdAt)
 	if err != nil {
 		return err
 	}
@@ -283,8 +344,18 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 // tryQueuedRelay sends the queue head after reconciliation and updates head to its saved pre-send state.
 // A positive wait keeps the returned message queued for another drain.
 func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *relayMsg) (relayMsg, time.Duration, error) {
-	previous := *head
-	msg := previous
+	return s.tryQueuedRelayText(ctx, machine, to, head, *head)
+}
+
+// tryQueuedRelayText separates the durable queue identity from the exact text
+// sent. A continuation can change to a no-retry notice without making the head
+// either unremovable after success or stale after a restart.
+func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, head *relayMsg, msg relayMsg) (relayMsg, time.Duration, error) {
+	queued := *head
+	if err := s.noteTodoRelay(ctx, msg, false); err != nil {
+		return queued, relayRetryGap, err
+	}
+	previous := msg
 	if msg.TriedAt.IsZero() {
 		msg.TriedAt = time.Now().UTC()
 	} else {
@@ -298,19 +369,19 @@ func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *
 	b := &s.relays
 	b.mu.Lock()
 	q := b.st.Queue[to]
-	if !b.loaded || len(q) == 0 || q[0] != previous {
+	if !b.loaded || len(q) == 0 || q[0] != queued {
 		// A reload can invalidate the selection before the attempt is saved. Let the next drain pick again.
 		b.mu.Unlock()
-		return previous, relayRetryGap, nil
+		return queued, relayRetryGap, nil
 	}
 	q[0] = msg
 	err := s.saveRelayLocked()
 	if err != nil {
-		q[0] = previous
+		q[0] = queued
 	}
 	b.mu.Unlock()
 	if err != nil {
-		return previous, relayRetryGap, err
+		return queued, relayRetryGap, err
 	}
 	*head = msg
 	if msg.Tool != superviseTool {
@@ -333,15 +404,15 @@ func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *
 	if s.confirmSupervisionRelay(ctx, machine, to, &msg, res, round, err != nil) {
 		return msg, 0, nil
 	}
-	if !previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero() {
+	if !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero()) {
 		msg.ConfirmFails++
 	}
-	if msg.ConfirmFails >= supervisionConfirmRetryLimit {
+	if !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
 		s.releasePushes(context.Background(), to)
 		return msg, 0, errSupervisionConfirmExhausted
 	}
 	s.recordQueuedDoubt(to, &msg)
-	s.releasePushes(context.Background(), to)
+	s.deferSupervisionHold(machine, to, relayMsgID(to, msg), res.holdAt)
 	return msg, relayLookGap, nil
 }
 
@@ -366,7 +437,7 @@ func (s *Service) relayLanded(machine, to string, msg relayMsg) bool {
 	}
 	msg.TriedAt = tried
 	landed, err := s.relayArrived(machine, to, msg)
-	if err != nil || !landed {
+	if err != nil || !landed || !s.confirmTodoRelay(context.Background(), msg) {
 		return false
 	}
 	s.logf("relay to %s: an earlier try in doubt is in the conversation, taken as delivered", short(to))

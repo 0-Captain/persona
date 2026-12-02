@@ -113,16 +113,16 @@ func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string
 	}) {
 		return speedUnsupported()
 	}
-	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
+	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true, boxByCaller: true}); err != nil {
 		return err
 	}
-	if n.plainScreen(pane) {
-		draft, err := n.promptHasDraft(ctx, pane)
+	if n.plainScreen(pane) { // checkPaneFor reads the box with colors elsewhere; a plain screen's is read (and probed) here
+		box, err := n.claudeBox(ctx, pane, true)
 		if err != nil {
 			return err
 		}
-		if draft {
-			return refusal(screen.InputDraft, "The terminal input box is not empty.", nil)
+		if box.draft {
+			return inputDraftRefusal("speed", box)
 		}
 	}
 	before, err := n.readPane(ctx, pane, "visible", 60)

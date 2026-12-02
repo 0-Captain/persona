@@ -23,15 +23,18 @@ export struct AgentReadingBar {
   aboutToDisappear():void { this.state.detach(this.owner); }
   build() {
     Stack({alignContent:Alignment.Top}) {
-      if (this.state.progress<2/3) Column() { this.full() }
+      if (this.state.progress<0.5) Column() { this.full() }
         .width('100%').constraintSize({minHeight:this.state.collapse>0 ? this.state.height : undefined})
         .onAreaChange((_:Area,area:Area) => this.state.measure(this.owner,Number(area.height)))
-        .translate({y:-this.state.collapse}).opacity(1-Math.min(1,this.state.progress*1.5))
+        .translate({y:-this.state.collapse}).opacity(1-Math.min(1,this.state.progress*2))
         .hitTestBehavior(this.state.progress<0.5 ? HitTestMode.Default : HitTestMode.None)
         .accessibilityLevel(this.state.progress<0.5 ? 'auto' : 'no-hide-descendants')
       if (this.state.progress>=0.5) Column() { this.slim() }.width('100%')
+        .constraintSize({minHeight:AgentReadingHeader.slimHeight})
         .opacity(Math.max(0,(this.state.progress-0.5)*2))
-    }.width('100%').height(this.state.height>0 && this.state.collapse>0 ? Math.max(AgentReadingHeader.slimHeight,this.state.height-this.state.collapse) : undefined)
+    }.width('100%')
+      .constraintSize({minHeight:this.state.collapse>0 ? AgentReadingHeader.slimHeight : undefined})
+      .height(this.state.height>0 && this.state.collapse>0 && this.state.collapse<this.state.limit ? Math.max(AgentReadingHeader.slimHeight,this.state.height-this.state.collapse) : undefined)
       .clip(true).backgroundColor(Colors.canvas)
       .onTouch((event:TouchEvent) => {
         if (event.type===TouchType.Down) this.state.overlay(this.owner,'header-touch',true);

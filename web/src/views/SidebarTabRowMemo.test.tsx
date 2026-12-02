@@ -20,6 +20,7 @@ vi.mock("../lib/drafts", async (load) => {
     },
   };
 });
+import { t } from "../i18n";
 import { getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
@@ -66,6 +67,14 @@ async function renderTree() {
   await act(() => refresh());
   act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
+  // every pane is idle, so By machine lists the workspace under Idle spaces, folded for each visit: open it (the visit
+  // keeps it open for the next test)
+  const idle = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent?.includes(t("sidebar.idle_spaces", { count: 1 })));
+  expect(idle).toBeDefined();
+  if (idle!.getAttribute("aria-expanded") === "false") {
+    act(() => idle!.click());
+    await flush();
+  }
   expect(leadRow()).toBeTruthy();
 }
 
@@ -91,7 +100,7 @@ describe("a herdr tab with several panes", () => {
     act(() => upsertSession({ ...getState().sessions.mac.find((s) => s.session_id === "b1")!, title: "别的标签页 改" }));
     await flush();
 
-    const more = host.querySelector<HTMLButtonElement>('button[aria-label="标签页的操作"]');
+    const more = host.querySelector<HTMLButtonElement>('button[aria-label="标签页操作"]');
     expect(more).toBeTruthy();
     act(() => more!.click());
     await flush();

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -132,12 +133,13 @@ func nameOf(d *direction, title string, pn map[string]string, ok bool) string {
 }
 
 type directionBook struct {
-	mu     sync.Mutex
-	loaded bool
-	m      map[string]*direction // by leader conversation id
-	armed  bool                  // a compare is scheduled
-	after  func(d time.Duration, f func())
-	now    func() time.Time // tests: the clock notes are saved and the owner's messages are aged by (nil: time.Now)
+	mu         sync.Mutex
+	loaded     bool
+	m          map[string]*direction // by leader conversation id
+	todoLabels map[string]string     // last labels observed by directionsSync, including fallbacks
+	armed      bool                  // a compare is scheduled
+	after      func(d time.Duration, f func())
+	now        func() time.Time // tests: the clock notes are saved and the owner's messages are aged by (nil: time.Now)
 	// inflight: by conversation, the moves of its notes block in effect and the owner's messages whose outcomes are
 	// not yet known (direction_notes.go notesSendOutcome); ownerSeen: the owner's latest message ids it gave parameters
 	// for (notesOwnerCarry); namedOn: one more than the newest connection to the hub on which a notice named its
@@ -260,8 +262,8 @@ func (s *Service) directionsSync(ctx context.Context) {
 	tell := s.todoEventsOn()
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.directionsLocked(ctx) {
+		b.mu.Unlock()
 		return
 	}
 	changed := false
@@ -289,12 +291,16 @@ func (s *Service) directionsSync(ctx context.Context) {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	labels := make(map[string]string, len(ids))
 	for _, id := range ids {
 		d := b.m[id]
 		if !leaders[id] && d.EndedAt == nil {
 			d.EndedAt, changed = &now, true
 		}
 		curName := nameOf(d, titles[id].title, pnames, pok)
+		if id != "" && id != cfg.Main {
+			labels[id] = curName
+		}
 		curTitle := titles[id].title
 		if d.Outside != nil {
 			curTitle = curName // no conversation title exists; event consumers still get a useful non-empty title
@@ -315,6 +321,12 @@ func (s *Service) directionsSync(ctx context.Context) {
 	}
 	for _, n := range notices {
 		s.todoQueue(todoNotice{assistantwire.EventLeaderChanged, n})
+	}
+	labelsChanged := !maps.Equal(b.todoLabels, labels)
+	b.todoLabels = labels
+	b.mu.Unlock()
+	if labelsChanged {
+		s.todoRevisionChanged()
 	}
 	if changed {
 		go s.publish(context.WithoutCancel(ctx)) // the snapshot carries the records (SessionView.Direction)
@@ -421,29 +433,36 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 // told of (installed after they were made); the events keep it up to date from then on.
 func (s *Service) directionRoutes() {
 	s.handle("GET /api/v1/assistant/leaders", func(w http.ResponseWriter, r *http.Request) {
-		titles, ok := s.conversationTitles()
-		pnames, pok := s.projectNames(r.Context())
-		b := &s.directions
-		b.mu.Lock()
-		ok = ok && s.directionsLocked(r.Context())
-		if !ok {
-			b.mu.Unlock()
-			apierr.Write(w, http.StatusServiceUnavailable, errors.New("the leaders could not be read"))
+		list, err := s.directionList(r.Context())
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		list := make([]leaderView, 0, len(b.m))
-		for id, d := range b.m {
-			list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
-		}
-		b.mu.Unlock()
-		slices.SortFunc(list, func(a, b leaderView) int {
-			if a.Ended != b.Ended {
-				return cond(a.Ended, 1, -1)
-			}
-			return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
-		})
 		raw, _ := json.Marshal(map[string]any{"leaders": list})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write(raw)
 	})
+}
+
+func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
+	titles, ok := s.conversationTitles()
+	pnames, pok := s.projectNames(ctx)
+	b := &s.directions
+	b.mu.Lock()
+	if !ok || !s.directionsLocked(ctx) {
+		b.mu.Unlock()
+		return nil, errors.New("the leaders could not be read")
+	}
+	list := make([]leaderView, 0, len(b.m))
+	for id, d := range b.m {
+		list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
+	}
+	b.mu.Unlock()
+	slices.SortFunc(list, func(a, b leaderView) int {
+		if a.Ended != b.Ended {
+			return cond(a.Ended, 1, -1)
+		}
+		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
+	})
+	return list, nil
 }

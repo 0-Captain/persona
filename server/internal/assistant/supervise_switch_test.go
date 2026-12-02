@@ -646,7 +646,7 @@ func TestAutoSupervisionPersonaSettingsToolSwitchesAtOnce(t *testing.T) {
 			if !ok {
 				return
 			}
-			if wantCard != "" && q.Summary != wantCard {
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
 				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
 			}
 			answer, _ := json.Marshal(proto.Resolution{Allow: &allow})
@@ -776,6 +776,7 @@ func TestSupervisionSignalAllowedByMode(t *testing.T) {
 		{Kind: sigEscalated}, {Kind: sigDecisionReply}, {Kind: sigUndecidable}, {Kind: sigDeliveryHold},
 		{Kind: sigOwnerCannot}, {Kind: sigCardlessWait}, {Kind: sigNeedsUserExternalInfo}, {Kind: sigParkDecided},
 		{Kind: sigParkedDue}, {Kind: sigRecheck}, {Kind: sigOwnerPresent}, {Kind: sigOutageRecovery}, {Kind: sigTodoReady},
+		{Kind: sigBlockersUnblocked}, {Kind: sigMergeTrainTurn}, {Kind: sigWriteConflict},
 		{Kind: sigReport, Report: upReportDone}, {Kind: sigReport, Report: upReportBlocked},
 		{Kind: sigReport, Report: upReportQuestion}, {Kind: sigCheck, Report: checkDecidedReport},
 	}
@@ -1117,7 +1118,7 @@ func TestAutoSupervisionModePersonaSettingsTool(t *testing.T) {
 			if !ok {
 				return
 			}
-			if wantCard != "" && q.Summary != wantCard {
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
 				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
 			}
 			allow := true

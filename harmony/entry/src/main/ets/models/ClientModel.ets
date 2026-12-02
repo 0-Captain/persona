@@ -1,7 +1,9 @@
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
+import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
+import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
-import { liftedMessageWords } from '../core/Markdown';
+import { liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
 import type { ConversationRecapItem } from './Wire';
 import { AssistantViewModel } from './AssistantView';
 import { SshTunnel } from './SshTunnel';
@@ -21,6 +23,8 @@ import { utf8Bytes } from '../core/TranscriptCache';
 import { ChatDraftStore, ChatDraft, ChatOutboxEntry, DraftForwardImage, draftForwardRows } from './ChatDraftStore';
 import { clearImagePreviews } from '../platform/NativePreview';
 import { forwardPrefix, forwardOrigin, forwardGroups } from '../core/ChatForwardWire';
+import { parseReplyTokenUsage } from '../core/ChatDiagnostics';
+import { conversationTopicsStore } from './ConversationTopicsStore';
 import { parseMessageContent } from '../core/MessageContent';
 import { decodeInteractionDecision, firstBlockingDecision, interactionCanSubmit, isPersonaAskUserQuestion } from './InteractionDecision';
 import { ChatAttachments } from './ChatAttachments';
@@ -46,6 +50,10 @@ import { Pairing, PairingTarget } from '../platform/Pairing';
 import { scopeKey, sessionCapabilities, projectToolTurn, TranscriptReducer } from '../core/Domain';
 import type { SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
 import { extractPublishedModules, isRecordingModuleAllowed, parseStoredHubModules, serializeStoredHubModules } from '../core/XiaoYiActions';
+import { LARK_MODULE_FEATURE, MAIL_MODULE_FEATURE, hasRegisteredPushRoute, isHubModuleAllowed, parseHiddenHubPages } from '../core/HubModules';
+import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
+import { decodeContinuationState } from '../core/ContinuationState';
+import { clearWidgetSnapshot, scheduleWidgetSnapshotSync } from '../platform/NativeFormSync';
 
 
 
@@ -76,6 +84,19 @@ class PhoneListRead {
   pending: Promise<void> | undefined;
 }
 
+class PendingContinuationDraft {
+  readonly profileScope: string;
+  readonly machineId: string;
+  readonly sessionId: string;
+  readonly draft: string;
+  constructor(profileScope: string, machineId: string, sessionId: string, draft: string) {
+    this.profileScope = profileScope;
+    this.machineId = machineId;
+    this.sessionId = sessionId;
+    this.draft = draft;
+  }
+}
+
 @ObservedV2
 export class ClientModel {
   readonly ssh: SshTunnel = new SshTunnel();
@@ -89,6 +110,9 @@ export class ClientModel {
     ClientModel.statusHooks.add(hook);
   }
   private notifyStatusHooks(): void {
+    if (this.context && !this.detached && this.ready) {
+      scheduleWidgetSnapshotSync(this.context, this);
+    }
     if (this.detached || this.demo || !this.connected || !this.context || ClientModel.statusHooks.size === 0) return;
     const workingCount = this.sessions.filter((s: ResourceRow): boolean => s.state === 'working').length;
     const pendingCount = this.phoneAgentBadge((): boolean => false);
@@ -115,14 +139,43 @@ export class ClientModel {
   @Trace pairingLink: string = '';
   @Trace notificationTarget: string = '';
   @Trace pendingXiaoYiRoute: string = '';
+  @Trace pendingContinuation: string = '';
+  @Trace continuationWorkbenchTab: number = 0;
+  private pendingContinuationDraft: PendingContinuationDraft | undefined = undefined;
   @Trace rememberedHubModules: string[] | null = null;
   @Trace useHerdrTabName: boolean = false;
   @Trace agentsDisplaySupported: boolean = false;
+  @Trace keepSeenUnread: boolean = false;
+  @Trace keepSeenUnreadSupported: boolean = false;
+  @Trace hideAgentIntroducedUnread: boolean = false;
+  @Trace hideAgentIntroducedUnreadSupported: boolean = false;
+  @Trace agentIntroducedUnreadHintDismissed: boolean = false;
   @Trace agentsDisplaySaving: boolean = false;
+  hideAgentIntroducedUnreadSaving: boolean = false;
   private agentsDisplayRevision: number = 0;
+  @Trace nextSuggestionsValue: boolean | null = null;
+  @Trace nextSuggestionsLoaded: boolean = false;
+  @Trace nextSuggestionsSaving: boolean = false;
+  @Trace nextSuggestionsError: string = '';
+  private nextSuggestionsRevision: number = 0;
   openXiaoYiRoute(routeJson: string): void {
     if (!routeJson || routeJson.length > 16384) return;
     this.pendingXiaoYiRoute = routeJson;
+  }
+  queueContinuation(raw: Object | string | undefined): void {
+    const decoded = decodeContinuationState(raw);
+    if (!decoded) return;
+    this.pendingContinuation = JSON.stringify(decoded);
+  }
+  setPendingContinuationDraft(profileScope: string, machineId: string, sessionId: string, draft: string): void {
+    if (!draft) {
+      this.pendingContinuationDraft = undefined;
+      return;
+    }
+    this.pendingContinuationDraft = new PendingContinuationDraft(profileScope, machineId, sessionId, draft);
+  }
+  clearPendingContinuationDraft(): void {
+    this.pendingContinuationDraft = undefined;
   }
   private hubModulesKey(hubId: string): string {
     return 'xiaoyi:' + scopeKey({ groupId: hubId, managerId: '' }) + ':hub-modules';
@@ -132,6 +185,33 @@ export class ClientModel {
   }
   isRecordingModuleAllowed(): boolean {
     return isRecordingModuleAllowed(this.features, this.rememberedHubModules);
+  }
+  canPreviewDemoRecordings(): boolean {
+    return this.demo;
+  }
+  mailModuleAllowed(): boolean {
+    return this.demo || isHubModuleAllowed(MAIL_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  larkModuleAllowed(): boolean {
+    return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  inboxPageVisible(): boolean {
+    return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('inbox');
+  }
+  todosPageVisible(): boolean {
+    const hidden = parseHiddenHubPages(this.sidebarConfig);
+    return this.demo || (!hidden.has('todos') && !hidden.has('todo'));
+  }
+  knowledgePageVisible(): boolean {
+    return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('knowledge');
+  }
+  /**
+   * Whether this device has a registered Hub background push route (#16783, PushHealth).
+   * HarmonyOS currently uses foreground `ws_notify` without Push Kit registration yet,
+   * so non-demo sessions return `false` and end active LiveViews on background instead of leaving them frozen.
+   */
+  hasPushRoute(): boolean {
+    return this.demo || hasRegisteredPushRoute(false);
   }
   @Trace forgottenProfile: string = '';
   @Trace forgottenEpoch: number = 0;
@@ -145,6 +225,7 @@ export class ClientModel {
   @Trace managers: ResourceRow[] = [];
   @Trace rosterDefaultId: string = '';
   @Trace features: string[] = [];
+  @Trace starredRevision: number = 0;
   @Trace private publishedImageLimits: Record<string, Object> = {};
   private helloHub: string = '';
   private helloScope: string = '';
@@ -158,6 +239,7 @@ export class ClientModel {
   @Trace private attentionOwner: string = '';
   private attentionReadRevision: number = 0;
   @Trace conversations: ResourceRow[] = [];
+  @Trace namingAgentKeys: string[] = [];
   @Trace machines: ResourceRow[] = [];
   @Trace directorySessions: ResourceRow[] = [];
   @Trace directoryMachines: ResourceRow[] = [];
@@ -206,9 +288,17 @@ export class ClientModel {
   @Trace mainMachineId: string = '';
   @Trace sidebarConfig: string = '';
   acceptSidebarConfig(assistant: Record<string,Object>, confirmedEdit: boolean = false): void {
-    const config = JSON.stringify(Wire.payload(['main','main_machine_id','leaders','background_supervisor','recent_task_chats'],
+    const existing = Wire.parse(this.sidebarConfig);
+    const payload = Wire.payload(['main','main_machine_id','leaders','background_supervisor','recent_task_chats'],
       [Wire.text(assistant,'main'),Wire.text(assistant,'main_machine_id',Wire.text(assistant,'machine_id')),
-        Wire.strings(assistant,'leaders'),Wire.text(assistant,'background_supervisor'),Wire.bool(assistant,'recent_task_chats')]));
+        Wire.strings(assistant,'leaders'),Wire.text(assistant,'background_supervisor'),Wire.bool(assistant,'recent_task_chats')]);
+    if (Wire.has(assistant, 'pages')) payload['pages'] = assistant['pages'];
+    else if (Wire.has(existing, 'pages')) payload['pages'] = existing['pages'];
+    if (Wire.has(assistant, 'hidden')) payload['hidden'] = assistant['hidden'];
+    else if (Wire.has(existing, 'hidden')) payload['hidden'] = existing['hidden'];
+    if (Wire.has(assistant, 'hidden_pages')) payload['hidden_pages'] = assistant['hidden_pages'];
+    else if (Wire.has(existing, 'hidden_pages')) payload['hidden_pages'] = existing['hidden_pages'];
+    const config = JSON.stringify(payload);
     if (this.sidebarConfig !== config) this.sidebarConfig = config;
     // A scoped settings page can use a detached model. Publish its confirmed Hub preference to the visible drawer only for the same owner.
     const parent = this.directoryParent;
@@ -217,6 +307,18 @@ export class ClientModel {
       current['recent_task_chats'] = Wire.bool(assistant,'recent_task_chats');
       parent.sidebarConfig = JSON.stringify(current);
     }
+  }
+  applyNavigationConfig(data: Record<string, Object>): void {
+    const existing = Wire.parse(this.sidebarConfig);
+    const current: Record<string, Object> = Wire.payload([], []);
+    Object.keys(existing).filter((key: string) => !['pages', 'hidden', 'hidden_pages'].includes(key)).forEach((key: string) => {
+      current[key] = existing[key];
+    });
+    if (Wire.has(data, 'pages')) current['pages'] = data['pages'];
+    if (Wire.has(data, 'hidden')) current['hidden'] = data['hidden'];
+    if (Wire.has(data, 'hidden_pages')) current['hidden_pages'] = data['hidden_pages'];
+    const next = JSON.stringify(current);
+    if (this.sidebarConfig !== next) this.sidebarConfig = next;
   }
   private preferenceTask: Promise<void> = Promise.resolve();
   private async changePreferences(action: () => Promise<void>): Promise<void> { const task = this.preferenceTask.then(action, action); this.preferenceTask = task.catch(() => {}); await task; }
@@ -238,10 +340,21 @@ export class ClientModel {
   setWorkspace(workspace: SessionWorkspace | undefined): void { if (this.workspace && this.workspace !== workspace) this.workspace.hide(); this.workspace = workspace; }
   selectWorkspaceTab(index: number): void { this.workspace?.selectTab(index); }
   @Trace transcriptHistoryReady: boolean = false;
+  @Trace tailBranches: TailBranchSummary[] = [];
+  viewerRole: ViewerRole = 'full';
   private transcript: TranscriptModel | undefined;
   private transcriptKey: string = '';
   private revisionItems: TranscriptItem[] = [];
+  private revisionHistory: string = '';
   transcriptItems(): readonly TranscriptItem[] { return this.revisionItems.slice(); }
+  transcriptHistory(): string { return this.revisionHistory; }
+  hasLocalSendInFlight(): boolean { return this.operationState === 'pending' || this.activeMessages.size > 0; }
+  revisionSessionRow(row: ResourceRow = this.selected): ResourceRow { return this.sessionRow(row); }
+  revisionConversationRow(row: ResourceRow = this.selected): ResourceRow | undefined {
+    const sid = row.session || row.id;
+    return this.conversations.find((item: ResourceRow) => (item.session || item.id) === sid &&
+      (!row.machine || !item.machine || item.machine === row.machine));
+  }
 
   private activityOwner: string = '';
   private activityRounds: readonly BackgroundRound[] = [];
@@ -418,6 +531,14 @@ export class ClientModel {
   }
   private feedTimer: number = -1;
   private draftTimer: number = -1;
+  private backgroundFlushers: Set<() => Promise<void>> = new Set();
+  registerBackgroundFlush(flusher: () => Promise<void>): void { this.backgroundFlushers.add(flusher); }
+  unregisterBackgroundFlush(flusher: () => Promise<void>): void { this.backgroundFlushers.delete(flusher); }
+  private flushBackgroundCallbacks(): Promise<void> {
+    if (!this.backgroundFlushers.size) return Promise.resolve();
+    const flushes = Array.from(this.backgroundFlushers.values()).map((flusher: () => Promise<void>): Promise<void> => flusher().catch(() => {}));
+    return Promise.all(flushes).then(() => undefined);
+  }
   private foreground: boolean = true;
   private reconnectTimer: number = -1;
   private reconnectAttempt: number = 0;
@@ -579,7 +700,7 @@ export class ClientModel {
         this.stopReconnect(); this.error = error.resultUnknown ? 'result_unknown' : error.code; return;
       }
       if (error.status === 401 || error.status === 403) this.stopReconnect();
-      this.error = error.resultPending ? 'pending' : error.resultUnknown ? 'result_unknown' : error.status === 401 ? 'welcome' :
+      this.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.status === 401 ? 'welcome' :
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else this.error = ['offline', 'pending_action'].includes(error.message) ? error.message : 'failed';
   }
@@ -587,7 +708,8 @@ export class ClientModel {
     if (this.detached) return;
     await this.local.put('profiles', JSON.stringify({ profiles: this.profiles, active: this.profile.id }));
   }
-  private async applyAppearance(change: DevicePreferenceChange): Promise<void> {
+  private async applyAppearance(change: DevicePreferenceChange): Promise<boolean> {
+    let saved = false;
     await this.changePreferences(async (): Promise<void> => {
       const mode = change.appearance === undefined ? this.appearance : change.appearance;
       const requested = change.style === undefined ? this.style : change.style;
@@ -597,9 +719,11 @@ export class ClientModel {
       catch (_) { this.error = 'cache_unavailable'; return; }
       this.appearance = mode; this.style = style; this.alerts = alerts;
       for (const view of this.views.values()) { view.appearance = mode; view.style = style; }
+      saved = true;
     });
+    return saved;
   }
-  async setAppearance(mode: number, style?: string, alerts?: boolean): Promise<void> { await this.applyAppearance({ appearance: mode, style: style, alerts: alerts }); }
+  async setAppearance(mode: number, style?: string, alerts?: boolean): Promise<boolean> { return await this.applyAppearance({ appearance: mode, style: style, alerts: alerts }); }
   async setStyle(style: string): Promise<void> { await this.applyAppearance({ style: style }); }
   async setAlerts(alerts: boolean): Promise<void> { await this.applyAppearance({ alerts: alerts }); }
   async setLanguage(language: string): Promise<void> {
@@ -697,22 +821,24 @@ export class ClientModel {
       this.pendingNotification = undefined; this.notificationEpoch++;
     }
     this.local.allowHub(profile.id); ChatAttachments.allowHub(profile.hubId || profile.id);
-    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
-    const saved = this.persistDraft(); this.closeTranscript(); this.releaseTerminal(); this.repository?.close(); this.repository = undefined;
+    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
+    if (!keep) { this.pendingContinuationDraft = undefined; }
+    const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks(); this.closeTranscript(); this.releaseTerminal(); this.repository?.close(); this.repository = undefined;
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.profile = profile; const scope = this.scope(); this.connected = false;
     this.clearPendingDecisions();
-    this.unresolvedWrites = []; this.operationState = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.managers = []; this.rosterDefaultId = '';
+    this.unresolvedWrites = []; this.operationState = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++; this.managers = []; this.rosterDefaultId = '';
+    this.namingAgentKeys = [];
     this.publishedImageLimits = {};
     this.demo = false; this.demoRepository = undefined; this.error = '';
     if (!keep) { this.sessionsReady = false; this.sessions = []; this.machines = []; this.conversations = []; this.todos = []; this.inbox = []; this.knowledge = []; this.messages = []; } this.selected = keep ? selection : new ResourceRow(); this.draftLoading = false;
     if (!keep && !this.detached) { this.directoryReady = false; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); }
     if (!keep) { this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); }
-    await saved; if (!this.owns(generation, scope)) return;
+    await Promise.all([saved, flushed]); if (!this.owns(generation, scope)) return;
     try { this.rememberedHubModules = parseStoredHubModules(await this.local.get(this.hubModulesKey(profile.id))); } catch (_) { this.rememberedHubModules = null; }
     let cachedDisplay = '';
-    try { cachedDisplay = await this.local.get(this.agentsDisplayKey(profile.id)); } catch (_) {}
+    try { cachedDisplay = await this.local.get(this.agentsDisplayKey(profile.id)); if (await this.local.get('agents-introduced-unread-hint-dismissed') === '1') this.agentIntroducedUnreadHintDismissed = true; } catch (_) {}
     if (!this.owns(generation, scope)) return;
     if (cachedDisplay) {
       try {
@@ -720,6 +846,14 @@ export class ClientModel {
         if (typeof parsedDisplay['use_herdr_tab_name'] === 'boolean') {
           this.useHerdrTabName = parsedDisplay['use_herdr_tab_name'] === true;
           this.agentsDisplaySupported = true;
+        }
+        if (typeof parsedDisplay['keep_seen_unread'] === 'boolean') {
+          this.keepSeenUnread = parsedDisplay['keep_seen_unread'] === true;
+          this.keepSeenUnreadSupported = true;
+        }
+        if (typeof parsedDisplay['hide_agent_introduced_unread'] === 'boolean') {
+          this.hideAgentIntroducedUnread = parsedDisplay['hide_agent_introduced_unread'] === true;
+          this.hideAgentIntroducedUnreadSupported = true;
         }
       } catch (_) {}
     }
@@ -849,7 +983,7 @@ export class ClientModel {
     if (!profile && this.cleanupProfiles.has(id)) { profile = new HubProfile(id); profile.hubId = this.cleanupProfiles.get(id) || id; }
     if (!profile || this.forgettingProfiles.has(id)) return;
     this.cleanupProfiles.set(id, profile.hubId || id); this.pendingCleanupCount = this.cleanupProfiles.size;
-    this.forgettingProfiles.add(id); AssistantViewModel.forgetProfile(id); this.retireViews(id);
+    this.forgettingProfiles.add(id); AssistantViewModel.forgetProfile(id); conversationTopicsStore.forgetHub(id); this.retireViews(id);
     this.retirePairing(id);
     const belongsToHub = (scope: string): boolean => (JSON.parse(scope) as string[])[0] === id;
     this.heldReceipts = this.heldReceipts.filter((receipt: HeldActionReceipt) => !belongsToHub(receipt.scope));
@@ -859,14 +993,15 @@ export class ClientModel {
     try {
     if (this.profile.id === id) {
       this.ssh.stop();
-      this.stopReconnect(); this.cancelDraftTimer(); this.closeTranscript(); this.releaseTerminal();
+      this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); this.closeTranscript(); this.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.generation++; this.selectionGeneration++;
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
       this.sendAttempts.clear(); this.feedbackChanged();
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = '';
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.error = '';
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++; this.error = '';
+      this.namingAgentKeys = [];
       this.publishedImageLimits = {};
     }
     this.publishDirectory();
@@ -887,6 +1022,9 @@ export class ClientModel {
     if (this.context) {
       for (const hook of ClientModel.forgetHooks) {
         try { await hook(id, this.context); } catch (_) {}
+      }
+      if (!this.detached && (!this.profile.id || this.profile.id === id)) {
+        try { await clearWidgetSnapshot(this.context); } catch (_) {}
       }
     }
     try { await this.credentialChange(id, async (): Promise<void> => { await this.vault?.remove(id); }); } catch (_) { cleanupFailed = true; }
@@ -917,6 +1055,7 @@ export class ClientModel {
       if (type === 'hello') {
         this.publishedImageLimits = Wire.object(data, 'image_limits');
         this.features = Wire.strings(data, 'features'); this.connected = true; this.error = '';
+        conversationTopicsStore.reconnect(this);
         if (this.features.length > 0 && this.profile.id) {
           const published = extractPublishedModules(this.features);
           this.rememberedHubModules = published;
@@ -927,9 +1066,19 @@ export class ClientModel {
         this.reconcileWrites().then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.refresh(); }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
       } else if (type === 'notify') { if (!this.detached) nativeNotifications.receive(this, data); }
       else if (type === 'fleet') { if (!this.detached) nativeLiveView.receiveFleetEvent(this, data).catch(() => {}); }
+      else if (type === 'navigation') {
+        if (Wire.has(data, 'pages') || Wire.has(data, 'hidden') || Wire.has(data, 'hidden_pages')) this.applyNavigationConfig(data);
+        else if (this.repository && !this.demo) this.refreshNavigation(this.repository, this.generation, this.scope()).catch(() => {});
+      }
       else if (type === 'items' || type === 'items_replace') { this.transcript?.receive(data); } else if (type === 'terminal') {
         if (Wire.text(data, 'machine_id') === this.selected.machine && Wire.text(data, 'session_id') === this.selected.session)
           this.terminalText = (this.terminalText + Wire.text(data, 'data')).slice(-200000);
+      } else if (type === 'assistant_starred') {
+        this.starredRevision++;
+      } else if (type === 'conversation_topics') {
+        const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'conversation'));
+        const ver = Wire.number(data, 'version', 0);
+        if (convId) conversationTopicsStore.invalidate(this, convId, ver);
       } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
         if (type === 'inbox') this.inboxRead.change++;
         if (type === 'todo') this.todoRead.change++;
@@ -999,6 +1148,10 @@ export class ClientModel {
         if (!row.machine) row.machine = Wire.text(assistant, 'machine_id'); if (!row.session) row.session = row.id;
         return row;
       });
+      if (this.selected.kind === 'conversation') {
+        const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine));
+        if (current) this.selected = current;
+      }
       const heldActions = owner.heldReceipts.filter((receipt: HeldActionReceipt) => receipt.scope === scope)
         .map((receipt: HeldActionReceipt) => this.cachedHeldAction(receipt));
       try { await new ChatDraftStore(this.local).saveSessionSnapshot(scope, sessions, this.conversations, heldActions,
@@ -1011,39 +1164,72 @@ export class ClientModel {
       if (this.section === 2) await this.refreshPhoneList('inbox', repo, generation, scope, true);
       else if (!this.detached) this.refreshPhoneList('inbox', repo, generation, scope, false).catch(() => {});
       this.refreshAgentsDisplay(repo, generation, scope).catch(() => {});
+      this.refreshNavigation(repo, generation, scope).catch(() => {});
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
     finally { if (this.owns(generation, scope)) { this.busy = false; this.publishDirectory(); } }
   }
-  private syncViewsAgentsDisplay(profileId: string, supported: boolean, enabled: boolean): void {
+  private syncViewsAgentsDisplay(profileId: string, supported: boolean, enabled: boolean, keepSeenSupported: boolean = this.keepSeenUnreadSupported, keepSeen: boolean = this.keepSeenUnread): void {
     for (const view of this.views.values()) {
       if (view.profile.id === profileId && !view.retired) {
         view.agentsDisplaySupported = supported;
         view.useHerdrTabName = enabled;
+        view.keepSeenUnreadSupported = keepSeenSupported;
+        view.keepSeenUnread = keepSeen;
       }
     }
   }
+  private applyHideAgentIntroduced(profileId: string, supported: boolean, enabled: boolean): void {
+    this.hideAgentIntroducedUnreadSupported = supported; this.hideAgentIntroducedUnread = enabled;
+    for (const v of this.views.values()) if (v.profile.id === profileId && !v.retired) { v.hideAgentIntroducedUnreadSupported = supported; v.hideAgentIntroducedUnread = enabled; }
+  }
+  private persistAgentsDisplayCache(profileId: string): Promise<void> {
+    if (this.demo) return Promise.resolve();
+    const k: string[] = [], v: Object[] = [];
+    if (this.agentsDisplaySupported) { k.push('use_herdr_tab_name'); v.push(this.useHerdrTabName); }
+    if (this.keepSeenUnreadSupported) { k.push('keep_seen_unread'); v.push(this.keepSeenUnread); }
+    if (this.hideAgentIntroducedUnreadSupported) { k.push('hide_agent_introduced_unread'); v.push(this.hideAgentIntroducedUnread); }
+    return k.length ? this.local.put(this.agentsDisplayKey(profileId), JSON.stringify(Wire.payload(k, v))).catch(() => {}) : Promise.resolve();
+  }
+  dismissAgentIntroducedUnreadHint(): void { this.agentIntroducedUnreadHintDismissed = true; this.local.put('agents-introduced-unread-hint-dismissed', '1').catch(() => {}); }
+  async refreshNavigation(repo: HubRepository, generation: number, scope: string): Promise<void> {
+    if (this.demo) return;
+    try {
+      const result = await repo.call('/api/v1/navigation');
+      if (!this.owns(generation, scope)) return;
+      this.applyNavigationConfig(result);
+    } catch (_) { /* Older hubs omit /api/v1/navigation; leave existing page visibility untouched. */ }
+  }
   async refreshAgentsDisplay(repo: HubRepository, generation: number, scope: string): Promise<void> {
-    if (this.demo || this.agentsDisplaySaving) return;
+    if (this.agentsDisplaySaving || this.hideAgentIntroducedUnreadSaving) return;
     const rev = this.agentsDisplayRevision;
     try {
       const result = await repo.call('/api/v1/agents/display-settings');
-      if (!this.owns(generation, scope) || rev !== this.agentsDisplayRevision || this.agentsDisplaySaving) return;
+      if (!this.owns(generation, scope) || rev !== this.agentsDisplayRevision || this.agentsDisplaySaving || this.hideAgentIntroducedUnreadSaving) return;
+      const keepSupported = typeof result['keep_seen_unread'] === 'boolean';
+      const keepEnabled = keepSupported ? result['keep_seen_unread'] === true : false;
+      this.keepSeenUnreadSupported = keepSupported;
+      this.keepSeenUnread = keepEnabled;
       if (typeof result['use_herdr_tab_name'] === 'boolean') {
         const enabled = result['use_herdr_tab_name'] === true;
         this.agentsDisplaySupported = true;
         this.useHerdrTabName = enabled;
-        this.syncViewsAgentsDisplay(this.profile.id, true, enabled);
-        this.local.put(this.agentsDisplayKey(this.profile.id), JSON.stringify(Wire.payload(['use_herdr_tab_name'], [enabled]))).catch(() => {});
+        this.syncViewsAgentsDisplay(this.profile.id, true, enabled, keepSupported, keepEnabled);
       } else {
         this.agentsDisplaySupported = false;
         this.useHerdrTabName = false;
-        this.syncViewsAgentsDisplay(this.profile.id, false, false);
+        this.syncViewsAgentsDisplay(this.profile.id, false, false, keepSupported, keepEnabled);
       }
+      const hasHide = typeof result['hide_agent_introduced_unread'] === 'boolean';
+      this.applyHideAgentIntroduced(this.profile.id, hasHide, hasHide && result['hide_agent_introduced_unread'] === true);
+      this.persistAgentsDisplayCache(this.profile.id);
     } catch (error) {
       if (error instanceof HttpFailure && [404, 501].includes(error.status) && this.owns(generation, scope) && rev === this.agentsDisplayRevision) {
         this.agentsDisplaySupported = false;
         this.useHerdrTabName = false;
-        this.syncViewsAgentsDisplay(this.profile.id, false, false);
+        this.keepSeenUnreadSupported = false;
+        this.keepSeenUnread = false;
+        this.syncViewsAgentsDisplay(this.profile.id, false, false, false, false);
+        this.applyHideAgentIntroduced(this.profile.id, false, false);
       }
     }
   }
@@ -1054,25 +1240,130 @@ export class ClientModel {
     const rev = ++this.agentsDisplayRevision;
     this.agentsDisplaySaving = true;
     this.useHerdrTabName = enabled;
-    this.syncViewsAgentsDisplay(profileId, true, enabled);
+    this.syncViewsAgentsDisplay(profileId, true, enabled, this.keepSeenUnreadSupported, this.keepSeenUnread);
     try {
       const result = await repo.call('/api/v1/agents/display-settings', 'PUT', Wire.payload(['use_herdr_tab_name'], [enabled]));
       if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.agentsDisplayRevision) return false;
       const acknowledged = typeof result['use_herdr_tab_name'] === 'boolean' ? result['use_herdr_tab_name'] === true : enabled;
       this.agentsDisplaySupported = true;
       this.useHerdrTabName = acknowledged;
-      this.syncViewsAgentsDisplay(profileId, true, acknowledged);
-      await this.local.put(this.agentsDisplayKey(profileId), JSON.stringify(Wire.payload(['use_herdr_tab_name'], [acknowledged]))).catch(() => {});
+      this.syncViewsAgentsDisplay(profileId, true, acknowledged, this.keepSeenUnreadSupported, this.keepSeenUnread);
+      await this.persistAgentsDisplayCache(profileId);
       return true;
     } catch (error) {
       if (this.owns(generation, scope) && this.repository === repo && rev === this.agentsDisplayRevision) {
         this.useHerdrTabName = previous;
-        this.syncViewsAgentsDisplay(profileId, true, previous);
+        this.syncViewsAgentsDisplay(profileId, true, previous, this.keepSeenUnreadSupported, this.keepSeenUnread);
         this.failure(error as Error);
       }
       return false;
     } finally {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.agentsDisplaySaving = false;
+    }
+  }
+  async setKeepSeenUnread(enabled: boolean): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository || !this.keepSeenUnreadSupported || this.agentsDisplaySaving) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id;
+    const previous = this.keepSeenUnread;
+    const rev = ++this.agentsDisplayRevision;
+    this.agentsDisplaySaving = true;
+    this.keepSeenUnread = enabled;
+    this.syncViewsAgentsDisplay(profileId, this.agentsDisplaySupported, this.useHerdrTabName, true, enabled);
+    try {
+      const result = await repo.call('/api/v1/agents/display-settings', 'PUT', Wire.payload(['keep_seen_unread'], [enabled]));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.agentsDisplayRevision) return false;
+      const acknowledged = typeof result['keep_seen_unread'] === 'boolean' ? result['keep_seen_unread'] === true : enabled;
+      this.keepSeenUnreadSupported = true;
+      this.keepSeenUnread = acknowledged;
+      this.syncViewsAgentsDisplay(profileId, this.agentsDisplaySupported, this.useHerdrTabName, true, acknowledged);
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.agentsDisplayRevision) {
+        this.keepSeenUnread = previous;
+        this.syncViewsAgentsDisplay(profileId, this.agentsDisplaySupported, this.useHerdrTabName, true, previous);
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.agentsDisplaySaving = false;
+    }
+  }
+  async setHideAgentIntroducedUnread(enabled: boolean): Promise<boolean> {
+    if (this.demo || !this.connected || !this.repository || this.hideAgentIntroducedUnreadSaving) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id, rev = ++this.agentsDisplayRevision;
+    this.hideAgentIntroducedUnreadSaving = true;
+    try {
+      const result = await repo.call('/api/v1/agents/display-settings', 'PUT', Wire.payload(['hide_agent_introduced_unread'], [enabled]));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.agentsDisplayRevision) return false;
+      const ack = typeof result['hide_agent_introduced_unread'] === 'boolean' ? result['hide_agent_introduced_unread'] === true : enabled;
+      this.applyHideAgentIntroduced(profileId, true, ack);
+      this.publishDirectory();
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.agentsDisplayRevision) this.failure(error as Error);
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
+    }
+  }
+  syncNextSuggestions(assistant: Record<string, Object>): void {
+    const parsed = parseAssistantNextSuggestions(assistant);
+    if (parsed !== null) {
+      this.nextSuggestionsValue = parsed;
+      this.nextSuggestionsLoaded = true;
+      if (this.demo) this.refreshDemo();
+    }
+    const parent = this.directoryParent;
+    if (parsed !== null && parent && parent.scope() === this.scope() && parent.profile.hubId === this.profile.hubId) {
+      parent.nextSuggestionsValue = parsed;
+      parent.nextSuggestionsLoaded = true;
+      if (parent.demo) parent.refreshDemo();
+    }
+  }
+  async loadNextSuggestions(): Promise<void> {
+    if ((!this.connected && !this.demo) || !this.repository || this.nextSuggestionsSaving) return;
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    const rev = ++this.nextSuggestionsRevision;
+    this.nextSuggestionsError = '';
+    try {
+      const result = await repo.call('/api/v1/assistant');
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.nextSuggestionsRevision) return;
+      this.nextSuggestionsValue = parseAssistantNextSuggestions(result);
+      this.nextSuggestionsLoaded = true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.nextSuggestionsRevision) {
+        this.nextSuggestionsError = error instanceof Error ? error.message : 'failed';
+      }
+    }
+  }
+  async setNextSuggestions(enabled: boolean): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository || this.nextSuggestionsValue === null || this.nextSuggestionsSaving) return false;
+    const previous = this.nextSuggestionsValue;
+    if (previous === enabled) return true;
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    const rev = ++this.nextSuggestionsRevision;
+    this.nextSuggestionsSaving = true;
+    this.nextSuggestionsError = '';
+    this.nextSuggestionsValue = enabled;
+    try {
+      const result = await repo.call('/api/v1/assistant', 'PUT', buildNextSuggestionsPayload(enabled));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.nextSuggestionsRevision) return false;
+      const authoritative = resolveAuthoritativeNextSuggestions(result, enabled);
+      this.nextSuggestionsValue = authoritative;
+      this.nextSuggestionsLoaded = true;
+      if (this.demo) this.refreshDemo();
+      return authoritative === enabled;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.nextSuggestionsRevision) {
+        this.nextSuggestionsValue = previous;
+        this.nextSuggestionsError = error instanceof Error ? error.message : 'failed';
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.nextSuggestionsRevision) this.nextSuggestionsSaving = false;
     }
   }
   private async refreshPhoneList(kind: string, repo: HubRepository, generation: number, scope: string, force: boolean): Promise<void> {
@@ -1200,6 +1491,111 @@ export class ClientModel {
       if (this.scope() === scope && this.target() === target) this.error = 'cache_unavailable';
     }
   }
+  private pendingSeenTimers: Map<string, number> = new Map();
+  private clearPendingSeen(key?: string): void {
+    if (key !== undefined) {
+      const timer = this.pendingSeenTimers.get(key);
+      if (timer !== undefined) { clearTimeout(timer); this.pendingSeenTimers.delete(key); }
+      return;
+    }
+    this.pendingSeenTimers.forEach((timer: number) => clearTimeout(timer));
+    this.pendingSeenTimers.clear();
+  }
+  private sessionNeedsSeen(row: ResourceRow): boolean {
+    if (row.kind !== 'session') return false;
+    if (row.state === 'unread') return true;
+    const data = row.data();
+    if (row.state === 'idle' && Wire.bool(Wire.object(data, 'work'), 'just_finished')) return true;
+    const view = Wire.object(data, 'view');
+    const reason = Wire.object(view, 'reason');
+    const kind = Wire.text(reason, 'kind');
+    if (kind === 'unseen' || kind === 'just_finished') return true;
+    return kind === 'asks' && Wire.bool(reason, 'unseen');
+  }
+  private cloneSeenRow(item: ResourceRow): ResourceRow {
+    const next = NavigationContext.rowFrom(JSON.stringify(item));
+    const data = next.data();
+    data['state'] = 'idle';
+    const work = Wire.object(data, 'work');
+    if (Wire.bool(work, 'just_finished')) { work['just_finished'] = false; data['work'] = work; }
+    const view = Wire.object(data, 'view');
+    if (Wire.text(view, 'phase') === 'done') {
+      const reason = Wire.object(view, 'reason');
+      const kind = Wire.text(reason, 'kind');
+      if (kind === 'unseen' || kind === 'just_finished') {
+        data['view'] = Wire.payload(['phase', 'reason', 'rank'], ['idle', Wire.payload(['kind'], ['seen']), 40]);
+      } else if (kind === 'asks' && Wire.bool(reason, 'unseen')) {
+        reason['unseen'] = false;
+        view['reason'] = reason;
+        data['view'] = view;
+      }
+    }
+    next.raw = JSON.stringify(data);
+    next.state = 'idle';
+    return next;
+  }
+  private applyOptimisticSeen(row: ResourceRow): void {
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const session = row.session || Wire.text(row.data(), 'session_id') || row.id;
+    const matches = (item: ResourceRow): boolean => item.kind === 'session' &&
+      (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+      (item.session || Wire.text(item.data(), 'session_id') || item.id) === session;
+    let changed = false;
+    this.sessions = this.sessions.map((item: ResourceRow): ResourceRow => {
+      if (!matches(item)) return item;
+      changed = true;
+      return this.cloneSeenRow(item);
+    });
+    if (matches(this.selected)) { this.selected = this.cloneSeenRow(this.selected); }
+    if (changed) this.publishDirectory();
+  }
+  /** Marks a session seen when opened: optimistic local update, WS `seen` frame first, HTTP `/seen` fallback (#12583). */
+  markSessionSeenOnOpen(row: ResourceRow): void {
+    if (!this.sessionNeedsSeen(row)) return;
+    const data = row.data();
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const session = row.session || Wire.text(data, 'session_id') || row.id;
+    if (!machine || !session) return;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, demo = this.demo, demoRepo = this.demoRepository;
+    this.applyOptimisticSeen(row);
+    const seenKey = scope + ':' + machine + '/' + session;
+    this.clearPendingSeen(seenKey);
+    const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
+    const sendHttp = (): void => {
+      if (!this.owns(generation, scope)) return;
+      if (demo && demoRepo) {
+        demoRepo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+        return;
+      }
+      if (!this.connected || !repo) return;
+      repo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+    };
+    let wsSent = false;
+    if (!demo && this.connected && repo) {
+      try {
+        wsSent = repo.transport.send(JSON.stringify(
+          Wire.payload(['type', 'machine_id', 'session_id'], ['seen', machine, session])
+        ));
+      } catch (_) { wsSent = false; }
+    }
+    if (!wsSent) {
+      sendHttp();
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingSeenTimers.delete(seenKey);
+      const current = this.sessions.find((item: ResourceRow) =>
+        (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+        (item.session || Wire.text(item.data(), 'session_id') || item.id) === session);
+      if (current && !this.sessionNeedsSeen(current) && this.connected && this.owns(generation, scope)) {
+        // Optimistic update already cleared local state; confirm over HTTP once if hub hasn't pushed a seen_at yet.
+        if (!Wire.text(current.data(), 'seen_at')) sendHttp();
+      } else {
+        sendHttp();
+      }
+    }, 4000) as number;
+    this.pendingSeenTimers.set(seenKey, timer);
+  }
   async select(row: ResourceRow): Promise<void> {
     if (row.group && row.group !== this.profile.id || row.manager && row.manager !== this.profile.manager) throw new Error('request_updated');
     const generation = this.generation, scope = this.scope(), selection = ++this.selectionGeneration;
@@ -1208,14 +1604,34 @@ export class ClientModel {
     this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = true;
     this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.operationState = '';
     this.feedbackChanged();
+    let continuationApplied = false;
     try {
       const saved = await new ChatDraftStore(this.local).read(this.target());
       if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
       this.draft = saved.text; this.sourceContext = saved.context; this.draftRevision = saved.revision;
+      if (this.pendingContinuationDraft) {
+        const pending = this.pendingContinuationDraft;
+        const currentScope = this.demo ? 'demo' : this.profile.id;
+        const rowSid = row.session || row.id;
+        if (pending.profileScope === currentScope &&
+          (!pending.machineId || pending.machineId === row.machine) &&
+          (!pending.sessionId || pending.sessionId === rowSid)) {
+          this.pendingContinuationDraft = undefined;
+          if (!this.draft.trim() && pending.draft && utf8Bytes(pending.draft) <= 100000) {
+            this.draft = pending.draft;
+            this.draftRevision = util.generateRandomUUID();
+            continuationApplied = true;
+          }
+        }
+      }
       await this.restoreOutbox(generation, scope);
     } finally { if (this.owns(generation, scope) && selection === this.selectionGeneration) this.draftLoading = false; }
     if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
+    if (continuationApplied) {
+      this.persistDraft().catch(() => {});
+    }
     this.chatVisible = this.isChat();
+    if (this.chatVisible && row.kind === 'session') this.markSessionSeenOnOpen(row);
     this.feedbackChanged();
     if (this.chatVisible) await this.loadChat(row);
     // Dedicated resource workspaces own their reads and endpoint-specific loading/error state.
@@ -1301,6 +1717,8 @@ export class ClientModel {
   rememberDictationLocale(locale: string): void { dictationPreference.remember(locale); }
   private publishTranscript(items: readonly TranscriptItem[], running: boolean): void {
     this.revisionItems = items.slice();
+    this.revisionHistory = this.transcript ? this.transcript.history() : '';
+    this.tailBranches = this.transcript ? this.transcript.tailBranches().slice() : [];
     const isMain = this.isMainActivityRow(this.selected);
     const projection = isMain ? splitBackgroundRounds(items, running) : undefined;
     this.activityOwner = isMain ? this.target() : '';
@@ -1384,7 +1802,10 @@ export class ClientModel {
       await this.transcript.open();
     } else await this.transcript.latest();
   }
-  private projectMessages(items: readonly TranscriptItem[], running: boolean): ChatMessage[] {
+  projectTranscriptItems(items: readonly TranscriptItem[], running: boolean = false, historical: boolean = false): ChatMessage[] {
+    return this.projectMessages(items, running, historical);
+  }
+  private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
     const turns: TranscriptItem[][] = []; let turn: TranscriptItem[] = [];
     const isRecap = (item: TranscriptItem): boolean => item.kind === 'recap' && item.role === 'system' && !!item.id && !!item.text?.trim();
     items.forEach((item: TranscriptItem) => {
@@ -1410,16 +1831,17 @@ export class ClientModel {
         return;
       }
       const projection = projectToolTurn(group[0].id, group, running && index === turns.length - 1);
-      projection.userMessages.forEach((item: TranscriptItem) => { const display = messageDisplay(item.text || ''); const message = new ChatMessage(item.id, 'user', display.text); message.ownerTarget = this.target(); message.itemId = item.id; message.source = display.sources; const content = parseMessageContent(display.text); message.text = content.text; message.imagePaths = content.images; message.filePaths = content.files; message.at = this.itemTime(item); messages.push(message); });
-      projection.userImages.forEach((item: TranscriptItem) => { const message = new ChatMessage(item.id, 'user'); message.imageId = item.id; message.ownerTarget = this.target(); message.itemId = item.id; message.at = this.itemTime(item); messages.push(message); });
+      projection.userMessages.forEach((item: TranscriptItem) => { const display = messageDisplay(item.text || ''); const message = new ChatMessage(item.id, 'user', display.text); message.ownerTarget = this.target(); message.itemId = item.id; message.sourceFingerprint = typeof item['source_fingerprint'] === 'string' ? item['source_fingerprint'] as string : ''; message.source = display.sources; const content = parseMessageContent(display.text); message.text = content.text; message.imagePaths = content.images; message.filePaths = content.files; message.at = this.itemTime(item); message.branchGroup = parseBranchGroup(item['branch_group']); message.beforeCompact = item['before_compact'] === true; message.retiredSegment = item['retired_segment'] === true; message.historical = historical; messages.push(message); });
+      projection.userImages.forEach((item: TranscriptItem) => { const message = new ChatMessage(item.id, 'user'); message.imageId = item.id; message.ownerTarget = this.target(); message.itemId = item.id; message.sourceFingerprint = typeof item['source_fingerprint'] === 'string' ? item['source_fingerprint'] as string : ''; message.at = this.itemTime(item); message.branchGroup = parseBranchGroup(item['branch_group']); message.beforeCompact = item['before_compact'] === true; message.retiredSegment = item['retired_segment'] === true; message.historical = historical; messages.push(message); });
       if (projection.summaryVisible) {
         const summary = new ChatMessage(projection.workKey, 'work');
         summary.at = this.itemTime(group[0]);
         summary.toolCount = projection.toolCount; summary.thoughtCount = projection.thoughtCount; summary.running = projection.running;
+        summary.historical = historical;
         summary.work = projection.inspectionSteps.map((step: WorkInspectionStep) => this.workText(step)).filter((value: string) => !!value).join('\n\n');
         summary.raw = JSON.stringify(group); messages.push(summary);
       }
-      if (projection.visibleAssistantText) { const message = new ChatMessage('visible-' + group[0].id, 'assistant', projection.visibleAssistantText.text || ''); message.ownerTarget = this.target(); message.itemId = projection.visibleAssistantText.id; messages.push(message); }
+      if (projection.visibleAssistantText) { const message = new ChatMessage('visible-' + group[0].id, 'assistant', projection.visibleAssistantText.text || ''); message.ownerTarget = this.target(); message.itemId = projection.visibleAssistantText.id; message.sourceFingerprint = typeof projection.visibleAssistantText['source_fingerprint'] === 'string' ? projection.visibleAssistantText['source_fingerprint'] as string : ''; message.at = this.itemTime(projection.visibleAssistantText); message.historical = historical; message.unread = projection.visibleAssistantText['unread'] === true; message.replyUsage = parseReplyTokenUsage(projection.visibleAssistantText['usage'] as Object); messages.push(message); }
     });
     return messages;
   }
@@ -1436,7 +1858,7 @@ export class ClientModel {
     return [name, Object.keys(input).length ? JSON.stringify(input, null, 2) : step.use.text || '',
       step.results.map((item: TranscriptItem) => item.text || '').join('\n')].filter((value: string) => !!value).join('\n');
   }
-  private closeTranscript(): void { this.transcriptHistoryReady = false; this.transcript?.close(); this.transcript = undefined; this.transcriptKey = ''; this.revisionItems = []; }
+  private closeTranscript(): void { this.transcriptHistoryReady = false; this.transcript?.close(); this.transcript = undefined; this.transcriptKey = ''; this.revisionItems = []; this.revisionHistory = ''; this.tailBranches = []; }
   showConversation(row: ResourceRow): void { this.chatVisible = true; this.feedbackChanged(); this.loadChat(row).catch((error: Error) => this.failure(error)); }
   hideConversation(releaseTools: boolean = true): void { this.chatVisible = false; this.feedbackChanged(); this.closeTranscript(); this.clearPendingDecisions(); if (releaseTools) this.releaseTerminal(); this.persistDraft().catch(() => this.error = 'failed'); }
   decisionSourceMessage(toolUseId: string): string {
@@ -1654,7 +2076,8 @@ export class ClientModel {
     return true;
   }
   async useMessageContext(message: ChatMessage): Promise<void> {
-    if (!message.text || message.ownerTarget !== this.target() || !this.messages.some((item: ChatMessage) => item.id === message.id && item.text === message.text)) return;
+    if (!message.text || message.ownerTarget !== this.target() ||
+      (!message.historical && !this.messages.some((item: ChatMessage) => item.id === message.id && item.text === message.text))) return;
     const generation = this.generation, scope = this.scope(), target = this.target();
     if (utf8Bytes(message.text) > 100000) { this.error = 'chat_attachment_text_too_large'; return; }
     this.sourceContext = JSON.stringify(Wire.payload(['kind', 'title', 'item_id', 'machine_id', 'session_id', 'manager', 'text'],
@@ -1662,12 +2085,22 @@ export class ClientModel {
     this.draftRevision = util.generateRandomUUID();
     try { await this.persistDraft(); } catch (_) { if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable'; }
   }
+  private matchesMessageSelection(source: string, plain: boolean, selection: string): boolean {
+    const lifted = liftedMessageWords(source, plain);
+    if (lifted.includes(selection)) return true;
+    const norm = (value: string): string => value.replace(/\s+/g, ' ').trim();
+    const target = norm(selection);
+    if (!target) return false;
+    if (norm(lifted).includes(target)) return true;
+    if (!plain && norm(markdownVisibleText(parseMarkdown(source))).includes(target)) return true;
+    return false;
+  }
   async quoteMessageContext(message: ChatMessage, author: string, selection?: string): Promise<boolean> {
     const target=this.target(),generation=this.generation,scope=this.scope();
     if (this.draftLoading || !message.text || message.ownerTarget!==target ||
-      !this.messages.some((item:ChatMessage) => item.id===message.id && item.text===message.text)) return false;
+      (!message.historical && !this.messages.some((item:ChatMessage) => item.id===message.id && item.text===message.text))) return false;
     const text=selection===undefined ? message.text : selection.trim();
-    if (!text || selection!==undefined && !liftedMessageWords(message.text,message.role==='user').includes(text)) return false;
+    if (!text || selection!==undefined && !this.matchesMessageSelection(message.text,message.role==='user',text)) return false;
     const previous=this.sourceContext,previousRevision=this.draftRevision,refs=this.draftContexts(previous);
     const id=message.itemId || message.id,part=selection===undefined ? '' : 'selection';
     if (id && refs.some((ref:Record<string,Object>) => Wire.text(ref,'kind')==='quote' && Wire.text(ref,'msg')===id &&
@@ -1685,6 +2118,35 @@ export class ClientModel {
       return false;
     }
   }
+  private todoCreatingKeys: Set<string> = new Set();
+  async createTodoFromText(rawText: string, sourceTitle: string = ''): Promise<boolean> {
+    const cleaned = (rawText || '').trim();
+    if (!cleaned || (!this.connected && !this.demo)) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    const lines = cleaned.split(/\r?\n/).map((line: string): string => line.trim()).filter((line: string): boolean => line.length > 0);
+    const firstLine = (lines[0] || cleaned).slice(0, 120).trim();
+    if (!firstLine) return false;
+    const dedupKey = scope + '\0' + firstLine;
+    if (this.todoCreatingKeys.has(dedupKey)) return false;
+    this.todoCreatingKeys.add(dedupKey);
+    const noteParts: string[] = [];
+    if (sourceTitle.trim()) noteParts.push(sourceTitle.trim());
+    if (cleaned !== firstLine) noteParts.push(cleaned.slice(0, 4000));
+    const body = Wire.payload(['title'], [firstLine]);
+    if (noteParts.length > 0) body['notes'] = noteParts.join('\n\n');
+    try {
+      await repo.call('/api/v1/todos', 'POST', body, '', (): boolean => this.owns(generation, scope));
+      if (this.owns(generation, scope)) {
+        this.todoRead.change++;
+        this.refreshPhoneList('todo', repo, generation, scope, false).catch(() => {});
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      this.todoCreatingKeys.delete(dedupKey);
+    }
+  }
   @Trace interruptPendingKey: string = '';
   private interruptIdentity(): string { return JSON.stringify([this.generation, this.target()]); }
   private turnWorking(): boolean {
@@ -1700,19 +2162,20 @@ export class ClientModel {
     const path = '/api/v1/sessions/' + encodeURIComponent(this.selected.machine) + '/' + encodeURIComponent(this.selected.session || this.selected.id) + '/interrupt';
     return this.canInterrupt() && this.turnWorking() && this.interruptPendingKey !== this.interruptIdentity() && !this.operationBlocked(path);
   }
-  async stop(admission?: () => boolean): Promise<void> {
-    if (!this.canStop() || admission && !admission()) return;
+  async stop(admission?: () => boolean): Promise<boolean> {
+    if (!this.canStop() || admission && !admission()) return false;
     const generation = this.generation, scope = this.scope(), target = this.target(), row = this.selected, repo = this.repo();
     const feedback = this.sendAttempts.get(target);
     const pending = this.interruptIdentity(), admit = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && this.canInterrupt() && this.turnWorking() && (!admission || admission());
     this.interruptPendingKey = pending;
     try { await repo.stop(row, admit); } catch (error) {
       if (this.owns(generation, scope) && this.target() === target && this.repository === repo) this.failure(error as Error);
-      return;
+      return false;
     } finally { if (this.interruptPendingKey === pending) this.interruptPendingKey = ''; }
     if (feedback && this.owns(generation,scope) && this.sendAttempts.get(target) === feedback) await this.endSendFeedback(scope,target,feedback);
-    if (!this.owns(generation, scope) || this.target() !== target || this.repository !== repo) return;
+    if (!this.owns(generation, scope) || this.target() !== target || this.repository !== repo) return false;
     if (this.demo && this.demoRepository === repo) this.refreshDemo();
+    return true;
   }
   async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean): Promise<void> {
     if (admit && !admit()) return;
@@ -1981,6 +2444,15 @@ export class ClientModel {
       !!session && this.capabilities(session).canApprove;
   }
   canInterrupt(): boolean { return this.connected && this.capabilities().canInterrupt; }
+  canInterruptSession(row: ResourceRow): boolean {
+    if (!this.connected || row.kind !== 'session') return false;
+    if (row.group && row.group !== this.profile.id) return false;
+    if (row.manager && row.manager !== this.profile.manager) return false;
+    const session = this.sessions.find((item: ResourceRow) =>
+      item.machine === row.machine && (item.session || item.id) === (row.session || row.id)
+    );
+    return this.capabilities(session || row).canInterrupt;
+  }
   private serializeDraftContexts(refs: Record<string,Object>[]): string {
     if (!refs.length) return '';
     return JSON.stringify(refs.length===1 ? refs[0] : Wire.payload(['contexts'],[refs]));
@@ -2104,6 +2576,42 @@ export class ClientModel {
     const previous=this.sourceContext,target=this.target();this.sourceContext='';this.draftRevision=util.generateRandomUUID();
     this.persistDraft().then(()=>new ChatDraftStore(this.local).discardForwardMedia(target,previous,'')).catch(()=>this.error='failed');
   }
+  private autoRenameKey(row: ResourceRow): string {
+    const sid = row.session || row.id;
+    return JSON.stringify([this.scope(), this.connectionGeneration(), row.machine, sid]);
+  }
+  canAutoRenameAgent(row: ResourceRow): boolean {
+    if (!this.connected || row.kind !== 'session' || Wire.bool(row.data(), 'assistant')) return false;
+    if (!this.demo && !this.features.includes('agent_autoname')) return false;
+    const sid = row.session || row.id;
+    return !!row.machine && !!sid;
+  }
+  isAutoRenamingRow(row: ResourceRow): boolean {
+    if (!row || row.kind !== 'session') return false;
+    return this.namingAgentKeys.includes(this.autoRenameKey(row));
+  }
+  async autoRenameAgent(row: ResourceRow): Promise<string> {
+    if (!this.canAutoRenameAgent(row)) return '';
+    const key = this.autoRenameKey(row);
+    if (this.namingAgentKeys.includes(key)) return '';
+    const machine = row.machine, sid = row.session || row.id;
+    const path = '/api/v1/sessions/' + segment(machine) + '/' + segment(sid) + '/autoname';
+    if (this.operationBlocked(path)) return 'pending_action';
+    const generation = this.generation, scope = this.scope();
+    this.namingAgentKeys = this.namingAgentKeys.concat([key]);
+    try {
+      await this.repo().call(path, 'POST', {}, '', () => this.owns(generation, scope));
+      if (!this.owns(generation, scope)) return '';
+      if (this.demo) await this.refresh();
+      return '';
+    } catch (error) {
+      if (!this.owns(generation, scope)) return '';
+      const msg = error instanceof Error ? error.message : 'failed';
+      return msg || 'failed';
+    } finally {
+      this.namingAgentKeys = this.namingAgentKeys.filter((entry: string) => entry !== key);
+    }
+  }
   async createAgent(prompt: string, machine: ResourceRow, directory: string, launcher: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = ''): Promise<ResourceRow> {
     if (machine.manager !== this.profile.manager) throw new Error('request_updated');
     const generation = this.generation, scope = this.scope(), repo = this.repo();
@@ -2150,30 +2658,41 @@ export class ClientModel {
     const demo = this.demoRepository; if (!this.demo || !demo) return;
     const roster = demo.roster(); this.features = roster.features; this.mainId = roster.mainId;
     this.sessions = roster.sessions; this.sessionsReady = true; this.machines = roster.machines; this.conversations = roster.conversations; this.mainMachineId = roster.conversations.find((row: ResourceRow) => row.id === roster.mainId)?.machine || '';
+    if (roster.leaders.length > 0 || this.sidebarConfig !== '') {
+      this.acceptSidebarConfig(Wire.payload(['main', 'main_machine_id', 'leaders'], [roster.mainId, this.mainMachineId, roster.leaders]));
+    }
     this.todos = roster.todos; this.knowledge = roster.knowledge; this.inbox = roster.inbox;
     this.managers = [new ResourceRow('demo', tr('local_demo'), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
+    else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
     this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory();
     if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
+    if (this.context && !this.detached) scheduleWidgetSnapshotSync(this.context, this);
   }
   useDemo(): void {
-    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
+    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
     this.publishedImageLimits = {};
+    this.namingAgentKeys = [];
     this.demo = true; this.connected = true; this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
-    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
+    this.features = []; this.rememberedHubModules = null; this.sidebarConfig = '';
+    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
+    this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
-    this.selected = new ResourceRow(); this.messages = []; this.revisionItems = []; this.clearPendingDecisions(); this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
+    this.selected = new ResourceRow(); this.messages = []; this.revisionItems = []; this.clearPendingDecisions(); this.pendingContinuationDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
     this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.unresolvedWrites = []; this.operationState = ''; this.resourceRows = []; this.detail = ''; this.reply = '';
     this.knowledgeKind = 'projects'; this.refreshDemo(); this.error = ''; this.section = 0;
   }
   releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
   async background(): Promise<void> {
-    this.foreground = false; if (!this.detached) nativeLiveView.setForeground(false); this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.closeTranscript(); this.clearPendingDecisions(); this.releaseTerminal();
+    this.foreground = false; if (!this.detached) nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer();
+    const transcriptFlush = this.transcript ? this.transcript.flush().catch(() => {}) : Promise.resolve();
+    const flushes = this.flushBackgroundCallbacks();
+    this.closeTranscript(); this.clearPendingDecisions(); this.releaseTerminal();
     this.feedbackChanged();
     const repository = this.repository; repository?.close();
     const children = Array.from(this.views.values()).map((view: ClientModel): Promise<void> => view.background());
-    await this.persistDraft(); await Promise.all(children);
+    await Promise.all([transcriptFlush, this.persistDraft(), flushes, ...children]);
   }
   activateForeground(): void { this.foreground = true; if (!this.detached) nativeLiveView.setForeground(true); this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
   async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo) await this.selectProfile(this.profile, true); await this.flushNotification(); }

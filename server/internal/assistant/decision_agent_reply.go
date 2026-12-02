@@ -104,6 +104,11 @@ type decisionAgentReply struct {
 	Text      string    `json:"text,omitempty"`
 	Handled   bool      `json:"handled,omitempty"`
 	Closeout  string    `json:"closeout,omitempty"`
+	// FromSupervisor marks a reply the owner wrote in a supervisor / direction conversation's
+	// reverse-lookup path, rather than in the task's worker Agent chat. The restart sweep uses it
+	// to rebuild the supervisor-specific routing (an explicit leader destination); records
+	// written before this field existed stay false and keep the legacy no-To route.
+	FromSupervisor bool `json:"from_supervisor,omitempty"`
 }
 
 // priorDecisionReply anchors the scan to the Agent's actual question, within this task's current round.
@@ -191,6 +196,9 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 	if !ok || acceptAskStale(&a, t) {
 		return false
 	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		return false
+	}
 	reply := decisionTranscriptReply(items, a.AskedAt)
 	if reply == nil || exactDecisionOption(reply.Text, a.Options) != "" {
 		return false
@@ -261,8 +269,11 @@ func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision r
 		return "", errAcceptStore
 	}
 	prev := b.asks[id]
-	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: decision.Reason, WhyOwner: decision.WhyOwner,
-		Options: decision.Options, Recommend: decision.Recommend, AskedAt: asked, AcceptedAt: asked, NoCard: true,
+	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Headline: decision.Headline, Reason: decision.Reason,
+		EvidenceDetail: decision.EvidenceDetail, WhyOwner: decision.WhyOwner,
+		Options: decision.Options, OptionLeadsFull: decision.OptionLeadsFull,
+		CostOfWaiting: decision.CostOfWaiting, CostOfWaitingFull: decision.CostOfWaitingFull,
+		Recommend: decision.Recommend, AskedAt: asked, AcceptedAt: asked, NoCard: true,
 		AgentReply: reply}
 	if prev != nil {
 		a.Earlier = lastOf(append(append([]string(nil), prev.Earlier...), prev.Messages...), acceptEarlierMost)
@@ -340,6 +351,10 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 	a := b.asks[id]
 	if a == nil || !decideAsk(a) || a.AskedAt.IsZero() || !a.AcceptedAt.IsZero() ||
 		!at.After(a.AskedAt) || acceptAskStale(a, t) || acceptAskEnded(a, t) || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
+		b.mu.Unlock()
+		return
+	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
 		b.mu.Unlock()
 		return
 	}
@@ -486,6 +501,11 @@ func (s *Service) sweepAgentDecisionReplies() {
 	for id, a := range pending {
 		if a.AgentReply.Handled {
 			s.handBackAgentDecision(ctx, id, a)
+		} else if a.AgentReply.FromSupervisor {
+			// A reply captured through the supervisor reverse-lookup must route back to the
+			// direction that owns the card; the persisted flag survives the restart that erased
+			// the in-memory signal's explicit destination.
+			s.signalSupervisorDecisionReply(ctx, id, a)
 		} else {
 			s.signalAgentDecisionReply(id, a)
 		}

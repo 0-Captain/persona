@@ -21,7 +21,7 @@ from pathlib import Path
 # python -I removes the script's directory from sys.path. These modules are the
 # trusted sibling implementation, not imports from an untrusted PR checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pr_watch_common import WatchError, atomic_json, bounded, checked, fingerprint, gh_json, pr_snapshot, repository, run, SHA, verification_env
+from pr_watch_common import WatchError, atomic_json, bounded, checked, fingerprint, gh_json, pr_snapshot, repository, run, SHA, temporary_verification_env
 from pr_watch_merge import linked_issue, merge as generic_merge
 import pr_watch_merge
 import pr_watch_common
@@ -816,9 +816,10 @@ class Watcher:
         rounds = int(old.get("repair_rounds", 0))
         if rounds >= REPAIR_LIMIT:
             return self.exhaust_repair(repo, number, pr, old.get("evidence_key"), error)
-        comparison = pr_watch_repair.main_failure_comparison(repo, pr, str(worktree), getattr(error, "output", "") or str(error),
-                                                             git_root=config["checkout"], command=getattr(error, "command", None),
-                                                             failures=getattr(error, "failures", None), environ=verification_env())
+        with temporary_verification_env() as env:
+            comparison = pr_watch_repair.main_failure_comparison(repo, pr, str(worktree), getattr(error, "output", "") or str(error),
+                                                                 git_root=config["checkout"], command=getattr(error, "command", None),
+                                                                 failures=getattr(error, "failures", None), environ=env)
         if comparison.get("reproduced"):
             self.log("%s#%s failure also reproduces on clean main; continue the remaining gates" % (repo, number))
             self.state.put(repo, number, pr["headRefOid"], evidence_key=old.get("evidence_key"),
@@ -843,7 +844,8 @@ class Watcher:
             # main may have moved on since the PR was read (#7840): the merged head stands on the main it brought in
             base = pr_watch_repair.merged_main(str(worktree), updated_head)
             merged_pr = dict(pr, headRefOid=updated_head, baseRefOid=base)
-            results = verify(repo, merged_pr, str(worktree), config["verify"], environ=verification_env())
+            with temporary_verification_env() as env:
+                results = verify(repo, merged_pr, str(worktree), config["verify"], environ=env)
             scanner = Path(__file__).resolve().parents[2] / "scripts" / "privacy_check.py"
             checked(["python3", "-I", str(scanner), "--range", base + ".." + updated_head],
                     cwd=worktree, timeout=180, environ=dict(os.environ, PERSONA_PRIVACY_ROOT=str(worktree)))
@@ -1104,14 +1106,14 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
         self.notify(config, number, pr["headRefOid"], "stale_closed")
         return True
 
-    def human_review_decision(self, repo, number, head):
+    def human_review_decision(self, repo, number, head, pr_author=None):
         """Fetch and classify real-user reviews bound to this exact head."""
         if self.gh_login is None:
             with self.gh_login_lock:
                 if self.gh_login is None:
                     self.gh_login = pr_watch_human.authenticated_login()
         reviews = pr_watch_human.fetch_reviews(repo, number)
-        return pr_watch_human.classify_human_reviews(reviews, head, self.gh_login)
+        return pr_watch_human.classify_human_reviews(reviews, head, self.gh_login, pr_author=pr_author)
 
     def apply_human_review_policy(self, repo, number, pr, evidence_key):
         """Apply the opt-in human-review policy before any reviewer call.
@@ -1131,7 +1133,10 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
             # Valid exact-head watcher evidence already exists; never override it.
             # Human evidence instead tracks later reviews on the same head.
             return False
-        decision = self.human_review_decision(repo, number, head)
+        author = pr.get("author")
+        pr_author = author.get("login") if isinstance(author, dict) and isinstance(author.get("login"), str) else None
+        decision = (self.human_review_decision(repo, number, head, pr_author=pr_author)
+                    if pr_author else self.human_review_decision(repo, number, head))
         kind = decision["decision"]
         if kind == pr_watch_human.DECISION_NONE:
             if (current.get("head") == head and current.get("evidence_key") == evidence_key
@@ -1514,7 +1519,8 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                     if updated_head:
                         base = pr_watch_repair.merged_main(str(worktree), updated_head)
                         merged_pr = dict(pr, headRefOid=updated_head, baseRefOid=base)
-                        results = verify(repo, merged_pr, str(worktree), config["verify"], environ=verification_env())
+                        with temporary_verification_env() as env:
+                            results = verify(repo, merged_pr, str(worktree), config["verify"], environ=env)
                         scanner = Path(__file__).resolve().parents[2] / "scripts" / "privacy_check.py"
                         checked(["python3", "-I", str(scanner), "--range", base + ".." + updated_head],
                                 cwd=worktree, timeout=180, environ=dict(os.environ, PERSONA_PRIVACY_ROOT=str(worktree)))
@@ -1663,7 +1669,8 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                 self.phase(key, "repository verification")
                 phase = "verification"
                 try:
-                    results = verify(repo, pr, str(worktree), config["verify"], environ=verification_env())
+                    with temporary_verification_env() as env:
+                        results = verify(repo, pr, str(worktree), config["verify"], environ=env)
                 except pr_watch_common.VerificationError as error:
                     if self.dry_run:
                         raise

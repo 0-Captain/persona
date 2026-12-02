@@ -16,8 +16,13 @@ func (i *Index) Query(options Options) (Page, error) {
 		return Page{}, err
 	}
 	var decoded map[*record]decodedDocument
+	var archived []*record
 	if o.Search != "" && o.Cursor == "" {
 		decoded = i.decodeSearchDocuments(o) // before the lock: see decodeSearchDocuments
+		archived, err = decodeArchivedSearchDocuments(o)
+		if err != nil {
+			return Page{}, err
+		}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -39,7 +44,7 @@ func (i *Index) Query(options Options) (Page, error) {
 			}
 		}
 		if o.Search != "" {
-			r, err = i.searchResult(o, decoded)
+			r, err = i.searchResult(o, decoded, archived)
 			if err != nil {
 				return Page{}, err
 			}
@@ -172,6 +177,17 @@ func copyCounts(c Counts) Counts {
 	return c
 }
 
+// MatchesExact reports whether an out-of-index item (such as an archived session during exact lookup)
+// satisfies all filters of o.
+func (o Options) MatchesExact(item Item, owner string) bool {
+	valid, err := validate(o)
+	if err != nil {
+		return false
+	}
+	item.UpdatedAt = item.UpdatedAt.Round(0).UTC()
+	return valid.filters().matches(&record{item: item, search: normalizeQ(item.SearchText), owner: owner})
+}
+
 func (f filters) matches(r *record) bool {
 	if r == nil {
 		return false
@@ -185,6 +201,7 @@ func (f filters) matches(r *record) bool {
 		(f.Under == "" || v.matchesUnder(f.UnderMachine, f.Under)) &&
 		(f.State == "" || f.State == stateOf(v, f.Roots, f.CrossMachineHierarchy)) &&
 		(f.Machine == "" || f.Machine == v.Machine) &&
+		(f.AllowedMachines == "" || inAllowedMachines(f.AllowedMachines, v.Machine)) &&
 		(f.Project == "" || f.Project == v.Project) &&
 		(f.Places == "" || inPlaces(f.Places, v.Machine, v.Project)) &&
 		(f.Spaces == "" || inPlaces(f.Spaces, v.Machine, v.Group)) &&
@@ -194,6 +211,7 @@ func (f filters) matches(r *record) bool {
 		(f.ExcludePaneSource == "" || f.ExcludePaneSource != paneSource) &&
 		(f.Waiting == "" || (f.Waiting == "1") == waitingOf(v, f.Roots, f.CrossMachineHierarchy)) &&
 		(f.JustFinished == "" || (f.JustFinished == "1") == justFinishedOf(v, f.Roots, f.CrossMachineHierarchy)) &&
+		(f.AgentIntroduced == "" || (f.AgentIntroduced == "1") == v.AgentIntroduced) &&
 		(f.Manager == "" || f.Manager == r.owner) &&
 		(f.Provider == "" || f.Provider == v.Provider) &&
 		(f.Providers == "" || inProviders(f.Providers, v.Provider)) &&
@@ -306,6 +324,9 @@ func addCount(c *Counts, v Item, f filters, delta int) {
 	}
 	if justFinishedOf(v, f.Roots, f.CrossMachineHierarchy) {
 		c.JustFinished += delta
+	}
+	if state == "unread" && v.AgentIntroduced {
+		c.AgentIntroducedUnread += delta
 	}
 	for _, pair := range []struct {
 		m   map[string]int

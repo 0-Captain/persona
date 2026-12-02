@@ -210,6 +210,24 @@ describe("what the pill says", () => {
     expect(pillView({ ...agy, effort: "medium" }, { list })).toMatchObject({ model: "Gemini 4 Neon", effort: "medium" });
   });
 
+  it("draws a model the hub folded from its effort-suffixed ids by its canonical name, at the effort the running id carries", () => {
+    const list: LauncherModels = {
+      agent: "claude",
+      models: [{
+        id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "high", "xhigh"],
+        aliases: ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh"],
+        effort_models: { low: "gemini-4-neon-low", high: "gemini-4-neon-high", xhigh: "gemini-4-neon-xhigh" },
+      }],
+    };
+    // the runtime is passed no effort of its own: the suffix is the effort, even beside a stale one
+    const running = session({ model: "gemini-4-neon-xhigh", effort: "medium" });
+    expect(pillView(running, { list })).toMatchObject({ model: "Gemini 4 Neon", effort: "xhigh" });
+    expect(pillView(session({ model: "Gemini-4-Neon-High", effort: undefined }), { list })).toMatchObject({ model: "Gemini 4 Neon", effort: "high" });
+    // the base id picked with an effort: the model's name, the effort picked
+    expect(pillView(session({ model: "gemini-4-neon", effort: "low" }), { list })).toMatchObject({ model: "Gemini 4 Neon", effort: "low" });
+    expect(currentModelRow(list.models, "gemini-4-neon-low")?.id).toBe("gemini-4-neon");
+  });
+
   it("loading or failed only while there is no list; no model before one is known, the default entry's name once read", () => {
     expect(pillView(session({ model: undefined }), { loading: true })).toMatchObject({ loading: true, failed: false });
     expect(pillView(session({ model: undefined }), { loading: true }).model).toBeUndefined();
@@ -429,7 +447,7 @@ describe("reading the lists", () => {
     expect(modelList("m-forget", "gateway").list!.models.some((m) => m.id === "vendor/model-x")).toBe(false);
     expect(calls.at(-1)).toEqual({ method: "DELETE", url: expect.stringContaining("/machines/m-forget/launchers/gateway/models/custom?model=vendor%2Fmodel-x") });
     await answer("/models/custom", json({ error: "只读设备不能改" }, 403));
-    expect(await done).toMatch(/没能忘记「vendor\/model-x」：.*只读设备不能改/);
+    expect(await done).toMatch(/无法移除「vendor\/model-x」：.*只读设备不能改/);
     expect(modelList("m-forget", "gateway").list!.models.map((m) => m.id)).toEqual(["default", "opus", "haiku", "vendor/model-x"]);
   });
 });
@@ -461,5 +479,20 @@ describe("the running model while its list is not in", () => {
     }
     // another provider's list on its way: no rows yet
     expect(sessionPanel(session(), launchers, lists({})).providers.find((p) => p.id === "claude")!.models).toBeNull();
+  });
+});
+
+describe("synthetic execution provider IDs", () => {
+  it("never calls node /launchers/{name}/models or /models/custom endpoints for execution: IDs", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      await readModels("m-exec", "execution:gw:claude", { purpose: "assistant", refresh: true });
+      expect(await forgetModel("m-exec", "execution:gw:claude", "custom/model", "assistant")).toBe("");
+      expect(modelList("m-exec", "execution:gw:claude", "assistant")).toEqual({});
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

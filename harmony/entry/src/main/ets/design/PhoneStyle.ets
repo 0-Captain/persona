@@ -20,14 +20,14 @@ export class PhoneStyle {
   static floatingElevation(dark: boolean): ShadowOptions {
     return PhoneStyle.surfaceShadow({
       radius: dark ? 14 : 12,
-      color: dark ? '#40000000' : '#12000000',
+      color: $r('app.color.persona_floating_shadow'),
       offsetY: dark ? 4 : 3
     });
   }
   static heroElevation(dark: boolean): ShadowOptions {
     return PhoneStyle.surfaceShadow({
       radius: dark ? 18 : 16,
-      color: dark ? '#4D000000' : '#14000000',
+      color: $r('app.color.persona_hero_shadow'),
       offsetY: dark ? 6 : 4
     });
   }
@@ -35,7 +35,7 @@ export class PhoneStyle {
     return Colors.styleEdge || Color.Transparent;
   }
   static floatingBorder(dark: boolean): ResourceColor {
-    return Colors.styleEdge || (dark ? Colors.glassRim : Colors.divider);
+    return Colors.styleEdge || (dark ? Colors.glassRim : Colors.hairlineGlass);
   }
   static surfaceEdgeWidth(fallback: number): number {
     return Colors.styleID === 'clay' ? 1 : Colors.styleID === 'island' ? 0 : fallback;
@@ -59,6 +59,12 @@ export class PhoneStyle {
   static formSize(regular: number, largest: number, scale: number): number {
     const progress = Math.max(0, Math.min(1, (scale - 1) / (Tokens.interfaceFontMaxScale - 1)));
     return regular + (largest - regular) * progress;
+  }
+  static scaledMetric(regular: number, largest: number, scale: number): number {
+    if (scale < 1) {
+      return regular * Math.max(0.88, scale);
+    }
+    return PhoneStyle.formSize(regular, largest, scale);
   }
   // The example form uses the native body and footnote line boxes while preserving the chosen text size.
   static settingsExampleLineHeight(regular: number, largest: number, scale: number): string {
@@ -112,7 +118,7 @@ export struct PhoneIconButton {
         SymbolGlyph(this.symbol).fontSize(String(19 * this.controlDiameter / PhoneStyle.bar) + 'vp').fontColor([this.tint])
       }
     }.width(this.controlDiameter).height(this.controlDiameter).padding(0)
-      .backgroundColor(Colors.styleID === 'glass' ? (this.env.dark ? '#CC1C1C1E' : '#E6FFFFFF') : Colors.surface)
+      .backgroundColor(Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface)
       .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
       .shadow(PhoneStyle.floatingElevation(this.env.dark))
@@ -131,10 +137,10 @@ export struct PhoneSectionTitle {
   @Require @Param text: string;
   @Param trailing: string = '';
   build() {
-    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-      Text(this.text).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium)
+    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+      Text(this.text).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
         .fontColor(Colors.secondary).flexGrow(1).margin({right:6})
-      if (this.trailing) Text(this.trailing).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+      if (this.trailing) Text(this.trailing).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
     }.width('100%').padding({ left: 6, right: 6, top: 14, bottom: 7 })
   }
 }
@@ -164,10 +170,10 @@ export struct PhoneSettingsRow {
           SymbolGlyph(this.symbol).fontSize(String(24*this.symbolScale)+'vp').fontColor([this.tint])
             .width(40*this.symbolScale).height(28*this.symbolScale).accessibilityLevel('no')
         }
-        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-          Text(this.label).fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
+        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+          Text(this.label).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
             .flexGrow(1).margin({right:4})
-          if (this.detail) Text(this.detail).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary)
+          if (this.detail) Text(this.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1)
         if (this.insetGrouped) {
           PhoneOutlineIcon({name:'forward',color:Colors.tertiary})
@@ -178,7 +184,7 @@ export struct PhoneSettingsRow {
       if (!this.last) Divider().color(this.insetGrouped ? PhoneStyle.settingsSeparator : Colors.divider).strokeWidth(0.5)
         .margin({ left: PhoneStyle.formSize(60,68,this.env.fontScale),right:this.insetGrouped ? 20 : 0 })
     }.width('100%')
-      .backgroundColor(this.pressed ? (this.env.dark ? '#1FFFFFFF' : '#0E000000') : Colors.card(this.elevated))
+      .backgroundColor(this.pressed ? Colors.pressOverlay : Colors.card(this.elevated))
       .animation(Motion.press(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
         if (event.type === TouchType.Down) this.pressed = true;

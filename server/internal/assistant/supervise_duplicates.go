@@ -42,7 +42,7 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session) []string
 		}
 	}
 	for _, c := range sessions {
-		if c.Assistant || c.State != proto.StateWorking && c.State != proto.StateNeedsYou {
+		if c.Assistant || c.Archived || switchStopped(c) || c.State != proto.StateWorking && c.State != proto.StateNeedsYou {
 			continue
 		}
 		title := cmp.Or(c.Title, c.LastText)
@@ -158,7 +158,6 @@ func (s *Service) reuseHints(ctx context.Context, self, cwd string, limit int) [
 		return nil
 	}
 	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
 	var out []reuseHint
 	seen := map[string]bool{}
 	for _, t := range s.todos.todos {
@@ -175,12 +174,10 @@ func (s *Service) reuseHints(ctx context.Context, self, cwd string, limit int) [
 			}
 			seen[key] = true
 			out = append(out, reuseHint{todoID: t.ID, todoTitle: t.Title, machineID: a.MachineID, sessionID: a.SessionID})
-			if len(out) >= limit {
-				return out
-			}
 		}
 	}
-	return out
+	s.todos.mu.RUnlock()
+	return s.liveReuseHints(ctx, out, limit)
 }
 
 // reuseHintText renders reuseHints as a non-blocking paragraph for a tool answer, with the exact ids the next call
@@ -212,7 +209,6 @@ func (s *Service) activeReuseHints(ctx context.Context, self string, limit int) 
 		return nil
 	}
 	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
 	var out []reuseHint
 	seen := map[string]bool{}
 	for _, t := range s.todos.todos {
@@ -229,8 +225,34 @@ func (s *Service) activeReuseHints(ctx context.Context, self string, limit int) 
 			}
 			seen[key] = true
 			out = append(out, reuseHint{todoID: t.ID, todoTitle: t.Title, machineID: a.MachineID, sessionID: a.SessionID})
+		}
+	}
+	s.todos.mu.RUnlock()
+	return s.liveReuseHints(ctx, out, limit)
+}
+
+// liveReuseHints excludes stale task links: only the reached session list can
+// justify suggesting agent_send, not the durable works-on-it association alone.
+func (s *Service) liveReuseHints(ctx context.Context, hints []reuseHint, limit int) []reuseHint {
+	lists := make(map[string][]proto.Session)
+	var out []reuseHint
+	for _, h := range hints {
+		list, seen := lists[h.machineID]
+		if !seen {
+			var err error
+			list, err = s.sessions(ctx, h.machineID)
+			if err != nil {
+				list = nil
+			}
+			lists[h.machineID] = list
+		}
+		if slices.ContainsFunc(list, func(c proto.Session) bool {
+			return sessionNamesID(c, h.sessionID) && !c.Assistant && !c.Archived && !switchStopped(c) &&
+				(c.Capabilities == nil || c.Capabilities.Send)
+		}) {
+			out = append(out, h)
 			if len(out) >= limit {
-				return out
+				break
 			}
 		}
 	}
@@ -254,11 +276,12 @@ func (s *Service) planReuseHints(ctx context.Context, self string, tasks []PlanT
 	return out
 }
 
-// planDuplicates is what the task_plan tool adds to its answer about the plan's tasks that look like work already
-// going on (duplicateHints); "" when none does. A hint, not a refusal: the plan goes on as ever.
-func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask) string {
+// planDuplicates adds existing work and idle reuse hints to the task_plan receipt.
+// A nil reuseSpace excludes idle hints for Agent callers with restricted messaging.
+func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask, reuseSpace *string) string {
 	var open []Todo
-	if s.ensureTodosLoaded(ctx) == nil {
+	todosLoaded := s.ensureTodosLoaded(ctx) == nil
+	if todosLoaded {
 		own := map[string]bool{} // a todo a task runs on is that task, not a copy of it
 		for _, t := range tasks {
 			if t.ReuseTodo != "" {
@@ -306,12 +329,16 @@ func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask) string {
 		}
 		fmt.Fprintf(&b, "\n- 「%s」可能和这些重复：%s", t.Title, strings.Join(hints, "；"))
 	}
+	reuse := ""
+	if reuseSpace != nil && todosLoaded {
+		reuse = s.idlePlanReuse(*reuseSpace, tasks, sessions)
+	}
 	if b.Len() == 0 {
-		return ""
+		return reuse
 	}
 	return "\n\nPossible duplicates (work already going on): look at them (agent_read, the todo) before this goes on; if it is the " +
 		"same work, cancel the new task (task_review cancelled, or dismiss the plan) or send what is new to the agent already on it. " +
 		"If the new task takes over from one of them (a retry elsewhere, a rework round, a part split off), plan it again with " +
 		"continues set to that todo id and continues_why, so it keeps that task's brief (the owner's request and criteria); " +
-		"if it is different work, say why in your answer." + b.String()
+		"if it is different work, say why in your answer." + b.String() + reuse
 }

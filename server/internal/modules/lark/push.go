@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -183,12 +184,29 @@ func (s core) divertAnswer(ctx context.Context, kind assistantwire.NoticeKind, c
 // Mirror lays out and sends a turn that ended without being asked for in Feishu.
 func (l *Layer) Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, turn assistantwire.LarkMirrorTurn) {
 	s := l.chat()
-	foot := to.Label
+	label := strings.TrimSpace(oneLine(to.Label))
+	// The "asked elsewhere" note is part of the turn context and always stays in the footer. The source label is
+	// different: when the answer has no heading we synthesize the card header from it below, so it must not also be
+	// rendered as the trailing grey note (the same string would appear twice on the card). When the answer already
+	// carries an H1 header the label remains the source attribution in the footer, as before.
+	foot := ""
 	if turn.Asked != "" && to.Main {
-		foot = i18n.T(lang, "assistant-feishu_cards.asked_elsewhere", i18n.Args{"asked": turn.Question}) + "\n" + foot
+		foot = i18n.T(lang, "assistant-feishu_cards.asked_elsewhere", i18n.Args{"asked": turn.Question})
 	}
 	cards := answerCards(lang, s.linkNamer(ctx), turn.Answer, false, nil, foot)
 	if len(cards) > 0 {
+		labelAsHeader := false
+		if cards[0].card.Header == nil && label != "" {
+			color := botcard.Blue
+			if strings.HasPrefix(strings.TrimSpace(turn.Answer), "API Error:") {
+				color = botcard.Orange
+			}
+			cards[0].card.Header = botcard.NewCard(clip(label, 50), color, "").Header
+			labelAsHeader = true
+		}
+		if label != "" && !labelAsHeader {
+			cards[len(cards)-1].card.Note(label)
+		}
 		cards[len(cards)-1].card.AppendToLinks(s.openButton(ctx, to.MachineID, to.SessionID))
 	}
 	// Two turns that asked and answered alike still need independent keys.
@@ -222,8 +240,32 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 		kind = "sync"
 	}
 	ctx = s.sendAs(ctx, kind, m.to.MachineID, m.to.SessionID)
-	// A scheduled task's result can go to a notifications companion. Main turns stay in the chat where a reply continues them.
-	if !m.to.Main && s.divertAnswer(ctx, assistantwire.NoticeTask(), m.cards) {
+	threadChat := string(m.to.ThreadChatID)
+	threadID := string(m.to.ThreadID)
+	threadDelivery := threadChat != "" && threadID != ""
+	postTo := feishuTarget{}
+	replyTo := ""
+	if threadDelivery {
+		st, err := s.feishuStatusKept(ctx)
+		if err != nil || !st.Ready {
+			s.logf("bots: mirror to thread %s/%s: bot is not ready (%v)", threadChat, threadID, err)
+			return
+		}
+		if !slices.Contains(st.Chats, threadChat) {
+			s.logf("bots: mirror to thread %s/%s: chat is not opted in", threadChat, threadID)
+			return
+		}
+		replyTo = s.topicMessage(ctx, threadChat, threadID)
+		if replyTo == "" && strings.HasPrefix(threadID, "om_") {
+			replyTo = threadID
+		}
+		if replyTo == "" {
+			s.logf("bots: mirror to thread %s/%s: no anchor message known to reply to", threadChat, threadID)
+			return
+		}
+		postTo = feishuTarget{ChatID: threadChat, InThread: true, NoDetour: true}
+	} else if !m.to.Main && s.divertAnswer(ctx, assistantwire.NoticeTask(), m.cards) {
+		// A scheduled task's result can go to a notifications companion. Main turns stay in the chat where a reply continues them.
 		if m.sent != nil {
 			m.sent()
 		}
@@ -232,9 +274,13 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 	target := botTarget{Kind: targetPersona, MachineID: m.to.MachineID, SessionID: m.to.SessionID}
 	var missing []int
 	for i, ac := range m.cards {
-		mid, err := s.botPostTo(ctx, feishuTarget{}, "", ac.card, ac.fallback, m.key+strconv.Itoa(i))
+		mid, err := s.botPostTo(ctx, postTo, replyTo, ac.card, ac.fallback, m.key+strconv.Itoa(i))
 		if err != nil {
 			s.logf("bots: mirror: %v", err)
+			if threadDelivery && botcard.MessageGone(err) {
+				s.forgetTopicMessage(ctx, threadChat, threadID, replyTo)
+				return
+			}
 			if i == 0 {
 				// The rest would read as an answer without its beginning.
 				if botcard.Refused(err) || attempt >= mirrorRetries {
@@ -248,12 +294,22 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 			continue
 		}
 		s.rememberBotThread(mid, target, m.to.Label) // a reply to any of them goes to this conversation
+		if threadDelivery {
+			s.rememberTopicMessage(ctx, threadChat, threadID, mid)
+			if i == 0 {
+				s.rememberTopicSession(ctx, threadChat, threadID, target, m.to.Label)
+			}
+		}
 		if i == 0 && m.sent != nil {
 			m.sent()
 		}
 	}
 	if len(missing) > 0 {
-		s.botSay(ctx, missingPiecesNote(m.lang, missing))
+		if threadDelivery {
+			s.botNoteTo(ctx, postTo, replyTo, missingPiecesNote(m.lang, missing))
+		} else {
+			s.botSay(ctx, missingPiecesNote(m.lang, missing))
+		}
 	}
 }
 
@@ -271,17 +327,19 @@ func (s core) retryMirror(m mirrorSend, attempt int) {
 			return
 		}
 		f := st.Features
-		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !f.Pushes {
+		threadDelivery := m.to.ThreadChatID != "" && m.to.ThreadID != ""
+		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !f.Pushes && !threadDelivery {
 			return
 		}
-		if m.to.StillDue(ctx, f.Pushes) {
+		if m.to.StillDue(ctx, f.Pushes || threadDelivery) {
 			s.postMirror(ctx, m, attempt)
 		}
 	})
 }
 
-// AgentDone posts the one Feishu card for a background Agent's finished turn. It asks for the content
-// only with pushes on, so Core can reuse its notification and privacy decisions.
+// AgentDone posts the one Feishu card for a background Agent's finished turn. High-priority endings
+// (failed, blocked, or awaiting a reply) go out whenever pushes are on; ordinary completions stay
+// off the bot DM unless agent_done is explicitly enabled too.
 func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool)) {
 	s := l.chat()
 	ctx, cancel := context.WithTimeout(s.sendAs(context.Background(), "agent_done", to.MachineID, to.SessionID), pushTimeout)
@@ -294,7 +352,17 @@ func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context
 	if !ok {
 		return
 	}
-	card, fallback := agentDoneCard(s.botLang(ctx), v.Head, v.Text, v.Place, v.Secondary, v.AwaitsReply, s.openButton(ctx, to.MachineID, to.SessionID))
+	// A normal completion (not failed, blocked, or asking the owner) stays off the bot DM by default
+	// so routine background completions do not drown out interruptions; when opted in via agent_done
+	// it joins the window's digest card.
+	if !v.Failed && !v.Blocked && !v.AwaitsReply {
+		if !f.AgentDone {
+			return
+		}
+		l.digestAgentDone(ctx, s, to, v)
+		return
+	}
+	card, fallback := agentDoneCard(s.botLang(ctx), v, s.openButton(ctx, to.MachineID, to.SessionID))
 	mid, err := s.botPost(ctx, "", card, fallback)
 	if err != nil {
 		s.logf("bots: agent done: %v", err)
@@ -311,34 +379,36 @@ const (
 	agentDoneLead = 300
 )
 
-// agentDoneState is a finished turn's card as its push decided it (doneAlert): its title without the push's mark, the
-// header's colour and the tag that says the state — failed or cut off red, blocked or asking the owner orange, done
+// agentDoneState is a finished turn's card from Core's structured outcome flags: its title without
+// the push's status mark (stripped only when that structured state is active), the header's colour
+// and the tag that says the state — failed or cut off red, blocked or asking the owner orange, done
 // green.
-func agentDoneState(head string, awaitsReply bool) (title, color, tag string) {
+func agentDoneState(v assistantwire.LarkAgentDone) (title, color, tag string) {
 	switch {
-	case strings.HasPrefix(head, "⚠️"):
-		return strings.TrimSpace(strings.TrimPrefix(head, "⚠️")), botcard.Red, "assistant-feishu_cards.agent_tag_failed"
-	case strings.HasPrefix(head, "⏳"):
-		return strings.TrimSpace(strings.TrimPrefix(head, "⏳")), botcard.Orange, "assistant-feishu_cards.agent_tag_blocked"
-	case awaitsReply:
-		return head, botcard.Orange, "assistant-feishu_cards.agent_tag_asks"
+	case v.Failed:
+		return strings.TrimSpace(strings.TrimPrefix(v.Head, "⚠️")), botcard.Red, "assistant-feishu_cards.agent_tag_failed"
+	case v.Blocked:
+		return strings.TrimSpace(strings.TrimPrefix(v.Head, "⏳")), botcard.Orange, "assistant-feishu_cards.agent_tag_blocked"
+	case v.AwaitsReply:
+		return v.Head, botcard.Orange, "assistant-feishu_cards.agent_tag_asks"
 	}
-	return head, botcard.Green, "assistant-feishu_cards.agent_tag_done"
+	return v.Head, botcard.Green, "assistant-feishu_cards.agent_tag_done"
 }
 
 // leadAndRest cuts Markdown at the first paragraph break past n runes outside code: what shows open and what is folded
-// ("" when there is no such break).
+// ("" when there is no such break). A fenced block closes only on a line with its opener's character, a run at least
+// as long and nothing but whitespace after it (CommonMark), so a shorter look-alike inside it stays code (#12498).
 func leadAndRest(md string, n int) (lead, rest string) {
 	lines := strings.Split(md, "\n")
-	runes, fence := 0, ""
+	runes, fence := 0, "" // fence: the open block's opening run, "" outside code
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
 		if fence != "" {
-			if strings.HasPrefix(t, fence) {
+			if run := fenceRun(t); run != "" && run[0] == fence[0] && len(run) >= len(fence) && len(run) == len(t) {
 				fence = ""
 			}
-		} else if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			fence = t[:3]
+		} else if run := fenceRun(t); run != "" {
+			fence = run
 		} else if t == "" && runes >= n && i < len(lines)-1 {
 			if r := strings.TrimSpace(strings.Join(lines[i+1:], "\n")); r != "" {
 				return strings.TrimSpace(strings.Join(lines[:i], "\n")), r
@@ -349,15 +419,58 @@ func leadAndRest(md string, n int) (lead, rest string) {
 	return md, ""
 }
 
-// agentDoneCard is a background agent's finished card and its plain-text fallback: the push's head and text, the
-// place it ran, the session's other name (secondary, "" for none), and open (the conversation's
-// button, nil without a web address) as its one button.
-func agentDoneCard(l i18n.Lang, head, text, place, secondary string, awaitsReply bool, open botcard.Button) (*botcard.Card, string) {
-	title, color, tag := agentDoneState(head, awaitsReply)
+// fenceRun is the run of three or more backticks or tildes a trimmed line starts with, "" when it starts none.
+func fenceRun(t string) string {
+	if !strings.HasPrefix(t, "```") && !strings.HasPrefix(t, "~~~") {
+		return ""
+	}
+	end := 3
+	for end < len(t) && t[end] == t[0] {
+		end++
+	}
+	return t[:end]
+}
+
+// sanitizeAgentDoneBody strips leading single-line heading, blockquote, and GitHub alert markers from
+// single-line LastText snippets so Feishu CardKit does not render a 200-char summary as an oversized heading.
+func sanitizeAgentDoneBody(text string) string {
+	if strings.Contains(text, "\n") {
+		return text
+	}
+	s := strings.TrimSpace(text)
+	for {
+		prev := s
+		// Strip ATX heading markers (# through ###### followed by whitespace).
+		trimmed := strings.TrimLeft(s, "#")
+		if len(trimmed) < len(s) && len(s)-len(trimmed) <= 6 && (trimmed == "" || trimmed[0] == ' ' || trimmed[0] == '\t') {
+			s = strings.TrimSpace(trimmed)
+		}
+		if strings.HasPrefix(s, ">") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, ">"))
+		}
+		upper := strings.ToUpper(s)
+		for _, marker := range []string{"[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"} {
+			if strings.HasPrefix(upper, marker) {
+				s = strings.TrimSpace(s[len(marker):])
+				break
+			}
+		}
+		if s == prev {
+			break
+		}
+	}
+	return s
+}
+
+// agentDoneCard is a background agent's finished card and its plain-text fallback: the push's view,
+// and open (the conversation's button, nil without a web address) as its one button.
+func agentDoneCard(l i18n.Lang, v assistantwire.LarkAgentDone, open botcard.Button) (*botcard.Card, string) {
+	clean := sanitizeAgentDoneBody(v.Text)
+	title, color, tag := agentDoneState(v)
 	note := func(clipped bool) string {
-		n := i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": place})
-		if secondary != "" {
-			n = secondary + "\n" + n
+		n := i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": v.Place})
+		if v.Secondary != "" {
+			n = v.Secondary + "\n" + n
 		}
 		if clipped {
 			n = i18n.T(l, "assistant-feishu_cards.only_beginning") + "\n" + n
@@ -375,10 +488,10 @@ func agentDoneCard(l i18n.Lang, head, text, place, secondary string, awaitsReply
 		clipped bool
 	)
 	for { // a chart-laden answer can render wide: halve the body until the card fits Feishu's limit
-		body = clip(text, limit)
-		clipped = len([]rune(text)) > limit
+		body = clip(clean, limit)
+		clipped = len([]rune(clean)) > limit
 		lead, rest := leadAndRest(body, agentDoneLead)
-		card = botcard.NewCard(title, color, title).Subtitle(dotJoin(i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": place}), secondary)).
+		card = botcard.NewCard(title, color, title).Subtitle(dotJoin(i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": v.Place}), v.Secondary)).
 			Tag(i18n.T(l, tag), color).Markdown(botcard.CardMarkdown(lead)).
 			Panel(i18n.T(l, "assistant-feishu_cards.agent_done_more"), false, botcard.CardMarkdown(rest))
 		meta := []string{botcard.EscapeMarkdown(hint)}
@@ -391,7 +504,7 @@ func agentDoneCard(l i18n.Lang, head, text, place, secondary string, awaitsReply
 		}
 		limit /= 2
 	}
-	fallback := fallbackText.Replace(head) + "\n\n" + fallbackText.Replace(body) + "\n" + fallbackText.Replace(note(clipped)) +
+	fallback := fallbackText.Replace(v.Head) + "\n\n" + fallbackText.Replace(body) + "\n" + fallbackText.Replace(note(clipped)) +
 		"\n" + fallbackText.Replace(hint)
 	return card, strings.TrimSpace(fallback)
 }

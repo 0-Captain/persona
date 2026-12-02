@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -16,13 +17,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rexcli"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/terncli"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
 
@@ -30,9 +31,17 @@ import (
 // runtime socket (orcarttest) and a fake process table. No test here talks to a real Orca.
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "runner" {
+		if err := noderunner.Command(context.Background(), os.Args[2:], "fixture"); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	// The tests make, commit to and add worktrees to repositories of their own: none of that may reach the repository
 	// this run was started from (`git bisect run` exports GIT_DIR; #13610).
 	testhome.ClearGit()
+	// No test moves a real shell into a systemd scope of the machine running it; agentscope_test.go sets its own.
+	agentScopeSupport = func() (bool, int) { return false, 0 }
 	if os.Getenv("NODE_TEST_TASK_TERMINAL_IDLE") == "1" {
 		fmt.Println("ready")
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -46,6 +55,10 @@ func TestMain(m *testing.M) {
 	}
 	if mode := os.Getenv("NODE_TEST_PLUGIN"); mode != "" { // the test binary as a plugin's program (plugins_test.go)
 		runTestPlugin(mode)
+	}
+	if os.Getenv("PERSONA_TEST_CLAUDE_USAGE_CLI") == "1" { // fake Claude CLI before TestMain unsets CLAUDE_CONFIG_DIR
+		runFakeClaudeUsageCLI()
+		os.Exit(0)
 	}
 	if os.Getenv("NODE_TEST_PREFLIGHT") == "1" { // the test binary as the preflight's child (preflight_test.go)
 		// NODE_TEST_PREFLIGHT_SLOW: start that much later, as on a busy machine; NODE_TEST_PREFLIGHT_STARTED: a file
@@ -75,19 +88,25 @@ func TestMain(m *testing.M) {
 	codexStartupLook = time.Second
 	// No test may reach the user's running Orca: the default metadata path points nowhere.
 	os.Setenv("ORCA_USER_DATA_PATH", "/tmp/persona-test-no-orca")
+	// Nor an Orca app installed on the developer's machine: Orca is not installed unless a test says so.
+	orcaInstalled = func() (bool, string) { return false, "" }
+	// Nor the user's book of Orca chats in the node's cache folder (orcabridge_book.go): kept in memory unless a test
+	// gives it a file.
+	orcaBookPath = func() string { return "" }
 	// Nor the user's botmux: a node registers no botmux host unless a test gives it one.
 	botmuxBin = func() string { return "" }
-	// Nor the user's Tern: no tern binary is found (a test that wants one gives its client a fake).
-	ternClient = func() *terncli.Client { return &terncli.Client{Bin: func() string { return "" }} }
-	// Nor the user's Rex: no rex binary is found (a test that wants one gives its client a fake).
-	rexClient = func() *rexcli.Client { return &rexcli.Client{Bin: func() string { return "" }} }
+	// Nor the user's Tern or Rex: node.info skips external binary probing unless a test opts in.
+	probeExtraEngines = false
 	// Nor the user's gh outside the test's PATH (ghpath.go).
 	ghFallbackDirs = func() []string { return nil }
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
 	// windows gives its own, assistant_fallback_window.go).
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return nil, errors.New("no codex in tests") }
-	// Subscription usage tests provide their own app-server instead of polling a real account.
+	// Subscription usage tests provide their own CLI / app-server instead of polling a real account.
 	codexUsageCLI = func() (string, error) { return "", errors.New("no codex in tests") }
+	claudeUsageCommand = func(context.Context, string, []string, []string, bool) (*exec.Cmd, error) {
+		return nil, errors.New("no claude in tests")
+	}
 	// Nor the ChatGPT app's bundled codex: a test that wants one sets its own (codex_bundled_test.go).
 	bundledCodexCLI = func() string { return "" }
 	// Nor the user's Paseo: its home points nowhere (a test that wants one sets its own).
@@ -316,13 +335,13 @@ func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakePr
 	return n, o, procs
 }
 
-// A send reads the plain screen once (only a dialog refuses it: no colors to tell a draft from the placeholder),
-// checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks again and submits with a
-// separate carriage return; nothing after.
+// A send reads the plain screen once (a dialog refuses it; text in Claude's box would be probed first:
+// hostorca_sendbox_test.go), checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks
+// again and submits with a separate carriage return; nothing after.
 func TestOrcaSendChecksForADialogThenPrompts(t *testing.T) {
 	withSubmitGrace(t, 50*time.Millisecond)
 	n, o, _ := orcaSession(t)
-	o.SetScreen("term_1", screenFixture(t, "claude-2.1.312-typed-162.txt"))
+	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"}); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +437,7 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	const pane, pid, command = "tab1:leaf1", 4646, "/usr/local/bin/agy"
 	paneID := "orca:" + pane
 	oldPresence := agyPresenceOf
-	agyPresenceOf = func(int) string { return "" } // no open presence lock is read: the hook alone names the conversation
+	agyPresenceOf = func(context.Context, int) string { return "" } // the hook alone names the conversation
 	t.Cleanup(func() { agyPresenceOf = oldPresence })
 	withAgyPresenceHooks(t, func(path string) agyLockState {
 		if filepath.Base(path) == agyTestID+".lock" {
@@ -589,7 +608,8 @@ func TestOrcaKeysAndText(t *testing.T) {
 	}
 }
 
-// A colored screen read gets the plain rows (CRLF-ended like colored ones); "recent" reads the screen too.
+// A colored screen read gets the plain rows (CRLF-ended like colored ones); "recent" asks for Orca's output tail
+// first (hostorca_scrollback.go), and reads the screen when Orca answers with the screen (nothing above it).
 func TestOrcaScreenIsPlain(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	o.SetScreen("term_1", "line one\nline two\n")
@@ -605,6 +625,7 @@ func TestOrcaScreenIsPlain(t *testing.T) {
 	}
 	assertTrace(t, o.Trace(), []string{
 		`terminal.read {"screen":true,"terminal":"term_1"}`,
+		`terminal.read {"limit":750,"terminal":"term_1"}`,
 		`terminal.read {"screen":true,"terminal":"term_1"}`,
 	})
 	if _, err := request(t, n, "terminal.watch", map[string]any{"session_id": sidA}); err == nil ||
@@ -754,22 +775,40 @@ func TestOrcaPollsEverySecond(t *testing.T) {
 	}
 }
 
-// node.info finds Orca when its runtime answers with a protocol Persona speaks; an incompatible one is there, not
-// available, with a note.
+// withOrcaInstalled makes Orca installed (found, at version, "" for none) for one test, or not (TestMain's default).
+func withOrcaInstalled(t *testing.T, found bool, version string) {
+	t.Helper()
+	old := orcaInstalled
+	orcaInstalled = func() (bool, string) { return found, version }
+	t.Cleanup(func() { orcaInstalled = old })
+}
+
+// node.info finds Orca when its runtime answers with a protocol Persona speaks (running); an incompatible one is
+// there, not available, with its version and the catalog's note; one that does not answer is stopped when it is
+// installed (with the version its install says) and missing when it is not (#17037).
 func TestOrcaEngineDetection(t *testing.T) {
 	o := orcarttest.New(t)
 	e := orcaEngine(context.Background(), &orcart.Client{MetaPath: o.MetaPath})
-	if e != (proto.Engine{ID: "orca", Name: "Orca", Available: true, Version: "1.4.245"}) {
+	if e != (proto.Engine{ID: "orca", Name: "Orca", Available: true, Version: "1.4.245", State: proto.EngineRunning}) {
 		t.Errorf("engine %+v", e)
 	}
 	o.SetStatus(map[string]any{"runtimeProtocolVersion": 2})
 	e = orcaEngine(context.Background(), &orcart.Client{MetaPath: o.MetaPath})
-	if e.Available || e.Note == "" || e.Version != "1.4.245" {
+	if e.Available || e.Version != "1.4.245" || e.State != proto.EngineIncompatible ||
+		e.Note != i18n.T(i18n.Default, "node-engine.orca_incompatible") {
 		t.Errorf("incompatible: %+v", e)
 	}
-	e = orcaEngine(context.Background(), &orcart.Client{MetaPath: "/tmp/persona-no-such-dir/orca-runtime.json"})
-	if e != (proto.Engine{ID: "orca", Name: "Orca"}) {
+	// The hub words the note in each reader's language (i18n.EngineText).
+	if got := i18n.EngineText(i18n.En, e.Note); got != i18n.T(i18n.En, "node-engine.orca_incompatible") || got == e.Note {
+		t.Errorf("the note in English: %q", got)
+	}
+	absent := &orcart.Client{MetaPath: "/tmp/persona-no-such-dir/orca-runtime.json"}
+	if e = orcaEngine(context.Background(), absent); e != (proto.Engine{ID: "orca", Name: "Orca", State: proto.EngineMissing}) {
 		t.Errorf("absent: %+v", e)
+	}
+	withOrcaInstalled(t, true, "1.4.277")
+	if e = orcaEngine(context.Background(), absent); e != (proto.Engine{ID: "orca", Name: "Orca", Version: "1.4.277", State: proto.EngineStopped}) {
+		t.Errorf("installed, not running: %+v", e)
 	}
 	if hs := engineHosts(proto.EngineOrca, nil); len(hs) != 1 || hs[0].Kind() != host.Orca {
 		t.Errorf("orca hosts %v", hs)

@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getState, reset } from "../lib/store";
 import { sendDraft } from "../lib/drafts";
-import { dropPick, NEW_CONVERSATION, pickEffort, pickLauncher, pickModel, pickedServiceTier, pickServiceTier } from "../lib/assistant-chat";
+import { dropPick, NEW_CONVERSATION, pickExecutionRoute, pickedExecutionRoute, pickEffort, pickLauncher, pickModel, pickedServiceTier, pickServiceTier } from "../lib/assistant-chat";
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
 import { chooseManager } from "../lib/manager-choice";
 import type { Session } from "../lib/types";
@@ -97,7 +97,7 @@ describe("新对话页：第一条消息发出、会话还没开起来 (#1697)",
   it("立刻换成对话页的样子：页头「新对话」、气泡、「正在准备」，欢迎语收起，输入框不能发", async () => {
     await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.textContent).toContain("有什么要我做的？");
+    expect(host.textContent).toContain("有什么我可以帮你的？");
 
     await send();
     expect(starts).toHaveLength(1);
@@ -106,7 +106,7 @@ describe("新对话页：第一条消息发出、会话还没开起来 (#1697)",
     expect(headerTitle()).not.toContain(WORDS);
     expect(waiting()!.querySelector("[data-user-bubble]")?.textContent).toContain(WORDS);
     expect(waiting()!.textContent).toContain("正在准备");
-    expect(host.textContent).not.toContain("有什么要我做的？");
+    expect(host.textContent).not.toContain("有什么我可以帮你的？");
     expect(host.querySelector("textarea")!.disabled).toBe(true);
   });
 
@@ -118,7 +118,7 @@ describe("新对话页：第一条消息发出、会话还没开起来 (#1697)",
     act(() => vi.advanceTimersByTime(SLOW_START_MS - 100));
     expect(waiting()!.textContent).toContain("正在准备");
     act(() => vi.advanceTimersByTime(200));
-    expect(waiting()!.textContent).toContain("还在启动");
+    expect(waiting()!.textContent).toContain("仍在启动");
   });
 
   it("开起来了：去那个会话", async () => {
@@ -137,10 +137,24 @@ describe("新对话页：第一条消息发出、会话还没开起来 (#1697)",
     await act(async () => starts[0].reject(new Error("no launcher")));
     await flush();
     expect(waiting()).toBeNull();
-    expect(host.textContent).toContain("有什么要我做的？");
+    expect(host.textContent).toContain("有什么我可以帮你的？");
     expect(host.querySelector("textarea")!.value).toBe(WORDS);
     expect(host.querySelector("textarea")!.disabled).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("sends an explicit passthrough route and custom model on the first message and clears it on success", async () => {
+    pickLauncher(NEW_CONVERSATION, undefined);
+    pickExecutionRoute(NEW_CONVERSATION, { runtime: "claude", channel: "gateway" });
+    pickModel(NEW_CONVERSATION, "vendor/unlisted");
+    await act(async () => root.render(<PersonaAssistant fresh onToggleSidebar={() => {}} />));
+    await flush();
+    await send();
+    expect(sentBody()).toMatchObject({ runtime: "claude", channel: "gateway", model: "vendor/unlisted" });
+    expect(sentBody().launcher).toBeUndefined();
+    await act(async () => starts[0].resolve({ session: { machine_id: "hub", session_id: "c-route", title: "" } as Session }));
+    await flush();
+    expect(pickedExecutionRoute(NEW_CONVERSATION)).toBeUndefined();
   });
 
   it.each(["priority", "ultrafast"])("sends the explicit %s tier with the first request, independently of effort, then clears it", async (tier) => {

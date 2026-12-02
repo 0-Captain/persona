@@ -10,9 +10,11 @@
 // groups. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
 import { agentId, agentName, providerAgent } from "./agent-kind";
+import { assistantEngineId } from "./assistant-execution";
 import { explicitLauncherModel } from "./compatibility";
+import { isExecutionProviderId } from "./execution-id";
 import type { AssistantSetup } from "./assistant-models";
-import { ALL_EFFORTS, defaultModel, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
+import { ALL_EFFORTS, defaultModel, effortOfModel, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
 import { launcherSupervisionPolicy } from "./launcher-supervision";
 import { validModelId } from "./model-id";
 import { cleanSetup, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
@@ -59,10 +61,11 @@ export interface AssistantPanelOptions {
  *  (undefined before they are read), `listOf` each launcher's list as read. */
 export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers | undefined, listOf: (launcher: string) => ModelList, o: AssistantPanelOptions = {}): AssistantPanel {
   const { typed = false, engine = "claude", running = false } = o;
-  const runs = agentId(engine);
+  const runs = assistantEngineId(engine);
   const launchers = info?.launchers ?? [];
   const providers: PanelProvider[] = launchers.map((l) => {
     const kind = agentId(providerAgent(l.agent_type || l.agent || "claude", l.name));
+    const normalizedKind = assistantEngineId(kind);
     const e = listOf(l.name);
     const isDefault = info?.def?.provider === l.name;
     const configuredModel = explicitLauncherModel(l.model);
@@ -77,17 +80,18 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       // a launcher that fixes its own --model takes no model with a pick: what it runs by default, only
       if (e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // no list to read (a direct API the computer can't ask, an older hub): the model it is configured with
-      if (!models.length && configured) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
+      if (!models.length && configured && validModelId(configured)) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
       p.models = models;
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
-    if (running && !o.switching && kind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
+    if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
     else if (o.supervision && !launcherSupervisionPolicy(l)) p.unavailable = t("chat-modelpanel.supervision_unavailable");
     else if (typed && typedModelOffered(kind, e.list)) p.typable = true;
     return p;
   });
-  // what the chat runs on, when the list doesn't have it (yet): plain claude is always there; another one is gone
-  if (info && !providers.some((p) => p.id === setup.provider)) {
+  // what the chat runs on, when the list doesn't have it (yet): plain claude is always there; another one is gone.
+  // Synthetic `execution:<channel>:<runtime>` routes are added from the execution catalog, never fetched as launchers.
+  if (info && !isExecutionProviderId(setup.provider) && !providers.some((p) => p.id === setup.provider)) {
     const claude = setup.provider === "claude";
     const e = listOf(setup.provider);
     const models = e.list ? e.list.models.map((m) => panelModel(m, engine, Boolean(o.starting))) : setup.model ? [{ id: setup.model, name: modelLabel(setup.model), efforts: [] }] : [];
@@ -103,13 +107,16 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   }
 
   const own = providers.find((p) => p.id === setup.provider);
-  const row = own?.models ? currentModelRow(listOf(setup.provider).list?.models ?? [], setup.model) : undefined;
-  const model = row?.id ?? setup.model ?? explicitLauncherModel(launchers.find((l) => l.name === setup.provider)?.model);
+  const row = own?.models && !isExecutionProviderId(setup.provider) ? currentModelRow(listOf(setup.provider).list?.models ?? [], setup.model) : undefined;
+  const launcherModel = explicitLauncherModel(launchers.find((l) => l.name === setup.provider)?.model);
+  const model = row?.id ?? setup.model ?? (launcherModel && validModelId(launcherModel) ? launcherModel : undefined);
   if (o.speeds?.length && model && own?.models) own.models = own.models.map((m) => (m.id === model ? { ...m, speeds: o.speeds } : m));
   const startSpeeds = o.starting ? own?.models?.find((m) => m.id === model)?.speeds : undefined;
   const speed = o.starting ? startSpeeds && (startSpeeds.some(({ id }) => id === setup.speed) ? setup.speed : "standard") : setup.speed;
   const state: PanelState = {
-    current: model ? cleanSetup({ provider: setup.provider, model, effort: setup.effort, speed }) : null,
+    // a running effort-suffixed id is its row at the level it carries, so the effort picker starts there and a new level
+    // picks the row's id with that level (the hub sends the level's id)
+    current: model ? cleanSetup({ provider: setup.provider, model, effort: effortOfModel(row, setup.model) ?? setup.effort, speed }) : null,
     recommended: own && !own.unavailable ? [setup.provider] : [],
   };
   return { providers, state };
@@ -119,8 +126,8 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
  *  default ("default", or the sole default row of a locked launcher), and the effort when the setup has one.
  *  null: nothing to keep (an ID the hub would refuse, or the setup the chat already keeps as `current`). */
 export function assistantPickOf(config: PanelConfig, list: LauncherModels | null | undefined, current: PanelConfig | null): ModelPick | null {
+  if (!validModelId(config.model)) return null;
   const row = list?.models.find((m) => m.id === config.model);
-  if (!row && !validModelId(config.model)) return null;
   if (current && current.provider === config.provider && current.model === config.model && (current.effort || "") === (config.effort || "")) return null;
   const pick: ModelPick = { launcher: config.provider };
   const launcherDefault = config.model === "default" || Boolean(list?.locked && row?.default);

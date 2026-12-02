@@ -1,5 +1,154 @@
 // Shared Persona dimensions; system controls own their internal metrics and material.
+export type PersonaTypeRole =
+  | 'largeTitle'
+  | 'display'
+  | 'pageTitle'
+  | 'navTitle'
+  | 'cardTitle'
+  | 'bodyUi'
+  | 'bodyReading'
+  | 'secondary'
+  | 'sectionHeader'
+  | 'caption'
+  | 'label'
+  | 'badge'
+  | 'codeBlock'
+  | 'inlineCode'
+  | 'buttonPrimary'
+  | 'buttonSecondary'
+  | 'metricHero'
+  | 'metricCompact';
+
 export class Tokens {
+  static readonly tabularNumerals: string = '"tnum" 1';
+  static readonly proportionalNumerals: string = '"pnum" 1';
+  static readonly typeLargeTitle: number = 32;
+  static readonly compactBreakpointVp: number = 380;
+  static isCompactWidth(widthVp: number): boolean { return widthVp > 0 && widthVp <= Tokens.compactBreakpointVp; }
+  static typeSize(role: PersonaTypeRole, compact: boolean = false): number {
+    switch (role) {
+      case 'largeTitle': return compact ? 28 : 32;
+      case 'display': return compact ? 24 : 28;
+      case 'pageTitle': return compact ? 20 : 22;
+      case 'navTitle': return compact ? 16 : 17;
+      case 'cardTitle': return compact ? 15.5 : 17;
+      case 'bodyUi': return compact ? 15 : 16;
+      case 'bodyReading': return compact ? 16 : 17;
+      case 'secondary': return compact ? 14 : 15;
+      case 'sectionHeader': return compact ? 12.5 : 13;
+      case 'caption': return compact ? 12 : 13;
+      case 'label': return compact ? 11.5 : 12;
+      case 'badge': return compact ? 11 : 12;
+      case 'codeBlock': return compact ? 12.5 : 13;
+      case 'inlineCode': return compact ? 14 : 15;
+      case 'buttonPrimary': return compact ? 15 : 16;
+      case 'buttonSecondary': return compact ? 14 : 15;
+      case 'metricHero': return compact ? 24 : 26;
+      case 'metricCompact': return compact ? 15.5 : 17;
+      default: return compact ? 15 : 16;
+    }
+  }
+  static typeMinScale(role: PersonaTypeRole): number {
+    switch (role) {
+      case 'largeTitle':
+      case 'display':
+      case 'pageTitle':
+      case 'bodyReading':
+      case 'inlineCode':
+      case 'metricHero':
+        return 0.85;
+      case 'navTitle':
+      case 'cardTitle':
+      case 'bodyUi':
+      case 'buttonPrimary':
+      case 'buttonSecondary':
+      case 'metricCompact':
+        return 0.88;
+      case 'secondary':
+      case 'codeBlock':
+        return 0.90;
+      case 'sectionHeader':
+      case 'caption':
+        return 0.92;
+      case 'label':
+        return 0.96;
+      case 'badge':
+        return 1.00;
+      default:
+        return 0.88;
+    }
+  }
+  static typeMaxScale(role: PersonaTypeRole): number {
+    switch (role) {
+      case 'largeTitle': return 1.18;
+      case 'display':
+      case 'badge':
+      case 'metricHero':
+        return 1.22;
+      case 'navTitle': return 1.25;
+      case 'pageTitle': return 1.27;
+      case 'label':
+      case 'buttonPrimary':
+      case 'buttonSecondary':
+        return 1.28;
+      case 'metricCompact': return 1.30;
+      case 'sectionHeader': return 1.32;
+      case 'cardTitle':
+      case 'bodyUi':
+      case 'secondary':
+      case 'caption':
+      case 'codeBlock':
+        return 1.35;
+      case 'bodyReading':
+      case 'inlineCode':
+        return 3.00;
+      default:
+        return 1.35;
+    }
+  }
+  static typeLineHeightRatio(role: PersonaTypeRole): number {
+    switch (role) {
+      case 'largeTitle': return 1.18;
+      case 'display':
+      case 'metricHero':
+        return 1.22;
+      case 'navTitle':
+      case 'badge':
+      case 'buttonPrimary':
+      case 'buttonSecondary':
+      case 'metricCompact':
+        return 1.25;
+      case 'pageTitle': return 1.26;
+      case 'label': return 1.30;
+      case 'cardTitle': return 1.32;
+      case 'sectionHeader': return 1.35;
+      case 'caption': return 1.36;
+      case 'bodyUi':
+      case 'secondary':
+        return 1.42;
+      case 'codeBlock':
+      case 'inlineCode':
+        return 1.44;
+      case 'bodyReading': return 1.48;
+      default: return 1.42;
+    }
+  }
+  static effectiveFontVp(role: PersonaTypeRole, fontScale: number, compact: boolean = false): number {
+    const base = Tokens.typeSize(role, compact);
+    const minScale = Tokens.typeMinScale(role);
+    const maxScale = Tokens.typeMaxScale(role);
+    const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+    return base * Math.max(minScale, Math.min(maxScale, scale));
+  }
+  static cappedFontVp(role: PersonaTypeRole, fontScale: number, compact: boolean = false): string {
+    return String(Math.round(Tokens.effectiveFontVp(role, fontScale, compact) * 10) / 10) + 'vp';
+  }
+  static typeLineHeightVp(role: PersonaTypeRole, fontScale: number, compact: boolean = false): string {
+    return String(Math.round(Tokens.effectiveFontVp(role, fontScale, compact) * Tokens.typeLineHeightRatio(role) * 10) / 10) + 'vp';
+  }
+  static typeMinScaleFor(points: number): number {
+    return points <= 12 ? 0.96 : points <= 13 ? 0.92 : points <= 15 ? 0.90 : points <= 17 ? 0.88 : 0.85;
+  }
   static readonly decisionFraction: number = 0.5;
   static readonly composerMinColumns: number = 5;
   static readonly composerNarrowActions: number = 260;
@@ -48,6 +197,40 @@ export class Tokens {
   static readonly body: number = 17;
   static readonly meta: number = 14;
   static readonly title: number = 20;
+  // iOS Theme.Font / Theme.Radius / Theme.Space canonical scales
+  static readonly typeDisplay: number = 28;
+  static readonly typeTitle: number = 22;
+  static readonly typeHeading: number = 17;
+  static readonly typeBody: number = 17;
+  static readonly typeSecondary: number = 15;
+  static readonly typeCaption: number = 13;
+  static readonly typeSectionHeader: number = 13;
+  static readonly typeLabel: number = 12;
+  static readonly typeCode: number = 13;
+  static readonly lineHeightDisplay: number = 34;
+  static readonly lineHeightTitle: number = 28;
+  static readonly lineHeightHeading: number = 22;
+  static readonly lineHeightBody: number = 24;
+  static readonly lineHeightSecondary: number = 21;
+  static readonly lineHeightCaption: number = 18;
+  static readonly lineHeightLabel: number = 16;
+  static readonly radiusBadge: number = 6;
+  static readonly radiusControl: number = 10;
+  static readonly radiusCard: number = 14;
+  static readonly radiusSheetCard: number = 20;
+  static readonly radiusBubble: number = 20;
+  static readonly radiusPanel: number = 22;
+  static readonly radiusCapsule: number = 999;
+  static readonly spaceXxs: number = 2;
+  static readonly spaceXs: number = 4;
+  static readonly spaceSm: number = 6;
+  static readonly spaceS: number = 8;
+  static readonly spaceM: number = 12;
+  static readonly spaceL: number = 16;
+  static readonly spaceXl: number = 24;
+  static readonly controlCompact: number = 36;
+  static readonly controlBar: number = 44;
+  static readonly controlTouch: number = 48;
   static readonly markdownHeading1: number = 32;
   static readonly markdownHeading2: number = 28;
   static readonly markdownHeading3: number = 24;

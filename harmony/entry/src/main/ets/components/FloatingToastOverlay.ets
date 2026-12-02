@@ -16,6 +16,8 @@ import { WorkingArcSpinner } from './StatusMotionMarks';
 export struct FloatingToastOverlay {
   @Param reconnecting: boolean = false;
   @Param topOffset: number = 12;
+  @Param dockedBottom: boolean = false;
+  @Param bottomOffset: number = 16;
   @Local private toasts: ToastCenter = toastCenter;
   @Local private env: NativeEnvironment = nativeEnvironment;
 
@@ -32,26 +34,29 @@ export struct FloatingToastOverlay {
   }
 
   private iconWellFor(kind: string): ResourceColor {
-    if (kind === 'error') return this.env.dark ? '#33FF453A' : '#1ABA1A1A';
-    if (kind === 'success') return this.env.dark ? '#3330D158' : '#1A237337';
-    return this.env.dark ? '#330A84FF' : '#1A007AFF';
+    if (kind === 'error') return Colors.dangerWash;
+    if (kind === 'success') return Colors.unreadWash;
+    return Colors.needsWash;
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: Tokens.spaceS }) {
       if (this.toasts.current) {
         Row({ space: 10 }) {
           Stack() {
             SymbolGlyph(this.iconFor(this.toasts.current.kind))
-              .fontSize(Tokens.interfaceFontVp(16, this.env.fontScale))
+              .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
               .fontColor([this.tintFor(this.toasts.current.kind)])
           }
           .width(28)
           .height(28)
-          .borderRadius(14)
+          .borderRadius(Tokens.radiusCard)
           .backgroundColor(this.iconWellFor(this.toasts.current.kind))
           Text(this.toasts.current.message)
-            .fontSize(Tokens.interfaceFontVp(14, this.env.fontScale))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(3)
@@ -59,9 +64,13 @@ export struct FloatingToastOverlay {
             .flexShrink(1)
           if (this.toasts.current.actionTitle && this.toasts.current.onAction) {
             Button(this.toasts.current.actionTitle, { type: ButtonType.Capsule })
-              .height(30)
-              .padding({ left: 11, right: 11 })
-              .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+              .responseRegion({ x: 0, y: -7, width: '100%', height: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .fontWeight(FontWeight.Bold)
               .fontColor(Colors.link)
               .backgroundColor(Colors.selection)
@@ -74,38 +83,43 @@ export struct FloatingToastOverlay {
               .id('toast.action')
           }
         }
-        .padding({ left: 12, right: 16, top: 8, bottom: 8 })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceS })
         .constraintSize({ maxWidth: 420 })
-        .backgroundColor(this.env.dark ? '#EB1C1C1E' : '#F5FFFFFF')
+        .backgroundColor(Colors.toastSurface)
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-        .borderRadius(Tokens.capsule)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.capsule })
+        .borderRadius(Tokens.radiusCapsule)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: PhoneStyle.floatingBorder(this.env.dark), radius: Tokens.radiusCapsule })
         .shadow(PhoneStyle.heroElevation(this.env.dark))
         .onClick(() => this.toasts.dismiss())
-        .transition(Motion.slideFade(this.env.reduceMotion, -16))
+        .transition(Motion.slideFade(this.env.reduceMotion, this.dockedBottom ? 16 : -16))
         .id('floating.toast')
       } else if (this.reconnecting) {
-        Row({ space: 8 }) {
+        Row({ space: Tokens.spaceS }) {
           WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
           Text(tr('connecting'))
-            .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-        .backgroundColor(this.env.dark ? '#EB1C1C1E' : '#F5FFFFFF')
+        .padding({ left: 14, right: 14, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .backgroundColor(Colors.toastSurface)
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-        .borderRadius(Tokens.capsule)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.capsule })
+        .borderRadius(Tokens.radiusCapsule)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: PhoneStyle.floatingBorder(this.env.dark), radius: Tokens.radiusCapsule })
         .shadow(PhoneStyle.heroElevation(this.env.dark))
         .hitTestBehavior(HitTestMode.None)
-        .transition(Motion.slideFade(this.env.reduceMotion, -14))
+        .transition(Motion.slideFade(this.env.reduceMotion, this.dockedBottom ? 14 : -14))
         .id('floating.connection')
       }
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: this.topOffset })
+    .padding(this.dockedBottom
+      ? { left: 20, right: 20, bottom: this.bottomOffset }
+      : { left: 20, right: 20, top: this.topOffset })
     .alignItems(HorizontalAlign.Center)
     .hitTestBehavior(HitTestMode.Transparent)
   }

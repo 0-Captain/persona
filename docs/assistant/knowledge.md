@@ -136,6 +136,12 @@ Add a named source in the manager's `manager.json` under `kb.remote_folders`. Us
 
 In a private assistant or Agent conversation, ask to search the source by name. The `kb_folder_search` tool lists source names when called without arguments, or searches file names and UTF-8 text for a case-insensitive literal substring. Use a returned relative path with `kb_folder_read`. The tools report an unreachable computer and flag partial results when a search reaches its work limit or a read reaches 64 KiB. Files can change between search and read.
 
+### Share project and topic notes with coding Agents
+
+An Agent on a personal computer that Persona has linked to an open dispatched task can use `kb_agent_search` and `kb_agent_read` to look up notes the owner has shared, including notes from other projects. A fresh archive shares nothing. To publish a note, write a new standalone UTF-8 file named `agent-notes.md` (up to 16 KiB) in the existing `projects/<slug>/` or `topics/<slug>/` entry under the knowledge archive on the manager's computer. Use it for the parts of a project summary, timeline or topic that you would put in a coding Agent's prompt. Review the text and remove private quotes, people's names and source links before publishing. Generated summaries, timelines and topic points can contain those details and stay private by default.
+
+The search matches a literal substring of the shared note or its entry slug. It returns paths for the read tool and indicates when it stopped at its work limit. The tools read the file in place, so updating or deleting it changes subsequent calls. Previously returned text remains in the Agent's transcript. Calls can read only the shared note filenames in the two permitted categories.
+
 Exclusions are case-insensitive. Directory paths are relative to the configured folder with slash separators. Extension exclusions match filename suffixes. The node skips symlink entries and applies its ordinary remote-file protections. The manager keeps no index or archive of these folders. Text returned to a conversation is subject to that conversation's normal history and model processing. Restart the manager after editing this configuration, and reconnect the conversation’s tools if they were already loaded. Removing an entry and restarting revokes subsequent knowledge-folder calls. The tools are off by default and unavailable when the knowledge base is disabled.
 
 ## Why files
@@ -489,6 +495,12 @@ can pass `{"day":"2026-01-02","approval":"<token>"}` to `kb.sent_markers`. The r
 line numbers and their provenance. Pass `next_after` back as `after` for the next page. Refresh the checkpoint
 after a selection or approval change. The host applies the selection and retention window on each request.
 
+Both calls report on the knowledge-ui module's importer. In a build without it (`persona_without_knowledge_ui`,
+`persona_core_only`) or with the module switched off, nothing is importing, and both answer `permission_denied` as
+for an unselected provider. Lines an import already wrote stay in the day files and are read like any other. The
+marks themselves are the core's: they come from the sent ledger and the day files, so an extension's `kb.day` with
+`sent.read` is marked with or without the module (`docs/extensions/extensions.md`, "Messages sent as the user").
+
 ### History import
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
@@ -712,6 +724,8 @@ What it does, each run:
   `meetings/lark-minutes-<token>` item: `Title` from the first line of `display_info`, `URL` from `app_link`, `At` from
   the start time in `description` (read in the archive's zone), `Where` `lark-cli`, `Source` `larkcli`. The note keeps
   one line of the summary, the first three to-dos and the first five chapter titles — **never the transcript**.
+  Its labels (summary, to-dos, chapters) are in the owner's language (`kb-lark.json`); what Lark sent is kept as it
+  came, and a note keeps the language it was first written in.
 - **Document titles**: documents under `docs/` with no title whose link is a Lark / Feishu one get it from
   `drive +inspect` (at most 10 a run). The title is written and the document is listed by `GET /api/v1/kb/docs`.
 - **Document discovery** (`doc_search`, empty: off): each keyword's first `docs +search` page becomes `docs/<token>`
@@ -1217,11 +1231,32 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `GET /api/v1/kb/moments/{id}` | One archived Moments post (`post`, `markdown`: body + all comments), opened from a project's Related Moments |
 | `GET /api/v1/kb/chats/{id}/context` | What the knowledge base knows about a chat (`chat_id`, `chat_name`, `kind`, `summary`, first three projects as `projects: [{name, summary}]`), same context the hub puts in prompts; read-only, used by plugin /agent (#1484) |
 | `GET /api/v1/kb/chats/{id}/days/{day}` | All messages for a chat day (`messages[].n` is the file line number), and neighboring days with messages (`prev` / `next`) |
+| `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/kb_stats.go`): see "Stats" below |
+
+### Stats
+
+`GET /api/v1/kb/stats` answers `{entries, disk, search_index}` (`assistantwire.KBStats`), worked out in the manager so
+every client shows the same numbers:
+
+- **`entries`**: how many entries each kind's list shows (`Engine.List`, as `GET /api/v1/kb/{kind}`: a person marked
+  ignored, a document, meeting or event without a title and a merged project are in none), one field per kind, and
+  `total`, their sum. A recording counts under `recordings` whether or not an imported meeting is its too.
+- **`disk`**: the size of the files in the data directory in bytes (`kb.Store.DiskUse`: what the files hold, not the
+  blocks they take; links are not followed). `bytes` leaves the search index out, since `.search/` is a cache worked
+  out from the files that can be removed at any time, and `index_bytes` is the index's own, so the two add up to the
+  directory. Notes directories outside it (`kb.extra_dirs`) and the history import's backups beside it
+  (`kb-backups/`) are not counted. The walk stats every file, about a second at a few hundred thousand files, so the
+  manager keeps a measure for 10 minutes (`kbStatsDiskEvery`) and says when it took it (`measured_at`); requests
+  during a walk wait for its answer.
+- **`search_index`**: `ready` once the index's first build finished (`kb.Store.SearchIndexReady`), and `updated_at`
+  when it last took in a change: the time its manifest was written, which an update does whenever it read, dropped
+  or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
+  that is up to date with files that have not changed keeps the time of its last change.
 
 ## A chat's Inbox items
 
 A chat's page leads to the Inbox items that came from it, and an item leads back to the chat's page (#15356,
-`assistant/kb_inbox.go`). Neither side keeps a message id, so a message is matched on its time, sender and text.
+`assistant/kb_inbox.go`, with the Inbox's side in `assistant/inbox_kb_chat.go`). Neither side keeps a message id, so a message is matched on its time, sender and text.
 
 - **Which items**: an item is a chat's when its connector and thread are the chat's `connector` (in an older file, its
   `source`) and `source_id`, whatever the connector, or when the chat is the one the AI twin reads for it (`kbChatOf` in

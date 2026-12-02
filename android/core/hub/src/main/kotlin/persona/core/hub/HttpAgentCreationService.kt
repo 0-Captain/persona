@@ -33,6 +33,8 @@ class HttpAgentCreationService(
     private val startHttp = http.newBuilder().readTimeout(130, TimeUnit.SECONDS).build()
     // The hub gives the node 70 s to ask the launcher's CLI for its models (it starts it once, then caches the list).
     private val modelsHttp = http.newBuilder().readTimeout(75, TimeUnit.SECONDS).build()
+    /** Orca's worktree create, rename and delete (#17054), on the same pairing and client. */
+    override val worktrees: WorktreeManagement = HttpWorktreeManagement(base, token, client, isCurrent)
     private fun url(vararg segments: String) = base.newBuilder().apply { segments.forEach(::addPathSegment) }.build()
     private fun checkScope() { if (!isCurrent()) throw CancellationException("Pairing changed") }
     private suspend fun read(request: Request, client: OkHttpClient = http): JsonObject {
@@ -45,8 +47,11 @@ class HttpAgentCreationService(
     }
     private fun request(vararg segments: String) = Request.Builder().url(url(*segments)).header("Authorization", "Bearer $token")
     override suspend fun launchers(machineId: String): List<AgentLauncher> = launcherList(machineId).launchers
-    override suspend fun launcherList(machineId: String): AssistantLaunchers {
-        val body = read(request("api", "v1", "machines", machineId, "launchers").build())
+    override suspend fun launcherList(machineId: String): AssistantLaunchers = launcherList(machineId, null)
+    override suspend fun launcherList(machineId: String, host: String?): AssistantLaunchers {
+        val url = url("api", "v1", "machines", machineId, "launchers").newBuilder()
+            .apply { if (!host.isNullOrEmpty()) addQueryParameter("host", host) }.build()
+        val body = read(request().url(url).build())
         // Additions to New Agent's answer are independently optional: an unreadable one costs none of the launchers.
         val unavailable = try { JsonCodec.decodeFromJsonElement<List<UnavailableLauncher>>(body["unavailable"] ?: JsonArray(emptyList())) }
             catch (_: IllegalArgumentException) { emptyList() }
@@ -54,8 +59,10 @@ class HttpAgentCreationService(
             catch (_: IllegalArgumentException) { emptyList() }
         val profile = try { JsonCodec.decodeFromJsonElement<PickerTierProfile?>(body["tiers_profile"] ?: JsonNull) }
             catch (_: IllegalArgumentException) { null }
+        val opens = try { JsonCodec.decodeFromJsonElement<DefaultOpens?>(body["default_opens"] ?: JsonNull) }
+            catch (_: IllegalArgumentException) { null }
         return AssistantLaunchers(JsonCodec.decodeFromJsonElement(body["launchers"] ?: JsonArray(emptyList())),
-            unavailable = unavailable, tiers = tiers, tiersProfile = profile)
+            unavailable = unavailable, tiers = tiers, tiersProfile = profile, defaultOpens = opens)
     }
     override suspend fun directories(machineId: String, path: String): AgentDirectories = JsonCodec.decodeFromJsonElement(read(
         request("api", "v1", "machines", machineId, "dirs")

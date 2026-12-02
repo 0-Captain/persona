@@ -161,6 +161,9 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 		}
 		verifiedKey = e.verifiedKey
 	}
+	if err := e.EngineProblem(r.build); err != nil {
+		return nil, err
+	}
 	pkg := e.PackageFor(Platform())
 	if pkg == nil {
 		return nil, fmt.Errorf("%s 没有这台 hub（%s）能用的包", e.Parsed.ID, Platform())
@@ -202,7 +205,8 @@ func MorePermissions(cur *Extension, m *Manifest) bool {
 		len(NewTools(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
 		slices.ContainsFunc(m.Topics(), func(t string) bool { return !slices.Contains(was.Topics(), t) }) ||
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
-		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 || addsAgentRules(was, m) ||
+		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newOutboundSenders(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 ||
+		len(newWebShells(was, m)) > 0 || len(newAgentSkills(was, m)) > 0 || addsAgentRules(was, m) ||
 		slices.ContainsFunc(m.ContributesTo(), func(t string) bool { return !slices.Contains(was.ContributesTo(), t) })
 }
 
@@ -211,6 +215,25 @@ func (r *Registry) Discard(previewID string) {
 	if pv, _ := r.take(previewID); pv != nil {
 		r.dropStaging(pv)
 	}
+}
+
+// DetachPreview removes previewID from the registry immediately under r.mu and returns a cleanup
+// function that removes its staging files from disk (nil if absent). Callers that hold another
+// lock can detach atomically before releasing their lock and invoke the cleanup afterward.
+func (r *Registry) DetachPreview(previewID string) func() {
+	if previewID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	pv := r.previews[previewID]
+	if pv != nil {
+		delete(r.previews, previewID)
+	}
+	r.mu.Unlock()
+	if pv == nil {
+		return nil
+	}
+	return func() { r.dropStaging(pv) }
 }
 
 // PreviewMarketOf is the market a preview's package comes from ("" when it does not, or the preview is gone).
@@ -432,6 +455,11 @@ func (r *Registry) checkPackageFiles(ctx context.Context, m *Manifest, root stri
 	}
 	for _, l := range m.Looks() {
 		if err := CheckLookFiles(l, root); err != nil {
+			return err
+		}
+	}
+	for _, ws := range m.WebShells() {
+		if err := CheckWebShellFiles(ws, root); err != nil {
 			return err
 		}
 	}

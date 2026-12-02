@@ -11,11 +11,12 @@ import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { agentId, sessionAgent } from "./agent-kind";
 import { modelShort } from "./context-usage";
+import { isExecutionProviderId } from "./execution-id";
 import { sessionCan, activityOf, stateOf } from "./format";
 import { runsAssistant, type AssistantLauncher } from "./assistant-chat";
 import { SUPERVISE_PURPOSE } from "./background-supervisor";
 import {
-  defaultModel, effortVariantBase, forgetCustomModel, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
+  defaultModel, effortOfModel, effortVariantBase, forgetCustomModel, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
 } from "./launcher-models";
 import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
@@ -73,7 +74,7 @@ export function useModelLists(): number {
 }
 
 export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string): ModelList =>
-  lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {};
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -222,6 +223,7 @@ function slot(first: boolean): Promise<() => void> {
 
 /** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
 export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean } = {}): Promise<void> {
+  if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
   const scope = catalogScope(o.purpose);
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
@@ -298,6 +300,7 @@ export function readForPanel(mid: string, own: string, host?: string): void {
 
 /** Forgets an ID typed before (#1644): off the list at once, back where it was when the hub says no. "": done; else why not. */
 export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string): Promise<string> {
+  if (!launcher || isExecutionProviderId(launcher)) return "";
   const scope = catalogScope(purpose);
   const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
   const pending = forgetting.get(sharedKey) ?? new Map<string, ModelForget>();
@@ -396,6 +399,9 @@ export function modelLabel(id: string): string {
 
 export function pillModel(row: AgentModel | undefined, active: string | undefined, fallback = active): Pick<PillSetup, "model" | "effort"> {
   if (!row || !namesWholeModel(row, active)) return { model: fallback ? modelLabel(fallback) : undefined };
+  // a suffixed id the hub folded into its model's row: the model's own name, at the effort the id carries
+  const variant = effortOfModel(row, active);
+  if (variant) return { model: modelName(row), effort: variant };
   const base = effortVariantBase(row.id, row.default_effort);
   if (!base) return { model: modelName(row) };
   const name = row.name?.trim() || row.id;
@@ -458,9 +464,10 @@ export function pendingView(s: Session, listOf: (launcher: string) => ModelList)
 
 export function pillView(s: Session, e: ModelList, displayModel?: string): PillView {
   const active = s.model || displayModel;
-  const out: PillView = { ...pillModel(currentModelRow(e.list?.models ?? [], active), active), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
+  const row = currentModelRow(e.list?.models ?? [], active);
+  const out: PillView = { ...pillModel(row, active), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
   if (s.agent_label) out.engineLabel = s.agent_label;
-  if (s.effort) out.effort = s.effort;
+  if (s.effort && !effortOfModel(row, active)) out.effort = s.effort; // a suffixed id says its effort itself
   if (s.service_tier) out.speed = speedId(s.service_tier);
   return out;
 }
