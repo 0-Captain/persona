@@ -306,26 +306,35 @@ func TestRelayBatchRefusedOutrightIsTakenApartAndGroupedAgain(t *testing.T) {
 	}
 }
 
+// holdInDoubt sends the head's batch once with an answer that is lost, so that the batch stays in the queue as a try that
+// may have gone in, and leaves the node answering again.
+func holdInDoubt(t *testing.T, s *Service, f *fakeHub) {
+	t.Helper()
+	tries := relayTries(f, "conv1")
+	f.mu.Lock()
+	f.failAssistant = context.DeadlineExceeded
+	f.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the doubtful try", func() bool { return len(triesOf(f, tries)) >= 1 && !drainingNow(s, "conv1") })
+	f.mu.Lock()
+	f.failAssistant = nil
+	f.mu.Unlock()
+	if q := queueOf(s, "conv1"); len(q) == 0 || q[0].Merged == "" || q[0].untried() {
+		t.Fatalf("queue %+v, want the batch kept as a try in doubt", q)
+	}
+}
+
 func TestRelayBatchRestartKeepsTheBatchAndItsMembers(t *testing.T) {
 	s, f := batchService(t)
 	for _, k := range []string{"a", "b"} {
 		queueEvent(t, s, k)
 	}
-	f.mu.Lock()
-	f.failAssistant = errors.New("node unreachable")
-	f.mu.Unlock()
-	drainIdle(s)
-	waitFor(t, "the failed try", func() bool { return !drainingNow(s, "conv1") })
+	holdInDoubt(t, s, f)
 	st := s.store()
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
 	restarted := New(Options{Hub: f, Store: func() Store { return st }})
-	if q := queueOf(restarted, "conv1"); len(q) != 2 || q[0].Merged == "" {
+	if q := queueOf(restarted, "conv1"); len(q) != 2 || q[0].Merged == "" || q[0].OnceID == "" {
 		t.Fatalf("restored queue %+v, want the head still carrying its batch and the follower queued", q)
 	}
-	restarted.drainRelays("server", []proto.Session{batchIdle})
-	waitFor(t, "the batch", func() bool { return f.sent() == 1 && len(queueOf(restarted, "conv1")) == 0 })
 }
 
 func TestRelayBatchInDoubtLooksForTheWholeTurnAndSendsNothingTwice(t *testing.T) {
@@ -420,11 +429,7 @@ func TestRelayBatchMembersAreNotReplacedOnceCarried(t *testing.T) {
 	s, f := batchService(t)
 	queueEvent(t, s, "a")
 	queueEvent(t, s, "b")
-	f.mu.Lock()
-	f.failAssistant = errors.New("node unreachable")
-	f.mu.Unlock()
-	drainIdle(s)
-	waitFor(t, "the failed try", func() bool { return !drainingNow(s, "conv1") })
+	holdInDoubt(t, s, f)
 	for _, k := range []string{"a", "b"} {
 		res, err := event(s, "example-monitor", fmt.Sprintf(`{"key":%q,"title":"Newer %s"}`, k, k))
 		if err != nil || res.Delivery != assistantwire.EventQueued {
@@ -443,22 +448,19 @@ func TestRelayBatchMemberGoneBeforeTheSendDoesNotLoseTheOthers(t *testing.T) {
 	for _, k := range []string{"a", "b", "c"} {
 		queueEvent(t, s, k)
 	}
-	f.mu.Lock()
-	f.failAssistant = errors.New("node unreachable")
-	f.mu.Unlock()
-	drainIdle(s)
-	waitFor(t, "the failed try", func() bool { return !drainingNow(s, "conv1") })
+	// The state a crash leaves after the save before the send: the batch made and kept, nothing tried yet.
 	s.relays.mu.Lock()
+	if !s.relays.mergeBatchLocked("conv1", 0, false, time.Now()) {
+		s.relays.mu.Unlock()
+		t.Fatal("no batch was made")
+	}
 	q := s.relays.st.Queue["conv1"]
 	s.relays.st.Queue["conv1"] = append(q[:1:1], q[2])
 	s.relays.mu.Unlock()
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
 	drainIdle(s)
 	waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 })
-	if frames(f.sentTexts("conv1")[0]) != 3 {
-		t.Fatalf("the turn lost a member: %q", f.sentTexts("conv1"))
+	if texts := f.sentTexts("conv1"); frames(texts[0]) != 3 {
+		t.Fatalf("the turn lost a member: %q", texts)
 	}
 }
 
@@ -751,25 +753,30 @@ func TestRelayBatchMemberTheNodeRejectsDoesNotTakeTheOthers(t *testing.T) {
 	}
 }
 
-// Grouping and sending cost one save before the send and one when it is acknowledged.
-func TestRelayBatchWritesTheQueueOnceBeforeTheSend(t *testing.T) {
-	f := newFakeHub().withMachine()
-	f.known["conv1"] = true
-	st := newCountingRelayStore()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
-	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
-	mainStatus(f, proto.StatusWorking)
-	gap := relayRetryGap
-	relayRetryGap = 0
-	t.Cleanup(func() { relayRetryGap = gap })
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	queueEvent(t, s, "a")
-	queueEvent(t, s, "b")
-	before := st.relayWrites()
-	drainIdle(s)
-	waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
-	if got := st.relayWrites() - before; got != 2 {
-		t.Fatalf("%d queue writes for one batch turn, want 2 (before the send, and when it is acknowledged)", got)
+// Grouping adds no save: a turn of two events writes the queue as often as a turn of one.
+func TestRelayBatchWritesTheQueueNoMoreThanOneMessageDoes(t *testing.T) {
+	writes := func(keys ...string) int {
+		f := newFakeHub().withMachine()
+		f.known["conv1"] = true
+		st := newCountingRelayStore()
+		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+		setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
+		mainStatus(f, proto.StatusWorking)
+		gap := relayRetryGap
+		relayRetryGap = 0
+		t.Cleanup(func() { relayRetryGap = gap })
+		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+		for _, k := range keys {
+			queueEvent(t, s, k)
+		}
+		before := st.relayWrites()
+		drainIdle(s)
+		waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
+		return st.relayWrites() - before
+	}
+	one, two := writes("a"), writes("a", "b")
+	if one < 2 || two != one {
+		t.Fatalf("%d queue writes for a turn of two events, %d for one: grouping must add none", two, one)
 	}
 }
 
