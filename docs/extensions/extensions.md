@@ -1215,11 +1215,13 @@ The contribution (extension point `agent_rules`, version 1, namespace `agent_rul
   the extension wrote it, trimmed of blank lines around it: the extension frames and labels its own rules.
 - **Bounds**: every contribution that is on is asked at once, each call within 1.5 seconds and all of them within 2
   seconds (`agentRulesCallTimeout`, `agentRulesTotal`). With no contribution on, nothing is asked and the start is
-  byte for byte what it was.
+  byte for byte what it was. Before the extensions have started (right after the manager starts), nothing is asked:
+  the start goes on without rules and each contribution that is on logs that it gave none.
 - **Errors**: the base error codes with a one-line message. A timeout, an answer over a limit (the text over 4096
   bytes, the rev over 64 characters, the whole answer over 25 KB) or of the wrong shape (not an object, no `text`), a
-  program that does not run, and every error add nothing from that contribution to this start and are logged; the
-  answer is never cut, and the start never fails or waits past the bound because of it.
+  program that does not run, a start before the extensions have started, and every error add nothing from that
+  contribution to this start and are logged; the answer is never cut, and the start never fails or waits past the
+  bound because of it.
 - **Who calls**: the manager only; no other extension, device or token can.
 
 ### Unified entries ledger

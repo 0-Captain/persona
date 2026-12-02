@@ -46,9 +46,16 @@ type agentRulesAnswer struct {
 // AgentRulesFor are the rules the agent_rules contributions that are on answered for start (its contribution is
 // filled in per call), one text each, in the order of their extensions' ids, within agentRulesTotal. An empty answer,
 // and one from a contribution whose program does not run, that fails or that has not answered in time, adds nothing;
-// the failures are logged. Before startup, and with no contribution on, it asks nothing.
+// the failures are logged. Before startup, and with no contribution on, it asks nothing; a start before startup that a
+// contribution would have been asked for is logged too, so the log still tells which rules every Agent had.
 func (h *Manager) AgentRulesFor(ctx context.Context, start wire.AgentRulesForStartParams) []string {
-	if h.extensions == nil || !h.startedNow() {
+	if h.extensions == nil {
+		return nil
+	}
+	if !h.startedNow() {
+		for _, a := range h.extensions.agentRulesOn() {
+			h.extensions.logf("plugin %s: agent_rules.for_start: no rules for this start: %v", a.extension, errMemoryNotStarted)
+		}
 		return nil
 	}
 	var out []string
@@ -67,18 +74,7 @@ func (h *Manager) AgentRulesFor(ctx context.Context, start wire.AgentRulesForSta
 
 // askAgentRulesAll asks every agent_rules contribution that is on (enabled, without a problem, switched on), at once.
 func (ps *extensions) askAgentRulesAll(ctx context.Context, start wire.AgentRulesForStartParams) []agentRulesAnswer {
-	var out []agentRulesAnswer
-	for _, p := range ps.reg.List() {
-		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil {
-			continue
-		}
-		on := p.Manifest.Items("agent_rules")
-		for _, it := range p.Manifest.AgentRules() {
-			if slices.Contains(on, it.ID.String()) {
-				out = append(out, agentRulesAnswer{extension: p.Record.ID, contribution: it.ID})
-			}
-		}
-	}
+	out := ps.agentRulesOn()
 	if len(out) == 0 {
 		return nil
 	}
@@ -101,6 +97,27 @@ func (ps *extensions) askAgentRulesAll(ctx context.Context, start wire.AgentRule
 		}(hp.proc)
 	}
 	wg.Wait()
+	return out
+}
+
+// agentRulesOn are the agent_rules contributions that are on (enabled, without a problem, switched on), not yet asked,
+// in the order of their extensions' ids.
+func (ps *extensions) agentRulesOn() []agentRulesAnswer {
+	if ps.reg == nil {
+		return nil
+	}
+	var out []agentRulesAnswer
+	for _, p := range ps.reg.List() {
+		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil {
+			continue
+		}
+		on := p.Manifest.Items("agent_rules")
+		for _, it := range p.Manifest.AgentRules() {
+			if slices.Contains(on, it.ID.String()) {
+				out = append(out, agentRulesAnswer{extension: p.Record.ID, contribution: it.ID})
+			}
+		}
+	}
 	return out
 }
 
