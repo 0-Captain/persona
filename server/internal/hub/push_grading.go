@@ -167,6 +167,8 @@ type pushPolicy struct {
 	derivedLevel bool
 	asked        bool
 	mainConv     bool
+	// link is the page the push opens (assistantwire.Notification.Link, checked): the payload carries it as `link`.
+	link string
 }
 
 // levelFor derives the urgency of a manager notification that named no level itself, from its kind.

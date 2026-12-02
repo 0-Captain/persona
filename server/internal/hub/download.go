@@ -34,7 +34,7 @@ func (h *Hub) downloadFile(w http.ResponseWriter, r *http.Request, m *Machine) {
 		if h.nodeOutdated(w, r, err, "hub-download.outdated_file", nil) {
 			return
 		}
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	if info.Size < 0 || info.Revision == "" {
@@ -183,7 +183,7 @@ func (h *Hub) fileThumb(w http.ResponseWriter, r *http.Request, m *Machine) {
 		case errors.As(err, &re) && re.Code == proto.CodeNoThumbnail:
 			writeCode(w, http.StatusNotFound, proto.CodeNoThumbnail, re.Message, nil)
 		default:
-			callErr(w, err)
+			callErr(w, r, err)
 		}
 		return
 	}
@@ -252,7 +252,7 @@ func (h *Hub) fileConvert(w http.ResponseWriter, r *http.Request, m *Machine) {
 		case errors.As(err, &re) && re.Code == proto.CodeNoConverter:
 			writeCode(w, http.StatusNotFound, proto.CodeNoConverter, re.Message, nil)
 		default:
-			callErr(w, err)
+			callErr(w, r, err)
 		}
 		return
 	}
