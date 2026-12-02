@@ -686,6 +686,10 @@ func detachedWaitingResolution(id string) proto.Resolution {
 	return proto.Resolution{Dismiss: true, Pending: true, ApprovalID: id, Message: approvalops.WaitingText + " The command was not executed."}
 }
 
+const detachedApprovalResultSummary = "Terminal"
+
+// detachedContinuationText is the exact retry instruction. The approval journal
+// adds display metadata at relay delivery, outside these model-facing words.
 func detachedContinuationText(ix proto.Interaction, r proto.Resolution) string {
 	if r.EditedText != "" {
 		if displayInput, _, ok := detachedEditedToolInput(ix.ToolInput, ix.EditableText, r.EditedText); ok {
