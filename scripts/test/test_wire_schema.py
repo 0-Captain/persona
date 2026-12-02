@@ -229,6 +229,8 @@ def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
         yield "PlanStartView", f"{where}.expected.start", c["expected"]["start"]
+        if "covered_by" in c["expected"]:
+            yield "PlanTaskCoveredBy", f"{where}.expected.covered_by", c["expected"]["covered_by"]
 
 
 def prompt_caches():
