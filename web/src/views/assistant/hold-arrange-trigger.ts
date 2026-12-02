@@ -18,21 +18,7 @@ export function holdArrangeDown(e: React.PointerEvent<HTMLElement>, rows: () => 
   if (e.button !== 0 || (e.pointerType !== "mouse" && e.pointerType !== "pen") || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   const row = (e.target as Element).closest<HTMLElement>("[data-arrange-row]");
   if (!row || !e.currentTarget.contains(row)) return;
-  const list = e.currentTarget, down = e.nativeEvent;
-  if (loaded) return loaded.armHold(list, row, down, rows);
-  // the drag is still on its way: it arms once it is in, unless the pointer was let go meanwhile
-  let released = false;
-  const release = (u: PointerEvent) => {
-    if (u.pointerId === down.pointerId) released = true;
-  };
-  window.addEventListener("pointerup", release, true);
-  window.addEventListener("pointercancel", release, true);
-  void load().then((m) => {
-    window.removeEventListener("pointerup", release, true);
-    window.removeEventListener("pointercancel", release, true);
-    if (!released) m.armHold(list, row, down, rows);
-  }, () => {
-    window.removeEventListener("pointerup", release, true);
-    window.removeEventListener("pointercancel", release, true);
-  });
+  // the drag comes with the pointer over the list (preloadHoldArrange): a press before it is in stays a press
+  if (loaded) loaded.armHold(e.currentTarget, row, e.nativeEvent, rows);
+  else preloadHoldArrange();
 }
