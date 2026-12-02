@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -456,14 +455,12 @@ func (b *BusHub) setHello(h Hello) Hello {
 	}
 	h = own.over(h)
 	b.mu.Lock()
-	prevTrusted := b.hello.Models.InboxTrustedRuntimes
+	prevTrusted := trustedRuntimesOf(b.hello)
 	svc, sctx := b.svc, b.ctx
 	b.hello = h
 	b.mu.Unlock()
 	b.helloOnce.Do(func() { close(b.helloed) })
-	if svc != nil && sctx != nil && !slices.Equal(prevTrusted, h.Models.InboxTrustedRuntimes) {
-		go svc.syncInboxTrustToNodes(sctx) // the computers online hear manager.json's change (inbox_trusted_runtimes.go)
-	}
+	svc.trustedRuntimesChanged(sctx, prevTrusted, h) // the computers online hear manager.json's change
 	return h
 }
 

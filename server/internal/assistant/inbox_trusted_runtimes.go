@@ -56,8 +56,8 @@ func (s *Service) syncInboxTrustToNodes(ctx context.Context) {
 		}
 		machineID := m.ID
 		go func() {
-			s.inboxTrustPush.Lock()
-			defer s.inboxTrustPush.Unlock()
+			s.inbox.trustPush.Lock()
+			defer s.inbox.trustPush.Unlock()
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			trusted := slices.Clone(s.hello(cctx).Models.InboxTrustedRuntimes)
@@ -70,4 +70,16 @@ func (s *Service) syncInboxTrustToNodes(ctx context.Context) {
 			}
 		}()
 	}
+}
+
+// trustedRuntimesOf is the owner-trusted runtimes a hello carries (manager.json's, set by ownConfig.over).
+func trustedRuntimesOf(h Hello) []string { return h.Models.InboxTrustedRuntimes }
+
+// trustedRuntimesChanged hands the computers online the owner-trusted runtimes when a new hello's differ from the
+// ones before it: BusHub.setHello's part of manager.json's change, kept here with the rest.
+func (s *Service) trustedRuntimesChanged(ctx context.Context, before []string, h Hello) {
+	if s == nil || ctx == nil || slices.Equal(before, trustedRuntimesOf(h)) {
+		return
+	}
+	go s.syncInboxTrustToNodes(ctx)
 }

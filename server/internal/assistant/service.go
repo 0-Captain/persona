@@ -108,7 +108,6 @@ type Service struct {
 	compactRecovery compactRecoveryCache
 	agyNodePush     agyNodeConfigPush
 	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
-	inboxTrustPush  sync.Mutex      // serializes the owner-trusted Inbox runtimes' pushes to the nodes (inbox_trusted_runtimes.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
