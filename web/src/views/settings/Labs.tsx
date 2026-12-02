@@ -11,6 +11,7 @@ import { useLabsState } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
+import { tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { todosV2LabsSource } from "../../lib/labs-todos-v2";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -19,6 +20,7 @@ import { Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm } from "./configuration/ConfigurationForm";
 import { Group, Pill, SettingsHint } from "./SettingsParts";
 import { useSpiedSection } from "./spied-section";
+import { TasksKernelModules } from "./TasksKernelModules";
 import { TodosV2AttentionPrefs } from "./TodosV2AttentionPrefs";
 
 export interface LabsModule {
@@ -29,6 +31,7 @@ export interface LabsModule {
 const terminal = terminalLabsSource();
 const assistantSources = {
   todos_v2: todosV2LabsSource,
+  tasks_kernel: tasksKernelLabsSource,
   integrations_v2: integrationsV2LabsSource,
   timeline_highlights: timelineHighlightsLabsSource,
   agents_highlights: agentsHighlightsLabsSource,
@@ -43,7 +46,13 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
           id: id === TERMINAL_LABS_ID ? TERMINAL_LABS_FIELD : id,
           content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill>,
         } : undefined}
-        afterFields={id === "todos_v2" ? <TodosV2AttentionPrefs manager={manager} /> : undefined}
+        afterFields={
+          id === "todos_v2"
+            ? <TodosV2AttentionPrefs manager={manager} />
+            : id === "tasks_kernel"
+              ? <TasksKernelModules manager={manager} />
+              : undefined
+        }
       />
     </div>
   );
