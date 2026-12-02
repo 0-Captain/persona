@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // One relay turn may carry several queued system messages of the same kind (#20894). Only two kinds merge: extension
@@ -28,8 +29,14 @@ import (
 //   - the whole turn is acknowledged together: takeRelayHeadLocked removes the head and its followers in one write, and
 //     relayDelivered runs for each member, so each keeps its own hop / push / receipt bookkeeping and its own id.
 //
-// A batch is only formed from messages that have not been tried (no TriedAt): a message whose earlier send may have
-// gone in is retried alone under its own id, which is the id the node's once_id log and the transcript check know.
+// A batch is only formed from messages with no try that may have gone in (untried: no TriedAt, no doubt): a message
+// whose earlier send may have landed is retried alone under its own id, which is the id the node's once_id log and the
+// transcript check know.
+//
+// Invariant: a batch kept in the queue stands for one send that is under way or in doubt. A send that is refused
+// outright, with nothing tried before, takes the batch apart (the head loses Merged and the batch id; drainRelays) and
+// the next drain chooses and groups again from the main rules; a doubtful send never does, and is retried as the same
+// batch under the same id, held as long as its longest-held member (pickLocked).
 const (
 	// relayBatchMost is the most messages one turn carries. Eight is the bound of extEventQueueMost (10) rounded down
 	// to what one prompt can weigh: a burst of events from one source (a monitor that fires many keys) is one turn or
@@ -114,7 +121,7 @@ func (b *relayBook) reservedLocked(to string) map[string]bool {
 // mergeBatchLocked makes message i of conversation to's queue, the one that goes next, the head of a batch: the
 // messages of its kind that may go in right behind it join, in the order they queued, up to relayBatchMost messages and
 // relayBatchRunes characters. A follower has to pass what the head passed: not held for the owner (holdLocked), not in
-// a retry gap, not tried before, of the same rank (so no message of a better rank and none of the same rank that
+// a retry gap, with no try that may have gone in, of the same rank (so no message of a better rank and none of the same rank that
 // queued earlier is made to wait longer for its turn). b.mu is held; true when a batch was made.
 func (b *relayBook) mergeBatchLocked(to string, i int, lead bool, now time.Time) bool {
 	q := b.st.Queue[to]
@@ -192,4 +199,34 @@ func (m relayMsg) batchSourceTitle() string {
 		}
 	}
 	return cutRunes(strings.Join(names, ", "), extEventNameMost)
+}
+
+// relayBatchArrived says whether the turn of a batch is in the transcript items, by the batch's identity only. Events
+// carry the batch's delivery id in the text (sendRelay); approval results carry the id of every member in its marker, so
+// the text of the whole turn, every marker included, is the identity. Words alone never confirm a batch: the same words
+// under other ids are another turn.
+func relayBatchArrived(to string, msg relayMsg, items []proto.Item) bool {
+	id := relayMsgID(to, msg)
+	want := relayWords(relayDeliveryText(msg))
+	for _, it := range items {
+		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" {
+			continue
+		}
+		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
+			continue
+		}
+		if msg.Tool == extensionEventTool {
+			if prompts.RelayMessageID(it.Text) == id {
+				return true
+			}
+			continue
+		}
+		if prompts.UserAuthoredContext(it.Text) || it.ClientMsgID != "" && it.ClientMsgID != proto.SegmentOnceIDPrefix+id {
+			continue
+		}
+		if relayWords(it.Text) == want {
+			return true
+		}
+	}
+	return false
 }

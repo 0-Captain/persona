@@ -104,9 +104,6 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
 	if approvalResult {
 		want = relayWords(msg.Text)
-		if msg.Merged != "" { // several results in one turn: the body is all of them, as the transcript has it
-			want = strings.TrimSpace(prompts.ApprovalResultBody(relayWords(text)))
-		}
 	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()
@@ -115,6 +112,9 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	}
 	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": to, "turns": 3, "lazy_images": true}, &res); err != nil {
 		return false, err
+	}
+	if msg.Merged != "" {
+		return relayBatchArrived(to, msg, res.Items), nil
 	}
 	fromConversation := msg.Tool == "conversation_send" || msg.Tool == "conversation_new"
 	var onceID string

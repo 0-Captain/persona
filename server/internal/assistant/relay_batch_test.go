@@ -220,7 +220,7 @@ func TestRelayBatchOfApprovalResultsWaitsForAPresentOwner(t *testing.T) {
 	queueApprovalResult(t, s, "ix2", "Denied two.")
 	setSpoke(s, time.Now())
 	drainIdle(s)
-	if f.sent() != 0 {
+	if f.sent() != 0 || drainingNow(s, "conv1") {
 		t.Fatalf("approval results went in while the owner is present: %q", f.sentTexts("conv1"))
 	}
 	setSpoke(s, time.Now().Add(-ownerPresentFor-time.Second))
@@ -257,7 +257,9 @@ func TestRelayBatchKeepsRankAndHolds(t *testing.T) {
 	}
 }
 
-func TestRelayBatchFailureKeepsEveryMemberAndRetriesOneTurn(t *testing.T) {
+// A batch stands for one send under way or in doubt: refused outright, it is taken apart (the head loses its batch and
+// the batch id, saved) and the next drain groups the members again from the usual rules.
+func TestRelayBatchRefusedOutrightIsTakenApartAndGroupedAgain(t *testing.T) {
 	s, f := batchService(t)
 	for _, k := range []string{"a", "b", "c"} {
 		queueEvent(t, s, k)
@@ -271,26 +273,35 @@ func TestRelayBatchFailureKeepsEveryMemberAndRetriesOneTurn(t *testing.T) {
 	if f.sent() != 0 {
 		t.Fatalf("a failed send counted: %d", f.sent())
 	}
-	if got := queueIDs(s, "conv1"); len(got) != 3 {
-		t.Fatalf("queue %v, want all three still waiting", got)
+	if ids := triesOf(f, tries); !strings.HasPrefix(ids[0], "relay-b") {
+		t.Fatalf("the first try went under %q, want a batch id", ids[0])
 	}
-	// The members that ride along are not turns of their own: nothing but the head is picked again, and it is the
-	// whole batch.
+	q := queueOf(s, "conv1")
+	if len(q) != 3 || q[0].Merged != "" || q[0].OnceID != "" {
+		t.Fatalf("queue %+v, want all three waiting and the head's batch taken apart", q)
+	}
+	if st := s.store(); len(queueOf(New(Options{Hub: f, Store: func() Store { return st }}), "conv1")) != 3 ||
+		queueOf(New(Options{Hub: f, Store: func() Store { return st }}), "conv1")[0].Merged != "" {
+		t.Fatalf("the taken-apart head was not saved")
+	}
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
+	// The head failed, so the next drain takes the others first, as for any message that could not go in; they are
+	// grouped again, and the head goes after them. Nothing is lost and nothing goes twice.
 	drainIdle(s)
-	waitFor(t, "the retry", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
-	ids := triesOf(f, tries)
-	if len(ids) != 2 || ids[0] != ids[1] || !strings.HasPrefix(ids[0], "relay-b") {
-		t.Fatalf("tries %v, want two under the one batch id", ids)
+	waitFor(t, "the others", func() bool { return f.sent() == 1 && !drainingNow(s, "conv1") })
+	first := f.sentTexts("conv1")[0]
+	if frames(first) != 2 || strings.Contains(first, `"title":"Event a"`) {
+		t.Fatalf("the grouping was not made again without the failed head: %q", first)
 	}
-	if frames(f.sentTexts("conv1")[0]) != 3 {
-		t.Fatalf("the retry is not the whole batch: %q", f.sentTexts("conv1"))
-	}
-	// Nothing is left to go in as a turn of its own.
 	drainIdle(s)
-	if f.sent() != 1 {
+	waitFor(t, "the head", func() bool { return f.sent() == 2 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
+	if last := f.sentTexts("conv1")[1]; frames(last) != 1 || !strings.Contains(last, `"title":"Event a"`) {
+		t.Fatalf("the head did not go alone: %q", last)
+	}
+	drainIdle(s)
+	if f.sent() != 2 {
 		t.Fatalf("a member went in again: %d sends", f.sent())
 	}
 }
@@ -342,29 +353,51 @@ func TestRelayBatchApprovalResultsKeepTheirReceiptsTogether(t *testing.T) {
 	s, f := batchService(t)
 	queueApprovalResult(t, s, "ix1", "Denied one.")
 	queueApprovalResult(t, s, "ix2", "Denied two.")
-	f.mu.Lock()
-	f.failAssistant = errors.New("node unreachable")
-	f.mu.Unlock()
-	drainIdle(s)
-	waitFor(t, "the failed try", func() bool { return !drainingNow(s, "conv1") })
-	if q := queueOf(s, "conv1"); len(q) != 2 {
-		t.Fatalf("queue %+v: a failed turn must leave both results waiting", q)
-	}
-	// An identical result for a member that is waiting is not queued a second time.
+	// An identical result for one that is waiting is not queued a second time.
 	if err := s.queueApprovalResult("server", "conv1", approvalResultMsg("ix2", "Denied two.", queueOf(s, "conv1")[1].At)); err != nil {
 		t.Fatal(err)
 	}
 	if q := queueOf(s, "conv1"); len(q) != 2 {
 		t.Fatalf("queue %+v: the same result was queued again", q)
 	}
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
 	drainIdle(s)
 	waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 })
+	if text := f.sentTexts("conv1")[0]; !strings.Contains(text, "Denied one.") || !strings.Contains(text, "Denied two.") {
+		t.Fatalf("both results are not in the one turn: %q", text)
+	}
 	p := f.lastSend(t)
 	if raw, _ := json.Marshal(p["message_source"]); string(raw) != "null" {
 		t.Errorf("an approval result has no source: %s", raw)
+	}
+	// The apps show the turn as the first result's hint, the others kept in its detail (a hint per result would need a
+	// wire change); a wrapper in the text would make it read as the user's words and lose the hint.
+	in := prompts.ParseInjected(f.sentTexts("conv1")[0])
+	if !prompts.IsApprovalResult(in) || in.State != "approval_denied" || !strings.Contains(in.Detail, "Denied two.") || !strings.Contains(in.Detail, "ix2") {
+		t.Errorf("hint %+v: want the first result's, with the other kept in its detail", in)
+	}
+}
+
+// A result the journal hands over again while its batch is in doubt is recognised by its own id, not queued twice.
+func TestRelayBatchInDoubtHeadAndMembersAreNotQueuedAgain(t *testing.T) {
+	s, f := batchService(t)
+	queueApprovalResult(t, s, "ix1", "Denied one.")
+	queueApprovalResult(t, s, "ix2", "Denied two.")
+	f.mu.Lock()
+	f.failAssistant = context.DeadlineExceeded
+	f.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the doubtful try", func() bool { return !drainingNow(s, "conv1") })
+	q := queueOf(s, "conv1")
+	if len(q) != 2 || q[0].Merged == "" || q[0].TriedAt.IsZero() {
+		t.Fatalf("queue %+v, want the doubtful batch kept (not taken apart)", q)
+	}
+	for _, m := range q[0].batchMembers() {
+		if err := s.queueApprovalResult("server", "conv1", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(queueOf(s, "conv1")); got != 2 {
+		t.Fatalf("%d messages queued, want 2: the head (queued under the batch id) and its member count by their own ids", got)
 	}
 }
 
@@ -375,6 +408,7 @@ func TestRelayBatchRefusedForGoodLeavesTheWholeTurnOnce(t *testing.T) {
 	refuseSendsTo(f, "conv1", &rpc.Error{Code: "unheard_of", Message: "no"})
 	drainIdle(s)
 	waitFor(t, "the refusal", func() bool { return !drainingNow(s, "conv1") && len(queueOf(s, "conv1")) == 0 })
+	waitFor(t, "the push", func() bool { return len(f.pushList()) > 0 })
 	if pushes := len(f.pushList()); pushes != 1 {
 		t.Fatalf("%d pushes for one refused turn, want 1", pushes)
 	}
@@ -502,5 +536,271 @@ func TestMergeBatchLockedChoosesOnlyUntriedMessagesOfTheKind(t *testing.T) {
 	}
 	if b.mergeBatchLocked("c", 0, false, now) {
 		t.Fatal("a held follower was merged")
+	}
+}
+
+func setQueuedAt(s *Service, fromSuffix string, at time.Time) {
+	s.relays.mu.Lock()
+	defer s.relays.mu.Unlock()
+	q := s.relays.st.Queue["conv1"]
+	for i := range q {
+		if strings.HasSuffix(q[i].From, fromSuffix) {
+			q[i].QueuedAt = at.UTC()
+		}
+	}
+}
+
+// A batch taken apart after a refusal is grouped again from the usual rules: a member that has become held (the owner
+// began to talk; it queued a minute ago, not past the five-minute cap) is not carried by the one that is not.
+func TestRelayBatchTakenApartDoesNotCarryAHeldMember(t *testing.T) {
+	s, f := batchService(t)
+	queueApprovalResult(t, s, "ixa", "Denied a.")
+	queueApprovalResult(t, s, "ixb", "Denied b.")
+	setQueuedAt(s, "ixa", time.Now().Add(-6*time.Minute))
+	setQueuedAt(s, "ixb", time.Now().Add(-time.Minute))
+	tries := relayTries(f, "conv1")
+	f.mu.Lock()
+	f.failAssistant = errors.New("node unreachable")
+	f.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the failed try", func() bool { return !drainingNow(s, "conv1") && len(triesOf(f, tries)) == 1 })
+	if q := queueOf(s, "conv1"); len(q) != 2 || q[0].Merged != "" {
+		t.Fatalf("queue %+v, want both waiting and the batch taken apart", q)
+	}
+	setSpoke(s, time.Now())
+	f.mu.Lock()
+	f.failAssistant = nil
+	f.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the one that is not held", func() bool { return f.sent() == 1 && !drainingNow(s, "conv1") })
+	text := f.sentTexts("conv1")[0]
+	if !strings.Contains(text, "ixa") || strings.Contains(text, "ixb") || strings.Contains(text, "Denied b.") {
+		t.Fatalf("the held result went in with the other: %q", text)
+	}
+	if q := queueOf(s, "conv1"); len(q) != 1 || q[0].From != approvalResultFrom+"ixb" {
+		t.Fatalf("queue %+v, want only the held result left", q)
+	}
+}
+
+// A batch in doubt is retried as a whole, so it waits for its longest-held member too.
+func TestRelayBatchInDoubtWaitsForItsLongestHeldMember(t *testing.T) {
+	s, f := batchService(t)
+	queueApprovalResult(t, s, "ixa", "Denied a.")
+	queueApprovalResult(t, s, "ixb", "Denied b.")
+	setQueuedAt(s, "ixa", time.Now().Add(-6*time.Minute))
+	setQueuedAt(s, "ixb", time.Now().Add(-time.Minute))
+	tries := relayTries(f, "conv1")
+	f.mu.Lock()
+	f.failAssistant = context.DeadlineExceeded
+	f.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the doubtful try", func() bool { return !drainingNow(s, "conv1") && len(triesOf(f, tries)) == 1 })
+	b := &s.relays
+	b.mu.Lock()
+	if q := b.st.Queue["conv1"]; len(q) != 2 || q[0].Merged == "" || q[0].TriedAt.IsZero() {
+		b.mu.Unlock()
+		t.Fatalf("queue %+v, want the doubtful batch kept", q)
+	}
+	b.st.Queue["conv1"][0].LookAfter = time.Time{} // the look is due: only the owner's presence can hold it now
+	b.mu.Unlock()
+	setSpoke(s, time.Now())
+	b.mu.Lock()
+	i, wait := b.pickLocked("conv1", false, time.Now())
+	b.mu.Unlock()
+	if i != -1 || wait <= 0 {
+		t.Fatalf("pickLocked = %d, %v: the batch must wait while one of its members is held for the owner", i, wait)
+	}
+	setSpoke(s, time.Now().Add(-ownerPresentFor-time.Second))
+	b.mu.Lock()
+	i, _ = b.pickLocked("conv1", false, time.Now())
+	b.mu.Unlock()
+	if i != 0 {
+		t.Fatalf("pickLocked = %d once no member is held, want the batch", i)
+	}
+	if len(triesOf(f, tries)) != 1 {
+		t.Fatalf("the batch was sent again while held: %v", triesOf(f, tries))
+	}
+}
+
+// A doubtful batch is confirmed by its own id: the same words under another id, inside the clock tolerance, do not
+// count, so the batch is sent again instead of being taken as delivered.
+func TestRelayBatchInDoubtIsNotConfirmedByAnotherIdsWords(t *testing.T) {
+	s, f := batchService(t)
+	queueEvent(t, s, "a")
+	queueEvent(t, s, "b")
+	book := &relayBook{st: relayState{Queue: map[string][]relayMsg{"conv1": queueOf(s, "conv1")}}}
+	if !book.mergeBatchLocked("conv1", 0, false, time.Now()) {
+		t.Fatal("no batch to imitate")
+	}
+	head := book.st.Queue["conv1"][0]
+	head.OnceID = "relay-bimpostor"
+	imitation := prompts.RelayMessageText(relayDeliveryText(head), head.source(), head.OnceID)
+	f.mu.Lock()
+	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: imitation, TS: time.Now()}}
+	f.failAssistant = context.DeadlineExceeded
+	f.mu.Unlock()
+	tries := relayTries(f, "conv1")
+	drainIdle(s)
+	waitFor(t, "the doubtful try", func() bool { return !drainingNow(s, "conv1") && len(triesOf(f, tries)) == 1 })
+	if q := queueOf(s, "conv1"); len(q) != 2 || q[0].Merged == "" {
+		t.Fatalf("queue %+v: the imitation confirmed the batch", q)
+	}
+	f.mu.Lock()
+	f.failAssistant = nil
+	f.mu.Unlock()
+	b := &s.relays
+	b.mu.Lock()
+	b.st.Queue["conv1"][0].Looks, b.st.Queue["conv1"][0].LookAfter = relayLookLimit, time.Time{} // the looks are used up
+	b.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the second send", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
+	ids := triesOf(f, tries)
+	if len(ids) != 2 || ids[0] != ids[1] || !strings.HasPrefix(ids[0], "relay-b") || ids[0] == "relay-bimpostor" {
+		t.Fatalf("tries %v, want the batch sent twice under its own id", ids)
+	}
+}
+
+// A version that knows no merged field keeps the members in the queue: a rollback loses nothing.
+func TestRelayBatchRollbackLosesNothing(t *testing.T) {
+	s, f := batchService(t)
+	for _, k := range []string{"a", "b", "c"} {
+		queueEvent(t, s, k)
+	}
+	b := &s.relays
+	b.mu.Lock()
+	if !b.mergeBatchLocked("conv1", 0, false, time.Now()) {
+		b.mu.Unlock()
+		t.Fatal("no batch")
+	}
+	b.st.Queue["conv1"][0].Merged = "" // what an older version's next save leaves: the batch id stays, the batch is gone
+	s.saveRelayBestEffortLocked()
+	b.mu.Unlock()
+	for range 4 {
+		drainIdle(s)
+		waitFor(t, "the turn", func() bool { return !drainingNow(s, "conv1") })
+	}
+	if q := queueOf(s, "conv1"); len(q) != 0 {
+		t.Fatalf("queue %+v: members were left behind", q)
+	}
+	all := strings.Join(f.sentTexts("conv1"), "\n")
+	for _, k := range []string{"a", "b", "c"} {
+		if n := strings.Count(all, `"title":"Event `+k+`"`); n != 1 {
+			t.Errorf("event %s was delivered %d times, want once", k, n)
+		}
+	}
+}
+
+// A message with an earlier try that may have gone in is looked for alone; the one behind it does not wait for it and
+// does not carry it.
+func TestRelayBatchNeverCarriesAMessageWithAnEarlierTry(t *testing.T) {
+	s, f := batchService(t)
+	queueEvent(t, s, "a")
+	queueEvent(t, s, "b")
+	s.relays.mu.Lock()
+	s.relays.st.Queue["conv1"][0].TriedAt = time.Now() // as if its send had timed out before
+	s.relays.mu.Unlock()
+	drainIdle(s)
+	waitFor(t, "the look at the first", func() bool { return !drainingNow(s, "conv1") })
+	drainIdle(s)
+	waitFor(t, "the second", func() bool { return f.sent() == 1 && !drainingNow(s, "conv1") })
+	text := f.sentTexts("conv1")[0]
+	if frames(text) != 1 || !strings.Contains(text, `"title":"Event b"`) || strings.Contains(text, `"title":"Event a"`) {
+		t.Fatalf("the turn carried the message with the earlier try: %q", text)
+	}
+	if q := queueOf(s, "conv1"); len(q) != 1 || q[0].Key != "a" {
+		t.Fatalf("queue %+v, want the first still waiting for its look", q)
+	}
+}
+
+// A member the node keeps rejecting does not take the others with it: the batch is taken apart on its first refusal.
+func TestRelayBatchMemberTheNodeRejectsDoesNotTakeTheOthers(t *testing.T) {
+	s, f := batchService(t)
+	for _, k := range []string{"a", "bad", "c"} {
+		queueEvent(t, s, k)
+	}
+	f.mu.Lock()
+	prev := f.onAssistantSend
+	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
+		if prev != nil {
+			prev(f, p)
+		}
+		text, _ := p["text"].(string)
+		f.failAssistant = nil
+		if strings.Contains(text, `"title":"Event bad"`) {
+			f.failAssistant = errors.New("thread is archived")
+		}
+	}
+	f.mu.Unlock()
+	for range 14 {
+		if len(queueOf(s, "conv1")) == 0 {
+			break
+		}
+		drainIdle(s)
+		waitFor(t, "the turn", func() bool { return !drainingNow(s, "conv1") })
+	}
+	if q := queueOf(s, "conv1"); len(q) != 0 {
+		t.Fatalf("queue %+v: the rejected member should have been given up on by now", q)
+	}
+	all := strings.Join(f.sentTexts("conv1"), "\n")
+	if strings.Contains(all, "Event bad") || frames(all) != 2 || !strings.Contains(all, `"title":"Event a"`) || !strings.Contains(all, `"title":"Event c"`) {
+		t.Fatalf("delivered %q, want exactly events a and c", all)
+	}
+	waitFor(t, "the push", func() bool { return len(f.pushList()) > 0 })
+	if n := len(f.pushList()); n != 1 {
+		t.Fatalf("%d pushes, want one for the one rejected member", n)
+	}
+}
+
+// Grouping and sending cost one save before the send and one when it is acknowledged.
+func TestRelayBatchWritesTheQueueOnceBeforeTheSend(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.known["conv1"] = true
+	st := newCountingRelayStore()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
+	mainStatus(f, proto.StatusWorking)
+	gap := relayRetryGap
+	relayRetryGap = 0
+	t.Cleanup(func() { relayRetryGap = gap })
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	queueEvent(t, s, "a")
+	queueEvent(t, s, "b")
+	before := st.relayWrites()
+	drainIdle(s)
+	waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1") })
+	if got := st.relayWrites() - before; got != 2 {
+		t.Fatalf("%d queue writes for one batch turn, want 2 (before the send, and when it is acknowledged)", got)
+	}
+}
+
+// The budget's edges: exactly the budget fits, one character more does not, and the cap is in messages.
+func TestMergeBatchLockedBudgetEdges(t *testing.T) {
+	now := time.Now()
+	ev := func(i, n int) relayMsg {
+		return relayMsg{From: "example-monitor", Tool: extensionEventTool, Key: fmt.Sprint(i), Text: strings.Repeat("e", n), At: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	merged := func(q ...relayMsg) int {
+		b := &relayBook{st: relayState{Queue: map[string][]relayMsg{"c": q}}}
+		if !b.mergeBatchLocked("c", 0, false, now) {
+			return 1
+		}
+		return len(b.st.Queue["c"][0].batchMembers())
+	}
+	half := relayBatchRunes / 2
+	if got := merged(ev(0, half), ev(1, half)); got != 2 {
+		t.Errorf("two messages that fill the budget exactly: %d in the turn, want 2", got)
+	}
+	if got := merged(ev(0, half), ev(1, half+1)); got != 1 {
+		t.Errorf("one character over the budget: %d in the turn, want 1", got)
+	}
+	if got := merged(ev(0, half), ev(1, half), ev(2, 1)); got != 2 {
+		t.Errorf("a message past the budget joined: %d, want 2", got)
+	}
+	var many []relayMsg
+	for i := range relayBatchMost + 3 {
+		many = append(many, ev(i, 10))
+	}
+	if got := merged(many...); got != relayBatchMost {
+		t.Errorf("%d in one turn, want the cap of %d", got, relayBatchMost)
 	}
 }

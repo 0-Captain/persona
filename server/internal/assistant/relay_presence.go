@@ -284,7 +284,15 @@ func (b *relayBook) pickLocked(to string, lead bool, now time.Time) (i int, wait
 			// failure backoff holds it.
 			lookAfter, backoff = 0, 0
 		}
-		if h := max(b.holdLocked(to, m, now), lookAfter, backoff); h > 0 {
+		h := max(b.holdLocked(to, m, now), lookAfter, backoff)
+		if m.Merged != "" {
+			// A batch that is tried again (its send may have gone in) goes in as a whole: it waits for the longest hold of
+			// any member, or one of them would be told while the owner is talking (relay_batch.go).
+			for _, f := range m.batchMembers()[1:] {
+				h = max(h, b.holdLocked(to, f, now), b.msgBackoffLocked(to, f, now))
+			}
+		}
+		if h > 0 {
 			if wait == 0 || h < wait {
 				wait = h
 			}

@@ -734,9 +734,12 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 	}
 	id := relayMsgID(to, msg)
 	for _, old := range b.st.Queue[to] {
-		if relayMsgID(to, old) == id || sameLegacyContinuationRelay(old, msg) {
-			b.mu.Unlock()
-			return nil
+		// A head that carries a batch is queued under the batch's id: its members' own ids count too (relay_batch.go).
+		for _, m := range old.batchMembers() {
+			if relayMsgID(to, m) == id || sameLegacyContinuationRelay(m, msg) {
+				b.mu.Unlock()
+				return nil
+			}
 		}
 	}
 	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1

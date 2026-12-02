@@ -1960,30 +1960,45 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   `assistant.event` and the approval results (`approval-result-<id>`; not a detached approval's one-time continuation,
   which is rechecked at the last moment). Follow-ups, chat replies, supervision messages, the owner's own answers and
   everything from other conversations still go one per turn. After `pickLocked` has decided what goes next (rank, the
-  owner's presence, the owner-turn gate, the decision cap, the retry gaps), the drain adds the messages of the same kind
-  in the same conversation that would be allowed to go right behind it: same rank, not held, not in a retry gap, never
-  tried before, queued in order, at most 8 messages (`relayBatchMost`: below the 10 events one extension may have
-  waiting, and few enough that a model still weighs every frame) and 16,000 characters of text (`relayBatchRunes`; the
-  head always goes). The rest wait for the next turn. A higher-ranked message is never pushed behind a batch of a lower
-  rank, and no message waits longer than the number of turns it waited before.
+  owner's presence, the owner-turn gate, the decision cap, the retry gaps, the five-minute aging), the drain adds the
+  messages of the same kind in the same conversation that would be allowed to go right behind it: same rank, not held,
+  not in a retry gap, with no earlier try that may have gone in, queued in order, at most 8 messages (`relayBatchMost`:
+  below the 10 events one extension may have waiting, and few enough that a model still weighs every frame) and 16,000
+  characters of text (`relayBatchRunes`; the head always goes). The rest wait for the next turn. A message of a better
+  rank is not made to wait for a batch of a lower one: when an aged head takes a younger follower of its own rank along,
+  that follower may go ahead of a higher-ranked message H, but H is still the next turn, so nothing waits more turns
+  than before.
   - **Identity.** Each member keeps its own queue entry, message source, delivery id and receipt. The head takes
     snapshots of the others (`relayMsg.Merged`) and a delivery id made from all the members' ids (`relay-b…`); the
     others stay in the queue, reserved: `pickLocked` passes them over, and a newer event of the same key does not replace
     one (it waits as an event of its own, as it does behind the one going in). The turn's `message-source` is
     `extension` with the extensions' names; each event in the text keeps its own heading, severity line and untrusted
     "Event data" frame (`prompts/assistant/extension_event_batch.md`), and the apps show the turn as one extension hint.
-    Approval results keep their markers one after the other and no source, as one result has none.
-  - **Failure.** A failed, refused-not-for-good or doubtful send leaves the head with its batch and every other member
-    queued, and retries the same turn under the same delivery id on the usual gap: nothing is dropped, no member goes in
-    as a turn of its own, and a try that may have landed is looked for in the transcript as a whole. A refusal for good
-    ends the whole turn once (one push), as it ends a single message; an approval result's refusal keeps all of them
-    queued. Only a success acknowledges: the head and the members leave the queue in one write and each runs its own
-    delivered bookkeeping (the push for a warning or critical event, the report turn for a result). A member that is
-    gone from the queue before the send does not change the turn, which is what was kept with the head. Nothing expires
-    in these two kinds, so there is no other mid-flight withdrawal. A message that has been tried before (its send may
-    have gone in under its own id) is never merged and goes alone.
-  - **Compatibility.** `merged` is an optional field. A version that does not know it drops it on its next save: the
-    head then goes alone and the others after it, as before; nothing is lost.
+    A batch of events also carries its delivery id in the text, as supervision does, so the transcript check confirms
+    it by that id alone. Approval results keep their markers (each with its interaction id) one after the other, with no
+    source and no wrapper, since a wrapper would make the turn read as the user's own words; the check compares the whole
+    text, every marker included.
+  - **A batch stands for one send under way or in doubt.** The grouping is made in memory when the head is chosen and is
+    saved with the head just before the send, like any try. A send that is refused outright (a node that is away, a busy
+    conversation, a refusal that is not for good) with no earlier try that may have gone in takes the batch apart: the
+    head loses `merged` and the batch id, every member stays queued under its own id, and the next drain chooses and
+    groups again from the usual rules, so a member that has become held (the owner started talking) is not carried by one
+    that has not. A send whose outcome is in doubt is never taken apart: the same batch is looked for in the transcript and
+    tried again under the same delivery id, and it waits for the longest hold of any of its members.
+  - **Failure.** Nothing is dropped and nothing goes in twice. Only a success acknowledges: the head and the members leave
+    the queue in one write and each runs its own delivered bookkeeping (the push for a warning or critical event, the
+    report turn for a result). A batch refused without being refused for good is taken apart, so each member bears its own retries,
+    permanent RPC errors included (a member the node keeps rejecting does not take the others with it). A refusal for good
+    is the conversation's, not a member's: it ends the whole turn of events once, as it ends a single message (one push),
+    and an approval result's refusal keeps its members queued. A result the journal hands over again after its batch went
+    in is queued again under its own id, which the node has not seen: that can repeat it once. A member that is gone from the queue before a doubtful batch is tried again does not change the turn, which
+    is what was kept with the head. Nothing expires in these two kinds, so there is no other mid-flight withdrawal. A
+    message with an earlier try that may have gone in (its send may have landed under its own id) never joins a batch and
+    goes alone.
+  - **Compatibility.** `merged` is an optional field and the queue's shape is unchanged. A version that does not know it
+    drops it on its next save, and the members, which stay queued, are then sent one by one: a rollback loses nothing.
+    It does not promise exactly once: a batch that was in flight or in doubt at that moment may have its members sent
+    again once each.
 - **The owner's whole round comes first (#6394).** On top of the two-minute presence window stands the owner-turn
   gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
   it and every queued message waits for the whole of the round that starts for them, whatever its rank — including a

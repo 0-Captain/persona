@@ -1146,7 +1146,11 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	// Logical delivery receipts are internal to the transport. Keep the supervision
 	// attempt ID in the transcript envelope so a delayed read can identify it.
-	if msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	// A batch of extension events carries its delivery id in the text too (extension source, so the apps still show it as
+	// one extension hint): the transcript check confirms a doubtful batch by that id alone (relayArrived). An approval
+	// result batch is not wrapped: a wrapper would make it read as the user's own words and lose its hint.
+	batchOfEvents := msg.Merged != "" && msg.Tool == extensionEventTool
+	if msg.Tool == superviseTool || batchOfEvents || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -1515,9 +1519,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				continue
 			}
 		}
-		if b.mergeBatchLocked(id, i, leads[id], now) {
-			s.saveRelayBestEffortLocked() // the batch is kept before it is tried (the try's own save follows)
-		}
+		// The batch is formed in memory only: tryQueuedRelayText saves the head (with its batch) before the send, so a
+		// crash before that loses nothing but the grouping (relay_batch.go).
+		b.mergeBatchLocked(id, i, leads[id], now)
 		b.frontLocked(id, i)
 		b.draining[id] = true
 		delete(b.drainingPhase, id)
@@ -1730,6 +1734,16 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				delete(b.permanentFails, relayMsgID(id, msg))
 			}
 			if err != nil && !keep && !leaves && failure != relayFailedInDoubt {
+				if msg.Merged != "" && msg.untried() {
+					// The batch stands for one send that is under way or in doubt. This one was refused outright and nothing
+					// may have reached the node, so it is taken apart: the members are chosen and grouped again from scratch
+					// by the next drain, under their own ids, and each bears its own refusals, a permanent one included
+					// (a member the node refuses for good does not take the others with it; relay_batch.go).
+					batchID := relayMsgID(id, msg)
+					delete(b.permanentFails, batchID)
+					b.clearMsgFailedLocked(id, batchID)
+					msg.Merged, msg.OnceID = "", ""
+				}
 				now := time.Now()
 				b.failedAt[id] = now
 				b.recordMsgFailedLocked(id, msg, now)
