@@ -13,6 +13,7 @@ import { useCloseOnBack } from "../lib/back-close";
 import { mediaMatches, NARROW, PHONE, useMedia } from "../lib/viewport";
 import { t } from "../i18n";
 import { PageBoundary } from "./PageBoundary";
+import { SpatialSurface } from "./SpatialSurface";
 
 // Files, Git, the file viewer and a link load when one is first opened (#2673): with their viewers (sheets, Office,
 // compare, documents) they are a large part of the main bundle no first screen needs. So do a task's and an Agent's
@@ -297,11 +298,11 @@ export function SidePanelView({
     onClose();
   });
   return (
-    <aside
-      ref={asideRef}
+    <SpatialSurface
+      as="aside"
+      surfaceRef={asideRef}
       id={asideId}
       data-side-panel=""
-      enable-xr=""
       aria-label={panelLabel(panel)}
       onKeyDown={handleKeyDown}
       // narrow: over the visible part of the page (--kb-top / --kb-h, lib/viewport.ts), so on iOS the terminal's key
@@ -337,7 +338,7 @@ export function SidePanelView({
           </PageBoundary>
         </SidePanelBackContext.Provider>
       </div>
-    </aside>
+    </SpatialSurface>
   );
 }
 

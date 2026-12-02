@@ -1,6 +1,8 @@
 package persona.spacepro.pairing
 
+import persona.core.contracts.api.PairingRequest
 import persona.core.domain.Pairing
+import persona.core.hub.HubPairingClient
 import java.net.URI
 
 /** Parsed pairing input accepted from headset QR scanning, deep links, or manual entry. */
@@ -9,7 +11,9 @@ data class ParsedPairingInput(
     val token: String,
     val hubId: String? = null,
     val fingerprint: String? = null,
+    val tlsPort: Int? = null,
     val alternates: List<String> = emptyList(),
+    val systemOrigins: Set<String> = emptySet(),
 )
 
 object PairingInputParser {
@@ -18,16 +22,28 @@ object PairingInputParser {
         if (trimmed.isEmpty()) return null
 
         Pairing.parse(trimmed)?.let { parsed ->
-            val candidates = (listOf(parsed.url) + parsed.alt)
+            val request = PairingRequest(
+                url = parsed.url,
+                token = parsed.token,
+                hub = parsed.hub,
+                fp = parsed.fp,
+                tls = parsed.tls,
+                alt = parsed.alt,
+            )
+            val rawAddresses = runCatching { HubPairingClient.addresses(request) }.getOrNull() ?: return null
+            val candidates = rawAddresses
                 .mapNotNull(::normalizeUrl)
                 .distinct()
             val primary = candidates.firstOrNull() ?: return null
+            val systemOrigins = setOfNotNull(HubPairingClient.systemTrustedOrigin(request))
             return ParsedPairingInput(
                 url = primary,
                 token = parsed.token,
                 hubId = parsed.hub?.takeIf(String::isNotBlank),
                 fingerprint = parsed.fp?.takeIf(String::isNotBlank),
+                tlsPort = parsed.tls,
                 alternates = candidates.drop(1),
+                systemOrigins = systemOrigins,
             )
         }
 

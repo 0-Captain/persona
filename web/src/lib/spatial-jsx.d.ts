@@ -4,8 +4,8 @@ import type { SpatialTapEvent } from "@webspatial/react-sdk";
 
 declare module "react" {
   interface HTMLAttributes<T> {
-    "enable-xr"?: boolean | "";
-    "enable-xr-monitor"?: boolean | "";
+    "enable-xr"?: boolean;
+    "enable-xr-monitor"?: boolean;
     onSpatialTap?: (event: SpatialTapEvent) => void;
   }
 

@@ -282,11 +282,13 @@ private fun ChatBubbleRow(row: TranscriptRow.MessageRow) {
             row.optimisticStatus?.let { status ->
                 val statusRes = when (status) {
                     OptimisticStatus.Processing -> R.string.spacepro_processing
+                    OptimisticStatus.Held -> R.string.spacepro_held
                     OptimisticStatus.Delivered -> R.string.spacepro_delivered
                     OptimisticStatus.Failed -> R.string.spacepro_failed_to_send
                 }
                 val statusColor = when (status) {
                     OptimisticStatus.Processing -> SpatialAccents.AttentionAmber
+                    OptimisticStatus.Held -> SpatialAccents.UnreadBlue
                     OptimisticStatus.Delivered -> PicoTheme.colorScheme.labelTertiary
                     OptimisticStatus.Failed -> SpatialAccents.DangerRed
                 }

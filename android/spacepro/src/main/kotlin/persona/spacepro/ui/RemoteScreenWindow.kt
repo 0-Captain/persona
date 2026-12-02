@@ -10,17 +10,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,17 +33,24 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
-import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TitleBar
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import persona.spacepro.R
 import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 
+private enum class PinPreflightState {
+    Checking,
+    Verified,
+    Failed,
+}
+
 /**
  * Independent floating spatial Remote Screen / VNC WindowContainer (`persona_remote_screen_window`).
- * Surpasses visionOS (which blocks sample-buffer PiP) by rendering live hub-relayed `/screen/<machine>`
- * streams or direct LAN VNC targets in a dedicated Shared Space floating display.
+ * Renders live hub-relayed `/screen/<machine>` streams (with SPKI pin verification before loading `#token=`)
+ * or a clearly scoped offline Demo spatial display preview.
  */
 @Composable
 fun RemoteScreenWindow(
@@ -53,7 +59,12 @@ fun RemoteScreenWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val target = boundMachineId?.let { state.remoteScreenTargets[it] } ?: state.remoteScreenTarget
+    // Keep boundMachineId strict so switching hubs never retargets machine A's window to machine B.
+    val target = if (boundMachineId != null) {
+        state.remoteScreenTargets[boundMachineId]
+    } else {
+        state.remoteScreenTarget
+    }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
     Column(
@@ -93,12 +104,14 @@ fun RemoteScreenWindow(
                                 maxLines = 1,
                             )
                         }
-                        Button(
-                            onClick = { reloadNonce++ },
-                            size = ButtonDefaults.Regular,
-                            modifier = Modifier.spatialHitTarget(),
-                        ) {
-                            Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), style = spatialBodyStyle(), maxLines = 1)
+                        if (!target.demoMode) {
+                            Button(
+                                onClick = { reloadNonce++ },
+                                size = ButtonDefaults.Regular,
+                                modifier = Modifier.spatialHitTarget(),
+                            ) {
+                                Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), style = spatialBodyStyle(), maxLines = 1)
+                            }
                         }
                     }
                 }
@@ -125,27 +138,77 @@ fun RemoteScreenWindow(
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
             if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
-                    RfbProtocol.buildHubScreenUrl(
-                        hubBaseUrl = hubUrl,
-                        machineId = target.machineId,
-                        machineName = target.machineName,
-                        token = bearer,
-                    )
+                val requiresSpkiPreflight = !target.systemTrusted &&
+                    !target.hubFingerprint.isNullOrBlank() &&
+                    hubUrl.startsWith("https://", ignoreCase = true)
+
+                var pinState by remember(hubUrl, target.hubFingerprint, target.systemTrusted, reloadNonce) {
+                    mutableStateOf(if (requiresSpkiPreflight) PinPreflightState.Checking else PinPreflightState.Verified)
                 }
-                HubRemoteScreenWebView(
-                    streamUrl = streamUrl,
-                    viewOnly = target.viewOnly,
-                    hubFingerprint = target.hubFingerprint,
-                    reloadNonce = reloadNonce,
-                    modifier = Modifier.fillMaxSize(),
-                )
+
+                LaunchedEffect(hubUrl, target.hubFingerprint, target.systemTrusted, reloadNonce) {
+                    if (!requiresSpkiPreflight) {
+                        pinState = PinPreflightState.Verified
+                        return@LaunchedEffect
+                    }
+                    pinState = PinPreflightState.Checking
+                    val ok = withContext(Dispatchers.IO) {
+                        RfbProtocol.verifyPinnedHubTls(hubUrl, target.hubFingerprint!!)
+                    }
+                    pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
+                }
+
+                when (pinState) {
+                    PinPreflightState.Checking -> Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                            .background(SpatialAccents.NeutralSurface)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.spacepro_connecting_badge),
+                            style = spatialBodyStyle(),
+                            color = PicoTheme.colorScheme.labelSecondary,
+                        )
+                    }
+
+                    PinPreflightState.Failed -> Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                            .background(SpatialAccents.DangerContainer)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.spacepro_remote_screen_pin_failed),
+                            style = spatialBodyStyle(),
+                            color = SpatialAccents.DangerRed,
+                        )
+                    }
+
+                    PinPreflightState.Verified -> {
+                        val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
+                            RfbProtocol.buildHubScreenUrl(
+                                hubBaseUrl = hubUrl,
+                                machineId = target.machineId,
+                                machineName = target.machineName,
+                                token = bearer,
+                            )
+                        }
+                        HubRemoteScreenWebView(
+                            streamUrl = streamUrl,
+                            viewOnly = target.viewOnly,
+                            hubFingerprint = target.hubFingerprint,
+                            reloadNonce = reloadNonce,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
             } else {
-                DemoRemoteScreenCanvas(
-                    target = target,
-                    onUpdateDirectVnc = { addr -> controller.updateDirectVncAddress(addr, target.machineId) },
-                    onConnectDirectVnc = { reloadNonce++ },
-                )
+                DemoRemoteScreenCanvas(target = target)
             }
         }
     }
@@ -185,6 +248,11 @@ private fun HubRemoteScreenWebView(
                 )
             }
         },
+        onRelease = { webView ->
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.destroy()
+        },
     )
 }
 
@@ -214,11 +282,7 @@ private fun createPinnedHubWebViewClient(
 @Composable
 private fun DemoRemoteScreenCanvas(
     target: RemoteScreenTarget,
-    onUpdateDirectVnc: (String) -> Unit,
-    onConnectDirectVnc: () -> Unit,
 ) {
-    val parsedVnc = remember(target.directVncAddress) { RfbProtocol.parseVncAddress(target.directVncAddress) }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -235,7 +299,7 @@ private fun DemoRemoteScreenCanvas(
                 .clip(RoundedCornerShape(SpatialTokens.CardRadius))
                 .background(SpatialAccents.NeutralSurface)
                 .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Text(
                 text = target.machineName,
@@ -252,49 +316,14 @@ private fun DemoRemoteScreenCanvas(
                 style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
                 color = SpatialAccents.WorkingGreen,
             )
-            if (parsedVnc != null) {
-                Text(
-                    text = "${parsedVnc.host}:${parsedVnc.port}",
-                    style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
-                    color = SpatialAccents.TerminalText,
-                )
-            }
-        }
-
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = stringResource(R.string.spacepro_remote_screen_direct_vnc_label),
+                text = stringResource(
+                    if (target.viewOnly) R.string.spacepro_remote_screen_view_only
+                    else R.string.spacepro_remote_screen_control,
+                ),
                 style = spatialMetaStyle(),
-                color = PicoTheme.colorScheme.labelSecondary,
+                color = SpatialAccents.UnreadBlue,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-            ) {
-                TextField(
-                    value = target.directVncAddress,
-                    onValueChange = onUpdateDirectVnc,
-                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = SpatialTokens.HitMin),
-                    singleLine = true,
-                )
-                Button(
-                    onClick = onConnectDirectVnc,
-                    enabled = parsedVnc != null,
-                    size = ButtonDefaults.Regular,
-                    modifier = Modifier.spatialHitTarget(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PicoTheme.colorScheme.fillPrimary,
-                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
-                    ),
-                ) {
-                    Text(text = stringResource(R.string.spacepro_remote_screen_connect_vnc), style = spatialBodyStyle(), maxLines = 1)
-                }
-            }
         }
     }
 }

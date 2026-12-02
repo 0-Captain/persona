@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -38,6 +39,17 @@ fun DetachedAgentWindow(
         ?: state.selectedAgentSessionKey
         ?: state.agentSessions.firstOrNull()?.key
     val session = targetKey?.let { key -> state.sessions.firstOrNull { it.key == key } }
+
+    DisposableEffect(targetKey) {
+        if (targetKey != null) {
+            controller.attachDetachedAgentWindow(targetKey)
+        }
+        onDispose {
+            if (targetKey != null) {
+                controller.detachAgentWindow(targetKey)
+            }
+        }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         TitleBar(

@@ -40,17 +40,32 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun pairingParserHandlesQrLinksAndRejectsPublicCleartextHttp() {
+    fun pairingParserHandlesQrLinksTlsUpgradeSystemOriginsAndRejectsPublicCleartextHttp() {
         val lanAltHost = listOf(192, 168, 1, 10).joinToString(".")
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
-        val qr = "persona://pair?url=https%3A%2F%2Fhub.example.com&token=tok_demo_123&hub=hub1&fp=sha256:abc&alt=http%3A%2F%2F$lanAltHost%3A18660"
-        val parsed = PairingInputParser.parse(qr)
+        val validPin = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest("test-hub-spki".toByteArray()))
+
+        // HTTP LAN primary + fp + tls port upgrades to HTTPS on the TLS port first via HubPairingClient.addresses.
+        val lanTlsQr = "persona://pair?url=http%3A%2F%2F$lanHost%3A18660&token=tok_demo_123&hub=hub1&fp=$validPin&tls=18661"
+        val parsedLanTls = PairingInputParser.parse(lanTlsQr)
+        assertNotNull(parsedLanTls)
+        assertEquals("https://$lanHost:18661", parsedLanTls!!.url)
+        assertEquals(18661, parsedLanTls.tlsPort)
+        assertEquals(listOf("http://$lanHost:18660"), parsedLanTls.alternates)
+        assertTrue(parsedLanTls.systemOrigins.isEmpty())
+
+        // Reverse-proxied HTTPS hostname + fp + tls port records systemOrigins for public-CA trust.
+        val proxyQr = "persona://pair?url=https%3A%2F%2Fhub.example.com&token=tok_demo_123&hub=hub1&fp=$validPin&tls=18661&alt=http%3A%2F%2F$lanAltHost%3A18660"
+        val parsed = PairingInputParser.parse(proxyQr)
         assertNotNull(parsed)
-        assertEquals("https://hub.example.com", parsed!!.url)
+        assertEquals("https://hub.example.com:18661", parsed!!.url)
         assertEquals("tok_demo_123", parsed.token)
         assertEquals("hub1", parsed.hubId)
-        assertEquals("sha256:abc", parsed.fingerprint)
-        assertEquals(listOf("http://$lanAltHost:18660"), parsed.alternates)
+        assertEquals(validPin, parsed.fingerprint)
+        assertTrue("https://hub.example.com" in parsed.alternates)
+        assertTrue("http://$lanAltHost:18660" in parsed.alternates)
+        assertEquals(setOf("hub.example.com:443"), parsed.systemOrigins)
 
         val lan = PairingInputParser.parse("http://$lanHost:18660", "manual-tok")
         assertNotNull(lan)
@@ -172,7 +187,7 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun liveTerminalEventsUpdateScrollbackSnapshotAndHandleStreamEnd() {
+    fun liveTerminalEventsUpdateScrollbackSnapshotClampBoundsAndHandleStreamEnd() {
         val controller = SpatialAppController()
         val key = SessionKey("mac-1", "sess-live")
         val payload = Base64.getEncoder().encodeToString("$ echo ready\r\nready\r\n".toByteArray())
@@ -181,14 +196,16 @@ class SpaceProCoreLogicTest {
                 machineId = key.machineId,
                 sessionId = key.sessionId,
                 full = true,
-                cols = 88,
-                rows = 26,
+                cols = 999_999,
+                rows = 999_999,
                 data = payload,
             ),
         )
         val liveSnap = controller.state.value.terminalSnapshots[key]
         assertNotNull(liveSnap)
         assertTrue(liveSnap!!.isLive)
+        assertEquals(1000, liveSnap.cols)
+        assertEquals(1000, liveSnap.rows)
         assertTrue(liveSnap.lines.any { it.contains("ready") })
 
         controller.applyTerminalEvent(

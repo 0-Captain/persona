@@ -93,6 +93,8 @@
     <string name="spacepro_remote_screen_control">Interactive control</string>
     <string name="spacepro_remote_screen_reconnect">Reconnect</string>
     <string name="spacepro_remote_screen_demo_note">Floating spatial display preview in demo mode. Pair a hub machine to stream live macOS Screen Sharing or direct VNC.</string>
+    <string name="spacepro_remote_screen_pin_failed">Could not verify the paired hub TLS certificate. Stream blocked to protect credentials.</string>
+    <string name="spacepro_held">Queued for delivery</string>
     <string name="spacepro_remote_screen_direct_vnc_label">Direct VNC host (host:port)</string>
     <string name="spacepro_remote_screen_connect_vnc">Connect VNC</string>
     <string name="spacepro_remote_screen_empty">Select an online computer to open its floating spatial display.</string>

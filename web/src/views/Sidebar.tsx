@@ -13,6 +13,7 @@ import { AgentsAdd } from "./agents/AgentsAdd";
 import { isSidebarAgent } from "../lib/sidebar-agent";
 import { launchDisplayEngine } from "../lib/new-agent";
 import { storedValue, storeValue } from "../lib/compatibility";
+import { SpatialSurface } from "./SpatialSurface";
 // Beautiful UI's Sidebar Nav: workspace row, quick search, sections, one gliding highlight. Persona's main conversation
 // is the first entry (the app opens on the assistant); a new conversation and a new agent are the "+" of their sections (#1239).
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -518,7 +519,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, onMenu: onMainMenu };
   return (
     <InSidebarRoot.Provider value>
-    <aside data-sidebar-root enable-xr="" className="flex h-full w-full flex-col bg-canvas">
+    <SpatialSurface as="aside" data-sidebar-root className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
             Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
@@ -693,7 +694,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       <ShellLive place="sidebar" />
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
       <SidebarUsage />
-    </aside>
+    </SpatialSurface>
     </InSidebarRoot.Provider>
   );
 }

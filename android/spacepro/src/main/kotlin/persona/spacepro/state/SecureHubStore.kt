@@ -13,8 +13,9 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Hardware-backed AndroidKeyStore AES-256-GCM storage for the paired hub bearer token.
- * Non-secret metadata (hubId, address, fingerprint, deviceId) lives beside the encrypted blob in
- * private SharedPreferences; any legacy plaintext `token` key is migrated or dropped on read.
+ * Non-secret metadata (hubId, address, candidates, fingerprint, systemOrigins, deviceId) lives
+ * beside the encrypted blob in private SharedPreferences; any legacy plaintext `token` key is
+ * migrated or dropped on read.
  */
 object SecureHubStore {
     private const val PREFS_NAME = "persona_spacepro_hub"
@@ -26,9 +27,11 @@ object SecureHubStore {
 
     private const val KEY_HUB_ID = "hub_id"
     private const val KEY_ADDRESS = "address"
+    private const val KEY_CANDIDATES = "candidates"
     private const val KEY_TOKEN_ENC = "token_enc"
     private const val KEY_TOKEN_LEGACY = "token"
     private const val KEY_FINGERPRINT = "fingerprint"
+    private const val KEY_SYSTEM_ORIGINS = "system_origins"
     private const val KEY_DEVICE_ID = "device_id"
 
     data class StoredHub(
@@ -37,16 +40,29 @@ object SecureHubStore {
         val token: String,
         val fingerprint: String?,
         val deviceId: String?,
+        val candidates: List<String> = emptyList(),
+        val systemOrigins: Set<String> = emptySet(),
     )
+
+    fun hasStoredHub(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hasId = !prefs.getString(KEY_HUB_ID, null).isNullOrBlank()
+        val hasAddr = !prefs.getString(KEY_ADDRESS, null).isNullOrBlank()
+        val hasToken = !prefs.getString(KEY_TOKEN_ENC, null).isNullOrBlank() ||
+            !prefs.getString(KEY_TOKEN_LEGACY, null).isNullOrBlank()
+        return hasId && hasAddr && hasToken
+    }
 
     fun save(context: Context, hub: StoredHub): Boolean {
         val encrypted = encryptToken(hub.token) ?: return false
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_HUB_ID, hub.hubId)
             .putString(KEY_ADDRESS, hub.address)
+            .putString(KEY_CANDIDATES, hub.candidates.distinct().joinToString("\n"))
             .putString(KEY_TOKEN_ENC, encrypted)
             .remove(KEY_TOKEN_LEGACY)
             .putString(KEY_FINGERPRINT, hub.fingerprint)
+            .putStringSet(KEY_SYSTEM_ORIGINS, hub.systemOrigins.toSet())
             .putString(KEY_DEVICE_ID, hub.deviceId)
             .apply()
         return true
@@ -58,16 +74,26 @@ object SecureHubStore {
         val address = prefs.getString(KEY_ADDRESS, null) ?: return null
         val fingerprint = prefs.getString(KEY_FINGERPRINT, null)
         val deviceId = prefs.getString(KEY_DEVICE_ID, null)
+        val candidates = prefs.getString(KEY_CANDIDATES, null)
+            ?.lineSequence()
+            ?.map(String::trim)
+            ?.filter(String::isNotEmpty)
+            ?.toList()
+            .orEmpty()
+        val systemOrigins = prefs.getStringSet(KEY_SYSTEM_ORIGINS, emptySet())
+            ?.filter(String::isNotBlank)
+            ?.toSet()
+            .orEmpty()
 
         val encrypted = prefs.getString(KEY_TOKEN_ENC, null)
         if (!encrypted.isNullOrBlank()) {
             val token = decryptToken(encrypted) ?: return null
-            return StoredHub(hubId, address, token, fingerprint, deviceId)
+            return StoredHub(hubId, address, token, fingerprint, deviceId, candidates, systemOrigins)
         }
 
         // One-time migration from any legacy plaintext token saved before KeyStore encryption.
         val legacy = prefs.getString(KEY_TOKEN_LEGACY, null) ?: return null
-        val migrated = StoredHub(hubId, address, legacy, fingerprint, deviceId)
+        val migrated = StoredHub(hubId, address, legacy, fingerprint, deviceId, candidates, systemOrigins)
         if (!save(context, migrated)) {
             prefs.edit().remove(KEY_TOKEN_LEGACY).apply()
             return null

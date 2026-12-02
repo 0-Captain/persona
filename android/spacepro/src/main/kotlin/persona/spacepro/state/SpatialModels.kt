@@ -53,6 +53,7 @@ sealed interface WorkspaceMode {
 
 enum class OptimisticStatus {
     Processing,
+    Held,
     Delivered,
     Failed,
 }
@@ -70,9 +71,9 @@ data class RemoteScreenTarget(
     val hubUrl: String? = null,
     val bearerToken: String? = null,
     val hubFingerprint: String? = null,
+    val systemTrusted: Boolean = false,
     val demoMode: Boolean = false,
     val viewOnly: Boolean = true,
-    val directVncAddress: String = "",
 )
 
 data class TerminalSnapshot(

@@ -268,22 +268,22 @@ fun LiveTerminalPanel(
 
         Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
             Button(
-                onClick = { onSendTerminalKeys(sessionKey, listOf("Enter"), "") },
+                onClick = { onSendTerminalKeys(sessionKey, listOf("enter"), "") },
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_enter), style = spatialMetaStyle(), maxLines = 1) }
             Button(
-                onClick = { onSendTerminalKeys(sessionKey, listOf("Tab"), "") },
+                onClick = { onSendTerminalKeys(sessionKey, listOf("tab"), "") },
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_tab), style = spatialMetaStyle(), maxLines = 1) }
             Button(
-                onClick = { onSendTerminalKeys(sessionKey, listOf("Escape"), "") },
+                onClick = { onSendTerminalKeys(sessionKey, listOf("esc"), "") },
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_esc), style = spatialMetaStyle(), maxLines = 1) }
             Button(
-                onClick = { onSendTerminalKeys(sessionKey, listOf("C-c"), "") },
+                onClick = { onSendTerminalKeys(sessionKey, listOf("ctrl+c"), "") },
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_ctrl_c), style = spatialMetaStyle(), maxLines = 1) }
@@ -305,7 +305,7 @@ fun LiveTerminalPanel(
                 onClick = {
                     val trimmed = cmdInput.trim()
                     if (trimmed.isNotEmpty()) {
-                        onSendTerminalKeys(sessionKey, listOf("Enter"), trimmed)
+                        onSendTerminalKeys(sessionKey, listOf("enter"), trimmed)
                         cmdInput = ""
                     }
                 },
@@ -517,14 +517,15 @@ private fun ApprovalCard(
             }
 
             "plan" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                if (!planReviewed) {
+                val hasPlanBody = !interaction.plan.isNullOrBlank()
+                if (hasPlanBody && !planReviewed) {
                     Button(
                         onClick = onMarkPlanRead,
                         size = ButtonDefaults.Regular,
                         modifier = Modifier.spatialHitTarget(),
                     ) { Text(text = stringResource(R.string.spacepro_plan_mark_read), style = spatialBodyStyle(), maxLines = 1) }
                 }
-                // Destructive Reject separated by >= 24 dp from Approve
+                // Destructive Reject separated by >= 24 dp from Approve; ApproveAll stays locked if plan text is missing.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -544,7 +545,7 @@ private fun ApprovalCard(
 
                     Button(
                         onClick = { onResolve(AnswerAction.ApproveAll, AnswerDraft()) },
-                        enabled = planReviewed,
+                        enabled = hasPlanBody && planReviewed,
                         size = ButtonDefaults.Regular,
                         modifier = Modifier.spatialHitTarget(),
                         colors = if (isPrimaryCard) {
