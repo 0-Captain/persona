@@ -254,6 +254,8 @@ export interface InboxConnector {
    *  hub, a connector that sends none), the initial. */
   avatar_url?: string;
   rule_tier?: string;
+  /** The connector's conversation the thread is in (docs/assistant/inbox.md "Channels and scopes"); none unless it names one. */
+  channel?: { id: string; kind: string; name?: string };
 }
 
 // ── one item ─────────────────────────────────────────────
