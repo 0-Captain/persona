@@ -247,6 +247,7 @@ func (f *fakeTasks) SetupTold(setup *modapi.BriefSetup, _ time.Time) {
 }
 
 type fakeTodos struct {
+	modapi.TodoPort
 	open      []modapi.BriefTodoProgress
 	titles    map[string]string
 	followups []modapi.BriefPRFollowup
