@@ -66,7 +66,7 @@ func TestHealthPaths(t *testing.T) {
 	got := n.healthPaths()
 	var dirs []string
 	for _, p := range got {
-		dirs = append(dirs, p.Holds+" "+p.Dir)
+		dirs = append(dirs, p.String())
 	}
 	want := []string{"persona /home/me/.persona", "workspace /work/c", "workspace /work/j", "workspace /work/i",
 		"workspace /work/h", "workspace /work/g", "workspace /work/f", "workspace /work/e", "workspace /work/d",

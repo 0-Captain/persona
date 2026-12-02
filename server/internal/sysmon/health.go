@@ -12,11 +12,18 @@ import (
 // caller decides how often (node/machine_health.go: at most every 30 seconds, inside the sample loop, and at an Agent
 // start). The thresholds are here, as plain functions over readings, so tests need no full disk or fork bomb.
 
-// HealthPath is a directory whose disk matters, and what of the computer's it holds (proto.DiskHolds…).
+// HealthPath is a directory whose disk matters, and what of the computer's it holds (proto.DiskHolds…); DirHolding
+// makes one. The zero HealthPath names no directory and is skipped.
 type HealthPath struct {
-	Dir   string
-	Holds string
+	dir   string
+	holds string
 }
+
+// DirHolding is dir, whose disk holds what holds names (proto.DiskHolds…).
+func DirHolding(dir, holds string) HealthPath { return HealthPath{dir: dir, holds: holds} }
+
+// String is "holds dir", for logs and tests.
+func (p HealthPath) String() string { return p.holds + " " + p.dir }
 
 const (
 	// diskLowBytes: a disk with less free (or less than a tenth of a small disk) is low; Agents' builds and installs
@@ -72,10 +79,10 @@ func (r healthReader) read(paths []HealthPath) []proto.MachineProblem {
 		var disks []diskReading
 		var holds [][]string
 		for _, p := range paths {
-			if p.Dir == "" {
+			if p.dir == "" {
 				continue
 			}
-			d, ok := r.disk(p.Dir)
+			d, ok := r.disk(p.dir)
 			if !ok {
 				continue
 			}
@@ -84,8 +91,8 @@ func (r healthReader) read(paths []HealthPath) []proto.MachineProblem {
 				disks, holds = append(disks, d), append(holds, nil)
 				i = len(disks) - 1
 			}
-			if p.Holds != "" && !slices.Contains(holds[i], p.Holds) {
-				holds[i] = append(holds[i], p.Holds)
+			if p.holds != "" && !slices.Contains(holds[i], p.holds) {
+				holds[i] = append(holds[i], p.holds)
 			}
 		}
 		for i, d := range disks {

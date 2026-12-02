@@ -23,7 +23,7 @@ func TestLiveHealth(t *testing.T) {
 	if f, ok := openFiles(); ok {
 		t.Logf("open files: %d of %d", f.used, f.limit)
 	}
-	for _, p := range Health([]HealthPath{{Dir: os.TempDir(), Holds: proto.DiskHoldsTemp}, {Dir: "/", Holds: proto.DiskHoldsSystem}}) {
+	for _, p := range Health([]HealthPath{DirHolding(os.TempDir(), proto.DiskHoldsTemp), DirHolding("/", proto.DiskHoldsSystem)}) {
 		t.Logf("problem: %+v", p)
 	}
 }

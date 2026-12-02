@@ -72,14 +72,14 @@ func (n *Node) healthPaths() []sysmon.HealthPath {
 // HealthPaths are the directories whose disks a node checks (Node.healthPaths), for home, Persona's runtime directory
 // data and the directories of the latest starts; personad sysmon shows the same.
 func HealthPaths(home, data string, workspaces []string) []sysmon.HealthPath {
-	out := []sysmon.HealthPath{{Dir: data, Holds: proto.DiskHoldsPersona}}
+	out := []sysmon.HealthPath{sysmon.DirHolding(data, proto.DiskHoldsPersona)}
 	for _, w := range workspaces {
-		out = append(out, sysmon.HealthPath{Dir: w, Holds: proto.DiskHoldsWorkspace})
+		out = append(out, sysmon.DirHolding(w, proto.DiskHoldsWorkspace))
 	}
-	out = append(out, sysmon.HealthPath{Dir: home, Holds: proto.DiskHoldsHome},
-		sysmon.HealthPath{Dir: os.TempDir(), Holds: proto.DiskHoldsTemp})
+	out = append(out, sysmon.DirHolding(home, proto.DiskHoldsHome),
+		sysmon.DirHolding(os.TempDir(), proto.DiskHoldsTemp))
 	if runtime.GOOS == "linux" {
-		out = append(out, sysmon.HealthPath{Dir: "/", Holds: proto.DiskHoldsSystem})
+		out = append(out, sysmon.DirHolding("/", proto.DiskHoldsSystem))
 	}
 	return out
 }
