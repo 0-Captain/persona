@@ -238,8 +238,10 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 	var queuedCopy relayMsg
 	if replace {
 		q := b.st.Queue[to]
+		reserved := b.reservedLocked(to)
 		for i := range q {
-			if q[i].Tool == extensionEventTool && q[i].From == msg.From && q[i].Key == msg.Key && (i > 0 || !b.draining[to]) {
+			if q[i].Tool == extensionEventTool && q[i].From == msg.From && q[i].Key == msg.Key && (i > 0 || !b.draining[to]) &&
+				q[i].Merged == "" && !reserved[relayMsgID(to, q[i])] { // one a turn is carrying is not replaced, as the one going in
 				q[i] = msg
 				s.saveRelayBestEffortLocked()
 				queuedCopy = q[i]

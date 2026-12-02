@@ -107,6 +107,14 @@ func ParseInjected(text string) *proto.Injected {
 			return in
 		}
 		return nil
+	case head == extEventBatchHead:
+		if hasSrcMeta && (srcMeta == nil || srcMeta.Kind != proto.SourceExtension) {
+			return nil
+		}
+		if in, ok := parseExtensionEventBatch(text); ok {
+			return in
+		}
+		return nil
 	case strings.HasPrefix(head, "<persona-inbox"):
 		return parseInboxMarker(head, rest)
 	case strings.HasPrefix(head, "<persona-approval-result"):

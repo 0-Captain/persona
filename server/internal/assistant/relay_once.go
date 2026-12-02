@@ -104,6 +104,9 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
 	if approvalResult {
 		want = relayWords(msg.Text)
+		if msg.Merged != "" { // several results in one turn: the body is all of them, as the transcript has it
+			want = strings.TrimSpace(prompts.ApprovalResultBody(relayWords(text)))
+		}
 	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()

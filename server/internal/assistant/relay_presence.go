@@ -269,7 +269,11 @@ func (b *relayBook) pickLocked(to string, lead bool, now time.Time) (i int, wait
 	i = -1
 	stuck := -1
 	q := b.st.Queue[to]
+	reserved := b.reservedLocked(to) // they go in with the batch that carries them (relay_batch.go)
 	for j, m := range q {
+		if len(reserved) > 0 && reserved[relayMsgID(to, m)] {
+			continue
+		}
 		lookAfter, backoff := m.LookAfter.Sub(now), b.msgBackoffLocked(to, m, now)
 		if m.Withdrawn {
 			// No retry is sent: only check whether the original in-flight text landed. Neither its retry time nor its

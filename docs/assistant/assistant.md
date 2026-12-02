@@ -1886,7 +1886,8 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   (a task notice of state `done`; a concern's outcome reaches the conversation this way, since a concern has no message
   of its own), (4) in a direction's lead conversation, the owner's words handed to it (a hand-over,
   `docs/assistant/unified-entry.md` "Across a relay"; in any other conversation one ranks with everything else),
-  (5) everything else. One message goes per turn, as before. A supervision message or task notice that
+  (5) everything else. One message goes per turn, as before, except that queued extension events, or queued approval
+  results, of one conversation go in as one turn ("Several system messages in one turn" below). A supervision message or task notice that
   replaces the one still queued for the same conversation or task keeps the time the first one queued (`queued_at`,
   the time the queue wait of "Availability metrics" below counts from), so merging never restarts its wait; one that
   only then starts to wait on a decision counts its 5 minutes from then (`decision_at`), its queue wait still from when
@@ -1910,6 +1911,35 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   which those messages rank and wait as ordinary ones and no hold applies; a hand-over then stays `queued` until it
   expires, and the one a reply answered stays `delivered`. A message queued before `queued_at` existed counts its 5 minutes from
   its own time (`at`).
+- **Several system messages in one turn (#20894, `server/internal/assistant/relay_batch.go`).** N queued extension
+  events cost N model turns and N owner-visible rounds, so two kinds merge, and only two: the extension events of
+  `assistant.event` and the approval results (`approval-result-<id>`; not a detached approval's one-time continuation,
+  which is rechecked at the last moment). Follow-ups, chat replies, supervision messages, the owner's own answers and
+  everything from other conversations still go one per turn. After `pickLocked` has decided what goes next (rank, the
+  owner's presence, the owner-turn gate, the decision cap, the retry gaps), the drain adds the messages of the same kind
+  in the same conversation that would be allowed to go right behind it: same rank, not held, not in a retry gap, never
+  tried before, queued in order, at most 8 messages (`relayBatchMost`: below the 10 events one extension may have
+  waiting, and few enough that a model still weighs every frame) and 16,000 characters of text (`relayBatchRunes`; the
+  head always goes). The rest wait for the next turn. A higher-ranked message is never pushed behind a batch of a lower
+  rank, and no message waits longer than the number of turns it waited before.
+  - **Identity.** Each member keeps its own queue entry, message source, delivery id and receipt. The head takes
+    snapshots of the others (`relayMsg.Merged`) and a delivery id made from all the members' ids (`relay-b…`); the
+    others stay in the queue, reserved: `pickLocked` passes them over, and a newer event of the same key does not replace
+    one (it waits as an event of its own, as it does behind the one going in). The turn's `message-source` is
+    `extension` with the extensions' names; each event in the text keeps its own heading, severity line and untrusted
+    "Event data" frame (`prompts/assistant/extension_event_batch.md`), and the apps show the turn as one extension hint.
+    Approval results keep their markers one after the other and no source, as one result has none.
+  - **Failure.** A failed, refused-not-for-good or doubtful send leaves the head with its batch and every other member
+    queued, and retries the same turn under the same delivery id on the usual gap: nothing is dropped, no member goes in
+    as a turn of its own, and a try that may have landed is looked for in the transcript as a whole. A refusal for good
+    ends the whole turn once (one push), as it ends a single message; an approval result's refusal keeps all of them
+    queued. Only a success acknowledges: the head and the members leave the queue in one write and each runs its own
+    delivered bookkeeping (the push for a warning or critical event, the report turn for a result). A member that is
+    gone from the queue before the send does not change the turn, which is what was kept with the head. Nothing expires
+    in these two kinds, so there is no other mid-flight withdrawal. A message that has been tried before (its send may
+    have gone in under its own id) is never merged and goes alone.
+  - **Compatibility.** `merged` is an optional field. A version that does not know it drops it on its next save: the
+    head then goes alone and the others after it, as before; nothing is lost.
 - **The owner's whole round comes first (#6394).** On top of the two-minute presence window stands the owner-turn
   gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
   it and every queued message waits for the whole of the round that starts for them, whatever its rank — including a
