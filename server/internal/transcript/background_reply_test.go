@@ -9,7 +9,10 @@ import (
 
 func TestBackgroundPlaceholderFoldsOnPageAndIncrementalWatch(t *testing.T) {
 	for _, tc := range []struct {
-		name, source, answer, wantKind string
+		name     string
+		source   proto.MessageOriginName
+		answer   string
+		wantKind string
 	}{
 		{"supervision placeholder", proto.SourceSupervision, "No response requested.", proto.KindThinking},
 		{"scheduled placeholder", proto.SourcePatrol, " [no content]。 ", proto.KindThinking},

@@ -449,6 +449,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	if err != nil {
 		return nil, err
 	}
+	params[proto.ParamMessageOrigin] = channelOrigin(id, v.Kind, v.Name)
 	return &preparedChannelTurn{Run: run, Send: params}, nil
 }
 

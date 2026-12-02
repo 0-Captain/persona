@@ -41,7 +41,7 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 		}()
 	}
 	if rt.isNew {
-		sess, err := s.Start(ctx, StartParams{Text: text, Images: images, Main: rt.main, Space: t.Space, Origin: OriginChannel, OriginRef: channel.Feishu})
+		sess, err := s.Start(withStartOrigin(ctx, feishuOrigin()), StartParams{Text: text, Images: images, Main: rt.main, Space: t.Space, Origin: OriginChannel, OriginRef: channel.Feishu})
 		if err != nil {
 			return err
 		}
@@ -74,6 +74,7 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 				return err
 			}
 		}
+		p[proto.ParamMessageOrigin] = feishuOrigin()
 		if err := s.sendOnce(ctx, rt.machine, p); err != nil {
 			return err
 		}

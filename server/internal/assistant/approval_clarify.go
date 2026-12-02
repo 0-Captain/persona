@@ -12,6 +12,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -722,6 +723,9 @@ func (s *Service) clarifyAt(ctx context.Context, id, text, clientMsgID string, o
 	if err != nil {
 		return s.finishClarifyAttempt(p, attempt, nil, err)
 	}
+	// Unknown here: the hub consumes the owner's one-time proof as it sends, and the devices manager makes the message
+	// the owner's from that verified submission (devices/message_origin.go), never from anything this manager says.
+	params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginUnknown())
 	var run *channel.Run
 	if origin != nil && origin.Channel == channel.Feishu {
 		// Base is captured before the owner's message, as for every channel run:

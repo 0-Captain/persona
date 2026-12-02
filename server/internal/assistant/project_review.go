@@ -440,7 +440,7 @@ func (s *Service) projectReviewStep(ctx context.Context, now time.Time) (time.Du
 	s.workTold(p.Target.MachineID, p.Target.SessionID)
 	err = s.call(ctx, p.Target.MachineID, DeviceSessionSendOnce, map[string]any{
 		"session_id": p.Target.SessionID, "client_msg_id": projectReviewSendID(delivery.ID, n), "text": text,
-		"message_source": &proto.MessageSource{Kind: "project_review"},
+		"message_source": &proto.MessageSource{Kind: proto.SourceProjectReview},
 	}, nil)
 	if err != nil {
 		return retry("send_unconfirmed")

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -703,6 +704,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The user's attachments, copied to the agent's computer when it is another one: the text ends with them, the
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
+		sendOrigin := msgorigin.OriginAgentSend()
+		if handoff != nil {
+			sendOrigin = msgorigin.OriginTaskHandoff()
+		}
+		params[proto.ParamMessageOrigin] = senderOrigin(sendOrigin, machine)
 		inputID := ""
 		if handoff != nil {
 			inputID = handoff.ID

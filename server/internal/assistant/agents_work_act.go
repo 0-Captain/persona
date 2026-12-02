@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -632,7 +633,11 @@ func (s *Service) sendWorkAnswer(ctx context.Context, ix proto.Interaction, r pr
 	if r.AnsweredBy == proto.AnsweredByAssistant {
 		ctx = devicewire.WithoutOwnerAnswer(ctx)
 	}
+	// The owner's answer on the card, as the hub verified it (devicewire.IsOwnerAnswer, the same mark owner_input is
+	// rebuilt from), is the owner's; a delegated one is a conversation's message to the Agent.
+	params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginAgentSend())
 	if devicewire.IsOwnerAnswer(ctx) {
+		params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginOwnerDevice())
 		// Go directly to Devices: manager-generated context must not be promoted
 		// into the owner's own input alongside the answer they actually gave.
 		return s.nodeCall(ctx, ix.MachineID, DeviceSessionSend, params, nil)
@@ -652,8 +657,8 @@ func sessionNotFound(err error) bool {
 }
 
 // sendToSession sends text to sid as the manager (the next working is its doing, not the user's).
-func (s *Service) sendToSession(ctx context.Context, machine, sid, text string) error {
-	return s.sendWorkText(ctx, machine, sid, text, false)
+func (s *Service) sendToSession(ctx context.Context, machine, sid, text string, origin msgorigin.Origin) error {
+	return s.sendWorkText(ctx, machine, sid, text, false, origin)
 }
 
 // autoContinueSource distinguishes a hub-generated recovery message from the
@@ -670,14 +675,14 @@ func (s *Service) workSendWait(machine, sid string) time.Duration {
 }
 
 // sendWorkText resolves a model only for a quota continuation; ordinary manager messages retain their send path.
-func (s *Service) sendWorkText(ctx context.Context, machine, sid, text string, quotaContinuation bool) error {
+func (s *Service) sendWorkText(ctx context.Context, machine, sid, text string, quotaContinuation bool, origin msgorigin.Origin) error {
 	s.work.mu.Lock()
 	s.work.init()
 	s.work.sent[[2]string{machine, sid}] = time.Now()
 	s.work.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.workSendWait(machine, sid))
 	defer cancel()
-	params := map[string]any{"session_id": sid, "text": text}
+	params := map[string]any{"session_id": sid, "text": text, proto.ParamMessageOrigin: originParam(origin)}
 	if quotaContinuation {
 		params["message_source"] = autoContinueSource()
 		if err := s.protectedContinuationModel(ctx, machine, sid, params); err != nil {

@@ -10,6 +10,7 @@ import (
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -215,6 +216,7 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 	if dest.Method == "session" {
 		err := s.call(ctx, dest.Machine, DeviceSessionSend, map[string]any{
 			"session_id": dest.Session, "text": text, "client_msg_id": work.Key,
+			proto.ParamMessageOrigin: originParam(msgorigin.OriginInboxWake()),
 		}, nil)
 		if err != nil && writeDelivered(err) == "none" {
 			// A definite refusal permits a fallback within the same owning task.

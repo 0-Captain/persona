@@ -1142,7 +1142,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
-		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
+		"once_id": onceID, proto.ParamMessageOrigin: relayOrigin(msg)} // every try of it under one id: the node sends it once (relay_once.go)
 	if msg.Interject {
 		params["interject_background"] = true
 	}
@@ -2132,7 +2132,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), Space: space, Origin: OriginSpawned, OriginRef: self,
+	c, err := s.startSignedIn(withStartOrigin(sctx, relayOrigin(msg)), StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), Space: space, Origin: OriginSpawned, OriginRef: self,
 		Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
 	if err != nil {
 		return "", err

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -1367,7 +1368,8 @@ func (s *Service) activateDeferredTaskStart(ctx context.Context, t *PlanTask, mi
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartTimeout)
 	defer cancel()
-	params := map[string]any{"session_id": sid, "text": d.text, "client_msg_id": d.clientMsgID}
+	params := map[string]any{"session_id": sid, "text": d.text, "client_msg_id": d.clientMsgID,
+		proto.ParamMessageOrigin: originParam(msgorigin.OriginTaskHandoff())}
 	if d.permissionMode != "" {
 		params["permission_mode"] = d.permissionMode
 	}
@@ -2189,7 +2191,8 @@ func (s *Service) continueTask(ctx context.Context, cur Todo) (json.RawMessage, 
 		}
 		return s.todoView(ctx, cur.ID)
 	}
-	if err := s.call(ctx, cut.MachineID, DeviceSessionSend, map[string]any{"session_id": cut.SessionID, "text": continueText}, nil); err != nil {
+	if err := s.call(ctx, cut.MachineID, DeviceSessionSend, map[string]any{"session_id": cut.SessionID, "text": continueText,
+		proto.ParamMessageOrigin: originParam(msgorigin.OriginTaskHandoff())}, nil); err != nil {
 		release()
 		return nil, err
 	}

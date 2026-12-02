@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -172,6 +173,8 @@ func (s *Service) moveAgent(ctx context.Context, am Device, c proto.Session, t s
 		params["apply_switch"], params["switch_now"] = true, true
 		if source != nil {
 			params["message_source"] = source
+		} else {
+			params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginAgentSend())
 		}
 		err = s.call(wctx, am.ID, DeviceSessionSend, params, nil)
 	}

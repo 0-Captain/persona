@@ -70,12 +70,12 @@ func backgroundRoundKind(text string, source *proto.MessageSource) string {
 	}
 	switch source.Kind {
 	case proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol:
-		return source.Kind
+		return string(source.Kind)
 	case proto.SourceFollowup:
 		if prompts.ContinuesOwnWork(prompts.ParseInjected(text)) {
 			return ""
 		}
-		return source.Kind
+		return string(source.Kind)
 	}
 	return ""
 }

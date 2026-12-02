@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -675,7 +676,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 		// In particular, never reuse a prompt built under an older read profile after KB/device preparation.
 		return "", "", errInboxStartAuthorization
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: purposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
+	sess, err := s.Start(withStartOrigin(ctx, originParam(msgorigin.OriginInboxWake())), StartParams{Text: prompt, Purpose: purposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
 		OriginRef: it.ID})
 	if err != nil {
 		return "", "", err

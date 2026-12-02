@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -170,7 +171,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	note, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", then) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err == nil {
-		err = s.call(sctx, am.ID, DeviceSessionSend, sendParams(c.SessionID, then, false), &sent)
+		params := sendParams(c.SessionID, then, false)
+		params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginAgentSend())
+		err = s.call(sctx, am.ID, DeviceSessionSend, params, &sent)
 	}
 	note.sent(sctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
 	if err != nil {
@@ -312,7 +315,8 @@ func (s *Service) toolAgentSupervise(ctx context.Context, self string, args json
 	if a.Role == roleLeader {
 		entry := s.adoptedTaskEntry(ctx, am.ID, c)
 		note := strings.Join([]string{prompts.RenderTaskHandoff(entry), prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()})}, "\n\n")
-		params := map[string]any{"session_id": c.SessionID, "text": note, "client_msg_id": "leader-note:" + todo.ID}
+		params := map[string]any{"session_id": c.SessionID, "text": note, "client_msg_id": "leader-note:" + todo.ID,
+			proto.ParamMessageOrigin: originParam(msgorigin.OriginTaskHandoff())}
 		if err := s.call(ctx, am.ID, DeviceSessionSendOnce, params, nil); err != nil {
 			return "", fmt.Errorf("task %s has its leader, but delivery of the leader instructions was not confirmed: %w. Retry agent_supervise with the same role", todo.ID, err)
 		}

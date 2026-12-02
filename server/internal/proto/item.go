@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Item kinds.
@@ -524,10 +525,15 @@ type TaskResultTurnID string
 
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
+//
+// It is what the model reads (prompts.MessageSourceText renders it into the input's text), so its fields never change
+// without the prompt goldens; where a delivery came from, for policy, is MessageOrigin, which no prompt shows.
 type MessageSource struct {
-	Kind           string `json:"kind"`
-	ConversationID string `json:"conversation_id,omitempty"`
-	Title          string `json:"title,omitempty"`
+	// Kind is one of the Source* names. Readers map it to the closed origin through msgorigin/msgoriginadapt
+	// (FromSource): a name they do not know, or an owner's, is unknown (#21045).
+	Kind           MessageOriginName `json:"kind"`
+	ConversationID string            `json:"conversation_id,omitempty"`
+	Title          string            `json:"title,omitempty"`
 	// Push is a scheduled input's delivery mode, persisted with the input so a queued user message cannot change it.
 	// "asked" suppresses that run's normal completion; absent keeps the existing every-answer behavior.
 	Push string `json:"push,omitempty"`
@@ -540,6 +546,17 @@ type MessageSource struct {
 const (
 	SegmentOnceIDPrefix = "segment-once:" // Manager-assigned client message IDs for logical once-only delivery.
 	A2ADeliveryPrefix   = "persona-a2a-"  // Manager-assigned client message IDs for A2A deliveries.
+)
+
+// MessageOriginName is the wire name of where a message delivered into a session came from: MessageSource.Kind and
+// MessageOrigin.Origin. The set is closed (server/internal/msgorigin); a reader maps a name through
+// msgorigin/msgoriginadapt, and a name it does not know decodes to OriginUnknown, never to a guess (#21045).
+type MessageOriginName string
+
+// The names MessageSource.Kind has carried since before #21045. Each is also an origin. They stay untyped string
+// constants, as they were: a value compared or stored through an interface (an event's map, a decoded param) keeps
+// its string type, so no existing comparison changes meaning.
+const (
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
@@ -558,14 +575,90 @@ const (
 	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
 	// by Persona, never the owner's words.
 	SourceWeeklyReview = "weekly_review"
+	// SourceProjectReview is a project review's request to an Agent (assistant/project_review.go).
+	SourceProjectReview = "project_review"
+	// SourceTaskNotice is a node's own task notice (node.go), the name of InjectedTaskNotice.
+	SourceTaskNotice = InjectedTaskNotice
 )
+
+// The origins #21045 added: deliveries that carried no MessageSource. They travel only in MessageOrigin, never in
+// MessageSource.Kind, so what the model reads stays as it was.
+const (
+	// OriginUnknown: nothing says where the message came from (a name a reader does not know decodes to it too).
+	OriginUnknown MessageOriginName = "unknown"
+	// OriginOwnerDevice: the owner typed it on one of their own full devices. Stamped only from the hub's verified
+	// client operation (SendParams.Human, devicewire.Submission human_input); a node or an extension that claims it is
+	// read as unknown.
+	OriginOwnerDevice MessageOriginName = "owner_device"
+	// OriginOwnerVoice: the owner said it in a voice conversation on their own device; verified as OriginOwnerDevice.
+	OriginOwnerVoice MessageOriginName = "owner_voice"
+	// OriginChannel: a chat app's message through a channel (Feishu, a channel plugin); MessageOrigin.Channel names it.
+	OriginChannel MessageOriginName = "channel"
+	// OriginA2A: another session's (or an outside client's) A2A message.
+	OriginA2A MessageOriginName = "a2a"
+	// OriginAgentSend: a conversation's agent_send to an Agent.
+	OriginAgentSend MessageOriginName = "agent_send"
+	// OriginConversationRelay: another conversation's conversation_send or conversation_new.
+	OriginConversationRelay MessageOriginName = "conversation_relay"
+	// OriginTaskHandoff: a to-do or a task handed to an Agent, or a task's continuation.
+	OriginTaskHandoff MessageOriginName = "task_handoff"
+	// OriginInboxWake: an Inbox item that woke or reached a session.
+	OriginInboxWake MessageOriginName = "inbox_wake"
+	// OriginPREvent: a pull request's event (checks, review, merge) routed to the session that owns it.
+	OriginPREvent MessageOriginName = "pr_event"
+	// OriginExtensionEvent: an event an extension reported, delivered as a relay.
+	OriginExtensionEvent MessageOriginName = "extension_event"
+	// OriginAgentsAPI: a send through the sessions API (POST /api/v1/sessions/{mid}/{sid}/messages) by a caller that
+	// is not a person's own full device: an extension, a computer link or a token.
+	OriginAgentsAPI MessageOriginName = "agents_api"
+)
+
+// MessageOrigin is where one delivery into a session came from, with its provenance (#21045): the send param
+// "message_origin" of assistant.send, session.send, session.send_once and the A2A deliveries. It is additive and only
+// informative: nothing routes, authorizes or renders by it yet, and a node that does not know it ignores it. Origin is
+// never one of the owner's unless the manager stamped it from the hub's verified client operation.
+type MessageOrigin struct {
+	Origin MessageOriginName `json:"origin"`
+	// Manager is the manager that stamped it ("assistant", "devices").
+	Manager string `json:"manager,omitempty"`
+	// MachineID is the machine the sender runs on, when the sender is a session (agent_send, A2A, a relay).
+	MachineID wireids.MachineID `json:"machine_id,omitempty"`
+	// Channel is the channel a channel message came through.
+	Channel *MessageChannel `json:"channel,omitempty"`
+	// ReplyTo is the message or request this one answers (an A2A task, a relayed owner request), when it names one.
+	ReplyTo string `json:"reply_to,omitempty"`
+	// ChainID ties the messages of one exchange together (an A2A context, a relay's first conversation).
+	ChainID MessageChainID `json:"chain_id,omitempty"`
+	// Hop is a relay's hop in its chain (conversation_send), 0 when it is none.
+	Hop int `json:"hop,omitempty"`
+}
+
+// MessageChannel is the channel a message came through: its id ("feishu", a plugin channel's id), kind (channel.Kind:
+// im, voice, mention, app) and name.
+type MessageChannel struct {
+	ID   MessageChannelID   `json:"id"`
+	Kind MessageChannelKind `json:"kind,omitempty"`
+	Name string             `json:"name,omitempty"`
+}
+
+// MessageChannelID is a channel's id (channel.Item.ID).
+type MessageChannelID string
+
+// MessageChannelKind is a channel's kind (channel.Kind).
+type MessageChannelKind string
+
+// MessageChainID ties the messages of one exchange together.
+type MessageChainID string
+
+// ParamMessageOrigin is the send param that carries a MessageOrigin.
+const ParamMessageOrigin = "message_origin"
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.
 func SourceFromInjected(in *Injected) *MessageSource {
 	if in == nil {
 		return nil
 	}
-	kind := ""
+	var kind MessageOriginName
 	switch {
 	case in.Kind == InjectedFollowup && (in.State == "daily" || in.State == "interval"):
 		kind = SourcePatrol

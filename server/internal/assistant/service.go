@@ -879,7 +879,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			if id, _ := p["session_id"].(string); source != nil && method == DeviceAssistantSend {
 				// What the round it starts is spent on (availability.go). Only a source the sender named: a relay
 				// without one is noted by deliverRelay, and one read off the text below is not what started it.
-				s.availInput(device, id, source.Kind, time.Now())
+				s.availInput(device, id, string(source.Kind), time.Now())
 			}
 			if source == nil {
 				source = prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
@@ -890,6 +890,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				p["text"] = prompts.MessageSourceText(text, source)
 			}
 		}
+	}
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
+		putMessageOrigin(p) // where the delivery came from (message_origin.go): informative only, never in the text
 	}
 	if p, ok := params.(map[string]any); ok && sessionSend {
 		if id, _ := p["session_id"].(string); id != "" {

@@ -34,7 +34,7 @@ func (s *Service) StartHandoffGuest(ctx context.Context, handoff, text, launcher
 	if err := s.guestSetHandoff(ctx, machine, id, handoff, names); err != nil {
 		return "", "", err
 	}
-	sess, err := s.Start(ctx, StartParams{Text: text, Launcher: launcher, GuestTools: names, GuestHandoff: handoff,
+	sess, err := s.Start(withStartOrigin(ctx, feishuOrigin()), StartParams{Text: text, Launcher: launcher, GuestTools: names, GuestHandoff: handoff,
 		NewSessionID: id, Origin: OriginChannel, OriginRef: channel.Feishu})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id) // a start that never ran leaves no guest behind

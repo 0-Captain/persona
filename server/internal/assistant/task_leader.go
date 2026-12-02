@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -679,6 +680,7 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 		return err
 	}
 	params := sendParams(lead.SessionID, text, false)
+	params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginSupervision())
 	var reply todoNodeReceipt
 	if id != "" {
 		params["client_msg_id"] = id

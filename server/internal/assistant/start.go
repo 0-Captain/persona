@@ -565,6 +565,7 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 	if main && p.Space == "" && p.GuestTools == nil {
 		ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
 	}
+	putStartOrigin(ctx, params) // what its first message is (message_origin.go)
 	err = s.call(ctx, machine, DeviceAssistantSend, params, &res)
 	if fromSetting && (nodeOutdated(err) || profileRefused(err)) {
 		// A node too old to be told a profile starts it where it always has; a launcher running another agent than
@@ -1351,7 +1352,9 @@ func (s *Service) startRoutes() {
 		}
 		// The main conversation is the assistant's, on its machine.
 		ctx, note := withLauncherNote(ctx)
-		sess, err := s.Start(ctx, StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, PermissionMode: in.PermissionMode,
+		// Where its first message comes from: the owner's, only when the hub vouches a person's full device started it.
+		startOrigin := ownerOrigin(assistantwire.HumanStartOf(r.Context()), "")
+		sess, err := s.Start(withStartOrigin(ctx, startOrigin), StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, PermissionMode: in.PermissionMode,
 			Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
 			OpenedBy: requestOpener(r), GuestTools: guestTools,
 			Human:          own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context())),
@@ -1500,6 +1503,11 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
 	delete(p.Params, "source") // app input cannot claim an automated author
 	delete(p.Params, "message_source")
+	for k := range p.Params {
+		if strings.EqualFold(k, proto.ParamMessageOrigin) {
+			delete(p.Params, k) // nor any origin: this manager says where it came from (message_origin.go)
+		}
+	}
 	approvalTarget, _ := p.Params["approval_reply_to"].(string)
 	delete(p.Params, "approval_reply_to") // approval metadata is never model input, including on a failed send
 	approvalCreatedAt, _ := p.Params["approval_reply_created_at"].(string)
@@ -1555,6 +1563,10 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	}
 	if err == nil && said {
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
+	}
+	if err == nil && p.Human {
+		// The owner's own, on the hub's word (SendParams.Human): the only owner origin this manager stamps.
+		params[proto.ParamMessageOrigin] = ownerOrigin(true, id)
 	}
 	if err == nil && said && owner {
 		if err := s.releasePushes(ctx, p.SessionID); err != nil {

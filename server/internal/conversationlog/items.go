@@ -84,7 +84,7 @@ func Bound(it proto.Item) (Item, error) {
 		FullSize: max(it.FullSize, len(it.Text))}
 	row.Item.From = prefix(it.From, 512)
 	if it.Source != nil {
-		row.Item.Source = &proto.MessageSource{Kind: prefix(it.Source.Kind, 64),
+		row.Item.Source = &proto.MessageSource{Kind: proto.MessageOriginName(prefix(string(it.Source.Kind), 64)),
 			ConversationID: prefix(it.Source.ConversationID, 512), Title: prefix(it.Source.Title, 512)}
 	}
 	if it.Injected != nil {

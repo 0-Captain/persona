@@ -14,7 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Hand to AI with write-back (docs/assistant/inbox.md "Item actions", #1194): the user hands an item to Persona's main
@@ -284,6 +286,7 @@ func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op str
 	if err != nil {
 		return err
 	}
+	params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginInboxWake())
 	return s.sendOnce(ctx, to.MachineID, params)
 }
 
@@ -463,6 +466,7 @@ func (s *Service) tellHandoff(ctx context.Context, id, title string, to SessionR
 		params, err := s.sendParams(cctx, SendParams{MachineID: to.MachineID, SessionID: to.SessionID,
 			Params: map[string]any{"session_id": to.SessionID, "text": text}})
 		if err == nil {
+			params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginInboxWake())
 			err = s.call(cctx, to.MachineID, DeviceSessionSend, params, nil)
 		}
 		if err != nil {

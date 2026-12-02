@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -94,7 +95,7 @@ func TestProtectedOrdinaryManagerSendKeepsExistingParams(t *testing.T) {
 	if !s.protectedModelConversation(context.Background(), "server", "s1") {
 		t.Fatal("fixture is not the protected main conversation")
 	}
-	if err := s.sendToSession(context.Background(), "server", "s1", "ordinary manager message"); err != nil {
+	if err := s.sendToSession(context.Background(), "server", "s1", "ordinary manager message", msgorigin.OriginUnknown()); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()

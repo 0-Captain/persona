@@ -9,6 +9,7 @@ import (
 
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -162,6 +163,7 @@ func (d recoveryDelivery) ResumeRecovery(ctx context.Context, rec db.TodoRecover
 func (d recoveryDelivery) send(ctx context.Context, t Todo, rec db.TodoRecoveryState, session proto.Session, prompt string) error {
 	params := sendParams(rec.SessionID, prompt, false)
 	params["client_msg_id"] = rec.OperationID
+	params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginTaskHandoff()) // the supervised task, taken up again
 	if stoppedAgent(session) {
 		device, ok := d.s.device(ctx, rec.MachineID)
 		if !ok || !device.Reachable {

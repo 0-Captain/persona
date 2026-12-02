@@ -752,6 +752,11 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (north_star.go)
 			return nil, err
 		}
+		if _, named := params[proto.ParamMessageOrigin]; !named {
+			// Not a person's full device (SendParams.Human): an extension, a computer link or a token through the
+			// sessions API (message_origin.go).
+			params[proto.ParamMessageOrigin] = ownerOrigin(false, "")
+		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
 			s.notesOwnerRefused(ctx, carry) // an approval is not a model turn or a conversation message
 			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)

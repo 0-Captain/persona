@@ -960,6 +960,17 @@ In the assistant's composer (web, and the iPhone/iPad shell composer's `Composer
 
 A reply that names a picture by address (Markdown `![alt](https://…)`, often what an Agent found on the web) is drawn by the apps from the manager, not from the picture's host: `GET /api/v1/remote-image` (`assistant/remote_image.go` over `server/internal/remoteimage`, feature `remote_images`) fetches it from the open internet only, checks and scales it, and keeps it in `cache/remote-images/` (a cache, at most 512 MiB). The host sees the manager's address and never a device's, and the apps get the size they draw. Limits, refusals and the answer are in `docs/protocol/protocol.md` ("Remote images (#9473)"). The user's own Agents' and assistant's replies load at once; content other people wrote (Inbox, mail, Lark, channels) keeps a tap in the apps, since its pictures may be tracking pixels.
 
+## Message origin
+
+Every delivery into a session carries `message_origin` (#21045, `docs/protocol/protocol.md` "Message origin"): where it
+came from (the owner, a channel, A2A, `agent_send`, a relay, a task hand-off, an Inbox wake, a PR event, an extension,
+the sessions API), with its provenance. The site that builds a delivery names it (`server/internal/assistant/message_origin.go`);
+`Service.call` settles it on every send, keeping only this manager's own stamp, reading any other claim as a peer's (never
+the owner's) and falling back to the message source's kind. Only the hub's verified client operation makes a message
+the owner's. Nothing routes, authorizes or renders by the origin yet, and the text the model reads is unchanged.
+`TestDeliveryOriginRatchet` counts the delivery sites that name no origin, and its baseline only goes down;
+`conversationOriginOf` maps each origin to the conversation origin (`origins.go`) it would give a conversation.
+
 ## Pitfalls
 
 - Models call ask_user **in parallel** with other tools (measured: ask_user and schedule_followup in the same millisecond), so ask_user can't be the sole "confirm before acting" gate;

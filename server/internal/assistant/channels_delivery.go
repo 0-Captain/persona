@@ -352,7 +352,7 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 		if start.ID != "" {
 			ctx = context.WithValue(ctx, channelStartKey{}, channelStartAttempt{machine: run.MachineID, epoch: start.Epoch, id: start.ID})
 		}
-		sess, err := s.Start(ctx, StartParams{Text: start.Text, Images: start.Images, Main: start.Main, MachineID: run.MachineID,
+		sess, err := s.Start(withStartOrigin(ctx, channelOrigin(binding.channel, "", "")), StartParams{Text: start.Text, Images: start.Images, Main: start.Main, MachineID: run.MachineID,
 			Origin: OriginChannel, OriginRef: binding.channel, Public: start.Public})
 		if err != nil {
 			if start.Epoch != "" && startResultUnknown(err) && time.Since(run.Started) < channel.QueuedMost {

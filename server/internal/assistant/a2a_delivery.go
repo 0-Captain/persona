@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -427,6 +428,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	text := a2aPrompt(t, e, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
 	params := map[string]any{
 		"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
+		proto.ParamMessageOrigin: a2aOrigin(t, from),
 	}
 	if resume {
 		if sess.Capabilities.A2AWakeOnSend {
@@ -492,6 +494,14 @@ func (s *Service) a2aSendNode(ctx context.Context, st a2aStore, taskID string, s
 	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	return s.a2aReceipt(keep, st, taskID, seq, receipt, reason)
+}
+
+// a2aOrigin is the message_origin of an A2A delivery of task t from from: its sender's machine, the task it belongs to
+// and the task's context, which ties its messages together.
+func a2aOrigin(t *a2aTask, from a2aRef) proto.MessageOrigin {
+	m := senderOrigin(msgorigin.OriginA2A(), from.Machine)
+	m.ReplyTo, m.ChainID = t.ID, proto.MessageChainID(t.Context)
+	return m
 }
 
 func a2aMessageSource(from a2aRef) *proto.MessageSource {
@@ -642,7 +652,7 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 	lang := string(s.lang(ctx))
 	request := map[string]any{"cwd": t.Launch.CWD, "launcher": t.Launch.Launcher, "session_id": sid,
 		"client_msg_id":  a2aDeliveryID(taskID, 1),
-		"message_source": a2aMessageSource(from), "permission_mode": permMode}
+		"message_source": a2aMessageSource(from), "permission_mode": permMode, proto.ParamMessageOrigin: a2aOrigin(t, from)}
 	t.Launch.Run.lay(request) // a tier's launcher, model, effort and speed; never its permission mode (agent_presets.go)
 	go func() {
 		ctx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)

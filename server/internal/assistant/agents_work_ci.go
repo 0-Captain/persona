@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -544,7 +545,8 @@ func (s *Service) deliverCI(ctx context.Context, e db.SessionWork, now time.Time
 	s.work.sent[key] = time.Now()
 	s.work.mu.Unlock()
 	sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err = s.call(sendCtx, e.MachineID, DeviceSessionSendOnce, map[string]any{"session_id": e.SessionID, "text": e.Work.CI.Message, "client_msg_id": id}, nil)
+	err = s.call(sendCtx, e.MachineID, DeviceSessionSendOnce, map[string]any{"session_id": e.SessionID, "text": e.Work.CI.Message, "client_msg_id": id,
+		proto.ParamMessageOrigin: originParam(msgorigin.OriginPREvent())}, nil)
 	cancel()
 	s.work.mu.Lock()
 	current = s.work.entries[key]

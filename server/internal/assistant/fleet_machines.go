@@ -68,6 +68,9 @@ func (s *Service) nodeCall(ctx context.Context, machine, method string, params, 
 	if s.devs == nil {
 		return ErrNoDevice
 	}
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || method == DeviceSessionSend || method == DeviceSessionSendOnce) {
+		putMessageOrigin(p) // as Service.call does (message_origin.go)
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err

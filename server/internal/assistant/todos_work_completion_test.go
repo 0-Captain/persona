@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -164,7 +165,7 @@ func TestCompletedTodoManualTurnPreservesReopeningRules(t *testing.T) {
 			putTodo(s, Todo{ID: "todo_done", Title: "Run tests", Origin: "conversation", PlanID: "plan_1", DoneAt: &done, DoneBy: doneBy,
 				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			f.setSessions("box", stopped("s1", "Finished."))
-			if err := s.sendToSession(ctx, "box", "s1", "Check one more case."); err != nil {
+			if err := s.sendToSession(ctx, "box", "s1", "Check one more case.", msgorigin.OriginUnknown()); err != nil {
 				t.Fatal(err)
 			}
 			s.taskWorking(ctx, "box", "s1", startRow{})

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -1337,9 +1338,10 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	params := map[string]any{
-		"session_id":    c.SessionID,
-		"text":          envelope,
-		"client_msg_id": clientMsgID,
+		"session_id":             c.SessionID,
+		"text":                   envelope,
+		"client_msg_id":          clientMsgID,
+		proto.ParamMessageOrigin: originParam(msgorigin.OriginInboxWake()),
 	}
 	if err := s.call(sctx, c.MachineID, DeviceSessionSend, params, nil); err != nil {
 		if sendUnknown(err) {
@@ -1440,9 +1442,10 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, t Todo, canoni
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	params := map[string]any{
-		"session_id":    matched.SessionID,
-		"text":          envelope,
-		"client_msg_id": clientMsgID,
+		"session_id":             matched.SessionID,
+		"text":                   envelope,
+		"client_msg_id":          clientMsgID,
+		proto.ParamMessageOrigin: originParam(msgorigin.OriginInboxWake()),
 	}
 	if err := s.call(sctx, matched.MachineID, DeviceSessionSend, params, nil); err != nil {
 		return stayUncertain(err.Error())

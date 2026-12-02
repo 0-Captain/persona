@@ -247,6 +247,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		params["session_id"] = task.TargetSession
 		params["client_msg_id"] = a2aDeliveryID(task.ID, 1)
 		params["message_source"] = a2aMessageSource(source)
+		params[proto.ParamMessageOrigin] = a2aOrigin(task, source)
 	}
 	note := ""
 	if branch := launch.Branch; branch != "" {

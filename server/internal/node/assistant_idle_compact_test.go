@@ -247,7 +247,7 @@ func TestFailedIdleCompactionRetriesOnceOnALaterDelivery(t *testing.T) {
 // policy helper: removing the send hook makes it fail waiting for /compact.
 func TestIdleCompactionBeforeUnattendedDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		kind   string
+		kind   proto.MessageOriginName
 		policy assistantwire.IdleCompaction
 	}{
 		{proto.SourceSupervision, idleCompactPolicy},
@@ -256,7 +256,7 @@ func TestIdleCompactionBeforeUnattendedDelivery(t *testing.T) {
 		{proto.SourceConversation, idleCompactPolicy},
 		{"custom limits", assistantwire.IdleCompaction{Enabled: true, IdleMinutes: 5, ContextTokens: 25000}},
 	} {
-		t.Run(tc.kind, func(t *testing.T) {
+		t.Run(string(tc.kind), func(t *testing.T) {
 			n, p, sink := idleCompactFixture(t)
 			p.context = tc.policy.ContextTokens
 			n.state.update(p.id, func(st *sessionState) bool {

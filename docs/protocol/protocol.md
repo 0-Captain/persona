@@ -7469,6 +7469,44 @@ The original content follows the block. JSON is HTML-escaped when written so a t
 
 For compatibility, prefer explicit `source`, then persisted source context, then existing `injected`: `followup.daily|interval` maps to `patrol`, other followup states to `followup`, and `system.supervise` to `supervision`. `from` still names a native peer and is not converted into a conversation id. With no metadata, only the complete canonical relay context (`assistant/relay.md`, matching sender and reply ids, recognized relay tool and numeric hop limits) supplies a conversation id/title; an emoji, title, or ordinary user sentence never does. Existing generated task templates remain the narrow fallback for old transcripts. A message with `client_msg_id` is never text-inferred. New user starts and app sends protect pasted source blocks or complete templates with an outer `message-source` block containing `{"author":"user"}`; this internal sentinel produces no source and prevents nested metadata or legacy recognition, even before the echo id arrives. Explicit source fields supplied by app input are removed.
 
+#### Message origin (#21045)
+
+`source.kind` is one closed set of origins on the server (`server/internal/msgorigin`, read through
+`msgorigin/msgoriginadapt`): the kinds above, plus `side_conversation`, `weekly_review`, `project_review` and `task_notice`,
+which servers already sent. A kind a reader does not know is `unknown`, never a guess, and the wire names are unchanged.
+
+Every `assistant.send`, `session.send`, `session.send_once` and A2A delivery (`session.a2a.send`, `session.a2a.wake`) a
+manager makes also carries `message_origin`: where it came from, for policy, never rendered into the text the model reads
+(the source block above is unchanged, and so are routing and authorization). It is additive and informative only:
+
+```json
+"message_origin":{"origin":"a2a","manager":"assistant","machine_id":"<sender's machine>","channel":{"id":"feishu","kind":"im","name":"…"},"reply_to":"<task id>","chain_id":"<context id>","hop":1}
+```
+
+| `origin` | Meaning |
+| --- | --- |
+| the `source.kind` names | As above: a delivery that names no other origin takes its source's kind |
+| `owner_device` | The owner typed it on one of their own full devices |
+| `owner_voice` | The owner said it in a voice conversation (its `client_msg_id` carries the `voice` mark) |
+| `channel` | A chat app's message through a channel; `channel` names it |
+| `a2a` | Another session's, or an outside client's, A2A message; `reply_to` is the task, `chain_id` its context |
+| `agent_send` | A conversation's `agent_send` (or a delegated card answer) to an Agent |
+| `conversation_relay` | Another conversation's `conversation_send` or `conversation_new`; `hop` is its hop |
+| `task_handoff` | A to-do or a task handed to an Agent, a leader's note, a task's continuation or recovery |
+| `inbox_wake` | An Inbox item that woke or reached a session |
+| `pr_event` | A pull request's event or its checks, routed to the session that owns it |
+| `extension_event` | An event an extension reported, delivered as a relay |
+| `agents_api` | `POST /api/v1/sessions/{mid}/{sid}/messages` (or a new assistant conversation) from a caller that is not a person's full device: an extension, a computer link, a token |
+| `unknown` | Nothing says, or a name the reader does not know |
+
+`owner_device` and `owner_voice` are stamped only from the hub's verified client operation: `SendParams.Human` in the
+assistant manager, a `human_input` (or verified approval clarification) submission in the devices manager. Any other
+`message_origin` in a request, an extension's params, a node's message or a stored delivery is read as a peer's: an owner
+origin there decodes to `unknown`, in any letter case of the key. A `session.send` or `session.send_once` that reaches
+the devices manager naming no origin is stamped there: `agents_api` from a client of the hub that is not a verified
+full device, otherwise (an older manager, a module) its `message_source` kind, else `unknown`. A node that does not
+know the field ignores it, and a channel's first message carries it inside `assistant.channel_start`'s params too.
+
 ### Forwarded messages (#3807)
 
 A message forwarded from one chat to another goes out as the user's own message in the target chat: a

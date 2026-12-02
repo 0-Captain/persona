@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -370,7 +371,9 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	if latest, ok := s.workEntry(k); !ok || latest.Work.RetiredAt != nil || latest.Work.Deferred || !latest.TurnAt.Equal(e.TurnAt) {
 		return
 	}
-	send := func() error { return s.sendWorkText(ctx, k[0], c.SessionID, text, kind == "limit_continued") }
+	send := func() error {
+		return s.sendWorkText(ctx, k[0], c.SessionID, text, kind == "limit_continued", msgorigin.OriginAutoContinue())
+	}
 	if kind == "continued" {
 		send = func() error { return s.sendModelRetry(ctx, e, text) }
 	}

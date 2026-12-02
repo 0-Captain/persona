@@ -190,6 +190,7 @@ func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, 
 	}
 	p, err := s.messageParams(ctx, SendParams{MachineID: r.MachineID, SessionID: r.SessionID, Params: params}, false)
 	if err == nil {
+		p[proto.ParamMessageOrigin] = channelOrigin(r.Channel, "", "")
 		err = s.sendOnce(ctx, r.MachineID, p)
 	}
 	if err != nil {

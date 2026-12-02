@@ -204,7 +204,7 @@ func TestMissingReplySkipsOrdinaryConversationBackground(t *testing.T) {
 			s, f, items, sends := missingReplyFixture(t, "side-chat", nil)
 			// Test both a page starting with a background prompt and one that retains
 			// the preceding app input. Neither may make the background work user-authored.
-			source := &proto.MessageSource{Kind: kind}
+			source := &proto.MessageSource{Kind: proto.MessageOriginName(kind)}
 			background := proto.Item{ID: "bg#0", Seq: 4, Role: "user", Kind: proto.KindText, Text: items[0].Text, Source: source}
 			backgroundOnly := items[0]
 			backgroundOnly.Source = source

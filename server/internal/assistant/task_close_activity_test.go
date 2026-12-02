@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -206,7 +207,7 @@ func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 			if len(retiredOf(ft)) != 0 || archivedIDs(t, s)[row.SessionID] {
 				t.Fatal("task closure immediately stopped or archived its Agent")
 			}
-			if err := s.sendToSession(ctx, "mac", row.SessionID, "Please check one more thing"); err != nil {
+			if err := s.sendToSession(ctx, "mac", row.SessionID, "Please check one more thing", msgorigin.OriginUnknown()); err != nil {
 				t.Fatalf("closed task conversation cannot continue: %v", err)
 			}
 			s.todos.mu.Lock()

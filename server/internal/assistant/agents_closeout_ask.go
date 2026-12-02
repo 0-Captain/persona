@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,7 +89,7 @@ func (s *Service) sendCloseoutAsk(ctx context.Context, e db.SessionWork, c proto
 	e.WakeAt, e.Work.CloseoutAsk = nil, closeoutAskSent
 	s.putWork(ctx, e)
 	language := answerLanguage(s.hello(ctx).Locale)
-	if err := s.sendToSession(ctx, k[0], c.SessionID, renderCloseoutAsk(language, s.closeoutForm(k[0], language))); err != nil {
+	if err := s.sendToSession(ctx, k[0], c.SessionID, renderCloseoutAsk(language, s.closeoutForm(k[0], language)), msgorigin.OriginNotice()); err != nil {
 		s.logf("work %s/%s: %s: %v", k[0], short(k[1]), closeoutAskSentEvent, err)
 		at := now.Add(2 * time.Minute).UTC()
 		e.WakeAt, e.Work.CloseoutAsk = &at, closeoutAskPending

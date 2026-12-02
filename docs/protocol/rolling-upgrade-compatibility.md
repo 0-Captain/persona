@@ -381,6 +381,19 @@ conversation-backed directions keep their old behavior. Rolling forward again re
 table to the surviving direction records; an owner or older manager removing a direction from `assistant.leaders`
 still ends its current membership as before.
 
+### Message origin (#21045)
+
+`message_origin` is a new, optional send param; `MessageSource.kind` keeps its wire names (its Go type is now the named
+`proto.MessageOriginName`, the same string on the wire).
+
+| Case | What happens |
+| --- | --- |
+| A new manager sends to an older node | The node ignores the unknown param; the text, `message_source` and every other field are as before. |
+| An older manager's send reaches a new devices manager through the hub | It names no origin, so the devices manager stamps it: `owner_device` / `owner_voice` from a verified submission, else its `message_source` kind, else `unknown`. |
+| A newer peer sends an origin name this version does not know | It decodes to `unknown`. |
+| Anyone but the stamping manager claims `owner_device` / `owner_voice` | It decodes to `unknown`. An owner origin the assistant manager stamped reaches the node only on its in-process path; through the hub, the devices manager keeps it only with the hub's verified submission. |
+| Rollback | Nothing reads it. A kept (undelivered) message may still carry it in its stored params; an older version passes it on and the node ignores it. |
+
 ### Launcher default models (#4663)
 
 A launcher with no explicit model has an empty `model` on the wire; display text is never a model ID. Older nodes and

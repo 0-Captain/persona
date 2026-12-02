@@ -138,7 +138,7 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 			fastDone(ft)
 			owner := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Check the result."}
 			if tc.source != "" {
-				owner.Source = &proto.MessageSource{Kind: tc.source}
+				owner.Source = &proto.MessageSource{Kind: proto.MessageOriginName(tc.source)}
 			}
 			ft.f.setItems(owner, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: tc.reply})
 			work := proto.Session{SessionID: "s1", Title: "Check", Cwd: "/home/u/.persona/assistant",
@@ -192,7 +192,7 @@ func TestFinishedPushFoldsOnlyRoutineMainRelay(t *testing.T) {
 				})
 				owner := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Report the result."}
 				if tc.source != "" {
-					owner.Source = &proto.MessageSource{Kind: tc.source, ConversationID: "leader"}
+					owner.Source = &proto.MessageSource{Kind: proto.MessageOriginName(tc.source), ConversationID: "leader"}
 				}
 				items := []proto.Item{owner}
 				if tc.promote {

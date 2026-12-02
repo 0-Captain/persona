@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/larkhost"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Group guests (docs/extensions/bots.md "Group access for teammates"). The run itself is the lark module's
@@ -38,7 +39,7 @@ func (s *Service) StartGroupGuest(ctx context.Context, group, text, launcher str
 	if err := s.guestSetGroup(ctx, machine, id, group, names); err != nil {
 		return "", "", err
 	}
-	sess, err := s.Start(ctx, StartParams{Text: text, Launcher: launcher, GuestTools: names, GuestGroup: group,
+	sess, err := s.Start(withStartOrigin(ctx, feishuOrigin()), StartParams{Text: text, Launcher: launcher, GuestTools: names, GuestGroup: group,
 		NewSessionID: id, Origin: OriginChannel, OriginRef: channel.Feishu})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id) // a start that never ran leaves no guest behind
@@ -50,7 +51,8 @@ func (s *Service) StartGroupGuest(ctx context.Context, group, text, launcher str
 // SendGroupGuest sends one later question into the conversation that already answers group. A session the node does
 // not have returns larkhost.ErrGuestGone, so the caller starts a fresh one.
 func (s *Service) SendGroupGuest(ctx context.Context, machine, session, turn, text string) error {
-	err := s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": text, "client_msg_id": "bg:" + turn})
+	err := s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": text, "client_msg_id": "bg:" + turn,
+		proto.ParamMessageOrigin: feishuOrigin()})
 	if err != nil && sessionNotFound(err) {
 		return larkhost.ErrGuestGone
 	}

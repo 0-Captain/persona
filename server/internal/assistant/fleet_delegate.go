@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -498,7 +499,7 @@ func (s *Service) reanswerFor(ctx context.Context, id string, answers map[string
 		if err := s.deferWorkCard(ctx, ix, workT(s.lang(ctx), "you_skipped")); err != nil {
 			return http.StatusInternalServerError, err
 		}
-	} else if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text); err != nil {
+	} else if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text, msgorigin.OriginAgentSend()); err != nil {
 		return http.StatusBadGateway, err
 	}
 	s.fleet.mu.Lock()

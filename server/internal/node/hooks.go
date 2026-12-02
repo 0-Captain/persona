@@ -912,7 +912,7 @@ func hookEventParams(in hookInput, stopSig string, reportOnly bool) map[string]a
 // unrelated agent_send wrapped by RenderSideConversation, else "user".
 func promptSource(prompt string) string {
 	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: prompt}); src != nil && src.Kind != "" {
-		return src.Kind
+		return string(src.Kind)
 	}
 	if strings.Contains(prompt, "<task-notification>") {
 		return "notification"

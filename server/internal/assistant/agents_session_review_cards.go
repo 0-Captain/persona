@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -428,11 +429,13 @@ func (s *Service) deliverSessionReview(ctx context.Context, e *sessionReview) er
 		if err = s.call(sctx, e.MachineID, DeviceSessionStart, map[string]any{"resume_session_id": e.SessionID}, nil); err == nil {
 			err = s.call(sctx, e.MachineID, DeviceSessionSendOnce, map[string]any{
 				"session_id": e.SessionID, "text": e.Findings, "client_msg_id": e.ID,
+				proto.ParamMessageOrigin: originParam(msgorigin.OriginNotice()), // Persona's review, sent on the owner's word
 			}, nil)
 		}
 	case sessionReviewAnswerSend:
 		err = s.call(sctx, e.MachineID, DeviceSessionSendOnce, map[string]any{
 			"session_id": e.SessionID, "text": e.Findings, "client_msg_id": e.ID,
+			proto.ParamMessageOrigin: originParam(msgorigin.OriginNotice()),
 		}, nil)
 	default:
 		err = fmt.Errorf("unknown review answer mode %q", mode)

@@ -91,7 +91,7 @@ func planArgsWithOverrides(t *testing.T, overrides map[string]any) json.RawMessa
 
 func setupScheduledTurn(f *fakeHub, s *Service, machine, session, sourceKind string, noteActiveRound bool) {
 	now := time.Now().UTC()
-	src := &proto.MessageSource{Kind: sourceKind, ConversationID: session, Title: "Scheduled check-in"}
+	src := &proto.MessageSource{Kind: proto.MessageOriginName(sourceKind), ConversationID: session, Title: "Scheduled check-in"}
 	item := proto.Item{
 		Seq:  1,
 		Role: "user",

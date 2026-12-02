@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,7 +69,7 @@ func TestCancelledTaskStaysClosed(t *testing.T) {
 				switch tc.trigger {
 				case "user":
 					s.UserSpoke(ctx, ref)
-					if err := s.sendToSession(ctx, "box", sid, "Revert the changes."); err != nil {
+					if err := s.sendToSession(ctx, "box", sid, "Revert the changes.", msgorigin.OriginUnknown()); err != nil {
 						t.Fatal(err)
 					}
 				case "agent_send":

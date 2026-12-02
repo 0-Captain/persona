@@ -190,7 +190,7 @@ func (s *Service) availStartedBy(machine, session, source string, now time.Time)
 // relayKind is what a queued message counts as: its message source, else a notice.
 func relayKind(msg relayMsg) string {
 	if src := msg.source(); src != nil {
-		return src.Kind
+		return string(src.Kind)
 	}
 	return roundNotice
 }

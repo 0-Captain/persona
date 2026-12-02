@@ -251,6 +251,8 @@ type ChannelStartPayload struct {
 	CacheKeepalive          *CacheKeepalive          `json:"cache_keepalive,omitempty"`
 	MessageSource           *proto.MessageSource     `json:"message_source,omitempty"`
 	SupervisionInstructions *string                  `json:"supervision_instructions,omitempty"`
+	// MessageOrigin is where the first message came from (#21045): informative only, as on assistant.send.
+	MessageOrigin *proto.MessageOrigin `json:"message_origin,omitempty"`
 }
 
 // ChannelStartModelSource carries the model request's accounting attributes.

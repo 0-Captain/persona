@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -299,7 +300,7 @@ func TestCancelDefersStoppingAndArchivingAgents(t *testing.T) {
 	if todoNow(s, todo.ID).DoneAt == nil {
 		t.Fatal("the task was not closed")
 	}
-	if err := s.sendToSession(ctx, "mac", row.SessionID, "One more check"); err != nil {
+	if err := s.sendToSession(ctx, "mac", row.SessionID, "One more check", msgorigin.OriginUnknown()); err != nil {
 		t.Fatalf("closed task conversation is not writable: %v", err)
 	}
 	old := time.Now().Add(-time.Hour)

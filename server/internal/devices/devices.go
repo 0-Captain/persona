@@ -760,6 +760,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		if params, err = ownerInputParams(p, params); err != nil {
 			return nil, err
 		}
+		if params, err = messageOriginParams(p, params); err != nil {
+			return nil, err
+		}
 	} else if carriesOwnerInput(p.Method) {
 		var err error
 		params, err = rewriteOwnerInput(params, false)

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/msgorigin"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -491,7 +492,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			if item.listed && sessionResumableAfterOutage(item.session) {
 				wakeText := formatRecoveryWakeMessage(ev, outageMin, item.step, item.isWaiter)
 				sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				err := s.call(sctx, item.agent.MachineID, DeviceSessionSend, sendParams(item.agent.SessionID, wakeText, false), nil)
+				params := sendParams(item.agent.SessionID, wakeText, false)
+				params[proto.ParamMessageOrigin] = originParam(msgorigin.OriginAutoContinue()) // Persona waking it after the outage
+				err := s.call(sctx, item.agent.MachineID, DeviceSessionSend, params, nil)
 				cancel()
 				if err == nil {
 					wokenAny = true

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/msgorigin/msgoriginadapt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -2275,7 +2276,7 @@ var errTaskBusy = i18n.Err("assistant-schedule.busy_skipped")
 // not queued: two runs stacked in one conversation answer twice in a row, and the second one only sees the first
 // half done. The skip is in the history like a missed one. A one-off still goes in (it would be lost otherwise).
 func taskMessageSource(t Task) *proto.MessageSource {
-	kind := proto.SourcePatrol
+	var kind proto.MessageOriginName = proto.SourcePatrol
 	if t.Repeat == repeatOnce {
 		kind = proto.SourceFollowup
 	}
@@ -2436,6 +2437,8 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 			// then) it moved the main conversation onto another one (plain claude, not logged in there) for good (#1518).
 			params, err := s.taskSourceParams(ctx, t, s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, s.lang(ctx))
 			if err == nil {
+				// The run's own source (taskMessageSource): patrol or followup.
+				params[proto.ParamMessageOrigin] = originParam(msgoriginadapt.FromSource(taskMessageSource(t)))
 				if err := s.validateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
 					return s.failTaskRun(ctx, t, run, err, false)
 				}
