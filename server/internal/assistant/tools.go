@@ -437,7 +437,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Turns     int    `json:"turns"`
 		}
 		_ = json.Unmarshal(args, &a)
-		return s.toolAgentRead(ctx, a.Machine, a.SessionID, a.Turns, s.agentCallerSpace(ctx, machine, self))
+		return s.toolAgentReadFor(ctx, self, a.Machine, a.SessionID, a.Turns, s.agentCallerSpace(ctx, machine, self))
 	case "agent_send":
 		wait, waitErr := agentWaitDuration(args)
 		if waitErr != nil {
@@ -515,6 +515,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if stoppedAgent(c) { // read-only (#4754): a message does not start it; only a resume asked for does (#8099)
 			if exitText(a.Text) {
+				if self != "" {
+					s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
+				}
 				return fmt.Sprintf("%s has already stopped: nothing was sent.", agentLabel(c)), nil
 			}
 			if !a.Resume {
@@ -732,7 +735,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			out, observed := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID))
 			if handoff == nil && self != "" && shouldTrackAgentSendWake(a.Text, len(atts), observed) {
-				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt)
+				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt, inputID)
+			} else if self != "" {
+				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
 			return out, nil
 		}
@@ -2301,6 +2306,10 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 }
 
 func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns int, space string) (string, error) {
+	return s.toolAgentReadFor(ctx, "", machine, id, turns, space)
+}
+
+func (s *Service) toolAgentReadFor(ctx context.Context, self, machine, id string, turns int, space string) (string, error) {
 	m, c, err := s.findAgentInSpace(ctx, machine, id, &space)
 	if err != nil {
 		return "", err
@@ -2313,6 +2322,9 @@ func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns i
 	}
 	if err := s.call(ctx, m.ID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(turns, 10)}, &res); err != nil {
 		return "", err
+	}
+	if self != "" {
+		s.noteAgentSendReplyRead(self, m.ID, c, res.Items, time.Now())
 	}
 	state := stateNames[c.State]
 	if agyTerminalSession(c) {
