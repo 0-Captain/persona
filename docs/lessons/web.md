@@ -708,6 +708,8 @@ The old Agent work line was called folded, but still previewed five tool/thinkin
 
 External jump/search reveals use the expansion-memory API, not the summary button. When run overrides are separate from remembered history state, bridge those reveals into the live override and collapse both at completion. Mark untouched resumed runs too: otherwise an earlier historical expansion can return automatically at completion. A fold's virtual block ID can differ from its first real nonzero block; test the real segment parser and stabilize both the transcript row and summary identity, while leaving wire IDs unchanged. Preserve existing input-backed segment identities.
 
+When narration placement depends on expansion (#20988), the turn layout needs the same keyed expansion state as the summary header. Subscribe to both manual toggles and external reveals. Keep the reveal notification separate because it tells long timelines to draw every step immediately for a jump.
+
 A background wake can reopen an exchange before its recap. Find the live exchange from the latest source item rather than the last drawn block; keep continuation calls in the normal summary, not a second drawer. Test actual browser replacement, manual expansion, folded history, recap wakes and reload. A lazy collapse can retain its children during its closing animation; checking raw `textContent` then is not a visibility assertion. Use the latest-text slot and folded header state, or browser-visible locators.
 
 
@@ -1801,6 +1803,14 @@ its pending bubble, never in the previous persisted answer's slot, and retain it
 Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
 misses this ordering and can pass while the deployed page still replaces the previous translation.
 
+## Async chat creation checks the conversation, not the URL (#19455)
+
+A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
+After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
+move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.
+Assistant chats also render on `/tracks/<slug>/<sid>`: include that route in the identity check and test both
+an unchanged track address and navigation away while creation is pending.
+
 ## A comment's selection can start outside its reply wrapper (#19560)
 
 A DOM Range whose start or end is on a parent element can still select only one reply. Resolve the selected child at
@@ -1811,3 +1821,19 @@ and use the existing message outline when the passage cannot be matched in the d
 ## Keep active rolling text in flex flow inside `<button>`
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
+
+## New Agent directory labels are not launch paths (#21085)
+
+Inbox forwards context without a directory preset. New Agent restores the computer's last folder from browser storage;
+nonempty text there is not proof of an absolute path. Gate both the Start button and keyboard admission, and send the
+resolved directory through normal starts, worktree preparation and comparisons. A tilde expansion belongs to the matching
+computer, manager, credential and directory request. Keep discovery failures and blocked-start recovery visible even when
+Advanced options is collapsed.
+
+
+## Cached discovery and acknowledged mutations (#21085)
+
+A quick snapshot read is not a refresh-after-write barrier. Keep ordinary polling fast, but explicitly request bounded
+fresh discovery after a workspace mutation or a user's refresh. An already-running poll can have captured the host
+before the mutation: finish it, then read again within the same deadline. Mark timeout fallback stale, and never
+mutate a shared flight's response map to annotate one caller.
