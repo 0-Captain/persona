@@ -2728,6 +2728,11 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 
 For a terminal Codex question (#18265), the client sends the `Prefer: respond-async` header to receive HTTP 202 with
 `{"ok":true,"status":"queued"}`. Older clients receive HTTP 409 with code `answer_queued` and keep the question visible.
+Terminal nodes optionally advertise `can_answer_working` on question interactions (#19397). Only then does the
+manager add `allow_native_question: true` to `codex.answer`. This permits verified native queued-question delivery
+while working; `wait_until_idle` alone retains its original idle-only meaning. Missing capability or request flag
+retains the previous queue behavior, including older manager/node combinations. Uncertain submissions never retry.
+
 The pending snapshot and card updates carry `answer_delivery` while an answer is queued, needs an action in the terminal,
 or is unconfirmed. The confirmed answer closes the card. If the Agent or question ended before delivery, the resolution
 event carries `answer_delivery: "codex_answer_gone"`.
@@ -8349,6 +8354,26 @@ switch after finishing; it does not imply that the node update is still waiting 
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
 fallback for unknown phases. Capability production and Runner retirement are separate node work.
 
+### Queued question delivery feedback (#19397)
+
+The manager models answer delivery as a closed phase with its accepted-at timestamp. Its adapter retains the
+published flat `answer_delivery` string and `answer_queued_at` RFC 3339 string: no client must adopt a nested value.
+An unanswered occurrence omits both fields. Older queued records without a timestamp (including a null timestamp)
+remain queued without an invented elapsed duration. Unknown future delivery values decode as unconfirmed, preventing
+an unsafe retry. The Web keeps its generic queued line and omits interrupt recovery when older managers omit it.
+
+
+A manager may add `answer_queued_at` (RFC 3339), `answer_wait_reason` (a stable preflight reason code), and
+`can_interrupt_answer` to a pending interaction. Clients render elapsed time from the manager timestamp, localize known
+reasons, and retain a generic fallback for unknown codes. They do not infer delivery from a missing card.
+
+For a queued occurrence advertising `can_interrupt_answer`, resolve with `action: "interrupt_and_deliver"` signals its
+existing worker. The manager retains the first accepted answers and ignores replacement answers in that action. Repeat
+actions do not cause another interruption. The action is hidden on older nodes and while delivery is unconfirmed.
+
+The non-interrupting outside-Claude fallback opts in through `allow_native_question` only when the new node advertises
+its native-answer or interrupt-recovery capability. Older managers that do not opt in retain their existing outside
+question behavior. Older nodes ignore the additive flag and receive no unsupported interrupt action.
 
 ### Model-specific quota availability
 
