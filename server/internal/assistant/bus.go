@@ -1246,7 +1246,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		s.PushDeliveryFailed(ctx, p)
+		s.pushDeliveryFailedAsync(ev.ctx(context.WithoutCancel(ctx)), p)
 	case assistantwire.EventInteractionResolved:
 		var p InteractionResolved
 		if err := decode(&p); err != nil {
