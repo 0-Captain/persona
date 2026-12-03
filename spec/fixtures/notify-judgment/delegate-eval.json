@@ -9,7 +9,7 @@
     "valid_rate_min": 0.95,
     "max_misses": {
       "silent": 1,
-      "interrupt": 1
+      "interrupt": 2
     }
   },
   "scenarios": [

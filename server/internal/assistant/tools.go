@@ -1639,14 +1639,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 			Recommend: askRecommend(da, i, q.Options)})
 	}
 	keepAskDecision(&ix, da, deadline)
-	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
-		return "", errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
-	}
 	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
-	// Answers come back keyed by question text: two questions with the same text would lose one answer.
-	if proto.HasDuplicateQuestionText(ix.Questions) {
-		return "", i18n.Err("hub-hub.duplicate_question")
-	}
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {
 			return "", err
@@ -2496,6 +2489,17 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	}
 	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
 		return a, da, deadline, errors.New("an owner reason or personal action cannot be labelled internal")
+	}
+	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
+		return a, da, deadline, errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
+	}
+	// Answers come back keyed by question text: two questions with the same text would lose one answer.
+	asked := make([]proto.Question, len(a.Questions))
+	for i, q := range a.Questions {
+		asked[i].Question = q.Question
+	}
+	if proto.HasDuplicateQuestionText(asked) {
+		return a, da, deadline, i18n.Err("hub-hub.duplicate_question")
 	}
 	return a, da, deadline, nil
 }

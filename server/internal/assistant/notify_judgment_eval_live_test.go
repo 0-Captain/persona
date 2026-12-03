@@ -132,7 +132,7 @@ func TestNotifyJudgmentLiveEval(t *testing.T) {
 					delete(expect, id)
 				}
 			}
-			rep := scoreNotifyEval(expect, boundary, preds)
+			rep := scoreNotifyEval(expect, boundary, preds, runs)
 			t.Logf("model=%s runs=%d elapsed=%s\n%s", model, runs, time.Since(started).Round(time.Second), formatNotifyEvalReport(s.Name, rep))
 			for _, m := range rep.Misses {
 				t.Logf("  miss %s", m)
