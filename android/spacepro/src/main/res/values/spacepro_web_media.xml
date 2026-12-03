@@ -1,0 +1,5 @@
+<resources>
+    <string name="spacepro_web_save_error">Couldn’t save this file. Try downloading it again.</string>
+    <string name="spacepro_web_microphone_title">Use the headset microphone?</string>
+    <string name="spacepro_web_microphone_message">Allow this Persona workspace to use your microphone for this voice action.</string>
+</resources>

@@ -1,0 +1,5 @@
+<resources>
+    <string name="spacepro_web_save_error">ファイルを保存できませんでした。もう一度ダウンロードしてください。</string>
+    <string name="spacepro_web_microphone_title">ヘッドセットのマイクを使用しますか？</string>
+    <string name="spacepro_web_microphone_message">今回の音声操作で、この Persona ワークスペースにマイクの使用を許可します。</string>
+</resources>

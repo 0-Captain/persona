@@ -150,7 +150,7 @@ class SpaceProV2FlowsTest {
             assertEquals("PICO Space Pro", tokenReqJson["name"]?.jsonPrimitive?.contentOrNull)
             assertEquals("phone", tokenReqJson["kind"]?.jsonPrimitive?.contentOrNull)
 
-            // Loopback endpoint stays prioritized ahead of discovered remote fallback, and WebView uses #token= fragment.
+            // The native connection keeps its loopback endpoint ahead of the discovered remote fallback.
             val allowed = SpatialAppController.filterAllowedHubUrls(paired.address, paired.candidates + parsed.alternates)
             val prioritized = SpatialAppController.prioritizeLoopbackUrls(allowed)
             assertEquals("http://127.0.0.1:$port", prioritized.first())
@@ -159,16 +159,14 @@ class SpaceProV2FlowsTest {
 
             val webAccess = SpatialAppController.resolveHubWebAccess(
                 liveUrl = prioritized.first(),
-                allAllowedUrls = prioritized,
                 token = paired.token,
                 fingerprint = paired.fingerprint,
                 systemOrigins = paired.systemOrigins,
             )
             assertNotNull(webAccess)
             assertTrue(webAccess!!.loopbackPreferred)
+            assertEquals("http://127.0.0.1:$port", webAccess.hubUrl)
             assertFalse(webAccess.toString().contains("jd_durable_spacepro_token"))
-            val inboxUrl = SpatialAppController.buildAuthenticatedWebUrl(webAccess, HubWebDestination.Inbox.routePath)
-            assertEquals("http://127.0.0.1:$port/inbox#token=jd_durable_spacepro_token", inboxUrl)
         }
     }
 

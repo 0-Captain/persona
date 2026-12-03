@@ -1,0 +1,5 @@
+<resources>
+    <string name="spacepro_web_save_error">文件保存失败，请重新下载。</string>
+    <string name="spacepro_web_microphone_title">使用头显麦克风？</string>
+    <string name="spacepro_web_microphone_message">允许当前 Persona 工作台在本次语音操作中使用麦克风。</string>
+</resources>

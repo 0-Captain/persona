@@ -1,6 +1,6 @@
 # PICO Space Pro Spatial Client (PICO OS 6)
 
-Persona supports PICO Space Pro (PICO OS 6 / Android 16 / B3110) through two coordinated tracks that connect to the same hub (`docs/protocol/protocol.md`) and share the same product rules (`docs/SUPER_RULES.md`):
+On PICO Space Pro, a paired headset opens the same Persona Web workspace as a desktop browser. The APK includes the production build from `web/`. The paired Hub supplies the live conversations, machines and tools. Pairing, connection recovery and PICO window controls run on the headset.
 
 1. **Native Spatial APK (`android/spacepro`)**: Kotlin + Jetpack Spatial Compose (PICO Spatial BOM `6.3.4`), `compileSdk = 37` (for the Android App Functions library), `targetSdk = 35` (so PICO OS 6 behaviour changes are not opted in), `arm64-v8a`, 16 KB ELF page alignment (`0x4000`), layered 3D launcher icon (`PXRC-Package-R1001`), and `android/spacepro/vibelab.yaml` publishing config.
 2. **WebSpatial React 2.0 (`web/`)**: Progressive spatial upgrade powered by `@webspatial/react-sdk@2.0.0` and `@webspatial/core-sdk@2.0.0` for PICO OS 6 Chromium M138 (`WebRouterActivity`), with zero static SDK weight on 2D browsers and automatic graceful fallback.
@@ -18,7 +18,7 @@ Both tracks preserve Persona's highest-priority product rules and follow PICO OS
   - `>= 24 dp/px` separation between destructive `Deny`/`Disconnect` and `Allow`/`Approve` (`SpatialTokens.DestructiveGap` / `--sp-destructive-gap`) so gaze-pinch errors cannot trigger accidental approvals.
   - Single-layer Cloud Crystal glass (`baseplate_visibility: "hidden"`), concentric corner radii (`28 dp/px` window outer − `12 dp/px` inset = `16 dp/px` card), `>= 17 sp/px` Medium+ body typography, max 1 primary filled CTA per panel, zero dual stacked headers, zero `autoFocus` virtual-keyboard ambush in headset mode, and 1-tap voice/approval quick-reply chips.
 - **Multi-window spatial cockpit (`android/spacepro`)**:
-  - **Main window (`persona_main_window`, `Form.Planar`)**: Assistant and Agents share a navigation rail. Choose a recent conversation to continue reading or writing in the main window. Session tools and connection settings open on demand.
+  - **Main window (`persona_main_window`, `Form.Planar`)** opens the production Web app after pairing. Assistant and Agents share its navigation. Opening an existing conversation uses its usual Web route and composer. The headset toolbar provides connection and spatial window controls.
   - **Companion `Subwindow` (`SubwindowPlacement.Right`, 360 dp)**: Native single-layer glass panel for inspecting an Agent's live terminal (`ScrollbackGrid`), chat, and pending approvals without leaving the cockpit.
   - **Floating Needs You capsule (`Toolbar`)**: Bottom Z-elevated segmented toolbar surfacing the actionable oldest-first **Needs You** queue (mirror cards and supervisor-held cards excluded) plus quick access to PICO OS 6 hooks.
   - **Detached Agent window (`persona_agent_window`, `Form.Planar`)**: Open a separate `WindowContainer` (960 × 680 dp) from the session details to keep its terminal or approvals visible.
@@ -36,17 +36,17 @@ Compared with `docs/apple/vision.md`, PICO OS 6 grants hardware and windowing ho
 
 ## Connect a computer and open an Agent session
 
-Connect the headset to your computer with ADB, start the Persona hub and run
-`scripts/spacepro-auto-pair.sh --help` for the pairing options. A returning headset restores its saved connection. Open
-**Agents** and choose a session on the connected computer to read its conversation. Start a new session to see the
-runtimes available on that computer. To switch hubs or recover a connection, open **Settings → Connection**.
+Start the Persona Hub on your computer. On the headset, open Persona and use the connection screen to pair. For a development installation over ADB, see `scripts/spacepro-auto-pair.sh --help`. A returning headset restores its saved connection. Open **Agents** and choose a session on the connected computer to read and reply. Your Web navigation, files, terminal and settings use the paired Hub. The headset toolbar also opens the native connection settings when you need to switch Hubs or reconnect.
 For hands-free input, grant microphone access when you open voice input.
+
+The composer restores unsent text when you reopen the same conversation on the same pairing. To attach a file, use the Web composer's attachment button and choose a document on the headset. Downloads and exports open the system file picker so you can choose the destination.
 
 ## Native module architecture (`android/spacepro`)
 
 `:spacepro` reuses Persona's pure-Kotlin and shared core modules instead of duplicating protocol or domain rules:
 
 - Reused modules: `android/core/contracts`, `android/core/domain`, `android/core/hub`, `android/core/demo`, `android/core/terminal`.
+- Each paired WebView gets a loopback origin and a session-only, HttpOnly cookie. The native gateway serves the packaged site at that origin and forwards its API and WebSocket traffic to the paired Hub using the saved device credential and the Hub's existing TLS trust settings. Switching Hubs or closing the workspace closes the gateway.
 - Build wiring:
   - `android/settings.gradle.kts` registers the Volcengine Maven repository scoped strictly to `com.pico.*` artifacts and includes `:spacepro`.
   - `android/build-logic/convention/src/main/kotlin/persona.spatial.compose.gradle.kts` enables the Kotlin Compose compiler plugin without pulling upstream Jetpack Compose UI BOM artifacts.
@@ -77,6 +77,7 @@ All user-facing copy ships simultaneously in English, Simplified Chinese, and Ja
 ### Prerequisites
 
 - **JDK 21** (required by Gradle 9.8.2 and `android/build-logic` `jvmToolchain(21)`).
+- Node.js 22.13 or newer, npm and the Go toolchain selected by `server/go.mod` build the production site and its password-login WebAssembly client. From a fresh checkout, run `npm ci --prefix web` before the Android build.
 - **Android SDK** with `platforms;android-35`, `build-tools;35.0.0`, `platform-tools`, and `platforms;android-37.0` (`:spacepro` compiles against it, as does the sibling `:app` module):
 
 ```bash
@@ -106,6 +107,8 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 cd android
 ./gradlew :spacepro:testDebugUnitTest :spacepro:lintDebug :spacepro:assembleDebug :spacepro:assembleRelease
 ```
+
+Gradle invokes the existing `npm run build` in `web/` and stages `web/dist` under `assets/hub-web` in the APK. The same build supplies the application shell, lazy-loaded pages, workers and WebAssembly used by the headset. Live data comes from the paired Hub.
 
 Optional overrides for personal/store package IDs and version numbers:
 
@@ -173,7 +176,7 @@ Enable Developer Mode and USB Debugging on the headset, verify `adb devices`, th
 # Direct ADB install (debug APK)
 adb install -r android/spacepro/build/outputs/apk/debug/spacepro-debug.apk
 
-# Launch the main cockpit
+# Launch the paired workspace or the connection screen
 adb shell am start -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
 
 # Optional: trigger PICO OS 6 hook intents directly
