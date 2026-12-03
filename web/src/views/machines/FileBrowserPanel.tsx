@@ -426,6 +426,8 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     fileAbort.current = ctrl;
     setLoadingFile(true);
     setFileError("");
+    setPreview(null);
+    setTail(current => viewMode === "tail" && current?.path === targetPath ? current : null);
     resetEditor();
     try {
       if (viewMode === "tail") {
@@ -435,7 +437,6 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
         );
         if (ctrl.signal.aborted) return;
         setTail(res);
-        setPreview(null);
       } else {
         const res = await api<MachineFilePreviewResponse>(
           `/machines/${enc(mid)}/files/preview?path=${enc(targetPath)}`,
@@ -443,10 +444,10 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
         );
         if (ctrl.signal.aborted) return;
         setPreview(res);
-        setTail(null);
       }
     } catch (err) {
-      if (isAbort(err)) return;
+      if (ctrl.signal.aborted || isAbort(err)) return;
+      if (err instanceof ApiError && [401, 403, 404, 410].includes(err.status)) setTail(null);
       setFileError(t("machines-files.load_error", { error: errorText(err) }));
     } finally {
       if (!ctrl.signal.aborted) setLoadingFile(false);
@@ -523,6 +524,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
 
   const openDrives = useCallback(() => {
     dirAbort.current?.abort();
+    fileAbort.current?.abort();
     setLoadingDir(false);
     setDrivesView(true);
     setFilter("");
@@ -541,6 +543,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
   const openEntry = useCallback((entry: MachineFileEntry) => {
     if (!machine?.online) return;
     if (isNavigableDir(entry)) {
+      fileAbort.current?.abort();
       setSelectedEntry(null);
       setPreview(null);
       setTail(null);
@@ -597,6 +600,8 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
 
   const confirmSave = useCallback(async () => {
     if (!machine?.online || !preview || !preview.mtime || !preview.sha256) return;
+    // The write can finish after another file opens. Its acknowledgement belongs to the original preview.
+    const origin = fileAbort.current?.signal;
     setSaving(true);
     setFileError("");
     setCasConflict(false);
@@ -612,6 +617,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
           confirm_sensitive: preview.sensitive ? sensitiveSaveAck : false,
         },
       });
+      if (origin?.aborted) return;
       setPreview({
         ...preview,
         text: saveText,
@@ -632,6 +638,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
       setSavedNotice(t("machines-files.saved_notice"));
       if (dir?.path) void loadDirectory(machine.id, dir.path);
     } catch (err) {
+      if (origin?.aborted) return;
       if (err instanceof ApiError && err.code === "file_changed") {
         setCasConflict(true);
         setReviewingDiff(false);
@@ -639,7 +646,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
         setFileError(t("machines-files.action_error", { error: errorText(err) }));
       }
     } finally {
-      setSaving(false);
+      if (!origin?.aborted) setSaving(false);
     }
   }, [machine?.id, machine?.online, preview, saveText, sensitiveSaveAck, dir?.path, loadDirectory]);
 
@@ -1772,9 +1779,12 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                 )}
 
                 {fileError && (
-                  <p role="alert" className="m-4 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
-                    {fileError}
-                  </p>
+                  <div role="alert" className="m-4 flex flex-wrap items-center justify-between gap-2 rounded-control bg-red-tint px-3 py-2 text-xs text-red">
+                    <span>{fileError}</span>
+                    {!activeFile && <Button tone="quiet" icon="retry" onClick={() => void loadFile(machine.id, selectedEntry.path, mode, tailLines)}>
+                      {t("machines-files.retry")}
+                    </Button>}
+                  </div>
                 )}
 
                 {loadingFile ? (

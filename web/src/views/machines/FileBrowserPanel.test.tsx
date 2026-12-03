@@ -421,6 +421,61 @@ describe("FileBrowserPanel", () => {
     return btn as HTMLButtonElement;
   };
 
+  const openFile = (name: string) => act(async () => {
+    host.querySelector<HTMLButtonElement>(`[data-testid="file-entry-${name}"]`)!.click();
+  });
+
+  it("keeps a failed file read separate from the previous preview and retries the selected file", async () => {
+    await act(async () => root.render(<FileBrowserPanel machines={onlineMachines} />));
+    await openFile(".env");
+    expect(host.textContent).toContain("DEMO_FLAG=1");
+
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: "Read interrupted" }, 503));
+    await openFile("win.ini");
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("Read interrupted");
+    expect(host.querySelector('[data-testid="machine-file-content"]')).toBeNull();
+    expect(host.querySelector('[data-testid="sensitive-banner"]')).toBeNull();
+    expect([...host.querySelectorAll("button")].some(button => button.textContent === t("machines-files.edit"))).toBe(false);
+    expect(host.querySelector('[data-testid="machine-file-download"]')?.getAttribute("download")).toBe("win.ini");
+
+    await act(async () => findButton(new RegExp(`^${t("machines-files.retry")}$`), alert).click());
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('[data-testid="machine-file-content"]')?.textContent).toContain("gamma");
+    expect(host.textContent).not.toContain("DEMO_FLAG=1");
+  });
+
+  it("keeps a late save acknowledgement in the file that was edited", async () => {
+    await act(async () => root.render(<FileBrowserPanel machines={onlineMachines} />));
+    await openFile("win.ini");
+    await act(async () => findButton(new RegExp(`^${t("machines-files.edit")}$`)).click());
+    await act(async () => setNativeValue(host.querySelector("textarea")!, "Release notes"));
+    await act(async () => findButton(new RegExp(t("machines-files.review_diff"))).click());
+
+    let acknowledge!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { acknowledge = resolve; }));
+    await act(async () => findButton(new RegExp(t("machines-files.confirm_save"))).click());
+    await openFile(".env");
+    await act(async () => acknowledge(json({ size: 13, revision: "r2" })));
+    expect(host.querySelector('[data-testid="machine-file-content"]')?.textContent).toContain("DEMO_FLAG=1");
+    expect(host.querySelector('[data-testid="machine-file-download"]')?.getAttribute("download")).toBe(".env");
+    expect(host.querySelector('[data-testid="saved-notice"]')).toBeNull();
+  });
+
+  it("keeps the last lines of the same log when refreshing its tail fails", async () => {
+    await act(async () => root.render(<FileBrowserPanel machines={onlineMachines} />));
+    await openFile("app.log");
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: "Read interrupted" }, 503));
+    await act(async () => findButton(new RegExp(t("machines-files.tail_refresh"))).click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Read interrupted");
+    expect(host.querySelector('[data-testid="machine-file-content"]')?.textContent).toContain("tail-batch-1");
+    await act(async () => findButton(new RegExp(t("machines-files.tail_refresh"))).click());
+    expect(host.querySelector('[data-testid="machine-file-content"]')?.textContent).toContain("tail-batch-2");
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: "Access denied" }, 403));
+    await act(async () => findButton(new RegExp(t("machines-files.tail_refresh"))).click());
+    expect(host.querySelector('[data-testid="machine-file-content"]')).toBeNull();
+  });
+
   it("shows Windows drive roots and breadcrumbs, and makes Up at a drive root open the drive list", async () => {
     windowsMode = true;
     const windowsMachine: Machine = { id: "m1", name: "Windows", online: true, os: "windows" };
