@@ -52,7 +52,7 @@ For hands-free input, grant microphone access when you open voice input.
   - `android/build-logic/convention/src/main/kotlin/persona.spatial.compose.gradle.kts` enables the Kotlin Compose compiler plugin without pulling upstream Jetpack Compose UI BOM artifacts.
   - `android/spacepro/build.gradle.kts` pins PICO Spatial BOM `6.3.4` (`com.pico.spatial:bom:6.3.4`), targets `compileSdk = 37` / `minSdk = 35` / `targetSdk = 35` / `arm64-v8a`, applies KSP for the `androidx.appfunctions` 1.0.0 compiler, sets `jniLibs.useLegacyPackaging = false` for 16 KB page alignment, and excludes upstream `androidx.compose.ui:{ui,ui-graphics,ui-text}` and `androidx.compose.foundation:foundation` per PICO Spatial SDK requirements.
   - `android/spacepro/src/main/AndroidManifest.xml` declares `pico.spatial.windowcontainer.id`, `pico.spatial.windowcontainer.style` (`1` Planar for the launch container; `Form.Volumetric` is configured in `android/spacepro/src/main/kotlin/persona/spacepro/Main.kt`), `pico.spatial.use_experimental_api = 1`, `android:extractNativeLibs="false"`, and `PXRC-Package-R1001` icon arrays (`icon.3d.list` and `icon.sdf.list`).
-  - `android/spacepro/src/main/res/values/drawables_3d.xml` binds the 2-layer 1024 × 1024 PNG artwork (`icon_3d_layer_0.png`, `icon_3d_layer_1.png`) and generated SDF maps (`icon_3d_sdf_0.png`, `icon_3d_sdf_1.png`), with `mipmap-xxxhdpi/ic_spatial_launcher.png` as the launcher icon.
+  - The flat launcher uses the Persona Web maskable icon from `web/public/app-icon-maskable-512.png`. Android adaptive and themed launcher icons use the foreground and monochrome artwork from `android/app`. The PICO home screen uses the original 1024 × 1024 paper and helper layers from `apple/Persona/Resources/Assets.xcassets/AppIcon-Vision.solidimagestack`. Their matching distance fields and front-to-back order are in `android/spacepro/src/main/res/values/drawables_3d.xml`.
 
 ## WebSpatial React 2.0 track (`web/`)
 
@@ -202,9 +202,9 @@ You can also preview spatial CSS and multi-window affordances in a desktop brows
 
 ### 1. Regenerate layered 3D launcher icons (`PXRC-Package-R1001`)
 
-When updating the 1024 × 1024 background and foreground icon layers, regenerate the layer PNGs, their SDF maps and the `icon_3d_list` / `icon_sdf_list` arrays with PICO's official spatial icon tooling (see the PICO developer documentation for the current tool and its options), and replace the files under `android/spacepro/src/main/res/` in place.
+When the Persona artwork changes, copy the Vision image stack's original background and foreground PNGs into `android/spacepro/src/main/res/drawable/`. Regenerate their signed distance fields with PICO's spatial icon tooling and keep the foreground first in both `icon_3d_list` and `icon_sdf_list`.
 
-Confirm `array/icon_3d_list`, `array/icon_sdf_list`, `icon_3d_layer_{0,1}.png`, `icon_3d_sdf_{0,1}.png`, and `mipmap-xxxhdpi/ic_spatial_launcher.png` are present in the release APK via `aapt2 dump resources`.
+Use `aapt2 dump resources` on the release APK to check the two arrays, both artwork layers and both signed distance fields. The `mipmap/ic_spatial_launcher` resource has a PNG fallback and an adaptive icon with foreground and monochrome drawables.
 
 ### 2. Sign the release APK
 
