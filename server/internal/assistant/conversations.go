@@ -330,10 +330,15 @@ type relayMsg struct {
 	// woken on their own. A version that does not know it drops it on its next save: the message stays quiet until the
 	// receiver's next message, as before.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
-	// Merged: this head goes in with others of its kind as one turn (relay_batch.go, #20894). It is the JSON of the
-	// messages that follow it; they stay in the queue too, reserved, and leave with it. OnceID is then the turn's id.
-	// A version that does not know it drops it on its next save: the head goes alone and the others after it, as before.
-	Merged string `json:"merged,omitempty"`
+	// Attempted: a send of this message was tried, whatever came of it, so a later message never joins it (relay_batch.go).
+	// Set by tryQueuedRelayText before every queued send, and by a direct send that failed before the message was queued.
+	// A version that does not know it drops it on its next save: the message may then take a later one into it.
+	Attempted bool `json:"attempted,omitempty"`
+	// Parts: the messages this one stands for when several extension events, or several approval results, were joined
+	// at queue time (relay_batch.go): JSON, since a message is compared with ==. A version that does not know it drops it
+	// on its next save: the joined text is still sent whole, but a member can no longer be replaced, counted or
+	// recognized as already queued.
+	Parts string `json:"parts,omitempty"`
 }
 
 type relayHop struct {
@@ -1104,9 +1109,6 @@ func (msg relayMsg) source() *proto.MessageSource {
 	case prFollowupTool, taskEndTool, relayRefusedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
-		if msg.Merged != "" {
-			return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.batchSourceTitle()}
-		}
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
 	default:
 		return nil
@@ -1149,11 +1151,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	// Logical delivery receipts are internal to the transport. Keep the supervision
 	// attempt ID in the transcript envelope so a delayed read can identify it.
-	// A batch of extension events carries its delivery id in the text too (extension source, so the apps still show it as
-	// one extension hint): the transcript check confirms a doubtful batch by that id alone (relayArrived). An approval
-	// result batch is not wrapped: a wrapper would make it read as the user's own words and lose its hint.
-	batchOfEvents := msg.Merged != "" && msg.Tool == extensionEventTool
-	if msg.Tool == superviseTool || batchOfEvents || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	if msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -1237,9 +1235,6 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 // relayDeliveryText sends cards, notices, supervision messages and answers as written.
 // A message from another conversation says where it comes from.
 func relayDeliveryText(msg relayMsg) string {
-	if msg.Merged != "" {
-		return msg.batchText() // several system messages of one kind in one turn (relay_batch.go)
-	}
 	if msg.ApprovalResultMarker != "" {
 		return msg.ApprovalResultMarker + "\n" + msg.Text
 	}
@@ -1253,12 +1248,6 @@ func relayDeliveryText(msg relayMsg) string {
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 // notice starts.
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
-	if msg.Merged != "" { // a turn that carried several: each member is delivered as itself (relay_batch.go)
-		for _, m := range msg.batchMembers() {
-			s.relayDelivered(ctx, to, m)
-		}
-		return
-	}
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
 			s.fleet.mu.Lock()
@@ -1392,24 +1381,6 @@ func (s *Service) takeRelayHeadLocked(id string, msg relayMsg, replayOK bool) (r
 		}
 	}
 	b.st.Queue[id] = q[1:]
-	if msg.Merged != "" {
-		// The members that went in with it leave with it, in the same write: the turn is acknowledged as a whole.
-		gone := map[string]bool{}
-		for _, fid := range msg.batchFollowerIDs(id) {
-			gone[fid] = true
-		}
-		b.st.Queue[id] = slices.DeleteFunc(slices.Clone(b.st.Queue[id]), func(m relayMsg) bool {
-			if !gone[relayMsgID(id, m)] {
-				return false
-			}
-			fid := relayMsgID(id, m)
-			delete(b.doubted, fid)
-			delete(b.placeholderGone, fid)
-			delete(b.permanentFails, fid)
-			b.clearMsgFailedLocked(id, fid)
-			return true
-		})
-	}
 	msgID := relayMsgID(id, msg)
 	delete(b.doubted, msgID) // durable and in-memory delivery evidence leave only with the actual head
 	delete(b.placeholderGone, msgID)
@@ -1522,9 +1493,6 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				continue
 			}
 		}
-		// The batch is formed in memory only: tryQueuedRelayText saves the head (with its batch) before the send, so a
-		// crash before that loses nothing but the grouping (relay_batch.go).
-		b.mergeBatchLocked(id, i, leads[id], now)
 		b.frontLocked(id, i)
 		b.draining[id] = true
 		if b.drainActive == nil {
@@ -1750,15 +1718,6 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				delete(b.permanentFails, relayMsgID(id, msg))
 			}
 			if err != nil && !keep && !leaves && failure != relayFailedInDoubt {
-				if msg.Merged != "" && msg.untried() {
-					// Only a batch with no try marked reaches here (tryQueuedRelayText keeps the mark of any failure that may
-					// have gone in): its send took nothing, so it is taken apart. The members are chosen and grouped again
-					// by the next drain, under their own ids (relay_batch.go).
-					batchID := relayMsgID(id, msg)
-					delete(b.permanentFails, batchID)
-					b.clearMsgFailedLocked(id, batchID)
-					msg.Merged, msg.OnceID = "", ""
-				}
 				now := time.Now()
 				b.failedAt[id] = now
 				b.recordMsgFailedLocked(id, msg, now)
@@ -1811,9 +1770,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				s.restoreDigest(replay, time.Time{}, time.Time{})
 			}
 			if taken && !stale && err == nil {
-				for _, m := range msg.batchMembers() { // each member's wait is its own
-					s.availQueueDelivered(machine, id, m, time.Now())
-				}
+				s.availQueueDelivered(machine, id, msg, time.Now())
 			}
 			if taken {
 				s.publish(context.Background()) // it no longer shows waiting

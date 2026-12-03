@@ -662,7 +662,7 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	if !working {
 		if err := s.tryDirectRelay(ctx, a.MachineID, a.SessionID, &msg); err == nil {
 			return nil
-		} else if s.refusedDirect(ctx, a.MachineID, a.SessionID, msg, err) {
+		} else if msg.Attempted = true; s.refusedDirect(ctx, a.MachineID, a.SessionID, msg, err) {
 			return nil // a runtime conversation that cannot take it: the owner was pushed (relayRefused)
 		} else if !placeholder && relayFailureOf(err) == relayFailedGone {
 			return errApprovalConversationGone
@@ -734,23 +734,27 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 	}
 	id := relayMsgID(to, msg)
 	for _, old := range b.st.Queue[to] {
-		// A head that carries a batch is queued under the batch's id: its members' own ids count too (relay_batch.go).
-		for _, m := range old.batchMembers() {
-			if relayMsgID(to, m) == id || sameLegacyContinuationRelay(m, msg) {
-				b.mu.Unlock()
-				return nil
-			}
+		// A message that stands for several results is queued under the id of its joined text: each member's own id counts too.
+		if relayMsgID(to, old) == id || sameLegacyContinuationRelay(old, msg) || old.holdsID(to, id) {
+			b.mu.Unlock()
+			return nil
 		}
 	}
-	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
-	b.st.Queue[to] = append(b.st.Queue[to], msg)
+	target, before, joined := b.coalesceLocked(to, msg)
+	if !joined {
+		msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
+		b.st.Queue[to] = append(b.st.Queue[to], msg)
+	}
 	if err := s.saveRelayLocked(); err != nil {
 		// The journal still owns this result. Do not acknowledge an in-memory-only
 		// queue entry that a restart could lose; let the durable journal retry it.
 		q := b.st.Queue[to]
-		if len(q) == 1 {
+		switch {
+		case joined:
+			q[target] = before
+		case len(q) == 1:
 			delete(b.st.Queue, to)
-		} else {
+		default:
 			b.st.Queue[to] = q[:len(q)-1]
 		}
 		b.mu.Unlock()

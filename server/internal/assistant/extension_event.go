@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,6 +194,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 			}
 		}
 		directFailed, directErr = true, err
+		msg.Attempted = true // the node may know this text: nothing is joined into it (relay_batch.go)
 		s.logf("extension %s: event %q: %v; queued", req.Extension, ev.Key, err)
 	}
 	bg := backgroundRunning(c)
@@ -238,16 +240,36 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 	var queuedCopy relayMsg
 	if replace {
 		q := b.st.Queue[to]
-		reserved := b.reservedLocked(to)
 		for i := range q {
-			if q[i].Tool == extensionEventTool && q[i].From == msg.From && q[i].Key == msg.Key && (i > 0 || !b.draining[to]) &&
-				q[i].Merged == "" && !reserved[relayMsgID(to, q[i])] { // one a turn is carrying is not replaced, as the one going in
-				q[i] = msg
-				s.saveRelayBestEffortLocked()
-				queuedCopy = q[i]
-				delivery = assistantwire.EventReplaced
+			if q[i].Tool != extensionEventTool {
+				continue
+			}
+			inFlight := i == 0 && b.draining[to]
+			if q[i].Parts == "" {
+				if q[i].From == msg.From && q[i].Key == msg.Key && !inFlight {
+					q[i] = msg
+					s.saveRelayBestEffortLocked()
+					queuedCopy = q[i]
+					delivery = assistantwire.EventReplaced
+					break
+				}
+				continue
+			}
+			// A message that stands for several events: one of them is replaced in its place, unless a send of the message
+			// was tried or is under way (the node knows its text; it is left as it is and the new event waits as its own).
+			if !slices.ContainsFunc(q[i].parts(to), func(p relayPart) bool { return p.From == msg.From && p.Key == msg.Key }) {
+				continue
+			}
+			if inFlight || q[i].Attempted || !q[i].untried() {
 				break
 			}
+			_, replaced := b.replacePartLocked(to, i, msg)
+			s.saveRelayBestEffortLocked()
+			if replaced {
+				queuedCopy = q[i]
+				delivery = assistantwire.EventReplaced
+			}
+			break
 		}
 	}
 	if delivery == "" {
@@ -259,10 +281,14 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 			}
 			return "", false, &rpc.Error{Code: assistantwire.CodeQueueFull, Message: assistantwire.MethodAssistantEvent + ": " + msg.From + " already has " + strconv.Itoa(extEventQueueMost) + " events waiting for " + targetLabel}
 		}
-		msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
-		b.st.Queue[to] = append(b.st.Queue[to], msg)
+		if i, _, ok := b.coalesceLocked(to, msg); ok {
+			queuedCopy = b.st.Queue[to][i]
+		} else {
+			msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
+			b.st.Queue[to] = append(b.st.Queue[to], msg)
+			queuedCopy = msg
+		}
 		s.saveRelayBestEffortLocked()
-		queuedCopy = msg
 		delivery = assistantwire.EventQueued
 	}
 
@@ -311,8 +337,19 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 func queuedEventsLocked(q []relayMsg, id string) int {
 	n := 0
 	for _, m := range q {
-		if m.Tool == extensionEventTool && m.From == id {
-			n++
+		if m.Tool != extensionEventTool {
+			continue
+		}
+		if m.Parts == "" {
+			if m.From == id {
+				n++
+			}
+			continue
+		}
+		for _, p := range m.parts("") { // a message that stands for several events counts each of them
+			if p.From == id {
+				n++
+			}
 		}
 	}
 	return n

@@ -1981,64 +1981,42 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   which those messages rank and wait as ordinary ones and no hold applies; a hand-over then stays `queued` until it
   expires, and the one a reply answered stays `delivered`. A message queued before `queued_at` existed counts its 5 minutes from
   its own time (`at`).
-- **Several system messages in one turn (#20894, `server/internal/assistant/relay_batch.go`).** N queued extension
-  events cost N model turns and N owner-visible rounds, so two kinds merge, and only two: the extension events of
-  `assistant.event` and the approval results (`approval-result-<id>`; not a detached approval's one-time continuation,
-  which is rechecked at the last moment). Follow-ups, chat replies, supervision messages, the owner's own answers and
-  everything from other conversations still go one per turn. After `pickLocked` has decided what goes next (rank, the
-  owner's presence, the owner-turn gate, the decision cap, the retry gaps, the five-minute aging), the drain adds the
-  messages of the same kind in the same conversation that would be allowed to go right behind it: same rank, not held,
-  not in a retry gap, with no earlier try that may have gone in, queued in order, at most 8 messages (`relayBatchMost`:
-  below the 10 events one extension may have waiting, and few enough that a model still weighs every frame) and 16,000
-  characters of text (`relayBatchRunes`; the head always goes). The rest wait for the next turn. A message of a better
-  rank is not made to wait for a batch of a lower one: when an aged head takes a younger follower of its own rank along,
-  that follower may go ahead of a higher-ranked message H, but H is still the next turn, so nothing waits more turns
-  than before.
-  - **Identity.** Each member keeps its own queue entry, message source, delivery id and receipt. The head takes
-    snapshots of the others (`relayMsg.Merged`) and a delivery id made from all the members' ids (`relay-b…`); the
-    others stay in the queue, reserved: `pickLocked` passes them over, and a newer event of the same key does not replace
-    one (it waits as an event of its own, as it does behind the one going in). The turn's `message-source` is
-    `extension` with the extensions' names; each event in the text keeps its own heading, severity line and untrusted
-    "Event data" frame (`prompts/assistant/extension_event_batch.md`), and the apps show the turn as one extension hint.
-    A batch of events also carries its delivery id in the text, as supervision does, so the transcript check confirms
-    it by that id alone. Approval results keep their markers (each with its interaction id) one after the other, with no
-    source and no wrapper, since a wrapper would make the turn read as the user's own words; the check compares the whole
-    text, every marker included.
-  - **Once formed, a batch keeps its members and its id until it is delivered, refused as a whole, or shown never to
-    have been sent.** The node knows a turn by the batch id only (its once_id log, and the transcript check), so what
-    might have been sent under that id must be retried under it. The grouping is made in memory when the head is chosen
-    and is saved with the head just before the send, like any try; if that write fails, the batch is taken apart on the
-    spot (the head loses `merged` and the batch id), since the whole queue may still be written later by another
-    conversation's save. After the send, a failure takes the batch apart only if nothing was tried before **and** the
-    failure shows the send took nothing: the node's own `delivered: "none"`, or what `sendNotTaken` reads as never sent
-    (the computer away or reconnecting, no device, a conversation that is gone). Then each member stays queued under its
-    own id and the next drain chooses and groups again from the usual rules, so a member that has become held (the owner
-    started talking) is not carried by one that has not. Any other failure keeps the batch, as it keeps a single message
-    that may have gone in: a closed link or a node error with no code leaves the head marked as tried, the next drain
-    looks in the transcript (up to three looks, ten seconds apart) and then sends again under the same id, where the
-    node's once_id log removes a repeat. A busy-type error with no `delivered: "none"` therefore costs about thirty
-    seconds before its retry. A batch with a try in doubt waits for the longest hold of any of its members.
-  - **Failure.** Nothing is dropped and nothing goes in twice (see the limitation below). Only a success acknowledges:
-    the head and the members leave the queue in one write and each runs its own delivered bookkeeping (the push for a
-    warning or critical event, the report turn for a result). A permanent error the node keeps giving (an archived
-    conversation, say) is counted under the batch id and ends the whole turn after `relayPermanentMaxRetries` tries.
-    **Refusal is whole-turn:** the node receives one text and can refuse a conversation, not one of its members, so a
-    refusal for good ends the whole turn of events once, as it ends a single message (one push), and an approval
-    result's refusal keeps its members queued. A node refusal that depends on the text is only for what leads it (file
-    and skill selections are read from the leading context blocks only, and a batch leads with its own), and the node has
-    no per-send length limit: the only size limit met is the model's context window, "Prompt is too long", which is
-    a turn's result after the send was taken and hits a batch (at most 16,000 characters) as it would a single event.
-    A result the journal hands over again after its batch went in is queued again under its own id, which the node has
-    not seen: that can repeat it once. A member that is gone from the queue before a doubtful batch is tried again does
-    not change the turn, which is what was kept with the head. Nothing expires in these two kinds, so there is no other
-    mid-flight withdrawal. A message with an earlier try that may have gone in (its send may have landed under its own
-    id) never joins a batch and goes alone.
-  - **Known limit.** `queued: true` in a node's answer is ignored for these messages as for any other relayed message
-    (`deliverRelay`); a batch widens its effect to up to eight members (#21475).
-  - **Compatibility.** `merged` is an optional field and the queue's shape is unchanged. A version that does not know it
-    drops it on its next save, and the members, which stay queued, are then sent one by one: a rollback loses nothing.
-    It does not promise exactly once: a batch that was in flight or in doubt at that moment may have its members sent
-    again once each.
+- **Several system messages in one turn (#20894, `server/internal/assistant/relay_batch.go`).** Queued extension events,
+  or queued approval results, of one conversation are joined into one queued message when they are queued, so the turn
+  that follows carries them all. (An earlier version of this change grouped them when they were delivered; that design,
+  and the rules it needed for a batch in flight, are gone.) Nothing else joins: follow-ups, chat replies, supervision
+  messages, the owner's own answers and a detached approval's continuation go one per turn.
+  - **When a message joins.** A message that arrives while an earlier one of its kind waits in the same conversation's queue
+    is folded into the first that may take it: the same kind and the same privacy, no `due`, no card, not the owner's,
+    not a continuation, and with no send behind it (no `tried_at`, no doubt, no look, not `attempted`), and not the head
+    that is being drained at that moment. At most 8 members and 16,000 characters per message; the ninth, or one that would
+    pass the budget, is queued as a message of its own. The arriving message must have no send behind it either. What was
+    queued apart before stays apart: only what arrives is joined, and only into one message.
+  - **What the joined message is.** An ordinary relay message: `parts` (JSON, one entry per member, with its own id) says
+    whom it stands for, its text is rendered again from them, and it keeps the first member's place, clock and `queued_at`.
+    It has no `once_id` of its own, so its delivery id is the one `relayMsgID` makes from its text: another set of members
+    is another id, and the node's `once_id` log cannot swallow a member that joined later. A failure, a doubt, a restart and a
+    refusal go through the paths a single message goes through; delivery code knows nothing of members.
+  - **The mark `attempted`.** `tryQueuedRelayText` sets it before every queued send, and a direct send that failed leaves it
+    on the message it queues. A failed send that was refused outright erases `tried_at` (the message goes back to untried), but
+    the node may still know its text under its id, so a message with the mark is never joined into and never joins: it is
+    sent alone, under its own id, for as long as it lives.
+  - **Events.** Each member keeps its own untrusted-data frame under a heading, `--- Event N of M ---`
+    (`prompts/assistant/extension_event_batch.md`); the apps show the turn as one extension hint. The text has no wrapper, as
+    for a single event. A newer event with the same key replaces the member in its place; if that would pass the 16,000
+    characters, the old member leaves and the new event is queued on its own. A message that has the mark, or is going in, is
+    not changed: the new event waits as its own. Each extension's cap of ten queued events counts members.
+  - **Approval results.** Each member keeps its marker, one after the other, with no source and no wrapper (a wrapper would
+    make the turn read as the user's own words); the turn reads exactly as the results one by one. A result the journal hands
+    over again while its message waits is recognized by the id of its member and not queued twice, and the write that joins
+    a result is saved before the journal is told: when it fails, the message is put back as it was and the journal keeps the result.
+    **The first result's clock is the turn's:** a result that arrives later and joins takes the hold of the first (the owner
+    talking, the five-minute cap), so it may go in earlier than it alone would. This is intended.
+  - **Limits and compatibility.** A version that does not know `parts` and `attempted` drops them on its next save: the joined
+    text is still sent whole, but its members can no longer be replaced, counted or recognized as already queued, and a message
+    that was attempted may then be joined into. An older client shows the joined text as it is. A result the journal hands over
+    again after the turn went in is queued again under its own id, which the node has not seen: that can repeat it once.
+    `queued: true` in the node's answer is ignored for these messages as for any other (#21475).
 - **The owner's whole round comes first (#6394).** On top of the two-minute presence window stands the owner-turn
   gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
   it and every queued message waits for the whole of the round that starts for them, whatever its rank — including a

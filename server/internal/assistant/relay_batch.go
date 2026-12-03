@@ -1,8 +1,6 @@
 package assistant
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -10,226 +8,200 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// One relay turn may carry several queued system messages of the same kind (#20894). Only two kinds merge: extension
-// events (extension_event.go) and the results of approvals (approval_journal.go). Everything else, the owner's own
-// answers and a detached approval's one-time continuation included, goes one per turn, as before.
+// Several queued system messages of one kind go into the conversation as one turn (#20894). Only two kinds join:
+// extension events (extension_event.go) and the results of approvals (approval_journal.go). Everything else, the
+// owner's own answers and a detached approval's one-time continuation included, goes one per turn.
 //
-// How it works. When drainRelays has picked the message that goes next (pickLocked: rank, the owner's presence, the
-// owner-turn gate, the retry gaps all decided already), mergeBatchLocked adds the messages that could go right after it
-// in the same turn. The head keeps its own place in the queue and takes the others' snapshots in relayMsg.Merged and a
-// delivery id made from all the members' ids (relayMsg.OnceID); the followers stay in the queue untouched, only
-// reserved (pickLocked passes them over while a head carries them, replaces leave them alone). So:
-//   - nothing is lost if a version that does not know Merged saves the queue: it sends the head alone and the others
-//     afterwards, as before;
-//   - a failed or doubtful send leaves the same batch queued and retries it as one under the same once_id: no member
-//     goes in as a turn of its own, none is dropped, none twice (the try's start is saved with the head, as for any message);
-//   - the whole turn is acknowledged together: takeRelayHeadLocked removes the head and its followers in one write, and
-//     relayDelivered runs for each member, so each keeps its own hop / push / receipt bookkeeping and its own id.
+// How it works. The messages are joined when they are queued, not when they are delivered. A message that arrives
+// while an earlier one of its kind still waits, untouched, in the same conversation's queue is folded into that one:
+// the queued message then stands for several (relayMsg.Parts keeps them, one entry each), its text is rendered again
+// from all of them, and it is an ordinary relay message from then on. Delivery does not know the difference: it sends
+// the text under the id relayMsgID makes from that text, so a turn with another set of members has another id and the
+// node's once_id log cannot swallow it, and a failure, a doubt, a restart and a refusal go through the paths a single
+// message goes through.
 //
-// A batch is only formed from messages with no try that may have gone in (untried: no TriedAt, no doubt): a message
-// whose earlier send may have landed is retried alone under its own id, which is the id the node's once_id log and the
-// transcript check know.
-//
-// Invariant: once formed, a batch keeps its members and its id until it is delivered, refused as a whole, or shown
-// never to have been sent. The node knows a turn by the batch id only, so whatever may have been sent under it is
-// retried under it. A batch is therefore taken apart (the head loses Merged and the batch id; the members stay queued
-// under their own ids and the next drain chooses and groups again) in two cases only: the write before the send failed,
-// or the first send failed with nothing tried before and sendNotTaken(err) says it took nothing. Every other failure
-// leaves the head marked as tried, and the retry looks in the transcript, then sends under the same id; a doubtful
-// batch is held as long as its longest-held member (pickLocked).
+// What may be joined. Only a message with no send behind it: no TriedAt, no doubt, no look, and not Attempted, the mark
+// tryQueuedRelayText sets before every queued send and a direct send that failed leaves on the message it queues (a
+// send that failed outright still may have gone in, and the node knows that text under that id). Not the message that
+// is going in now (the head of a queue being drained), and not once its turn is full: relayBatchMost members or
+// relayBatchRunes characters. Nothing already queued is joined by this, only the one that arrives: a queue that holds
+// separate messages from before keeps them separate.
 const (
 	// relayBatchMost is the most messages one turn carries. Eight is the bound of extEventQueueMost (10) rounded down
 	// to what one prompt can weigh: a burst of events from one source (a monitor that fires many keys) is one turn or
 	// two, and a model still reads every frame (a larger batch makes the later frames easier to skim past).
 	relayBatchMost = 8
-	// relayBatchRunes is the most characters the members' texts add up to. The head always goes; a follower that
-	// would take the turn past it waits for the next turn. An extension event is up to ~5,000 characters.
+	// relayBatchRunes is the most characters the members' texts add up to. A message that would take the turn past it
+	// is queued as its own. An extension event is up to ~5,000 characters.
 	relayBatchRunes = 16000
 )
 
-// relayBatchKind is the kind of message a batch can be made of, "" for the ones that never merge.
+// relayPart is one member of a joined message.
+type relayPart struct {
+	ID        string    `json:"id"` // what relayMsgID said of it alone: the journal knows an approval result by it
+	From      string    `json:"from"`
+	FromTitle string    `json:"from_title,omitempty"`
+	Key       string    `json:"key,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	State     string    `json:"state,omitempty"`
+	At        time.Time `json:"at,omitzero"`
+	Text      string    `json:"text"`
+	Marker    string    `json:"marker,omitempty"` // an approval result's marker
+}
+
+// relayBatchKind is the kind of message that can be joined, "" for the ones that never are.
 func (m relayMsg) relayBatchKind() string {
 	switch {
-	case m.Merged != "", m.Owner, m.Withdrawn, m.Interject, m.Internal, m.Quote != nil, m.Chat != nil, m.Handover != "", m.Answers != "",
-		m.TodoDeliveryID != "", m.Card != "", !m.Due.IsZero():
+	case m.Owner, m.Withdrawn, m.Interject, m.Internal, m.Quote != nil, m.Chat != nil, m.Handover != "", m.Answers != "",
+		m.TodoDeliveryID != "", m.Card != "", !m.Due.IsZero(), m.Continuation:
 		return ""
 	case m.Tool == extensionEventTool:
 		return extensionEventTool
-	case m.Tool == askAnswerTool && strings.HasPrefix(m.From, approvalResultFrom) && !m.Continuation && m.ApprovalResultMarker != "":
+	case m.Tool == askAnswerTool && strings.HasPrefix(m.From, approvalResultFrom) && m.ApprovalResultMarker != "":
 		return askAnswerTool
 	}
 	return ""
 }
 
-// untried: no send of it may have gone in, so its own id has nothing to look for.
+// untried: no send of it may have gone in, and none was tried, so no id of it is known to the node.
 func (m relayMsg) untried() bool {
-	return m.TriedAt.IsZero() && m.DoubtedAt.IsZero() && m.Looks == 0 && m.LookAfter.IsZero() && !m.DeliveryQueued && m.ConfirmFails == 0
+	return !m.Attempted && m.TriedAt.IsZero() && m.DoubtedAt.IsZero() && m.Looks == 0 && m.LookAfter.IsZero() && !m.DeliveryQueued && m.ConfirmFails == 0
 }
 
-// batchMembers are the messages a turn carries, the head first: msg alone when it is not a batch.
-func (m relayMsg) batchMembers() []relayMsg {
-	head := m
-	head.Merged, head.OnceID = "", ""
-	if m.Merged == "" {
-		return []relayMsg{m}
-	}
-	var followers []relayMsg
-	if json.Unmarshal([]byte(m.Merged), &followers) != nil {
-		return []relayMsg{head}
-	}
-	return append([]relayMsg{head}, followers...)
+// partOf is message m as the one member it is.
+func partOf(to string, m relayMsg) relayPart {
+	return relayPart{ID: relayMsgID(to, m), From: m.From, FromTitle: m.FromTitle, Key: m.Key, Title: m.Title, State: m.State, At: m.At,
+		Text: m.Text, Marker: m.ApprovalResultMarker}
 }
 
-// batchIDs are the delivery ids the followers of head are queued under.
-func (m relayMsg) batchFollowerIDs(to string) []string {
-	var ids []string
-	for _, f := range m.batchMembers()[1:] {
-		ids = append(ids, relayMsgID(to, f))
-	}
-	return ids
-}
-
-// relayBatchID is the delivery id of a turn that carries these messages: it changes with the members, so a node that
-// has seen another set of them under the same id cannot swallow it.
-func relayBatchID(to string, members []relayMsg) string {
-	h := sha256.New()
-	for _, m := range members {
-		h.Write([]byte(relayMsgID(to, m)))
-		h.Write([]byte{0})
-	}
-	return "relay-b" + hex.EncodeToString(h.Sum(nil)[:12])
-}
-
-// reservedLocked are the ids of the messages of conversation to's queue that a batch carries (b.mu held): they go in
-// with their head, not as turns of their own.
-func (b *relayBook) reservedLocked(to string) map[string]bool {
-	var reserved map[string]bool
-	for _, m := range b.st.Queue[to] {
-		if m.Merged == "" {
-			continue
-		}
-		if reserved == nil {
-			reserved = map[string]bool{}
-		}
-		for _, id := range m.batchFollowerIDs(to) {
-			reserved[id] = true
+// parts are the members m stands for, in order: m itself when it is one message.
+func (m relayMsg) parts(to string) []relayPart {
+	if m.Parts != "" {
+		var out []relayPart
+		if json.Unmarshal([]byte(m.Parts), &out) == nil && len(out) > 0 {
+			return out
 		}
 	}
-	return reserved
+	return []relayPart{partOf(to, m)}
 }
 
-// mergeBatchLocked makes message i of conversation to's queue, the one that goes next, the head of a batch: the
-// messages of its kind that may go in right behind it join, in the order they queued, up to relayBatchMost messages and
-// relayBatchRunes characters. A follower has to pass what the head passed: not held for the owner (holdLocked), not in
-// a retry gap, with no try that may have gone in, of the same rank (so no message of a better rank and none of the same rank that
-// queued earlier is made to wait longer for its turn). b.mu is held; true when a batch was made.
-func (b *relayBook) mergeBatchLocked(to string, i int, lead bool, now time.Time) bool {
-	q := b.st.Queue[to]
-	head := q[i]
-	kind := head.relayBatchKind()
-	if kind == "" || !head.untried() {
+// holdsID: m is the message with delivery id id, or stands for it.
+func (m relayMsg) holdsID(to, id string) bool {
+	if m.Parts == "" {
 		return false
 	}
-	if last, stuck := b.stuck[to]; stuck && head == last {
-		return false // it failed before: it goes alone, as the retry of that message
-	}
-	reserved := b.reservedLocked(to)
-	if reserved[relayMsgID(to, head)] {
-		return false
-	}
-	runes := utf8.RuneCountInString(head.Text) + utf8.RuneCountInString(head.ApprovalResultMarker)
-	members := []relayMsg{head}
-	for j, m := range q {
-		if len(members) >= relayBatchMost {
-			break
-		}
-		if j == i || m.relayBatchKind() != kind || !m.untried() || reserved[relayMsgID(to, m)] || m.rankIn(lead) != head.rankIn(lead) ||
-			m.Private != head.Private {
-			continue
-		}
-		if last, stuck := b.stuck[to]; stuck && m == last {
-			continue
-		}
-		if b.holdLocked(to, m, now) > 0 || b.msgBackoffLocked(to, m, now) > 0 {
-			continue
-		}
-		n := utf8.RuneCountInString(m.Text) + utf8.RuneCountInString(m.ApprovalResultMarker)
-		if runes+n > relayBatchRunes {
-			break // the next turn: later ones do not jump over it
-		}
-		runes += n
-		members = append(members, m)
-	}
-	if len(members) < 2 {
-		return false
-	}
-	raw, err := json.Marshal(members[1:])
-	if err != nil {
-		return false
-	}
-	q[i].Merged = string(raw)
-	q[i].OnceID = relayBatchID(to, members)
-	return true
-}
-
-// batchText is what a turn that carries msg's batch says (msg.Merged is set). Every member keeps its own text and so
-// its own untrusted-data frame (extension events) or its own result marker (approvals).
-func (m relayMsg) batchText() string {
-	members := m.batchMembers()
-	if members[0].Tool == extensionEventTool {
-		texts := make([]string, len(members))
-		for i, f := range members {
-			texts[i] = f.Text
-		}
-		return prompts.RenderExtensionEventBatch(texts)
-	}
-	parts := make([]string, len(members))
-	for i, f := range members {
-		parts[i] = relayDeliveryText(f)
-	}
-	return strings.Join(parts, "\n\n")
-}
-
-// batchSourceTitle is who a turn of extension events says it is from: each extension's name, once.
-func (m relayMsg) batchSourceTitle() string {
-	var names []string
-	for _, f := range m.batchMembers() {
-		if t := f.FromTitle; t != "" && !slices.Contains(names, t) {
-			names = append(names, t)
-		}
-	}
-	return cutRunes(strings.Join(names, ", "), extEventNameMost)
-}
-
-// relayBatchArrived says whether the turn of a batch is in the transcript items, by the batch's identity only. Events
-// carry the batch's delivery id in the text (sendRelay); approval results carry the id of every member in its marker, so
-// the text of the whole turn, every marker included, is the identity. Words alone never confirm a batch: the same words
-// under other ids are another turn.
-func relayBatchArrived(to string, msg relayMsg, items []proto.Item) bool {
-	id := relayMsgID(to, msg)
-	want := relayWords(relayDeliveryText(msg))
-	for _, it := range items {
-		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" {
-			continue
-		}
-		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
-			continue
-		}
-		if msg.Tool == extensionEventTool {
-			if prompts.RelayMessageID(it.Text) == id {
-				return true
-			}
-			continue
-		}
-		if prompts.UserAuthoredContext(it.Text) || it.ClientMsgID != "" && it.ClientMsgID != proto.SegmentOnceIDPrefix+id {
-			continue
-		}
-		if relayWords(it.Text) == want {
+	for _, p := range m.parts(to) {
+		if p.ID == id {
 			return true
 		}
 	}
 	return false
+}
+
+var severityRank = map[string]int{"info": 0, "warning": 1, "critical": 2}
+
+// composed is base made to stand for parts: the identity it has in the queue (its place, its clock, its queue wait)
+// stays, its words are those of the members, in order. One member left is the plain message it was.
+func (base relayMsg) composed(parts []relayPart) relayMsg {
+	m := base
+	m.OnceID = "" // its id is the one relayMsgID makes from its text: another set of members is another id
+	first := parts[0]
+	m.From, m.Key, m.At, m.State = first.From, first.Key, first.At, first.State
+	if len(parts) == 1 {
+		m.Parts, m.FromTitle, m.Title, m.Text, m.ApprovalResultMarker = "", first.FromTitle, first.Title, first.Text, first.Marker
+		return m
+	}
+	raw, err := json.Marshal(parts)
+	if err != nil {
+		panic(err) // only strings and a time
+	}
+	m.Parts = string(raw)
+	var names, titles []string
+	for _, p := range parts {
+		if p.FromTitle != "" && !slices.Contains(names, p.FromTitle) {
+			names = append(names, p.FromTitle)
+		}
+		if p.Title != "" {
+			titles = append(titles, p.Title)
+		}
+		if severityRank[p.State] > severityRank[m.State] {
+			m.State = p.State
+		}
+	}
+	m.FromTitle = cutRunes(strings.Join(names, ", "), extEventNameMost)
+	m.Title = cutRunes(strings.Join(titles, " / "), 200)
+	if base.Tool == extensionEventTool {
+		texts := make([]string, len(parts))
+		for i, p := range parts {
+			texts[i] = p.Text
+		}
+		m.Text = prompts.RenderExtensionEventBatch(texts)
+		return m
+	}
+	// Approval results keep the marker of each, one after the other, with no source and no wrapper: the turn reads as
+	// the sum of the results (relayDeliveryText puts the first marker before it), as it would one by one.
+	m.ApprovalResultMarker = first.Marker
+	text := first.Text
+	for _, p := range parts[1:] {
+		text += "\n\n" + p.Marker + "\n" + p.Text
+	}
+	m.Text = text
+	return m
+}
+
+func partsRunes(parts []relayPart) int {
+	n := 0
+	for _, p := range parts {
+		n += utf8.RuneCountInString(p.Text) + utf8.RuneCountInString(p.Marker)
+	}
+	return n
+}
+
+// coalesceLocked folds msg, which is about to be queued for conversation to, into the first queued message it may join
+// (see the top of this file) and says which one, with that message as it was so a failed save can put it back. b.mu is
+// held. false: msg is queued as a message of its own.
+func (b *relayBook) coalesceLocked(to string, msg relayMsg) (target int, before relayMsg, ok bool) {
+	kind := msg.relayBatchKind()
+	if kind == "" || msg.Parts != "" || !msg.untried() {
+		return 0, relayMsg{}, false
+	}
+	q := b.st.Queue[to]
+	for i, m := range q {
+		if m.relayBatchKind() != kind || m.Private != msg.Private || !m.untried() || i == 0 && b.draining[to] {
+			continue
+		}
+		parts := m.parts(to)
+		if len(parts) >= relayBatchMost {
+			continue
+		}
+		parts = append(parts, partOf(to, msg))
+		if partsRunes(parts) > relayBatchRunes {
+			continue
+		}
+		q[i] = m.composed(parts)
+		return i, m, true
+	}
+	return 0, relayMsg{}, false
+}
+
+// replacePartLocked has event msg take the place of the member of queued message q[i] with its extension and key: msg
+// goes in the member's place and the text is rendered again. When that would take the turn past its budget, the old
+// member leaves instead and msg is to be queued as it is (left false). b.mu is held. found: q[i] had such a member.
+func (b *relayBook) replacePartLocked(to string, i int, msg relayMsg) (found, replaced bool) {
+	q := b.st.Queue[to]
+	parts := q[i].parts(to)
+	k := slices.IndexFunc(parts, func(p relayPart) bool { return p.From == msg.From && p.Key == msg.Key })
+	if k < 0 {
+		return false, false
+	}
+	swapped := slices.Clone(parts)
+	swapped[k] = partOf(to, msg)
+	if partsRunes(swapped) <= relayBatchRunes {
+		q[i] = q[i].composed(swapped)
+		return true, true
+	}
+	q[i] = q[i].composed(slices.Delete(slices.Clone(parts), k, k+1))
+	return true, false
 }
