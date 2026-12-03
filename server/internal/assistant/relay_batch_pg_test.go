@@ -34,20 +34,20 @@ func pgBatchService(t *testing.T, st Store, gap time.Duration) (*Service, *fakeH
 	return s, f
 }
 
-// failingStore refuses the write of the relay queue with err while it is set.
-type failingStore struct {
+// pgBatchFailStore refuses the write of the relay queue with err while it is set.
+type pgBatchFailStore struct {
 	Store
 	mu  sync.Mutex
 	err error
 }
 
-func (c *failingStore) failWith(err error) {
+func (c *pgBatchFailStore) failWith(err error) {
 	c.mu.Lock()
 	c.err = err
 	c.mu.Unlock()
 }
 
-func (c *failingStore) PutSetting(ctx context.Context, key string, v any) error {
+func (c *pgBatchFailStore) PutSetting(ctx context.Context, key string, v any) error {
 	c.mu.Lock()
 	err := c.err
 	c.mu.Unlock()
@@ -115,7 +115,7 @@ func TestRelayBatchPostgresFailedWriteBeforeTheSendLeavesNoBatch(t *testing.T) {
 		"deadline":       fmt.Errorf("save conversation relay: %w", context.DeadlineExceeded),
 	} {
 		t.Run(name, func(t *testing.T) {
-			st := &failingStore{Store: todoTestDB(t)}
+			st := &pgBatchFailStore{Store: todoTestDB(t)}
 			s, f := pgBatchService(t, st, time.Hour)
 			queueEvent(t, s, "a")
 			queueEvent(t, s, "b")
