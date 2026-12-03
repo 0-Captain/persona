@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -151,28 +150,33 @@ func TestExtensionEventWaitsBehindARunningTurnAndFoldsSameKey(t *testing.T) {
 	if f.sent() != 0 {
 		t.Fatalf("sent into a running turn: %d", f.sent())
 	}
-	// The same extension and key: the newest takes the place of the waiting one, in its place in the line.
+	// The two waiting events are one queued message (relay_batch.go). The same extension and key: the newest takes the
+	// place of the waiting one, in its place in the line.
 	deliver("example-monitor", `{"key":"disk","severity":"critical","title":"Disk 99%","state":"firing"}`, assistantwire.EventReplaced)
 	q := queueOf(s, "conv1")
-	if len(q) != 2 || q[0].Key != "disk" || q[0].Title != "Disk 99%" || q[0].State != "critical" || q[1].Key != "cpu" || !strings.Contains(q[0].Text, "Disk 99%") || strings.Contains(q[0].Text, "Disk 92%") {
+	if len(q) != 1 || q[0].State != "critical" || !strings.Contains(q[0].Text, "Disk 99%") || strings.Contains(q[0].Text, "Disk 92%") ||
+		!strings.Contains(q[0].Text, "CPU busy") || strings.Index(q[0].Text, "Disk 99%") > strings.Index(q[0].Text, "CPU busy") {
 		t.Fatalf("queue %+v", q)
 	}
-	// Another extension's event with that key is its own; so is one that says replace is false.
+	if p := q[0].parts("conv1"); len(p) != 2 || p[0].Key != "disk" || p[0].Title != "Disk 99%" || p[1].Key != "cpu" {
+		t.Fatalf("members %+v", p)
+	}
+	// Another extension's event with that key is its own member; so is one that says replace is false.
 	deliver("example-other", `{"key":"disk","title":"Other's disk"}`, assistantwire.EventQueued)
 	deliver("example-monitor", `{"key":"disk","title":"Disk 99% again","replace":false}`, assistantwire.EventQueued)
-	if q = queueOf(s, "conv1"); len(q) != 4 {
+	if q = queueOf(s, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 4 {
 		t.Fatalf("queue %+v", q)
 	}
-	// Shown above the composer as who and what.
+	// Shown above the composer as who and what: one message, every member's title.
 	shown, ok := s.queuedRelays()
-	if !ok || !reflect.DeepEqual(shown["conv1"], []string{"Example Monitor: Disk 99%", "Example Monitor: CPU busy", "Example Monitor: Other's disk", "Example Monitor: Disk 99% again"}) {
+	if !ok || len(shown["conv1"]) != 1 || !strings.Contains(shown["conv1"][0], "Disk 99% / CPU busy / Other's disk / Disk 99% again") {
 		t.Fatalf("shown %v", shown)
 	}
 
 	// The turn ends: the first goes in, with its source. The queue survives a restart as it is.
 	st := s.store()
 	restarted := New(Options{Hub: f, Store: func() Store { return st }})
-	if q := queueOf(restarted, "conv1"); len(q) != 4 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
+	if q := queueOf(restarted, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 4 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
 		t.Fatalf("restored queue %+v", q)
 	}
 	mainStatus(f, proto.StatusIdle)
