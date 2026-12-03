@@ -9,7 +9,9 @@ import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { tr } from '../design/Strings';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
+import { translationLanguageName } from '../core/ReplyTranslation';
 import { ClientModel } from '../models/ClientModel';
+import { replyTranslationStore, ReplyTranslationStore } from '../models/ReplyTranslationStore';
 import { ResourceRow, Wire } from '../models/Wire';
 import { MeetingPreferences, settingsMeetingRoleLabel } from '../models/MeetingPreferences';
 import { machineOnline } from '../models/MachineDashboard';
@@ -17,9 +19,10 @@ import { PhoneDefaultPermissionSection } from './PhoneDefaultPermissionSection';
 import { phoneSettingsRows,phoneSettingsSearchCatalog,phoneHubUpdateMessage } from '../core/PhoneSettingsNavigation';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
+import { SavedPromptsSheet } from './SavedPromptsSheet';
 
 const AGENT_OPTIONS:string[] = ['phone_agent_folders','phone_claude_config','phone_codex_config','phone_agy_config','triage'];
-const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','memory','ssh','node_update','ledger','diagnostics'];
+const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','ssh','node_update','ledger','diagnostics'];
 const LANGUAGES:string[] = ['default','zh-CN','en-US','ja-JP'];
 
 function languageName(tag:string):string {
@@ -37,6 +40,8 @@ function settingIcon(id:string):Resource {
     case 'assistant': return Symbols.persona;
     case 'standing_authorizations': return $r('sys.symbol.checkmark_shield');
     case 'owner_approval': return $r('sys.symbol.checkmark_shield');
+    case 'saved_prompts': return $r('sys.symbol.doc_plaintext');
+    case 'assistant_notifications': return $r('sys.symbol.bell');
     case 'push_intercepts': return $r('sys.symbol.bell_slash');
     case 'channels': return $r('sys.symbol.ellipsis_bubble');
     case 'connectors': return $r('sys.symbol.link');
@@ -69,6 +74,7 @@ function settingIcon(id:string):Resource {
     case 'appearance': return Symbols.appearance;
     case 'phone_language_options': return $r('sys.symbol.textformat');
     case 'notifications': return $r('sys.symbol.bell');
+    case 'urgent_calls': return $r('sys.symbol.waveform_circle');
     case 'translation': return $r('sys.symbol.translate');
     case 'phone': return $r('sys.symbol.phone_doc');
     case 'privacy': return $r('sys.symbol.checkmark_shield');
@@ -86,6 +92,8 @@ function settingIcon(id:string):Resource {
 function settingTint(id:string):ResourceColor {
   switch (id) {
     case 'notifications':
+    case 'assistant_notifications':
+    case 'urgent_calls':
     case 'push_intercepts':
     case 'phone_native_alarms':
     case 'phone_health_reports':
@@ -97,6 +105,7 @@ function settingTint(id:string):ResourceColor {
     case 'assistant':
     case 'standing_authorizations':
     case 'owner_approval':
+    case 'saved_prompts':
     case 'privacy':
     case 'phone_xiaoyi':
       return Colors.ai;
@@ -148,7 +157,10 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'assistant') return tr('phone_settings_profile');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
+  if (id === 'saved_prompts') return tr('saved_prompts_title');
+  if (id === 'assistant_notifications') return tr('notif_center_title');
   if (id === 'push_intercepts') return tr('push_intercepts_title');
+  if (id === 'urgent_calls') return tr('urgent_calls_title');
   if (id === 'appearance') return tr('phone_settings_display');
   if (id === 'phone_meeting_options') return tr('meetings');
   if (id === 'machines') return tr('phone_machines');
@@ -217,6 +229,8 @@ export struct SettingsDirectory {
   private mounted: boolean = false;
   private statusRevision:number=0;
   @Local hubUpdate:Record<string,Object>={};
+  @Local private savedPromptsOpen: boolean = false;
+  @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
   aboutToAppear(): void { this.mounted=true; this.query=this.initialQuery; this.meeting.open(this.model); this.readHubStatus(); }
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
@@ -247,6 +261,12 @@ export struct SettingsDirectory {
     }
     if (id==='phone_meeting_options') return this.meeting.ready ? tr(settingsMeetingRoleLabel(this.meeting.role)) : '';
     if (id === 'phone_language_options') return currentLanguage(this.model);
+    if (id === 'translation') {
+      if (!this.translationStore.prefsLoaded) return '';
+      return this.translationStore.prefs.enabled
+        ? translationLanguageName(this.translationStore.prefs.target)
+        : tr('settings_translation_subtitle_off');
+    }
     if (id === 'machines') {
       const profile = this.model.profile;
       const roster = this.model.directoryMachines.filter((r:ResourceRow) => r.group === profile.id && (!profile.manager || r.manager === profile.manager));
@@ -267,7 +287,7 @@ export struct SettingsDirectory {
       const terms = [settingLabel(id,this.label),aliases].join(' ').toLocaleLowerCase();
       return words.every((word:string) => terms.includes(word));
     });
-    return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>settingLabel(id,this.label).toLocaleLowerCase()===query));
+    return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>!listed.includes(id) && settingLabel(id,this.label).toLocaleLowerCase()===query));
   }
   private rows(group:string):string[] {
     const screens=this.model.machines.some((machine:ResourceRow):boolean=>{
@@ -297,6 +317,11 @@ export struct SettingsDirectory {
   }
   private openEntry(id:string):void {
     this.field.stopEditing();
+    if (id === 'saved_prompts') {
+      Haptics.selection();
+      this.savedPromptsOpen = true;
+      return;
+    }
     this.onOpen(id);
   }
   @Builder managerMenu(scope:string) {
@@ -306,6 +331,21 @@ export struct SettingsDirectory {
           .onClick(() => this.model.selectListedManager(m.id,scope))
       },(m:ResourceRow) => m.id)
     }
+  }
+  @Builder savedPromptsSheetBuilder() {
+    SavedPromptsSheet({
+      model: this.model,
+      leadingMark: 'navigationClose',
+      canInsertToChat: this.model.isChat(),
+      onInsertPrompt: () => {
+        if (this.model.isChat()) {
+          this.savedPromptsOpen = false;
+        }
+      },
+      onClose: () => {
+        this.savedPromptsOpen = false;
+      }
+    })
   }
   @Builder identity() {
     Button({type:ButtonType.Normal}) { Row({space:this.environment.fontScale >= 1.3 ? 10 : 12}) {
@@ -454,6 +494,12 @@ export struct SettingsDirectory {
       }
     }.width('100%').height('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,top:this.advanced ? 12 : this.showDismissSearch && this.query.trim() ? 16 : 0,bottom:24})
       .backgroundColor(Colors.listGroup(this.elevated)).id(this.advanced ? 'settings.advanced.list' : 'settings.directory')
+      .bindSheet($$this.savedPromptsOpen, this.savedPromptsSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground
+      })
   }
 }
 
