@@ -1151,11 +1151,10 @@ permission. A process must acquire `may_commit` once before issuing controlled S
 To retire an attempt, first confirm a compatible candidate or the completed pre-commit rollback and retire the matching
 supervisor instructions. A stale caller presenting a retired attempt ID receives no permission.
 
-`controlled-upgrade/recovery.json` is the private checklist. It holds the backup location, the affected databases,
-the saved program paths and instructions for the operator or their Agent. The installer syncs the prepared attempt
-before publishing this checklist. If a restart leaves only the attempt, use it as the authority. If startup is blocked,
-keep the writers stopped, preserve the available records, and verify all affected database generations or restore
-the complete matching backup before starting a program.
+The attempt record holds the backup location, affected databases, saved program paths, and recovery instructions
+once automatic rollback is blocked. An orphaned legacy checklist in `controlled-upgrade/recovery.json` also blocks
+startup. If startup is blocked, keep the writers stopped, preserve the available records, and verify all affected
+database generations or restore the complete matching backup before starting a program.
 The journal stays on the installation when an upgrade snapshot is restored.
 
 ## 9. Three ways to run

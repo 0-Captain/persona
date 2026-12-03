@@ -287,15 +287,7 @@ func (c managerCutover) confirmable() error {
 
 func (c managerCutover) crossedCommitBoundary() bool {
 	status, err := c.state.Inspect()
-	if err != nil || status.AttemptID() != c.id {
-		return false
-	}
-	switch status.Phase() {
-	case upgrade.MayCommit(), upgrade.CommitUnknown(), upgrade.Committed():
-		return true
-	default:
-		return false
-	}
+	return err == nil && status.AttemptID() == c.id && status.BlocksRollback()
 }
 
 func (c *managerCutover) resolve() error {

@@ -470,9 +470,7 @@ func restoreReferenceManager(t *testing.T, base, dir string, state upgrade.Insta
 		t.Fatalf("manifest did not restore the previous key: %v", err)
 	}
 	evidence := t.TempDir()
-	for _, name := range []string{"attempt.json", "recovery.json"} {
-		if err := os.Rename(filepath.Join(filepath.Dir(state.DiagnosticPath()), name), filepath.Join(evidence, name)); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Rename(state.DiagnosticPath(), filepath.Join(evidence, "attempt.json")); err != nil {
+		t.Fatal(err)
 	}
 }

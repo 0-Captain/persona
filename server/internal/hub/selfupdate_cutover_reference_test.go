@@ -601,7 +601,7 @@ func restoreDrill(t *testing.T, base, root, target, destination string, m drillM
 	if err := update.Restore(target, m.Previous[0]); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"controlled-upgrade/attempt.json", "controlled-upgrade/recovery.json", "update/pending.json"} {
+	for _, name := range []string{"controlled-upgrade/attempt.json", "update/pending.json"} {
 		if err := os.Rename(filepath.Join(root, name), filepath.Join(destination, filepath.Base(name))); err != nil {
 			t.Fatal(err)
 		}
