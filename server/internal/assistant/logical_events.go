@@ -135,6 +135,9 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	if sid == "" {
 		return s.nodeEvent(machine, event, raw)
 	}
+	if parent, agent, isSub := splitLogicalSubagent(sid); isSub {
+		return s.logicalSubagentEvent(st, machine, event, raw, parent, agent, p)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
