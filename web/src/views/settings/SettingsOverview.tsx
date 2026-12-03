@@ -196,6 +196,12 @@ export function SettingsOverview({ api, scrollerRef, groups, target, render, onS
       frame = 0;
       const now = performance.now();
       if (now < hold.current.until && now < hold.current.cap) return;
+      // A host without layout (jsdom tests, or a detached/hidden scroller) has
+      // clientHeight 0 and all section rects at 0: the end-of-scroll rule
+      // (scrollTop + 0 >= scrollHeight - 2) is then always true and the spy
+      // would name the last section (labs) and rewrite the deep-link URL.
+      // Explicit navigation still names its section through reached()/publish.
+      if (box.clientHeight === 0) return;
       const at = line();
       let k = order[0];
       for (const key of order) {
