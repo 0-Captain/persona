@@ -1,5 +1,12 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
+  copies the transcript and the supervision instructions, and the hub sees an ordinary conversation: it may supervise what
+  it starts (`liveSideSupervisor`), send to Agents and leads, and raise its own cards, while the model believes it is the
+  main chat. An assistant side chat is therefore made only after its read-only origin is noted (`aside`), the policy is
+  the manager's on every tool entry point (`aside_policy.go`), and the node narrows the process's built-ins too; a note
+  in the prompt explains the limits but enforces none of them.
+
 - A folded task can still count in its own status bucket (#19908). The legacy To-dos list counts a carried step
   with its parent, while Task Workspace counts each matching task in its own bucket. Derive workspace totals
   from the bucket membership before folding so a filter or expansion cannot give the same board two totals.

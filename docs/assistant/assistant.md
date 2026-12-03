@@ -846,6 +846,45 @@ Rules for the hub-made one:
   direct-send accessibility action. Filling never sends, and the ordinary composer Send remains available after review. Non-risky actions
   are unchanged; Android treats an absent `suggestion_risky` as safe and keeps retained suggestion text and its risk from the same row.
 
+## Side chats
+
+The owner can ask a question beside an assistant chat (the main chat, a direction's lead, an ordinary chat) without
+interrupting it: **Ask on the side…** in the chat's menu opens a side chat that knows the chat and answers in the chat's
+Side sessions panel. The chat itself is untouched: nothing is written to its transcript, a turn it is running goes on,
+and its compaction, follow-ups, unread marks and counts do not change. The wire and the node's part are in
+[protocol.md](../protocol/protocol.md) "Assistant side chats"; this is the assistant's part.
+
+- **Read-only, always.** The chat a side is opened from may supervise tasks; a copy of it that could act would be a
+  second conductor (it would supervise what it starts, send to the same Agents and leads, and raise cards of its own),
+  while the hub saw an ordinary chat. So a side chat calls only Persona's read tools (`aside_policy.go`: the knowledge
+  base, machines, Agents, conversations, views, to-dos, repositories, follow-ups, places, model profiles, the phone's
+  reads, extension tools registered read-only). Everything else is refused at the manager's entry points, including any
+  tool added later; the list is closed. One list serves the main chat's, a lead's and an ordinary chat's sides.
+- **Where the rule lives.** The manager decides from the conversation's origin, `aside`: the node's attestation on each
+  call, the side's tool set on `mcp.tools`, or the origin book, in that order. The book is written before the node makes
+  the copy, so there is never an unmarked copy with every tool; a recorded side is never treated as ordinary for a
+  missing hint, and an unreadable book refuses the call. The note at the head of the side's first message
+  (`prompts/assistant/aside.md`) explains the limits to the model; it enforces none of them.
+- **The shell stays.** The owner keeps Bash in side chats for read-only commands (`git log`, a script that prints). The
+  Persona command line run from it acts as the side (the node binds a caller by its process ancestry), so its writes are
+  refused like the model's, and `personad ask`, `notify`, `decision raise` / `withdraw` and the direction writes are
+  refused to a caller inside a side's process. Claude sides have no Write, Edit, subagents or `SendMessage`; Codex sides
+  run their commands in a read-only sandbox with no network and never ask for approval.
+- **Never a supervisor or a receiver.** `liveSideSupervisor` is false for a side, so nothing it could start would be its
+  own, and deleting or archiving one never hands work over. `conversation_send` refuses a side as its target and
+  `conversations_list` leaves sides out; a side's finished turns are not pushed.
+- **No roles.** A side gets no supervision instructions, is never main, and does not follow the main chat's model
+  setting; it runs on what its chat ran on when it was opened (launcher, model, profile). A side chat cannot have a side
+  chat, and Inbox handling chats, the background supervisor, scheduled tasks' own chats, guests, meeting rooms and chats in
+  a space (health) have none.
+- **Bringing an answer back.** The only write path is the owner's: **Send to main chat** on a reply puts it into the
+  parent chat's composer as context, and the owner sends it there. The model has no tool for it.
+- **Engines.** Claude Code chats are copied (idle: the whole conversation; answering: up to the last finished turn). Codex
+  chats get a new chat on the same launcher told a read-only record. Chats run by a runtime (Antigravity and the
+  others) have no side chat yet: their built-in tools cannot be narrowed by the node.
+- **Cost.** A side's tool set differs from its chat's, so its first message does not reuse the chat's prompt cache; the
+  first answer reads the chat's context at the uncached price (bounded by the main chat's compaction window).
+
 ## Main chat, knowledge base, and context flow
 
 Prompts live in `server/internal/prompts/assistant/` (`docs/assistant/prompts.md`): CLAUDE.md is `claude_md.md`, snapshots `snapshot.md` (main-chat sentence in `context.md`), due-task messages `task_run.md`, default morning briefing / evening review `routine_*.md`.
