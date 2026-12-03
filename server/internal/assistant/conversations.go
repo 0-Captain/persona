@@ -1735,10 +1735,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			if err != nil && !keep && !leaves && failure != relayFailedInDoubt {
 				if msg.Merged != "" && msg.untried() {
-					// The batch stands for one send that is under way or in doubt. This one was refused outright and nothing
-					// may have reached the node, so it is taken apart: the members are chosen and grouped again from scratch
-					// by the next drain, under their own ids, and each bears its own refusals, a permanent one included
-					// (a member the node refuses for good does not take the others with it; relay_batch.go).
+					// Only a batch with no try marked reaches here (tryQueuedRelayText keeps the mark of any failure that may
+					// have gone in): its send took nothing, so it is taken apart. The members are chosen and grouped again
+					// by the next drain, under their own ids (relay_batch.go).
 					batchID := relayMsgID(id, msg)
 					delete(b.permanentFails, batchID)
 					b.clearMsgFailedLocked(id, batchID)

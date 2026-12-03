@@ -1978,23 +1978,37 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
     it by that id alone. Approval results keep their markers (each with its interaction id) one after the other, with no
     source and no wrapper, since a wrapper would make the turn read as the user's own words; the check compares the whole
     text, every marker included.
-  - **A batch stands for one send under way or in doubt.** The grouping is made in memory when the head is chosen and is
-    saved with the head just before the send, like any try. A send that is refused outright (a node that is away, a busy
-    conversation, a refusal that is not for good) with no earlier try that may have gone in takes the batch apart: the
-    head loses `merged` and the batch id, every member stays queued under its own id, and the next drain chooses and
-    groups again from the usual rules, so a member that has become held (the owner started talking) is not carried by one
-    that has not. A send whose outcome is in doubt is never taken apart: the same batch is looked for in the transcript and
-    tried again under the same delivery id, and it waits for the longest hold of any of its members.
-  - **Failure.** Nothing is dropped and nothing goes in twice. Only a success acknowledges: the head and the members leave
-    the queue in one write and each runs its own delivered bookkeeping (the push for a warning or critical event, the
-    report turn for a result). A batch refused without being refused for good is taken apart, so each member bears its own retries,
-    permanent RPC errors included (a member the node keeps rejecting does not take the others with it). A refusal for good
-    is the conversation's, not a member's: it ends the whole turn of events once, as it ends a single message (one push),
-    and an approval result's refusal keeps its members queued. A result the journal hands over again after its batch went
-    in is queued again under its own id, which the node has not seen: that can repeat it once. A member that is gone from the queue before a doubtful batch is tried again does not change the turn, which
-    is what was kept with the head. Nothing expires in these two kinds, so there is no other mid-flight withdrawal. A
-    message with an earlier try that may have gone in (its send may have landed under its own id) never joins a batch and
-    goes alone.
+  - **Once formed, a batch keeps its members and its id until it is delivered, refused as a whole, or shown never to
+    have been sent.** The node knows a turn by the batch id only (its once_id log, and the transcript check), so what
+    might have been sent under that id must be retried under it. The grouping is made in memory when the head is chosen
+    and is saved with the head just before the send, like any try; if that write fails, the batch is taken apart on the
+    spot (the head loses `merged` and the batch id), since the whole queue may still be written later by another
+    conversation's save. After the send, a failure takes the batch apart only if nothing was tried before **and** the
+    failure shows the send took nothing: the node's own `delivered: "none"`, or what `sendNotTaken` reads as never sent
+    (the computer away or reconnecting, no device, a conversation that is gone). Then each member stays queued under its
+    own id and the next drain chooses and groups again from the usual rules, so a member that has become held (the owner
+    started talking) is not carried by one that has not. Any other failure keeps the batch, as it keeps a single message
+    that may have gone in: a closed link or a node error with no code leaves the head marked as tried, the next drain
+    looks in the transcript (up to three looks, ten seconds apart) and then sends again under the same id, where the
+    node's once_id log removes a repeat. A busy-type error with no `delivered: "none"` therefore costs about thirty
+    seconds before its retry. A batch with a try in doubt waits for the longest hold of any of its members.
+  - **Failure.** Nothing is dropped and nothing goes in twice (see the limitation below). Only a success acknowledges:
+    the head and the members leave the queue in one write and each runs its own delivered bookkeeping (the push for a
+    warning or critical event, the report turn for a result). A permanent error the node keeps giving (an archived
+    conversation, say) is counted under the batch id and ends the whole turn after `relayPermanentMaxRetries` tries.
+    **Refusal is whole-turn:** the node receives one text and can refuse a conversation, not one of its members, so a
+    refusal for good ends the whole turn of events once, as it ends a single message (one push), and an approval
+    result's refusal keeps its members queued. A node refusal that depends on the text is only for what leads it (file
+    and skill selections are read from the leading context blocks only, and a batch leads with its own), and the node has
+    no per-send length limit: the only size limit met is the model's context window, "Prompt is too long", which is
+    a turn's result after the send was taken and hits a batch (at most 16,000 characters) as it would a single event.
+    A result the journal hands over again after its batch went in is queued again under its own id, which the node has
+    not seen: that can repeat it once. A member that is gone from the queue before a doubtful batch is tried again does
+    not change the turn, which is what was kept with the head. Nothing expires in these two kinds, so there is no other
+    mid-flight withdrawal. A message with an earlier try that may have gone in (its send may have landed under its own
+    id) never joins a batch and goes alone.
+  - **Known limit.** `queued: true` in a node's answer is ignored for these messages as for any other relayed message
+    (`deliverRelay`); a batch widens its effect to up to eight members (#21475).
   - **Compatibility.** `merged` is an optional field and the queue's shape is unchanged. A version that does not know it
     drops it on its next save, and the members, which stay queued, are then sent one by one: a rollback loses nothing.
     It does not promise exactly once: a batch that was in flight or in doubt at that moment may have its members sent

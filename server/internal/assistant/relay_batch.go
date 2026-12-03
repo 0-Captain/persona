@@ -33,10 +33,13 @@ import (
 // whose earlier send may have landed is retried alone under its own id, which is the id the node's once_id log and the
 // transcript check know.
 //
-// Invariant: a batch kept in the queue stands for one send that is under way or in doubt. A send that is refused
-// outright, with nothing tried before, takes the batch apart (the head loses Merged and the batch id; drainRelays) and
-// the next drain chooses and groups again from the main rules; a doubtful send never does, and is retried as the same
-// batch under the same id, held as long as its longest-held member (pickLocked).
+// Invariant: once formed, a batch keeps its members and its id until it is delivered, refused as a whole, or shown
+// never to have been sent. The node knows a turn by the batch id only, so whatever may have been sent under it is
+// retried under it. A batch is therefore taken apart (the head loses Merged and the batch id; the members stay queued
+// under their own ids and the next drain chooses and groups again) in two cases only: the write before the send failed,
+// or the first send failed with nothing tried before and sendNotTaken(err) says it took nothing. Every other failure
+// leaves the head marked as tried, and the retry looks in the transcript, then sends under the same id; a doubtful
+// batch is held as long as its longest-held member (pickLocked).
 const (
 	// relayBatchMost is the most messages one turn carries. Eight is the bound of extEventQueueMost (10) rounded down
 	// to what one prompt can weigh: a burst of events from one source (a monitor that fires many keys) is one turn or

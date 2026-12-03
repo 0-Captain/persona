@@ -380,6 +380,12 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	q[0] = msg
 	err := s.saveRelayLocked()
 	if err != nil {
+		if queued.Merged != "" && queued.untried() {
+			// The write failed, but a later write of the whole queue (any conversation's) may still carry this batch,
+			// untried, to the store. Nothing was sent: take it apart here, so the batch never stands for a send that was
+			// not made (relay_batch.go).
+			queued.Merged, queued.OnceID = "", ""
+		}
 		q[0] = queued
 	}
 	b.mu.Unlock()
@@ -389,6 +395,13 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	*head = msg
 	if msg.Tool != superviseTool {
 		err = s.deliverRelay(ctx, machine, to, msg)
+		if err != nil && !relayInDoubt(err) && msg.Merged != "" && previous.untried() && !sendNotTaken(err) {
+			// A batch's first send failed without the node saying it took nothing (a closed link, a node error with
+			// no code: the send may have gone in). Its members are tied to the batch id, which is the id the node's
+			// once_id log knows: take it apart and the same words would go again under other ids. So the try's mark
+			// stays, and the next one looks in the transcript first and then sends under the same id.
+			return msg, 0, err
+		}
 		if !relayInDoubt(err) {
 			// A refusal does not add any doubt. Retain the earlier try's mark, if there was one.
 			return previous, 0, err
