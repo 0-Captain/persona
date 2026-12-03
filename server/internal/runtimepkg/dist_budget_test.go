@@ -177,7 +177,8 @@ func TestDistBudget(t *testing.T) {
 	// in runtime-sdk (3,571 B total), bringing the generated packages to 381,860 B.
 	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
 	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
-	const budget = 382_035
+	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
+	const budget = 382_344
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
