@@ -294,12 +294,6 @@ func workCard(machine string, c proto.Session, w proto.WorkState, id string) pro
 	if c.Agent != "" && c.Agent != "claude" {
 		ix.Agent, ix.AgentLabel = c.Agent, c.AgentLabel
 	}
-	if w.By == conversationReplyBy {
-		ix.Private = true // Inferred prose must never grant a supervisor decision rights.
-		if src := conversationReplySource(c); src != "" {
-			ix.SessionTitle = src
-		}
-	}
 	return markWorkCardDefers(ix)
 }
 
