@@ -220,8 +220,9 @@ func TestRelayBatchDoesNotJoinAMessageWhoseSendFailed(t *testing.T) {
 		drainIdle(s)
 		waitFor(t, "the drain", func() bool { return !drainingNow(s, "conv1") })
 	}
-	if ids := triesOf(f, tries); ids[0] != id || ids[1] != id {
-		t.Fatalf("tries %v, want the retry of the first message under its own id %q", ids, id)
+	// The one that failed goes after the other (pickLocked), under the id it had.
+	if ids := triesOf(f, tries); len(ids) != 3 || ids[0] != id || ids[1] == id || ids[2] != id {
+		t.Fatalf("tries %v, want the first message's retry last, under its own id %q", ids, id)
 	}
 }
 
@@ -470,10 +471,11 @@ func TestRelayBatchApprovalResultsKeepTheirMarkersInOneTurn(t *testing.T) {
 func TestRelayBatchApprovalResultReplayAndFailedSave(t *testing.T) {
 	st := &countingFailStore{countingRelayStore: newCountingRelayStore()}
 	s, _ := batchServiceOn(t, st)
-	queueApprovalResult(t, s, "ixa", "Denied a.")
-	queueApprovalResult(t, s, "ixb", "Denied b.")
-	for _, id := range []string{"ixa", "ixb"} {
-		queueApprovalResult(t, s, id, "Denied "+id[2:]+".")
+	at := time.Now().UTC().Add(-time.Minute) // the journal hands a result over again with the time it had
+	for _, id := range []string{"ixa", "ixb", "ixa", "ixb"} {
+		if err := s.queueApprovalResult("server", "conv1", approvalResultMsg(id, "Denied "+id[2:]+".", at)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if q := queueOf(s, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 2 {
 		t.Fatalf("queue %+v: a replayed member was queued again", q)
@@ -487,7 +489,9 @@ func TestRelayBatchApprovalResultReplayAndFailedSave(t *testing.T) {
 		t.Fatalf("queue %+v, want the message as it was", q)
 	}
 	st.failWith(nil)
-	queueApprovalResult(t, s, "ixc", "Denied c.")
+	if err := s.queueApprovalResult("server", "conv1", approvalResultMsg("ixc", "Denied c.", time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
 	if q := queueOf(s, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 3 {
 		t.Fatalf("queue %+v, want the result queued once the write works", q)
 	}
