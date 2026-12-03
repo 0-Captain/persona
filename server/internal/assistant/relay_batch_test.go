@@ -727,7 +727,7 @@ func TestRelayBatchRefusedAgainAndAgainLeavesTheWholeTurnOnce(t *testing.T) {
 	}
 	tries := relayTries(f, "conv1")
 	f.mu.Lock()
-	f.failAssistant = errors.New("thread is archived")
+	f.failAssistant = &rpc.Error{Message: "thread is archived"} // the node answers with no code
 	f.mu.Unlock()
 	for range 60 {
 		if len(queueOf(s, "conv1")) == 0 {
@@ -846,7 +846,7 @@ func TestRelayBatchFirstFailureKeepsOrTakesApartByWhatItProves(t *testing.T) {
 		{"computer away", notTaken(), true},
 		{"node says it typed none", &rpc.Error{Code: "internal", Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}, true},
 		{"link closed", &rpc.Error{Code: CodeNodeClosed, Message: "link closed"}, false},
-		{"node error with no code", errors.New("node unreachable"), false},
+		{"node error with no code", &rpc.Error{Message: "node unreachable"}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := batchService(t)
@@ -952,7 +952,7 @@ func TestRelayBatchSaveBeforeTheSendFailsLeavesNoBatch(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
 	mainStatus(f, proto.StatusWorking)
 	gap := relayRetryGap
-	relayRetryGap = 0
+	relayRetryGap = time.Hour // the usual: a failed try is kept for a later drain, not taken apart by the failure path
 	t.Cleanup(func() { relayRetryGap = gap })
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	queueEvent(t, s, "a")
@@ -969,10 +969,18 @@ func TestRelayBatchSaveBeforeTheSendFailsLeavesNoBatch(t *testing.T) {
 		t.Fatalf("%d sends went out after a failed write", n)
 	}
 	st.fail.Store(false)
-	drainIdle(s)
-	waitFor(t, "the turn", func() bool { return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 })
-	if frames(f.sentTexts("conv1")[0]) != 2 {
-		t.Fatalf("the members did not go again as one turn: %q", f.sentTexts("conv1"))
+	relayRetryGap = 0
+	// The head that failed goes after the other (pickLocked), as after any failure: each member goes once.
+	for range 4 {
+		if len(queueOf(s, "conv1")) == 0 {
+			break
+		}
+		drainIdle(s)
+		waitFor(t, "the drain", func() bool { return !drainingNow(s, "conv1") })
+	}
+	all := strings.Join(f.sentTexts("conv1"), "\n")
+	if q := queueOf(s, "conv1"); len(q) != 0 || strings.Count(all, `"title":"Event a"`) != 1 || strings.Count(all, `"title":"Event b"`) != 1 {
+		t.Fatalf("queue %+v, delivered %q: want both events once", q, f.sentTexts("conv1"))
 	}
 }
 
