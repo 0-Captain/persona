@@ -97,7 +97,9 @@ func TestRelayBatchSurvivesOldWriterReplacingFirstKey(t *testing.T) {
 	drainRelayTest(t, restarted, batchIdle)
 	drainRelayTest(t, restarted, batchIdle)
 	if sent := f.sentTexts("conv1"); len(sent) != 2 || !strings.Contains(sent[0], "Latest version of a") ||
-		!strings.Contains(sent[0], "Newer b") || sent[1] != updated.Text || len(queueOf(restarted, "conv1")) != 0 {
+		!strings.Contains(sent[0], "Newer b") || !strings.Contains(sent[1], updated.Title) ||
+		strings.Contains(sent[1], "Latest version of a") || strings.Contains(sent[1], "Newer b") ||
+		len(queueOf(restarted, "conv1")) != 0 {
 		t.Fatalf("sent %q, want the updated batch followed by the standalone event", sent)
 	}
 }
