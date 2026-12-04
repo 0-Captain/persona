@@ -1,6 +1,9 @@
 package assistant
 
 import (
+	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,5 +78,49 @@ func TestOnlyTheOwnersAppSendsAreRecordedAsTheirWordsToAnAgent(t *testing.T) {
 	}
 	if n := len([]rune(ownerAgentInputText(got[0].Detail))); n > weeklyReviewWordsMax+1 {
 		t.Fatalf("a long message kept %d characters", n)
+	}
+}
+
+// owner_messages is answered through the kernel's tool slot (owner_messages_wire.go, kernel/seam): a call from the
+// owner's own conversation comes through Service.tool's checks to the component, which reads the computer's sessions
+// and asks its node for senders; a conversation that writes to other people, a guest and the hub's own call are
+// refused.
+func TestOwnerMessagesIsAnsweredThroughTheKernel(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	in := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+	ft.d.setSessions("mac", []proto.Session{{SessionID: "web", Title: "Web", Cwd: "/home/u/code/web", UpdatedAt: in}})
+	var asked []string
+	ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
+		asked = append(asked, method)
+		switch method {
+		case DeviceSessionItems:
+			return map[string]any{"has_more": false, "items": []proto.Item{
+				{ID: "u1", Seq: 1, TS: in, Role: "user", Kind: proto.KindText, Text: "Please rename the settings tab everywhere in the app."},
+			}}, nil
+		case proto.MethodSessionsSenders:
+			return proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: true}}, nil
+		}
+		return map[string]any{}, nil
+	}
+	args := json.RawMessage(`{"since":"2026-11-20T00:00:00Z","until":"2026-11-27T00:00:00Z"}`)
+	res := ft.s.tool(context.Background(), ToolCall{MachineID: "mac", SessionID: "main", Name: "owner_messages", Arguments: args})
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"owner_typed":1`) {
+		t.Fatalf("through Service.tool: %+v", res)
+	}
+	if !slices.Contains(asked, DeviceSessionItems) || !slices.Contains(asked, proto.MethodSessionsSenders) {
+		t.Fatalf("the node was asked %v", asked)
+	}
+
+	ft.s.origins.mu.Lock()
+	ft.s.origins.loaded = true
+	ft.s.origins.m = map[string]*convOrigin{"twin": {MachineID: "mac", Origin: OriginInbox, At: in}}
+	ft.s.origins.mu.Unlock()
+	for name, call := range map[string]ToolCall{
+		"an inbox twin":     {MachineID: "mac", SessionID: "twin", Name: "owner_messages", Arguments: args},
+		"the hub's own run": {MachineID: "mac", Name: "owner_messages", Arguments: args},
+	} {
+		if res := ft.s.tool(context.Background(), call); !res.IsError || !strings.Contains(res.Content[0].Text, "only available") {
+			t.Errorf("%s was answered: %+v", name, res)
+		}
 	}
 }
