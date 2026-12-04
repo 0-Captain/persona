@@ -296,6 +296,9 @@ type relayMsg struct {
 	// State is a task notice's state (quiet.go: done | needs | interrupted | failed) or an extension event's severity
 	// (extension_event.go: info | warning | critical); "" for other relays.
 	State string `json:"state,omitempty"`
+	// ReportKind describes a reporting conversation's Agent report without
+	// giving it the queue replacement behavior of quiet task notices.
+	ReportKind string `json:"report_kind,omitempty"`
 	// Key and Title are an extension event's key and title (extension_event.go; From is the extension's id and FromTitle
 	// its name). A joined relay reserves its key for the members' metadata so older managers keep it on save.
 	Key   string `json:"key,omitempty"`
@@ -1210,8 +1213,11 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.Tool == superviseTool && s.runtimeWithoutSupervisionPolicy(ctx, machine, to) {
 		return superviseRoundReply{}, false, s.supervisionRuntimeRefusal(ctx, machine)
 	}
-	text := relayDeliveryText(msg)
 	source, onceID := msg.source(), relayMsgID(to, msg)
+	text, spilled, err := s.budgetRelayEvent(ctx, machine, to, onceID, msg)
+	if err != nil {
+		return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
+	}
 	if source != nil && source.Kind == proto.SourceSupervision {
 		if turn := s.ownerResultRelayTurn(ctx, to, msg); turn != "" {
 			source.ConversationID, source.TaskResultTurnID = to, turn
@@ -1221,8 +1227,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Keep the delivery ID in the transcript when the text alone cannot identify the send.
-	if msg.Tool == superviseTool || msg.isExtensionBatch() || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	// Keep the delivery ID in the transcript when the text alone cannot identify the send: a spilled or supervision
+	// attempt, a joined extension batch (identical frames recur), a to-do delivery, a card wake, or text with no words.
+	if spilled || msg.Tool == superviseTool || msg.isExtensionBatch() || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -2350,9 +2357,14 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), MachineID: targetMachine, Space: space, Origin: OriginSpawned, OriginRef: self,
-		Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
-	if err != nil {
+	event := s.relaySystemEvent(sctx, relayMsgID(relayNewKey, msg), msg)
+	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
+		delivery := msg
+		delivery.Text = body
+		return s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(delivery), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self,
+			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
+	})
+	if err != nil && c.SessionID == "" {
 		return "", err
 	}
 	started = true
@@ -2375,6 +2387,9 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	}
 	b.mu.Unlock()
 	s.titleNew(c.MachineID, c.SessionID, time.Now())
+	if err != nil {
+		return "", err
+	}
 	note := quoteNote(quote)
 	lang := s.lang(ctx)
 	if a.Tier != "" {
