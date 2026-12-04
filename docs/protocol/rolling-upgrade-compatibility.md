@@ -642,6 +642,23 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
 
+## Wire corpus
+
+`TestWireCorpusReplay` (`server/internal/compatprobe/wire_replay_test.go`) runs with the server's ordinary Go tests,
+without a database, network or a build of an older release. The corpus is one message of each wire type that crosses
+versions (sessions, items, machines, the node handshake, questions and their answers, the manager's hello, the requests
+the hub relays to a manager), with every field filled, as the previous release writes it. It is recorded from that
+release's own code into `server/internal/compatprobe/testdata/wire-corpus-<tag>.json`. The test checks both directions:
+
+- Today's code reads each recorded message without an error and writes back every field the release sent, under the
+  same key and with the same value. A zero value may be omitted. Nothing is renamed, retyped or refused, and a hub that
+  passes a message on keeps the information an older peer needs.
+- Where today's code writes a field that the release reads, it uses the same JSON type.
+
+A field removed on purpose is listed in the test's `retiredWireFields`, with the row in this document that covers it.
+After each release, record its corpus with the commands in `server/internal/compatprobe/wire_corpus_test.go` and remove
+the previous corpus. A type added to the corpus is recorded with the next release.
+
 ## 可重复验证
 
 ```sh
