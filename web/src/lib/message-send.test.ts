@@ -314,4 +314,45 @@ describe("per-message hub feedback", () => {
     expect(flight.echoed()).toBe(true);
     expect(feedback()).toBe("");
   });
+  it("keeps handoff feedback when a later duplicate-text send enters Session.queued", () => {
+    fake.row = { ...fake.row!, state: "working", state_since: "2026-11-12T09:00:00Z", queued: [] } as unknown as Session;
+    const first = beginMessageSend("example", "chat", "msg-1", "Plan A");
+    first.finish("queued");
+    fake.row = { ...fake.row!, state: "working", queued: ["Plan A"] } as unknown as Session;
+    markMessageQueued("example", "chat", "msg-1");
+    fake.row = { ...fake.row!, state: "working", queued: [] } as unknown as Session;
+    resumeMessageHandoff("example", "chat", "msg-1", "Plan A");
+    expect(messageFeedback("example", "chat", "msg-1")).toBe("processing");
+
+    // Another identical prompt arrives in Session.queued before msg-1 echoes.
+    beginMessageSend("example", "chat", "msg-2", "Plan A");
+    fake.row = { ...fake.row!, state: "working", queued: ["Plan A"] } as unknown as Session;
+    fake.changes.forEach(f => f());
+    expect(messageFeedback("example", "chat", "msg-1")).toBe("processing");
+  });
+  it("transitions accepted queued sends to processing and clears handoff feedback on interrupt even before HTTP settles", () => {
+    fake.row = { ...fake.row!, state: "working", state_since: "2026-11-12T09:00:00Z", queued: [] } as unknown as Session;
+    const acceptedLateFail = beginMessageSend("example", "chat", "msg-late", "Later fail");
+    fake.row = { ...fake.row!, state: "working", queued: ["Later fail"] } as unknown as Session;
+    markMessageQueued("example", "chat", "msg-late");
+    acceptedLateFail.finish("queued");
+    fake.row = { ...fake.row!, state: "working", queued: [] } as unknown as Session;
+    resumeMessageHandoff("example", "chat", "msg-late", "Later fail");
+    expect(messageFeedback("example", "chat", "msg-late")).toBe("processing");
+    stopMessageFeedback("example", "chat");
+    expect(messageFeedback("example", "chat", "msg-late")).toBe("");
+
+    // Even if an active HTTP POST is still sending during handoff when the user interrupts,
+    // stopMessageFeedback clears feedback and ignores a subsequent finish("queued").
+    const inFlightHandoff = beginMessageSend("example", "chat", "msg-inflight", "Still posting");
+    fake.row = { ...fake.row!, state: "working", queued: ["Still posting"] } as unknown as Session;
+    markMessageQueued("example", "chat", "msg-inflight");
+    fake.row = { ...fake.row!, state: "working", queued: [] } as unknown as Session;
+    resumeMessageHandoff("example", "chat", "msg-inflight", "Still posting");
+    expect(messageFeedback("example", "chat", "msg-inflight")).toBe("sending");
+    stopMessageFeedback("example", "chat");
+    expect(messageFeedback("example", "chat", "msg-inflight")).toBe("");
+    inFlightHandoff.finish("queued");
+    expect(messageFeedback("example", "chat", "msg-inflight")).toBe("");
+  });
 });

@@ -1972,7 +1972,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
         return true;
       } catch (e) {
-        if (!flight.current() || flight.echoed() || flight.accepted()) return true;
+        if (flight.current() && !flight.echoed() && flight.accepted()) {
+          flight.finish("queued");
+          setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
+          return true;
+        }
+        if (!flight.current() || flight.echoed()) return true;
         flight.finish("failed");
         // An ultracode change waits for the turn (docs/protocol/protocol.md "Claude Code ultracode"): the node holds messages back
         // so the next turn cannot overtake it. The bubble stays and says so, the box is free (and its stop button there),

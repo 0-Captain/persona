@@ -201,7 +201,7 @@ export function settleMessageEcho(mid: string, sid: string, id: string, queued =
   publish();
 }
 export function stopMessageFeedback(mid: string, sid: string) {
-  for (const e of flights.values()) if (e.mid === mid && e.sid === sid && current(e) && (e.phase === "delivered" || e.echoed)) { e.stopped = true; e.settled = true; end(e); }
+  for (const e of flights.values()) if (e.mid === mid && e.sid === sid && current(e) && (e.phase === "delivered" || e.echoed || e.handoff)) { e.stopped = true; e.settled = true; end(e); }
   publish();
 }
 export function messageFeedback(mid: string, sid: string, id?: string, exclude?: ReadonlySet<string>): SendFeedback | undefined {
@@ -264,7 +264,7 @@ function handoffAuthority() {
     const row = deps.getSession(e.mid, e.sid);
     if (!row) continue;
     const state = activityOf(row);
-    const queued = e.text && (row.queued ?? []).filter(q => sameMessage(q, e.text!)).length > e.queued.filter(q => sameMessage(q, e.text!)).length;
+    const queued = !e.handoff && !e.echoed && e.text && (row.queued ?? []).filter(q => sameMessage(q, e.text!)).length > e.queued.filter(q => sameMessage(q, e.text!)).length;
     if (queued) { end(e); changed = true; continue; }
     const fresh = e.state !== "working" && (row.state_since !== e.since || state !== e.state);
     const executing = (fresh || (!e.handoff && e.phase === "delivered") || e.echoed) && (state === "working" || state === "needs_you");
