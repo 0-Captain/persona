@@ -6,6 +6,36 @@ import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest sample:
+ * a disk nearly full ([used] and [limit] in bytes, like df), the user's processes or the node's open files near their
+ * limit (counts). A critical one refuses Agent starts there. Older nodes and hubs send none. A field of the wrong type
+ * reads as its default, so a problem never breaks the sample; the app skips a kind or severity it does not know.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = MachineProblemSerializer::class)
+data class MachineProblem(
+    /** `disk`, `processes` or `open_files`; newer nodes may name others. */
+    val kind: String = "",
+    /** `warning` or `critical`. */
+    val severity: String = "",
+    val used: Long = 0L,
+    val limit: Long = 0L,
+    /** A disk's mount point. */
+    val mount: String? = null,
+    /** What of the computer's a disk holds, most important first: persona, workspace, home, temp, system. */
+    val holds: List<String>? = null,
+    /** processes: the program holding the most ended processes it never reaped, and how many (50 or more). */
+    val culprit: String? = null,
+    @SerialName("culprit_count") val culpritCount: Int? = null,
+) {
+    /** A disk's free bytes (its size less what is used, as df counts them). */
+    val free: Long get() = (limit - used).coerceAtLeast(0L)
+
+    /** How much of the limit is used, 0..1. */
+    val share: Float get() = if (limit > 0) (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat() else 0f
+}
+
 @KeepGeneratedSerializer
 @Serializable(with = MetricSampleSerializer::class)
 data class MetricSample(
@@ -24,6 +54,8 @@ data class MetricSample(
     @SerialName("battery_percent") val batteryPercent: Double? = null,
     @SerialName("battery_charging") val batteryCharging: Boolean? = null,
     @SerialName("temp_c") val tempC: Double? = null,
+    /** What keeps the computer from running Agents now (#20496); null from older nodes and hubs and when nothing does. */
+    val problems: List<MachineProblem>? = null,
 )
 
 /** History memory, disk and swap values are bytes, not percentages. */
@@ -104,6 +136,7 @@ enum class MetricRange(val wire: String, val seconds: Long, val step: Int, val p
 
 object UsageTokensSerializer : WireSerializer<UsageTokens>(UsageTokens.generatedSerializer())
 object MachineUsageCardSerializer : WireSerializer<MachineUsageCard>(MachineUsageCard.generatedSerializer())
+object MachineProblemSerializer : WireSerializer<MachineProblem>(MachineProblem.generatedSerializer())
 object MetricSampleSerializer : WireSerializer<MetricSample>(MetricSample.generatedSerializer())
 object MetricPointSerializer : WireSerializer<MetricPoint>(MetricPoint.generatedSerializer())
 object MachineMetricsSerializer : WireSerializer<MachineMetrics>(MachineMetrics.generatedSerializer())
