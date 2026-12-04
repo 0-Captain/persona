@@ -121,11 +121,18 @@ func TestOwnerMessagesIsAnsweredThroughTheKernel(t *testing.T) {
 
 	ft.s.origins.mu.Lock()
 	ft.s.origins.loaded = true
-	ft.s.origins.m = map[string]*convOrigin{"twin": {MachineID: "mac", Origin: OriginInbox, At: in}}
+	ft.s.origins.m = map[string]*convOrigin{
+		"twin": {MachineID: "mac", Origin: OriginInbox, At: in},
+		"lark": {MachineID: "mac", Origin: OriginLarkAgent, At: in},
+	}
 	ft.s.origins.mu.Unlock()
+	// The inbox twin is refused before the kernel, by the Inbox's own tool policy; the others by the tool's wiring.
+	if res := ft.s.tool(context.Background(), ToolCall{MachineID: "mac", SessionID: "twin", Name: "owner_messages", Arguments: args}); !res.IsError {
+		t.Errorf("an inbox twin was answered: %+v", res)
+	}
 	for name, call := range map[string]ToolCall{
-		"an inbox twin":     {MachineID: "mac", SessionID: "twin", Name: "owner_messages", Arguments: args},
-		"the hub's own run": {MachineID: "mac", Name: "owner_messages", Arguments: args},
+		"a Lark /agent chat": {MachineID: "mac", SessionID: "lark", Name: "owner_messages", Arguments: args},
+		"the hub's own run":  {MachineID: "mac", Name: "owner_messages", Arguments: args},
 	} {
 		if res := ft.s.tool(context.Background(), call); !res.IsError || !strings.Contains(res.Content[0].Text, "only available") {
 			t.Errorf("%s was answered: %+v", name, res)
