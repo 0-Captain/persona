@@ -76,6 +76,9 @@ test exit code and any missing or partial evidence.
 
 ### Assistant and Agents navigation
 
+In Apple CI, dispatch the `vision` lane with `vision_journey=navigation`. Download the
+`persona-vision-navigation` artifact from that run for four screenshots in each appearance.
+
 From the repository root, run the navigation journey with a locally installed 27.2 runtime and Homebrew rustup:
 
 ```bash

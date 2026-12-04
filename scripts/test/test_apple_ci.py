@@ -236,7 +236,12 @@ ci_run() {
         self.assertLess(smoke, pairing_flag)
         self.assertLess(pairing_flag, pairing_call)
         uploads = [step['with'] for step in steps if step.get('uses') == 'actions/upload-artifact@v4']
-        for suffix in ('/vision-demo.png', '/pairing/'):
+        selector = workflow.get('on', workflow.get(True))['workflow_dispatch']['inputs']['vision_journey']
+        self.assertEqual(selector['default'], 'pairing')
+        self.assertIn('navigation', selector['options'])
+        self.assertEqual(workflow['jobs']['vision']['env']['PERSONA_VISION_JOURNEY'],
+                         "${{ inputs.vision_journey || 'pairing' }}")
+        for suffix in ('/vision-demo.png', '/${{ env.PERSONA_VISION_JOURNEY }}/'):
             self.assertTrue(any(upload['path'].endswith(suffix) and upload['if-no-files-found'] == 'error'
                                 for upload in uploads))
 
