@@ -1,5 +1,19 @@
 package persona.feature.settings
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.unit.Density
+import java.io.File
+import org.robolectric.annotation.GraphicsMode
+import persona.core.designsystem.AppStyle
+
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.lazy.LazyColumn
@@ -137,6 +151,43 @@ class PushGradingSettingsUiTest {
             val next = current.copy(ringComputers = ringComputers)
             urgent = next
             return next
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w400dp-h1400dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun notificationsFooterEvidence() {
+        val api = FakePushGradingUiApi(enabled = true)
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        var fontScale by mutableStateOf(1f)
+        rule.setContent {
+            val density = LocalDensity.current.density
+            CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                    val controller = remember { DeviceSettingsState(FakeDeviceSettings()) {} }
+                    val items = NotificationPreferences(
+                        controller = controller,
+                        available = true,
+                        pushGrading = api,
+                        assistant = CurrentAssistant(),
+                    )
+                    LazyColumn(Modifier.testTag("notify-list").background(PersonaTheme.palette.background)) { items() }
+                }
+            }
+        }
+        val output = File("build/reports/tests/push-grading-shots").also { it.mkdirs() }
+        val footer = rule.activity.getString(R.string.settings_notify_low_distraction_footer)
+        for (s in AppStyle.entries) for (d in listOf(false, true)) for (scale in listOf(1f, 2f)) {
+            rule.runOnIdle { style = s; dark = d; fontScale = scale }
+            rule.onNodeWithTag("notify-list").performScrollToKey("push-grading")
+            rule.onNodeWithTag("push-grading-switch").assertIsOn()
+            rule.onNodeWithText(footer).assertIsDisplayed()
+            rule.waitForIdle()
+            val name = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale.toInt()}x.png"
+            File(output, name).outputStream().use {
+                rule.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
         }
     }
 
