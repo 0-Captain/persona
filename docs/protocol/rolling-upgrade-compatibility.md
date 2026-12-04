@@ -656,6 +656,10 @@ tests check them. The test checks both directions:
   same key and with the same value. A zero value may be omitted. Nothing is renamed, retyped or refused, and a hub that
   passes a message on keeps the information an older peer needs.
 - Where today's code writes a field that the release reads, it uses the same JSON type.
+- The corpus also records the release's node handshake terms: its protocol versions, the capabilities its manager
+  requires and those its node announces. Today's manager must drive the release's node, and the release's manager must
+  drive today's node. Their protocol ranges overlap, and each node announces what the other side's manager requires.
+  At the same protocol version, today's node still announces every capability the release's node announced.
 
 A field removed on purpose is listed in the test's `retiredWireFields`, with the row in this document that covers it.
 After each release, record its corpus with the commands in `server/internal/compatprobe/wire_corpus_test.go` and remove

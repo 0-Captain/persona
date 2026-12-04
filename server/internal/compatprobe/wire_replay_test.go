@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -64,6 +65,7 @@ func wireLeaves(t *testing.T, raw []byte) map[string]string {
 //     value ("", 0, false, null, {}, []) may be left out, which a reader takes the same way.
 //   - Where today's code writes a field of its own messages that the release reads, it is of the JSON type the
 //     release reads.
+//   - Today's node and manager accept the release's manager and node in the handshake (replayHandshake).
 //
 // A field taken out on purpose is listed in retiredWireFields with the compatibility row that covers it. A type taken
 // out of the corpus fails: the release still sends it.
@@ -88,8 +90,15 @@ func TestWireCorpusReplay(t *testing.T) {
 			names = append(names, name)
 		}
 		sort.Strings(names)
+		if _, ok := recorded[wireHandshakeName]; !ok {
+			t.Errorf("%s has no %s", file, wireHandshakeName)
+		}
 		for _, name := range names {
 			t.Run(release+"/"+name, func(t *testing.T) {
+				if name == wireHandshakeName {
+					replayHandshake(t, release, recorded[name])
+					return
+				}
 				value, ok := today[name]
 				if !ok {
 					t.Fatalf("%s's %s is no longer in the corpus (wireCorpus): its peers still send it", release, name)
@@ -136,6 +145,42 @@ func replayWireMessage(t *testing.T, release, name string, value any, old []byte
 	for _, path := range paths {
 		if got, ok := writes[path]; ok && jsonKind(got) != jsonKind(sent[path]) && jsonKind(got) != "null" {
 			t.Errorf("%s reads %s%s as a %s: today's code writes %s", release, name, path, jsonKind(sent[path]), got)
+		}
+	}
+}
+
+// replayHandshake holds today's node handshake to the release's, by the terms nodeproto states: a node and a manager
+// work together while their protocol ranges overlap and the node announces what the manager requires; a capability's
+// name is never dropped without a protocol bump.
+func replayHandshake(t *testing.T, release string, raw []byte) {
+	var old wireHandshake
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	now := currentHandshake()
+	if old.Version < now.MinVersion || now.Version < old.MinManagerVersion {
+		t.Errorf("today's manager (protocol %d, drives nodes from %d) and %s's node (protocol %d, answers managers from %d) do not overlap",
+			now.Version, now.MinVersion, release, old.Version, old.MinManagerVersion)
+	}
+	if now.Version < old.MinVersion || old.Version < now.MinManagerVersion {
+		t.Errorf("%s's manager (protocol %d, drives nodes from %d) and today's node (protocol %d, answers managers from %d) do not overlap",
+			release, old.Version, old.MinVersion, now.Version, now.MinManagerVersion)
+	}
+	for _, c := range now.Required {
+		if !slices.Contains(old.Announced, c) {
+			t.Errorf("today's manager requires %q, which %s's node does not announce", c, release)
+		}
+	}
+	for _, c := range old.Required {
+		if !slices.Contains(now.Announced, c) {
+			t.Errorf("%s's manager requires %q, which today's node does not announce", release, c)
+		}
+	}
+	if now.Version == old.Version {
+		for _, c := range old.Announced {
+			if !slices.Contains(now.Announced, c) {
+				t.Errorf("%s's node announces %q and today's does not, at the same protocol %d", release, c, now.Version)
+			}
 		}
 	}
 }

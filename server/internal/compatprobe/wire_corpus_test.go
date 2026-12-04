@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,6 +45,27 @@ func wireCorpus() map[string]any {
 		"assistantwire.HTTPRequest":  assistantwire.HTTPRequest{},  // the apps' requests the hub relays to a manager
 		"assistantwire.HTTPResponse": assistantwire.HTTPResponse{}, // a manager's answers to them
 	}
+}
+
+// wireHandshakeName is the corpus's entry for the node handshake's constants: not a message, the terms a release's
+// node and manager accept each other on (nodeproto's package doc).
+const wireHandshakeName = "nodeproto.handshake"
+
+// wireHandshake is that entry: the node protocol a build speaks (Version), the oldest node protocol its manager drives
+// (MinVersion), the oldest manager protocol its node answers (MinManagerVersion), the capabilities its manager requires
+// of a node and those its node announces.
+type wireHandshake struct {
+	Version           int      `json:"version"`
+	MinVersion        int      `json:"min_version"`
+	MinManagerVersion int      `json:"min_manager_version"`
+	Required          []string `json:"required"`
+	Announced         []string `json:"announced"`
+}
+
+// currentHandshake is this build's handshake.
+func currentHandshake() wireHandshake {
+	return wireHandshake{Version: nodeproto.Version, MinVersion: nodeproto.MinVersion, MinManagerVersion: nodeproto.MinManagerVersion,
+		Required: nodeproto.Required, Announced: nodeproto.Announced}
 }
 
 // wireCorpusTime is every time in the corpus.
@@ -124,27 +146,36 @@ func wireMessage(value any) ([]byte, error) {
 	return json.Marshal(v.Interface())
 }
 
-// recordWireCorpus is the corpus as this build writes it: a JSON object of the messages by type name, one per line.
-// Each must read back into its own type.
+// recordWireCorpus is the corpus as this build writes it: a JSON object of the messages by type name and the
+// handshake, one per line. Each message must read back into its own type.
 func recordWireCorpus() ([]byte, error) {
 	corpus := wireCorpus()
-	names := make([]string, 0, len(corpus))
-	for name := range corpus {
+	entries := map[string][]byte{}
+	for name, value := range corpus {
+		b, err := wireMessage(value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if err := json.Unmarshal(b, reflect.New(reflect.TypeOf(value)).Interface()); err != nil {
+			return nil, fmt.Errorf("%s does not read its own message: %w", name, err)
+		}
+		entries[name] = b
+	}
+	handshake, err := json.Marshal(currentHandshake())
+	if err != nil {
+		return nil, err
+	}
+	entries[wireHandshakeName] = handshake
+	names := make([]string, 0, len(entries))
+	for name := range entries {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	var out strings.Builder
 	out.WriteString("{\n")
 	for i, name := range names {
-		b, err := wireMessage(corpus[name])
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
-		if err := json.Unmarshal(b, reflect.New(reflect.TypeOf(corpus[name])).Interface()); err != nil {
-			return nil, fmt.Errorf("%s does not read its own message: %w", name, err)
-		}
 		key, _ := json.Marshal(name)
-		fmt.Fprintf(&out, "%s: %s", key, b)
+		fmt.Fprintf(&out, "%s: %s", key, entries[name])
 		if i < len(names)-1 {
 			out.WriteString(",")
 		}
