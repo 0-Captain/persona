@@ -93,6 +93,9 @@ func TestOwnerMessagesIsAnsweredThroughTheKernel(t *testing.T) {
 	// Pages come through the hub (Service.call), the node search straight from the devices (Service.nodeCall).
 	ft.f.mu.Lock()
 	ft.f.sessions["mac"] = nil
+	if ft.f.nodes == nil {
+		ft.f.nodes = map[string]nodeAnswer{}
+	}
 	ft.f.nodes[DeviceSessionItems] = func(_ string, _ json.RawMessage) (any, error) {
 		asked = append(asked, DeviceSessionItems)
 		return map[string]any{"has_more": false, "items": []proto.Item{
