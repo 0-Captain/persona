@@ -111,6 +111,7 @@ go server/internal/assistant/kbsent core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
 go server/internal/assistant/launch core
+go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/ownerwords/source core
 go server/internal/assistant/repository core
@@ -497,6 +498,7 @@ web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
+web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
 web web/src/views/subscriptions core
 web web/src/views/terminal core
