@@ -22,6 +22,7 @@ import { Icon } from "../../../ui/icons";
 import { SHEET_QUERY } from "../../../ui/overlay";
 import { StatusMark } from "../../../ui/StatusMark";
 import { settingsHref } from "../../../views/settings/nav";
+import { useTodoDetail } from "../todo-reads";
 
 export type HandoverDialogProps = {
   open: boolean;
@@ -37,6 +38,7 @@ export function HandoverDialog({
   onClose,
   initialMachine,
 }: HandoverDialogProps & { initialMachine: string }) {
+  const { data: fullTodo, error: detailError, loading: detailLoading, retry: retryDetail } = useTodoDetail(open ? todo.id : undefined, todo.manager);
   const [tab, setTab] = useState<"new" | "existing">("new");
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -55,7 +57,7 @@ export function HandoverDialog({
     sessionGenRef.current += 1;
     inFlightGenRef.current = -1;
     setBusy(false);
-  }, [open, todo.id]);
+  }, [open, todo.id, todo.manager]);
   const phone = useMedia(SHEET_QUERY);
   const pickLabel = useId();
 
@@ -126,9 +128,9 @@ export function HandoverDialog({
     return () => controller.abort();
   }, [open, mid]);
 
-  const previewCard = useMemo(() => {
-    return formatTodoContext(todo.title, todo.notes);
-  }, [todo]);
+  const previewTitle = fullTodo?.title ?? todo.title;
+  const previewNotes = fullTodo ? fullTodo.notes : todo.notes_preview ?? todo.notes;
+  const readyTodo = !detailLoading && detailError == null ? fullTodo : undefined;
   // the default is held to what it runs here
   const pickedBlock = launcherBlock(launchers.find((l) => l.name === (launcher || hubDefault?.provider)));
   const defaultChoice = hubDefault ? defaultLabel(hubDefault, "", launchers) : t("newagent.follow_model_settings");
@@ -136,19 +138,20 @@ export function HandoverDialog({
   // A failed start (#3713) is closed on the hub, which refuses a hand-over to a done to-do (#1856): handing it over reopens
   // it first, only then, so a dialog closed without a choice leaves it as it was.
   const reopenFailed = async () => {
-    if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false });
+    if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false }, todo.manager);
   };
 
   const submitNew = async () => {
     const gen = sessionGenRef.current;
-    if (!machine || inFlightGenRef.current === gen) return;
+    if (!readyTodo || !machine || inFlightGenRef.current === gen) return;
+    const owner = credentialOwner();
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
+      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
+      const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes), prompt.trim()].filter(Boolean).join("\n\n");
       // It only queues the start and opens the new agent's page, which says how it went: no success toast before the hub
       // has answered (#1856).
       const inline = launchersOf === JSON.stringify([mid, credentialOwner()])
@@ -178,14 +181,15 @@ export function HandoverDialog({
   const submitExisting = async () => {
     const gen = sessionGenRef.current;
     const s = eligibleSessions.find((x) => `${x.machine_id}/${x.session_id}` === selectedKey);
-    if (!s || inFlightGenRef.current === gen) return;
+    if (!readyTodo || !s || inFlightGenRef.current === gen) return;
+    const owner = credentialOwner();
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
+      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
+      const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes), prompt.trim()].filter(Boolean).join("\n\n");
       const clientMsgId = uuid();
       await api(`/sessions/${enc(s.machine_id)}/${enc(s.session_id)}/messages`, {
         method: "POST",
@@ -218,14 +222,14 @@ export function HandoverDialog({
         {t("common.cancel")}
       </Button>
       {tab === "new" ? (
-        <Button tone="accent" onClick={submitNew} disabled={!machine || busy} busy={busy}>
+        <Button tone="accent" onClick={submitNew} disabled={!readyTodo || !machine || busy} busy={busy}>
           {t("todos.launch_and_hand")}
         </Button>
       ) : (
         <Button
           tone="accent"
           onClick={submitExisting}
-          disabled={!selectedKey || busy || eligibleSessions.length === 0}
+          disabled={!readyTodo || !selectedKey || busy || eligibleSessions.length === 0}
           busy={busy}
         >
           {t("todos.send_and_hand")}
@@ -423,15 +427,19 @@ export function HandoverDialog({
         {/* Context Preview Card */}
         <div>
           <label className="mb-1 block text-[11px] font-medium text-ink-3">{t("todos.preview")}</label>
-          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline">
+          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline" aria-busy={detailLoading}>
             <div className="rounded border-l-2 border-accent bg-surface px-2.5 py-1.5 text-left shadow-hairline">
-              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: todo.title })}</div>
-              {todo.notes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{todo.notes}</div>}
+              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: previewTitle })}</div>
+              {previewNotes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{previewNotes}</div>}
             </div>
             {prompt.trim() && (
               <div className="mt-1 px-1 text-[13px] whitespace-pre-wrap text-ink">{prompt.trim()}</div>
             )}
           </div>
+          {(detailError != null || fullTodo === null) && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
+            {t("todos.detail_load_failed")}
+            <Button size="sm" icon="retry" onClick={retryDetail}>{t("todos.retry")}</Button>
+          </div>}
         </div>
 
         {!phone && <div className="mt-2 flex justify-end gap-2">{actions}</div>}
