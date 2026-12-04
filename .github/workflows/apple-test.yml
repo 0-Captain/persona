@@ -56,6 +56,14 @@ jobs:
         env:
           CI_APPLE_DIAGNOSTICS: ${{ runner.temp }}/persona-apple-diagnostics-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: scripts/ci/apple.sh "$APPLE_CI_LANE"
+      - name: Upload focused unit launch evidence
+        if: success() && inputs.lane == 'ios-focused'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ios-focused-unit-launch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/persona-apple-diagnostics-ios-focused-${{ github.run_id }}-${{ github.run_attempt }}/unit-host-launch
+          if-no-files-found: warn
+          retention-days: 7
       - name: Upload regular iPad diagnostic evidence
         if: always() && inputs.lane == 'ios-ipad-diagnostic'
         uses: actions/upload-artifact@v4

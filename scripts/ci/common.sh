@@ -12,7 +12,17 @@ else
   CI_ROOT="$CI_IMPLEMENTATION_ROOT"
 fi
 cd "$CI_ROOT"
-ci_run() { ci_run_step "$@"; }
+ci_run() {
+  if [ "${LANE:-}" = ios-focused ] && [ "$1" = 'iOS offline unit and design/token tests' ]; then
+    python3 "$CI_IMPLEMENTATION_ROOT/scripts/ci/apple_unit_launch.py" "$OUTPUT" "$DIAGNOSTICS/unit-host-launch" "$SIM" "$CI_BUNDLE_ID" &
+    local observer=$! status=0
+    ci_run_step "$@" || status=$?
+    kill -TERM "$observer" 2>/dev/null || true
+    wait "$observer" || true
+    return "$status"
+  fi
+  ci_run_step "$@"
+}
 ci_run_step() {
   local label="$1" seconds="$2"
   shift 2
