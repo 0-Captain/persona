@@ -7,7 +7,7 @@ import { hubHas, putTodo, refreshTodos, useStore } from "../../lib/store";
 import { checklist } from "../../lib/supervision";
 import type { Todo } from "../../lib/todos";
 import { Button, Dialog, toast } from "../../ui/atoms";
-import { useTodoDetail } from "../../features/todos/todo-reads";
+import { todoWithDetail, useTodoDetail } from "../../features/todos/todo-reads";
 
 /** The card's single return action; choose the scope here instead of adding controls to each criterion. */
 export function CriterionReviewActions({ todo, disabled, admission, onBusyChange }: {
@@ -22,7 +22,7 @@ export function CriterionReviewActions({ todo, disabled, admission, onBusyChange
   const [changed, setChanged] = useState(false);
   const supported = useStore((s) => hubHas(s.features, "todo_criterion_review"));
   const detail = useTodoDetail(supported ? todo.id : undefined, todo.manager);
-  const entries = checklist((detail.data ?? todo).supervision).filter((c) => c.review?.actions.includes("return"));
+  const entries = checklist(todoWithDetail(todo, detail).supervision).filter((c) => c.review?.actions.includes("return"));
   if (!supported || !entries.length) return null;
   async function submit() {
     const entry = target?.entries.find((c) => c.criterion === selected);

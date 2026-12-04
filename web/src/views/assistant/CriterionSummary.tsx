@@ -4,12 +4,12 @@ import { formatDate, t } from "../../i18n";
 import { checkCount, checklist } from "../../lib/supervision";
 import type { Todo } from "../../lib/todos";
 import { Button, cx } from "../../ui/atoms";
-import { useTodoDetail } from "../../features/todos/todo-reads";
+import { todoWithDetail, useTodoDetail } from "../../features/todos/todo-reads";
 
 export function CriterionSummary({ todo: row }: { todo: Todo }) {
   const detail = useTodoDetail(row.id, row.manager);
-  const todo = detail.data ?? row;
-  const feedback = detail.error != null && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
+  const todo = todoWithDetail(row, detail);
+  const feedback = row.notes === undefined && detail.error != null && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
     {t("todos.detail_load_failed")}
     <Button size="sm" icon="retry" onClick={detail.retry}>{t("todos.retry")}</Button>
   </div>;

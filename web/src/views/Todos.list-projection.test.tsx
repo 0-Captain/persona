@@ -138,6 +138,23 @@ it.each(["selected", "default", "calendar"] as const)("hydrates the %s detail wi
   expect(getState().todos).toEqual([row]);
 });
 
+it("edits empty notes from a full list row while the detail refresh is pending or fails", async () => {
+  row = { ...full, notes: "", notes_preview: undefined };
+  const pending = deferred();
+  holdDetail = pending.promise;
+  await act(refreshTodos);
+  await show(<TodosView selectedId={row.id} manager={row.manager} view="list" />);
+  expect(getCalls(detailURL)).toHaveLength(1);
+  expect(notes().disabled).toBe(false);
+  expect(notes().value).toBe("");
+
+  await enter(notes(), "Check the signed installer.");
+  await act(async () => pending.resolve(Response.json({ error: "Detail unavailable" }, { status: 503 })));
+  expect(notes().value).toBe("Check the signed installer.");
+  expect(notes().disabled).toBe(false);
+  expect(host.textContent).not.toContain(t("todos.detail_load_failed"));
+});
+
 it("refreshes after a notes PATCH and a later todos push even when the list returns 304", async () => {
   await act(refreshTodos);
   await show(<TodosView selectedId={row.id} manager={row.manager} view="list" />);
@@ -239,6 +256,17 @@ it("waits for the full row before handing over and sends notes beyond the previe
   await act(async () => send.click());
   expect(launch).toHaveBeenCalledOnce();
   expect(launch.mock.calls[0][0].text).toContain(fullNotes);
+});
+
+it("hands a full list row with empty notes to an agent while the detail refresh is pending", async () => {
+  holdDetail = deferred().promise;
+  await show(<HandoverDialog open todo={{ ...full, notes: "", notes_preview: undefined }} machines={[machine]} initialMachine={machine.id} onClose={() => {}} />);
+  const send = button(t("todos.launch_and_hand"));
+  expect(getCalls(detailURL)).toHaveLength(1);
+  expect(send.disabled).toBe(false);
+  await act(async () => send.click());
+  expect(launch).toHaveBeenCalledOnce();
+  expect(launch.mock.calls[0][0].text).toContain('url=""></persona-context>');
 });
 
 it("searches full notes only on demand and shares the bounded read across keystrokes", async () => {

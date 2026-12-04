@@ -48,7 +48,7 @@ export function TaskPanel({ todoId, onClose }: { todoId: string; onClose: () => 
   const plans = useFeed((s) => s.plans);
   const deferred = useFeed((s) => todo?.part_of ? s.later[decisionLaterKey(todo)] : undefined);
   const planned = Object.values(plans).flatMap((p) => p.tasks).find((t) => t.todo_id === todoId);
-  const detailFeedback = detail.error != null || (listed && detail.data === null)
+  const detailFeedback = listed?.notes === undefined && (detail.error != null || (listed && detail.data === null))
     ? <div role="alert" className="flex items-center gap-2 px-4 py-2 text-meta text-ink-2">
         {t("todos.detail_load_failed")}
         <Button size="sm" icon="retry" onClick={detail.retry}>{t("todos.retry")}</Button>

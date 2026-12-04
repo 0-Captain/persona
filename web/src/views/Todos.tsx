@@ -378,7 +378,7 @@ function TodosWorkspace({
         todo={todo}
         notesReady={Boolean(fullTodo) || todo.notes !== undefined}
         detailLoading={loadingDetail}
-        detailFailed={!linkGone && (Boolean(detailError) || fullTodo === null)}
+        detailFailed={!linkGone && activeRow?.notes === undefined && (detailError != null || fullTodo === null)}
         onRetryDetail={retryDetail}
         categoryCatalog={categoryCatalog}
         categoryManager={repositoryManager}

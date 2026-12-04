@@ -43,10 +43,18 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
 describe("card return scope", () => {
  it("keeps criteria read-only and offers only one return control outside them", async () => {
-  await act(async () => root.render(<><CriterionSummary todo={todo} /><CriterionReviewActions todo={todo} /></>));
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { respond = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/todos/demo") ? pending : Response.json({})));
+  const row = { ...todo, notes: "" };
+  await act(async () => root.render(<><CriterionSummary todo={row} /><CriterionReviewActions todo={row} /></>));
   expect(host.querySelector('[data-criterion-summary]')!.querySelectorAll("button, select")).toHaveLength(0);
   expect(host.querySelectorAll("button")).toHaveLength(1);
   expect(host.textContent).not.toContain("通过此条");
+  await act(async () => respond(Response.json({ error: "Detail unavailable" }, { status: 503 })));
+  expect(host.querySelector("[role=alert]")).toBeNull();
+  expect(host.textContent).toContain("HTML preview works");
+  expect(host.querySelectorAll("button")).toHaveLength(1);
  });
  it("hydrates projected criteria and uses the returned revision through the row's manager", async () => {
   const row = { ...todo, manager: "reviews", supervision: { supervisor: "main", state: "user_check", reviews: [] } } satisfies Todo;

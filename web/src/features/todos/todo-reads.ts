@@ -129,14 +129,17 @@ export function useTodoDetail(id?: string, manager?: string) {
 }
 
 /** Keep the list's confirmed changes visible while a detail read catches up. */
-export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | null>) {
+export function todoWithDetail(row: Todo, detail: Snapshot<Todo | null>): Todo;
+export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | null>): Todo | undefined;
+export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | null>): Todo | undefined {
   const full = detail.data;
   if (!row || !full) return full ?? row;
   if (!detail.loading && !detail.error && timeMs(row.updated_at) <= timeMs(full.updated_at)) return full;
+  if (row.notes !== undefined) return row;
   return {
     ...row,
     manager: row.manager ?? full.manager,
-    notes: row.notes ?? full.notes,
+    notes: full.notes,
     brief: full.brief ?? row.brief,
     lineage: full.lineage ?? row.lineage,
     supervision: row.supervision?.state === full.supervision?.state

@@ -144,6 +144,27 @@ it("answers a rolled-up step's decision from its task panel", async () => {
 });
 
 describe("Agent panel new-window destination", () => {
+  it("shows the list's full verification report before the detail refresh returns", async () => {
+    const todo: Todo = {
+      ...task(), notes: "",
+      brief: { id: "brief-1", goal: "Confirm the complete itinerary" },
+      supervision: { supervisor: "owner", state: "user_check", done_when: ["Check the route"], criteria: [{ criterion: "Check the route", state: "met", evidence: "Both transfers checked" }] },
+    };
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { respond = resolve; });
+    const fetch = vi.mocked(globalThis.fetch);
+    const get = fetch.getMockImplementation()!;
+    fetch.mockImplementation((url, init) => String(url).endsWith(`/todos/${todo.id}`) ? pending : get(url, init));
+    await open({ kind: "task", todo: todo.id }, todo);
+    expect(fetch.mock.calls.some(([url]) => String(url).endsWith(`/todos/${todo.id}`))).toBe(true);
+    expect(host.textContent).toContain(todo.brief?.goal);
+    expect(host.textContent).toContain("Both transfers checked");
+
+    await act(async () => respond(Response.json({ error: "Detail unavailable" }, { status: 503 })));
+    expect(host.querySelector("[role=alert]")).toBeNull();
+    expect(host.textContent).toContain("Both transfers checked");
+  });
+
   it("opens the verification report first and restores it after inspecting a released worker", async () => {
     const todo = task();
     todo.manager = "review-assistant";

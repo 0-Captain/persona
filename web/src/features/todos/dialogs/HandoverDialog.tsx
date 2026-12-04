@@ -22,7 +22,7 @@ import { Icon } from "../../../ui/icons";
 import { SHEET_QUERY } from "../../../ui/overlay";
 import { StatusMark } from "../../../ui/StatusMark";
 import { settingsHref } from "../../../views/settings/nav";
-import { useTodoDetail } from "../todo-reads";
+import { todoWithDetail, useTodoDetail } from "../todo-reads";
 
 export type HandoverDialogProps = {
   open: boolean;
@@ -38,7 +38,7 @@ export function HandoverDialog({
   onClose,
   initialMachine,
 }: HandoverDialogProps & { initialMachine: string }) {
-  const { data: fullTodo, error: detailError, loading: detailLoading, retry: retryDetail } = useTodoDetail(open ? todo.id : undefined, todo.manager);
+  const detail = useTodoDetail(open ? todo.id : undefined, todo.manager);
   const [tab, setTab] = useState<"new" | "existing">("new");
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -128,9 +128,9 @@ export function HandoverDialog({
     return () => controller.abort();
   }, [open, mid]);
 
-  const previewTitle = fullTodo?.title ?? todo.title;
-  const previewNotes = fullTodo ? fullTodo.notes : todo.notes_preview ?? todo.notes;
-  const readyTodo = !detailLoading && detailError == null ? fullTodo : undefined;
+  const previewTodo = todoWithDetail(todo, detail);
+  const readyTodo = todo.notes !== undefined || (detail.data && !detail.loading && detail.error == null) ? previewTodo : undefined;
+  const previewNotes = readyTodo ? readyTodo.notes : previewTodo.notes ?? todo.notes_preview;
   // the default is held to what it runs here
   const pickedBlock = launcherBlock(launchers.find((l) => l.name === (launcher || hubDefault?.provider)));
   const defaultChoice = hubDefault ? defaultLabel(hubDefault, "", launchers) : t("newagent.follow_model_settings");
@@ -427,18 +427,18 @@ export function HandoverDialog({
         {/* Context Preview Card */}
         <div>
           <label className="mb-1 block text-[11px] font-medium text-ink-3">{t("todos.preview")}</label>
-          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline" aria-busy={detailLoading}>
+          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline" aria-busy={!readyTodo && detail.loading}>
             <div className="rounded border-l-2 border-accent bg-surface px-2.5 py-1.5 text-left shadow-hairline">
-              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: previewTitle })}</div>
+              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: previewTodo.title })}</div>
               {previewNotes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{previewNotes}</div>}
             </div>
             {prompt.trim() && (
               <div className="mt-1 px-1 text-[13px] whitespace-pre-wrap text-ink">{prompt.trim()}</div>
             )}
           </div>
-          {(detailError != null || fullTodo === null) && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
+          {!readyTodo && (detail.error != null || detail.data === null) && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
             {t("todos.detail_load_failed")}
-            <Button size="sm" icon="retry" onClick={retryDetail}>{t("todos.retry")}</Button>
+            <Button size="sm" icon="retry" onClick={detail.retry}>{t("todos.retry")}</Button>
           </div>}
         </div>
 
