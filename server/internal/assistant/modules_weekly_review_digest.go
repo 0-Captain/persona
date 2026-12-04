@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -58,7 +57,7 @@ func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, li
 	for _, r := range rows {
 		title, ok := titles[[2]string{r.MachineID, r.SessionID}]
 		text := strings.TrimSpace(r.Body)
-		if !ok || text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil {
+		if !ok || notOwnerWords(text) { // owner_messages leaves out the same (owner_messages_source.go)
 			continue
 		}
 		out = append(out, modapi.WeeklyReviewWords{At: r.TS, Conversation: title, Text: textfmt.Clip(text, weeklyReviewWordsMax)})
