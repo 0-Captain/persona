@@ -460,7 +460,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 }
 
 // admissionProblemKeys word the health line by the problem's kind (proto.MachineProblem.RefusesStarts).
-var admissionProblemKeys = map[string]string{
+var admissionProblemKeys = map[proto.MachineProblemKind]string{
 	proto.ProblemDisk:      "assistant-tasks.admission_disk_full",
 	proto.ProblemProcesses: "assistant-tasks.admission_out_of_processes",
 	proto.ProblemOpenFiles: "assistant-tasks.admission_out_of_files",
