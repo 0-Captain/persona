@@ -248,6 +248,7 @@ func (s *Service) logicalRebind(ctx context.Context, c *db.LogicalConversation) 
 	if s.followed(c.MachineID, c.SessionID) {
 		_ = s.physicalDevices().Follow(ctx, a.MachineID, a.SessionID, true)
 	}
+	s.logicalSubagentRebind(ctx, c, a)
 	bridge := map[string]any{"session_id": c.SessionID, "items": []proto.Item{}, "history": c.History, "from_seq": a.Offset, "to_seq": a.Offset}
 	if c.ClearFloorSeq != nil {
 		bridge["clear_floor_seq"] = c.ClearFloorSeq

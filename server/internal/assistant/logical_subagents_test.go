@@ -435,3 +435,188 @@ func TestLogicalSubagentNodeEventsRemapAndFilter(t *testing.T) {
 		t.Fatalf("event 1 = %s, want session_id=seg1-claude@a1", evs[1].Params)
 	}
 }
+
+// subagentWatchLog records session.watch / session.unwatch calls; watch fails with not-found for the given ids.
+func subagentWatchLog(rawDevs *subagentTestDevs, missing ...string) func() []string {
+	var mu sync.Mutex
+	var log []string
+	for _, m := range []string{"session.watch", "session.unwatch"} {
+		method := m
+		rawDevs.onCall(method, func(_ string, raw json.RawMessage) (any, error) {
+			var p map[string]any
+			_ = json.Unmarshal(raw, &p)
+			sid, _ := p["session_id"].(string)
+			mu.Lock()
+			log = append(log, method+":"+sid)
+			mu.Unlock()
+			for _, id := range missing {
+				if method == "session.watch" && sid == id {
+					return nil, fmt.Errorf("subagent %s not found", sid)
+				}
+			}
+			return map[string]any{"ok": true, "session_id": sid}, nil
+		})
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), log...)
+	}
+}
+
+func hasString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func subagentFollowCalls(rawDevs *subagentTestDevs) []followTargetCall {
+	rawDevs.followTargetDevs.mu.Lock()
+	defer rawDevs.followTargetDevs.mu.Unlock()
+	return append([]followTargetCall(nil), rawDevs.followTargetDevs.calls...)
+}
+
+func hasFollow(calls []followTargetCall, session string, on bool) bool {
+	for _, c := range calls {
+		if c.machine == "server" && c.session == session && c.on == on {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLogicalSubagentWatchAndFollowReleaseSupersededTarget(t *testing.T) {
+	s, _, rawDevs, _, _ := logicalClaudeGeminiClaudeFixture(t)
+	ctx := t.Context()
+	watchLog := subagentWatchLog(rawDevs)
+
+	// a1 is listed only by retired seg1, so the first watch and follow bind there.
+	if _, err := s.devs.CallNode(ctx, "server", "session.watch", json.RawMessage(`{"session_id":"seg1-claude@a1"}`)); err != nil {
+		t.Fatalf("watch seg1-claude@a1: %v", err)
+	}
+	if err := s.devs.Follow(ctx, "server", "seg1-claude@a1", true); err != nil {
+		t.Fatalf("follow seg1-claude@a1: %v", err)
+	}
+
+	// The active segment now lists a1 too, so the next watch and follow bind to seg3 and release seg1.
+	rows, _ := rawDevs.Sessions("server")
+	for i := range rows {
+		if rows[i].SessionID == "seg3-claude" {
+			rows[i].Subagents = append(rows[i].Subagents, proto.Subagent{ID: "a1", SessionID: "seg3-claude@a1", Running: true})
+		}
+	}
+	rawDevs.setSessions("server", rows)
+	if _, err := s.devs.CallNode(ctx, "server", "session.watch", json.RawMessage(`{"session_id":"seg1-claude@a1"}`)); err != nil {
+		t.Fatalf("rewatch seg1-claude@a1: %v", err)
+	}
+	if err := s.devs.Follow(ctx, "server", "seg1-claude@a1", true); err != nil {
+		t.Fatalf("refollow seg1-claude@a1: %v", err)
+	}
+
+	want := []string{"session.watch:seg1-claude@a1", "session.watch:seg3-claude@a1", "session.unwatch:seg1-claude@a1"}
+	if got := watchLog(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("watch log = %v, want %v", got, want)
+	}
+	follows := subagentFollowCalls(rawDevs)
+	if !hasFollow(follows, "seg3-claude@a1", true) || !hasFollow(follows, "seg1-claude@a1", false) {
+		t.Fatalf("follow calls = %+v, want seg3 followed and superseded seg1 unfollowed", follows)
+	}
+}
+
+func TestLogicalRebindMovesSubagentWatchesOffRetiredSegment(t *testing.T) {
+	s, f, rawDevs, conv, st := logicalClaudeGeminiClaudeFixture(t)
+	ctx := t.Context()
+	watchLog := subagentWatchLog(rawDevs, "seg5-claude@a1")
+
+	if _, err := s.devs.CallNode(ctx, "server", "session.watch", json.RawMessage(`{"session_id":"seg1-claude@a3","since_seq":7}`)); err != nil {
+		t.Fatalf("watch seg1-claude@a3: %v", err)
+	}
+	if err := s.devs.Follow(ctx, "server", "seg1-claude@a3", true); err != nil {
+		t.Fatalf("follow seg1-claude@a3: %v", err)
+	}
+	if _, err := s.devs.CallNode(ctx, "server", "session.watch", json.RawMessage(`{"session_id":"seg1-claude@a1"}`)); err != nil {
+		t.Fatalf("watch seg1-claude@a1: %v", err)
+	}
+
+	// Switch: seg3 retires and seg5 becomes the active segment, carrying a3 over.
+	f3 := 4
+	seg5 := reloadSegment("seg-5", 5, "seg5-claude", "claude", "claude", "active")
+	seg5.SourceHistory = "h5"
+	seg5.Offset = 14
+	st.mu.Lock()
+	conv.Segments[2].State = "retired"
+	conv.Segments[2].FrozenEnd = &f3
+	conv.Segments = append(conv.Segments, seg5)
+	conv.Epoch = 5
+	st.convs[[2]string{"server", "seg5-claude"}] = conv
+	st.mu.Unlock()
+	rows, _ := rawDevs.Sessions("server")
+	rows = append(rows, proto.Session{
+		SessionID: "seg5-claude",
+		Assistant: true,
+		Agent:     "claude",
+		Status:    proto.StatusWorking,
+		Subagents: []proto.Subagent{{ID: "a3", SessionID: "seg5-claude@a3", Running: true}},
+	})
+	rawDevs.setSessions("server", rows)
+	s.logicalChanged()
+
+	var replay map[string]any
+	rawDevs.onCall("session.watch", func(_ string, raw json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		sid, _ := p["session_id"].(string)
+		if sid == "seg5-claude@a3" {
+			replay = p
+		}
+		if sid == "seg5-claude@a1" {
+			return nil, fmt.Errorf("subagent %s not found", sid)
+		}
+		return map[string]any{"ok": true, "session_id": sid}, nil
+	})
+	s.logicalRebind(ctx, conv)
+
+	got := watchLog()
+	for _, want := range []string{"session.unwatch:seg3-claude@a3", "session.unwatch:seg1-claude@a1"} {
+		if !hasString(got, want) {
+			t.Fatalf("watch log = %v, missing %s", got, want)
+		}
+	}
+	if replay == nil || replay["since_seq"] != float64(0) {
+		t.Fatalf("replayed watch on seg5-claude@a3 = %v, want since_seq 0", replay)
+	}
+	follows := subagentFollowCalls(rawDevs)
+	if !hasFollow(follows, "seg3-claude@a3", false) || !hasFollow(follows, "seg5-claude@a3", true) {
+		t.Fatalf("follow calls = %+v, want seg3 unfollowed and seg5 followed", follows)
+	}
+	if !s.devs.Watched("server", "seg1-claude@a3") {
+		t.Fatal("rebound subagent watch seg1-claude@a3 lost")
+	}
+	if s.devs.Watched("server", "seg1-claude@a1") {
+		t.Fatal("subagent watch the active segment refused must be dropped")
+	}
+
+	// Live events now come from seg5; the retired seg3 copy is dropped.
+	f.mu.Lock()
+	f.told = nil
+	f.mu.Unlock()
+	s.NodeEvent("server", "session.items", json.RawMessage(`{"session_id":"seg5-claude@a3","history":"sub-h5","from_seq":0,"to_seq":1,"items":[]}`))
+	s.NodeEvent("server", "session.items", json.RawMessage(`{"session_id":"seg3-claude@a3","history":"sub-h3","from_seq":0,"to_seq":1,"items":[]}`))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var forwarded []string
+	for _, ev := range f.told {
+		var ne devicewire.NodeEvent
+		if ev.event == devicewire.EventNode && json.Unmarshal(ev.params, &ne) == nil {
+			var p map[string]any
+			_ = json.Unmarshal(ne.Params, &p)
+			forwarded = append(forwarded, fmt.Sprint(p["session_id"], "/", p["history"]))
+		}
+	}
+	if len(forwarded) != 1 || forwarded[0] != "seg1-claude@a3/sub-h5" {
+		t.Fatalf("forwarded subagent events = %v, want only seg5's as seg1-claude@a3", forwarded)
+	}
+}

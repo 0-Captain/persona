@@ -16,9 +16,25 @@ import (
 
 const logicalSubagentSep = "@"
 
+// logicalSubagentWatch is the physical session a logical subagent watch or follow is bound to on the node, with the
+// client's session.watch params so a rebind can replay the watch on the active segment.
 type logicalSubagentWatch struct {
 	machine string
 	session string
+	params  json.RawMessage
+}
+
+// bindLogicalSubagent records target under key in m and returns the previous binding when it pointed at another
+// physical session, so the caller releases that superseded node watch or follow instead of leaking it.
+func (s *Service) bindLogicalSubagent(m *map[[2]string]logicalSubagentWatch, key [2]string, target logicalSubagentWatch) (logicalSubagentWatch, bool) {
+	s.logical.mu.Lock()
+	defer s.logical.mu.Unlock()
+	if *m == nil {
+		*m = map[[2]string]logicalSubagentWatch{}
+	}
+	prev, had := (*m)[key]
+	(*m)[key] = target
+	return prev, had && (prev.machine != target.machine || prev.session != target.session)
 }
 
 func splitLogicalSubagent(id string) (parent, agent string, ok bool) {
@@ -198,15 +214,15 @@ func (s *Service) logicalSubagentCall(ctx context.Context, st logicalConversatio
 		out, err := s.logicalPhysical(readOnlyPhysical(ctx), seg.MachineID, method, physical)
 		if err == nil {
 			if method == "session.watch" {
-				s.logical.mu.Lock()
-				if s.logical.subagentWatches == nil {
-					s.logical.subagentWatches = map[[2]string]logicalSubagentWatch{}
-				}
-				s.logical.subagentWatches[[2]string{c.MachineID, publicID}] = logicalSubagentWatch{
+				params, _ := json.Marshal(p)
+				prev, superseded := s.bindLogicalSubagent(&s.logical.subagentWatches, [2]string{c.MachineID, publicID}, logicalSubagentWatch{
 					machine: seg.MachineID,
 					session: seg.SessionID,
+					params:  params,
+				})
+				if superseded {
+					_, _ = s.logicalPhysical(readOnlyPhysical(ctx), prev.machine, "session.unwatch", map[string]any{"session_id": prev.session + logicalSubagentSep + agent})
 				}
-				s.logical.mu.Unlock()
 			}
 			return publicLogicalSubagentReply(out, c, agent), true, nil
 		}
@@ -241,8 +257,8 @@ func (s *Service) logicalSubagentFollow(ctx context.Context, st logicalConversat
 	publicID := c.SessionID + logicalSubagentSep + agent
 	if !on {
 		s.logical.mu.Lock()
-		watched, hadWatch := s.logical.subagentWatches[[2]string{c.MachineID, publicID}]
-		delete(s.logical.subagentWatches, [2]string{c.MachineID, publicID})
+		watched, hadWatch := s.logical.subagentFollows[[2]string{c.MachineID, publicID}]
+		delete(s.logical.subagentFollows, [2]string{c.MachineID, publicID})
 		s.logical.mu.Unlock()
 		if hadWatch {
 			return physical.Follow(ctx, watched.machine, watched.session+logicalSubagentSep+agent, false)
@@ -253,15 +269,13 @@ func (s *Service) logicalSubagentFollow(ctx context.Context, st logicalConversat
 	for _, seg := range segs {
 		err := physical.Follow(ctx, seg.MachineID, seg.SessionID+logicalSubagentSep+agent, true)
 		if err == nil {
-			s.logical.mu.Lock()
-			if s.logical.subagentWatches == nil {
-				s.logical.subagentWatches = map[[2]string]logicalSubagentWatch{}
-			}
-			s.logical.subagentWatches[[2]string{c.MachineID, publicID}] = logicalSubagentWatch{
+			prev, superseded := s.bindLogicalSubagent(&s.logical.subagentFollows, [2]string{c.MachineID, publicID}, logicalSubagentWatch{
 				machine: seg.MachineID,
 				session: seg.SessionID,
+			})
+			if superseded {
+				_ = physical.Follow(ctx, prev.machine, prev.session+logicalSubagentSep+agent, false)
 			}
-			s.logical.mu.Unlock()
 			return nil
 		}
 		if firstErr == nil {
@@ -301,6 +315,9 @@ func (s *Service) logicalSubagentEvent(st logicalConversationStore, machine, eve
 	publicID := c.SessionID + logicalSubagentSep + agent
 	s.logical.mu.Lock()
 	watched, hasWatch := s.logical.subagentWatches[[2]string{c.MachineID, publicID}]
+	if !hasWatch {
+		watched, hasWatch = s.logical.subagentFollows[[2]string{c.MachineID, publicID}]
+	}
 	s.logical.mu.Unlock()
 	if hasWatch && (!s.physicalSameMachine(watched.machine, machine) || watched.session != parent) {
 		return false
@@ -326,6 +343,60 @@ func (s *Service) logicalSubagentEvent(st logicalConversationStore, machine, eve
 		s.hub.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
 	}
 	return false
+}
+
+// logicalSubagentRebind moves c's logical subagent watches and follows off segments that are no longer active,
+// as logicalRebind does for the parent watch: it releases the node watch or follow on the old physical session and
+// replays it on the active segment. A binding the active segment refuses is dropped, so the subagent's events
+// route by the newest segment that lists it instead of staying pinned to a retired one.
+func (s *Service) logicalSubagentRebind(ctx context.Context, c *db.LogicalConversation, active conversationlog.Segment) {
+	prefix := c.SessionID + logicalSubagentSep
+	stale := func(m map[[2]string]logicalSubagentWatch) map[[2]string]logicalSubagentWatch {
+		out := map[[2]string]logicalSubagentWatch{}
+		for key, w := range m {
+			if key[0] == c.MachineID && strings.HasPrefix(key[1], prefix) && (w.machine != active.MachineID || w.session != active.SessionID) {
+				out[key] = w
+			}
+		}
+		return out
+	}
+	s.logical.mu.Lock()
+	watches, follows := stale(s.logical.subagentWatches), stale(s.logical.subagentFollows)
+	s.logical.mu.Unlock()
+	rebound := func(bindings *map[[2]string]logicalSubagentWatch, key [2]string, old logicalSubagentWatch, ok bool) {
+		s.logical.mu.Lock()
+		defer s.logical.mu.Unlock()
+		m := *bindings
+		if cur, found := m[key]; !found || cur.machine != old.machine || cur.session != old.session {
+			return
+		}
+		if ok {
+			m[key] = logicalSubagentWatch{machine: active.MachineID, session: active.SessionID, params: old.params}
+		} else {
+			delete(m, key)
+		}
+	}
+	for key, w := range watches {
+		agent := strings.TrimPrefix(key[1], prefix)
+		_, _ = s.logicalPhysical(switchProtocolPhysical(ctx, 0), w.machine, "session.unwatch", map[string]any{"session_id": w.session + logicalSubagentSep + agent})
+		p := map[string]any{}
+		_ = json.Unmarshal(w.params, &p)
+		p["session_id"] = active.SessionID + logicalSubagentSep + agent
+		p["since_seq"] = 0
+		delete(p, "history")
+		_, err := s.logicalPhysical(switchProtocolPhysical(ctx, c.Epoch), active.MachineID, "session.watch", p)
+		rebound(&s.logical.subagentWatches, key, w, err == nil)
+	}
+	physical := s.physicalDevices()
+	if physical == nil {
+		return
+	}
+	for key, w := range follows {
+		agent := strings.TrimPrefix(key[1], prefix)
+		_ = physical.Follow(ctx, w.machine, w.session+logicalSubagentSep+agent, false)
+		err := physical.Follow(ctx, active.MachineID, active.SessionID+logicalSubagentSep+agent, true)
+		rebound(&s.logical.subagentFollows, key, w, err == nil)
+	}
 }
 
 func publicLogicalSubagentReply(raw json.RawMessage, c *db.LogicalConversation, agent string) json.RawMessage {

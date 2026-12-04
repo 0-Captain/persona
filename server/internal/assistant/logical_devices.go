@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type logicalConversationStore interface {
@@ -54,6 +55,8 @@ type logicalSwitchStore interface {
 	ResolveConversationPreparation(context.Context, string, string, string, string, string) error
 	ConversationUnresolvedInput(context.Context, string, string) (*db.ConversationInput, error)
 	ConversationInputPending(context.Context, string, string) (bool, error)
+	// ConversationsWithPendingInput is ConversationInputPending for every conversation at once (logicalSweep, #22290).
+	ConversationsWithPendingInput(context.Context) (map[[2]string]bool, error)
 	AcceptIdleConversationSwitch(context.Context, string, string, string, int64) (bool, error)
 	CancelConversationSwitch(context.Context, string, string, string, int64, string) (bool, error)
 	NoteConversationSwitchError(context.Context, string, string, string, string) error
@@ -76,6 +79,7 @@ type logicalDeviceState struct {
 	sweepAfter      [2]string
 	watches         map[[2]string]json.RawMessage
 	subagentWatches map[[2]string]logicalSubagentWatch
+	subagentFollows map[[2]string]logicalSubagentWatch
 }
 
 // Reads may use a short-lived projection index. Authority and execution never do:
@@ -179,19 +183,11 @@ func (s *Service) nodeSessionNoDB(machine, session string) (proto.Session, bool)
 			if machine != c.MachineID || session != c.SessionID {
 				return proto.Session{}, false
 			}
-			if a, active := c.Active(); active {
-				row, found := ld.Devices.Session(a.MachineID, a.SessionID)
-				if !found {
-					row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
-				}
-				row.MachineID, row.SessionID = c.MachineID, c.SessionID
+			row, ok := ld.logicalRow(c, false)
+			if ok {
 				row.Subagents = projectLogicalSubagents(ld.Devices, c, row.Subagents)
-				if c.Epoch > 1 {
-					row.Rev = c.Revision
-				}
-				return row, true
 			}
-			return proto.Session{}, false
+			return row, ok
 		}
 	}
 	return ld.Devices.Session(machine, session)
@@ -470,6 +466,36 @@ func (s *Service) notedSpaceForIDs(ctx context.Context, ids []string, existingSp
 	return best, found
 }
 
+func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
+	a, ok := c.Active()
+	if !ok {
+		return proto.Session{}, false
+	}
+	row, found := d.Devices.Session(a.MachineID, a.SessionID)
+	if !found {
+		row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
+	}
+	row.MachineID, row.SessionID = c.MachineID, c.SessionID
+	if a.MachineID != "" && !d.s.physicalSameMachine(a.MachineID, c.MachineID) {
+		execMachine := a.MachineID
+		if canonical := d.Devices.Canonical(a.MachineID); canonical != "" {
+			execMachine = canonical
+		}
+		row.SetExecutionMachineID(wireids.MachineID(execMachine))
+	} else {
+		row.SetExecutionMachineID("")
+	}
+	if c.Epoch > 1 {
+		row.Rev = c.Revision
+	}
+	if resolveSpace && row.LogicalPlaceholder {
+		if sp, known := d.s.logicalConversationSpace(context.Background(), c); known && sp != "" {
+			row.Space = sp
+		}
+	}
+	return row, true
+}
+
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
 	_, index, err := d.s.logicalIndex()
 	if err != nil {
@@ -483,24 +509,11 @@ func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) 
 		if machine != c.MachineID || session != c.SessionID {
 			return proto.Session{}, false
 		}
-		if a, ok := c.Active(); ok {
-			row, found := d.Devices.Session(a.MachineID, a.SessionID)
-			if !found {
-				row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
-			}
-			row.MachineID, row.SessionID = c.MachineID, c.SessionID
+		row, ok := d.logicalRow(c, true)
+		if ok {
 			row.Subagents = projectLogicalSubagents(d.Devices, c, row.Subagents)
-			if c.Epoch > 1 {
-				row.Rev = c.Revision
-			}
-			if row.LogicalPlaceholder {
-				if sp, known := d.s.logicalConversationSpace(context.Background(), c); known && sp != "" {
-					row.Space = sp
-				}
-			}
-			return row, true
 		}
-		return proto.Session{}, false
+		return row, ok
 	}
 	return d.Devices.Session(machine, session)
 }
@@ -518,9 +531,10 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 			out = append(out, row)
 		}
 	}
-	for _, c := range rows {
+	for i := range rows {
+		c := &rows[i]
 		if c.MachineID == machine {
-			if row, ok := d.Session(machine, c.SessionID); ok {
+			if row, ok := d.logicalRow(c, true); ok {
 				out = append(out, row)
 				known = true
 			}
@@ -550,6 +564,9 @@ func (d *logicalDevices) Watched(machine, session string) bool {
 	_, ok := d.s.logical.watches[[2]string{machine, session}]
 	if !ok {
 		_, ok = d.s.logical.subagentWatches[[2]string{machine, session}]
+	}
+	if !ok {
+		_, ok = d.s.logical.subagentFollows[[2]string{machine, session}]
 	}
 	d.s.logical.mu.Unlock()
 	return ok || d.Devices.Watched(machine, session)
