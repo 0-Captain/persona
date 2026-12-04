@@ -57,6 +57,9 @@ import { extensionIcon } from '../design/ExtensionIcons';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
 import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
+import { ComputerScreenPipOverlay } from '../components/ComputerScreenPipOverlay';
+import { computerScreenPip } from '../models/ComputerScreenPip';
+import { DemoRepository } from '../models/DemoRepository';
 import { isPairingAddress } from '../core/WireCompatibility';
 import { decodeContinuationState } from '../core/ContinuationState';
 import { detectBarcode, scanBarcode, scanCore } from '@kit.ScanKit';
@@ -324,6 +327,8 @@ struct Index {
   @Local private weeklyReviewAutoWalk: boolean = false;
   @Local private pushInterceptsSheetShown: boolean = false;
   @Local private ownerApprovalSheetShown: boolean = false;
+  @Local private computerAutoUnlock: boolean = false;
+  @Local private computerFromSession: ResourceRow | undefined = undefined;
   @Local private storageUsageSheetShown: boolean = false;
   @Local private storageUsageRow: ResourceRow | undefined = undefined;
   @Local private terminalsSheetOpen: boolean = false;
@@ -2717,11 +2722,31 @@ struct Index {
   private createAgentFrom(name: string, param: Object, row: ResourceRow): void {
     if (this.activeChild === this.childKey(name, param)) this.prepareAgent(row);
   }
-  private openComputer(row: ResourceRow): void {
+  private openComputer(row: ResourceRow, autoUnlock: boolean = false, fromSession?: ResourceRow): void {
     if (row.kind !== 'machine' || !row.id) return;
     const param = JSON.stringify(row), names = this.stack.getAllPathName(), top = names.length - 1;
+    let originSession = fromSession;
+    if (!originSession && top >= 0 && (names[top] === 'session' || names[top] === 'conversation')) {
+      originSession = this.routeRow(this.stack.getParamByIndex(top) as string);
+    }
+    this.computerAutoUnlock = autoUnlock;
+    this.computerFromSession = originSession;
     if (top >= 0 && names[top] === 'computer' && this.stack.getParamByIndex(top) === param) return;
     this.stack.pushPath({ name: 'computer', param: param }); this.savePath();
+  }
+  private async handBackComputerSession(session: ResourceRow): Promise<void> {
+    if (!session.id) return;
+    try {
+      const owner = this.model.directoryOwnerFor(session) || await this.model.viewFor(session);
+      if (!owner.connected && !owner.demo) return;
+      const text = tr('screen_handback_message');
+      const repo = owner.repo();
+      if (owner.demo && repo instanceof DemoRepository) {
+        repo.sendLocal(session, text);
+        return;
+      }
+      await repo.send(session, text, util.generateRandomUUID(), '', []);
+    } catch (_) { /* ignore handback failure if session or hub closed */ }
   }
   private selectedComputer(): ResourceRow | undefined {
     return this.detailModel.selectedScreenMachine();
@@ -5897,6 +5922,9 @@ struct Index {
           onComputer:(row:ResourceRow) => {
             if (this.activeChild === this.childKey(name,param)) this.openComputer(row);
           },
+          onComputerUnlock:(row:ResourceRow) => {
+            if (this.activeChild === this.childKey(name,param)) this.openComputer(row, true);
+          },
           onManage:() => this.pushPlace('machine_settings',''),
           onSession:(row:ResourceRow) => this.openFrom(name,param,row),
           onStorageMap:(row:ResourceRow) => {
@@ -5913,7 +5941,7 @@ struct Index {
         else this.targetLoading(name,param)
       } else if (name === 'computer') {
         if (this.targetReady(name, param)) ComputerScreenPage({ model: this.detailModel, row: this.routeRow(param), active: this.activeChild === this.childKey(name, param),
-          fullscreen: this.immersiveComputer(name, param), onFullscreen: (shown: boolean) => {
+          fullscreen: this.immersiveComputer(name, param), autoUnlock: this.computerAutoUnlock, fromSession: this.computerFromSession, onFullscreen: (shown: boolean) => {
             if (this.activeChild === this.childKey(name, param)) {
               if (shown) {
                 this.computerReturnOrientation = this.environment.viewingOrientation();
@@ -5924,6 +5952,11 @@ struct Index {
             }
           }, onRotate: (landscape: boolean) => {
             if (this.immersiveComputer(name, param)) this.computerOrientation = landscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT;
+          }, onMinimizePip: () => {
+            if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); }
+          }, onHandBack: (session: ResourceRow) => {
+            void this.handBackComputerSession(session);
+            if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); }
           }, onClose: () => { if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); } } })
         else this.targetLoading(name, param)
       } else if (name === 'file') {
@@ -6471,6 +6504,13 @@ struct Index {
         PhoneMessageLiftHostLayer({content:this.messageLift.current!.content})
       }
     }
+    ComputerScreenPipOverlay({
+      topOffset: this.wide() ? 20 : Math.max(58, this.compactNavigationInset() + 56),
+      bottomOffset: this.toastBottomOffset() + 16,
+      onRestore: (row: ResourceRow): void => {
+        this.openComputer(row, false, computerScreenPip.dockedFromSession());
+      }
+    })
     Column() {
       FloatingToastOverlay({
         reconnecting: !!this.model.profile.id && !this.model.demo && !this.model.connected,
