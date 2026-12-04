@@ -90,14 +90,19 @@ func TestOwnerMessagesIsAnsweredThroughTheKernel(t *testing.T) {
 	in := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "web", Title: "Web", Cwd: "/home/u/code/web", UpdatedAt: in}})
 	var asked []string
+	// Pages come through the hub (Service.call), the node search straight from the devices (Service.nodeCall).
+	ft.f.mu.Lock()
+	ft.f.sessions["mac"] = nil
+	ft.f.nodes[DeviceSessionItems] = func(_ string, _ json.RawMessage) (any, error) {
+		asked = append(asked, DeviceSessionItems)
+		return map[string]any{"has_more": false, "items": []proto.Item{
+			{ID: "u1", Seq: 1, TS: in, Role: "user", Kind: proto.KindText, Text: "Please rename the settings tab everywhere in the app."},
+		}}, nil
+	}
+	ft.f.mu.Unlock()
 	ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
 		asked = append(asked, method)
-		switch method {
-		case DeviceSessionItems:
-			return map[string]any{"has_more": false, "items": []proto.Item{
-				{ID: "u1", Seq: 1, TS: in, Role: "user", Kind: proto.KindText, Text: "Please rename the settings tab everywhere in the app."},
-			}}, nil
-		case proto.MethodSessionsSenders:
+		if method == proto.MethodSessionsSenders {
 			return proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: true}}, nil
 		}
 		return map[string]any{}, nil
