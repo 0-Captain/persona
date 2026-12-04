@@ -144,8 +144,6 @@ func TestRelayBatchOversizedReplacementCommitsOnce(t *testing.T) {
 func TestRelayBatchRejectedReplacementKeepsPendingSave(t *testing.T) {
 	st := &countingFailStore{countingRelayStore: newCountingRelayStore()}
 	s, f := batchServiceOn(t, st)
-	run := t.Context()
-	s.running.Store(&run)
 	f.mu.Lock()
 	f.known["conv-side"] = true
 	f.mu.Unlock()

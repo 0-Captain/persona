@@ -438,7 +438,7 @@ func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *
 func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, head *relayMsg, msg relayMsg) (relayMsg, time.Duration, error) {
 	queued := *head
 	if err := s.noteTodoRelay(ctx, msg, false); err != nil {
-		return queued, relayRetryGap, err
+		return queued, s.relays.retryGap(), err
 	}
 	msg.Attempted = true
 	previous := msg
@@ -458,7 +458,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if !b.loaded || len(q) == 0 || q[0] != queued {
 		// A reload can invalidate the selection before the attempt is saved. Let the next drain pick again.
 		b.mu.Unlock()
-		return queued, relayRetryGap, nil
+		return queued, s.relays.retryGap(), nil
 	}
 	q[0] = msg
 	err := s.saveRelayLocked()
@@ -467,7 +467,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	}
 	b.mu.Unlock()
 	if err != nil {
-		return queued, relayRetryGap, err
+		return queued, s.relays.retryGap(), err
 	}
 	*head = msg
 	if msg.Tool != superviseTool {

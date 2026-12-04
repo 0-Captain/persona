@@ -909,11 +909,14 @@ the reduced batch and its standalone replacement in one write. When a confirmed 
 check for the replacement in a separate database snapshot. Installing that snapshot can discard accepted events
 still waiting for a save retry, even in another conversation. Skip attempted standalone events as well as attempted
 batches during replacement. Compare the matching member's timestamp because a newer event can queue while the direct
-send is waiting for its reply.
+send is waiting for its reply. Replace only the matched batch member. An older manager can leave a standalone event
+with the same key, and its queue format cannot distinguish a rollback update from an independently queued event.
 
 Recurring extension events can produce identical batch text. Confirm a batch by the delivery ID in its transcript
 envelope so an earlier batch cannot settle a later send that timed out. Save each queued approval result's handoff
 with the queue. Keep it until journal cleanup succeeds, since a restart can find the journal after the batch has drained.
+If the fallback queue write fails after a direct send, keep its attempt state through the journal retry. A successful
+save for another result cannot settle that attempt. Its next drain checks the transcript under the original delivery ID.
 An older manager can replay a journal result after rollback if its batch has already drained, because that manager
 ignores the handoff receipt.
 

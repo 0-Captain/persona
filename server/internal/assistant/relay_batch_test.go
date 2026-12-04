@@ -26,9 +26,9 @@ var batchIdle = proto.Session{SessionID: "conv1", MachineID: "server", Assistant
 func batchService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = 0
-	t.Cleanup(func() { relayRetryGap = gap })
+	run := t.Context()
+	s.running.Store(&run)
+	setRelayRetryGap(s, 0)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	mainStatus(f, proto.StatusWorking)
 	return s, f
@@ -40,11 +40,11 @@ func batchServiceOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	f := newFakeHub().withMachine()
 	f.known["conv1"] = true
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	run := t.Context()
+	s.running.Store(&run)
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
 	mainStatus(f, proto.StatusWorking)
-	gap := relayRetryGap
-	relayRetryGap = 0
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 0)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	return s, f
 }
@@ -235,9 +235,7 @@ func TestRelayBatchDoesNotJoinAMessageWhoseSendFailed(t *testing.T) {
 // restart.
 func TestRelayBatchDoesNotJoinAMessageQueuedAfterAFailedDirectSend(t *testing.T) {
 	s, f := eventService(t) // the main conversation is idle: the first event goes in directly
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	f.mu.Lock()
 	f.failAssistant = &rpc.Error{Code: CodeNodeClosed, Message: "link closed"}

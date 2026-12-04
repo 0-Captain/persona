@@ -598,12 +598,18 @@ const approvalResultRetryDelay = time.Minute
 // it always retries.
 func (s *Service) scheduleApprovalResultRetryLocked() {
 	b := &s.approvals
-	if b.retry {
+	run := s.runCtx()
+	if b.retry || run.Err() != nil {
 		return
 	}
 	b.retry = true
-	run := s.runCtx()
-	time.AfterFunc(cmp.Or(b.retryDelay, approvalResultRetryDelay), func() {
+	timer := time.NewTimer(cmp.Or(b.retryDelay, approvalResultRetryDelay))
+	go func() {
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-run.Done():
+		}
 		b.mu.Lock()
 		b.retry = false
 		b.mu.Unlock()
@@ -612,7 +618,7 @@ func (s *Service) scheduleApprovalResultRetryLocked() {
 			return
 		}
 		s.deliverApprovalResults()
-	})
+	}()
 }
 
 func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
@@ -640,12 +646,12 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	}
 	msg := a.relayMessage()
 	if msg.relayBatchKind() == askAnswerTool {
-		owned, retryQueued, err := s.approvalRelayStatus(ctx, a, msg)
+		owned, retry, err := s.approvalRelayStatus(ctx, a, msg)
 		if err != nil || owned {
 			return err
 		}
-		if retryQueued {
-			return s.queueApprovalResult(a.MachineID, a.SessionID, msg)
+		if retry != nil {
+			return s.queueApprovalResult(a.MachineID, a.SessionID, *retry)
 		}
 	}
 	var res struct {
@@ -748,16 +754,16 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 }
 
 // approvalRelayStatus checks before a replay can take the direct path.
-func (s *Service) approvalRelayStatus(ctx context.Context, a approvalJournalEntry, msg relayMsg) (owned, retryQueued bool, err error) {
+func (s *Service) approvalRelayStatus(ctx context.Context, a approvalJournalEntry, msg relayMsg) (owned bool, retry *relayMsg, err error) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.relayLocked(ctx) {
-		return false, false, errors.New("the relay queue is unavailable")
+		return false, nil, errors.New("the relay queue is unavailable")
 	}
 	id := relayMsgID(a.SessionID, msg)
 	if b.st.ApprovalHandoffs[id] {
-		return true, false, nil
+		return true, nil, nil
 	}
 	if a.UpdatedAt.IsZero() {
 		// Older managers used the wall clock for this missing timestamp. Only
@@ -770,12 +776,15 @@ func (s *Service) approvalRelayStatus(ctx context.Context, a approvalJournalEntr
 				if part.From == msg.From && part.Text == msg.Text && part.Marker == msg.ApprovalResultMarker &&
 					!part.At.Before(a.CreatedAt) {
 					b.st.ApprovalHandoffs[id] = true // A later drain save carries the recovered ownership.
-					return true, false, nil
+					return true, nil, nil
 				}
 			}
 		}
 	}
-	return false, b.approvalQueueRetries[id], nil
+	if pending, ok := b.approvalQueueRetries[id]; ok {
+		return false, &pending, nil
+	}
+	return false, nil, nil
 }
 
 // saveApprovalHandoffLocked gives the relay ownership in the same write that
@@ -786,17 +795,10 @@ func (s *Service) saveApprovalHandoffLocked(id string) error {
 		b.st.ApprovalHandoffs[id] = true
 	}
 	if err := s.saveRelayLocked(); err != nil {
-		if id != "" {
-			delete(b.st.ApprovalHandoffs, id)
-			// The write may have committed. Retry through the queue until a save
-			// settles it, so a direct send cannot race the durable batch.
-			if b.approvalQueueRetries == nil {
-				b.approvalQueueRetries = map[string]bool{}
-			}
-			b.approvalQueueRetries[id] = true
-		}
+		delete(b.st.ApprovalHandoffs, id)
 		return fmt.Errorf("persist approval result relay: %w", err)
 	}
+	delete(b.approvalQueueRetries, id)
 	return nil
 }
 
@@ -806,7 +808,7 @@ func (s *Service) pruneApprovalHandoffsLocked() {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.loaded || len(b.st.ApprovalHandoffs) == 0 {
+	if !b.loaded || len(b.st.ApprovalHandoffs) == 0 && len(b.approvalQueueRetries) == 0 {
 		return
 	}
 	keep := make(map[string]bool, len(s.approvals.list))
@@ -818,6 +820,11 @@ func (s *Service) pruneApprovalHandoffsLocked() {
 	for id := range b.st.ApprovalHandoffs {
 		if !keep[id] {
 			delete(b.st.ApprovalHandoffs, id)
+		}
+	}
+	for id := range b.approvalQueueRetries {
+		if !keep[id] {
+			delete(b.approvalQueueRetries, id)
 		}
 	}
 }
@@ -855,6 +862,14 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 		b.st.Queue[to] = append(b.st.Queue[to], msg)
 	}
 	if err := s.saveApprovalHandoffLocked(handoff); err != nil {
+		if handoff != "" {
+			// The write may have committed. Retry through the queue, preserving any direct attempt
+			// so it can be found in the transcript under its original ID before trying again.
+			if b.approvalQueueRetries == nil {
+				b.approvalQueueRetries = map[string]relayMsg{}
+			}
+			b.approvalQueueRetries[id] = msg
+		}
 		// The journal still owns this result. Do not acknowledge an in-memory-only
 		// queue entry that a restart could lose; let the durable journal retry it.
 		q := b.st.Queue[to]

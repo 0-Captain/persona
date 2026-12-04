@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -59,7 +60,7 @@ const (
 )
 
 // relayRetryGap is how long a conversation that did not take a message (relayBook.failedAt) waits for the next try.
-var relayRetryGap = 30 * time.Second
+const relayRetryGap = 30 * time.Second
 
 // relayPlaceholderGoneRetries bounds how many "is gone" answers a queued relay tolerates while the receiver is still
 // projected as an offline LogicalPlaceholder (for example right after a restart before an older node reports its
@@ -68,7 +69,7 @@ var relayPlaceholderGoneRetries = 3
 
 // relayPermanentMaxRetries bounds consecutive permanent RPC failures (archived thread, missing rollout, -32600)
 // before the queued relay is retired from delivery and reported instead of retrying every relayRetryGap forever.
-var relayPermanentMaxRetries = 3
+const relayPermanentMaxRetries = 3
 
 type convArchived struct {
 	MachineID string    `json:"machine_id"`
@@ -449,8 +450,10 @@ type relayBook struct {
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
-	// approvalQueueRetries fences direct sends after an uncertain handoff until a relay save settles it.
-	approvalQueueRetries map[string]bool
+	// approvalQueueRetries keeps failed handoffs, including any direct attempt, until that result is saved.
+	approvalQueueRetries map[string]relayMsg
+	// Tests set their own gap because drains can finish after the test that started them.
+	retryGapOverride atomic.Pointer[time.Duration]
 	// drainActive counts drainRelays goroutines still running for each conversation, including post-unlock
 	// callbacks (such as reportSupervisionUnconfirmed) after draining[id] is cleared. In memory.
 	drainActive map[string]int
@@ -721,7 +724,6 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 		s.logf("save conversation relay: %v", err)
 	} else {
 		s.relays.saveRetry = nil
-		s.relays.approvalQueueRetries = nil
 	}
 	return err
 }
@@ -1575,7 +1577,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
 			// A role-change refusal belongs to the conversation: pickLocked passing over b.stuck must not let two
 			// messages alternate around the gap (#13918). Other failures keep their per-message fairness (#10194).
-			want := relayRetryGap
+			want := b.retryGap()
 			if d := b.msgBackoff[id][relayMsgID(id, b.st.Queue[id][i])]; d > want {
 				want = d
 			}
@@ -1714,7 +1716,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				_, stale = s.keepRelayLater(id, quiet)
 				keep = !stale
 				if keep {
-					retry = relayRetryGap
+					retry = b.retryGap()
 				}
 			}
 			if !stale && !keep && !landed {
@@ -1766,8 +1768,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 							failure = relayFailedRefused
 							refused = true
 							stays, then = s.relayRefused(machine, id, msg, &rpc.Error{Code: permCode, Message: err.Error()})
-						} else if relayRetryGap > 0 {
-							permBackoff = relayRetryGap << (fails - 1)
+						} else if gap := b.retryGap(); gap > 0 {
+							permBackoff = gap << (fails - 1)
 							if retry < permBackoff {
 								retry = permBackoff
 							}
@@ -1820,7 +1822,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				loaded := s.relayLocked(reloadCtx)
 				cancel()
 				if !loaded {
-					s.drainAfterLocked(machine, id, relayRetryGap)
+					s.drainAfterLocked(machine, id, b.retryGap())
 					b.mu.Unlock()
 					return
 				}
@@ -1847,7 +1849,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					}
 					b.placeholderWait[id] = true
 					if deferGone && retry == 0 {
-						retry = relayRetryGap
+						retry = b.retryGap()
 					}
 				}
 				if roleChangeBusy(err) {
@@ -1878,8 +1880,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			if retry > 0 {
 				s.drainAfterLocked(machine, id, retry)
-			} else if err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && relayRetryGap > 0 {
-				s.drainAfterLocked(machine, id, relayRetryGap)
+			} else if gap := b.retryGap(); err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && gap > 0 {
+				s.drainAfterLocked(machine, id, gap)
 			}
 			moreQueued := len(b.st.Queue[id]) > 0
 			b.mu.Unlock()
@@ -1928,10 +1930,11 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 // scheduleQueuedRetry arms a retry timer after a direct relay send failed and queued the message, so an idle
 // conversation with no upcoming session-list updates still retries after relayRetryGap.
 func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
-	if machine == "" || id == "" || relayRetryGap <= 0 || err == nil {
+	gap := s.relays.retryGap()
+	if machine == "" || id == "" || gap <= 0 || err == nil {
 		return
 	}
-	s.drainAfter(machine, id, relayRetryGap)
+	s.drainAfter(machine, id, gap)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---
@@ -2587,7 +2590,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		fanoutAccepted = true
 		s.spawnReported(self, c.SessionID)
 		s.publish(ctx)
-		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)
+		s.drainAfter(c.MachineID, c.SessionID, s.relays.retryGap())
 		return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 	}
 	fanoutAccepted = true

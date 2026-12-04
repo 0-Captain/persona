@@ -310,17 +310,9 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 			if !found {
 				continue
 			}
-			// An older manager can append an update it cannot match inside a batch. Supersede those
-			// waiting standalone copies in the same write so they cannot follow the replacement.
-			updated := slices.Clone(q)
-			updated[i] = next
-			tail := slices.DeleteFunc(updated[i+1:], func(m relayMsg) bool {
-				return m.Tool == extensionEventTool && m.Parts == "" && m.Private == msg.Private && m.untried() &&
-					m.From == msg.From && m.Key == msg.Key && !m.At.After(msg.At)
-			})
-			updated = updated[:i+1+len(tail)]
+			// A later event with the same key may have been queued independently.
 			if joined {
-				b.st.Queue[to] = updated
+				q[i] = next
 				s.saveRelayBestEffortLocked()
 				queuedCopy = next
 				delivery = assistantwire.EventReplaced
@@ -328,6 +320,8 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 			}
 
 			// Save the reduced batch and its standalone replacement together.
+			updated := slices.Clone(q)
+			updated[i] = next
 			msg.QueuedAt, msg.Depth = time.Now().UTC(), len(updated)+1
 			b.st.Queue[to] = append(updated, msg)
 			if inDoubt {
@@ -372,7 +366,7 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 	if directFailed {
 		q := b.st.Queue[to]
 		if !b.draining[to] && len(q) > 0 && q[0] == queuedCopy {
-			wait := relayRetryGap
+			wait := b.retryGap()
 			if inDoubt {
 				wait = relayLookGap
 				delete(b.stuck, to)

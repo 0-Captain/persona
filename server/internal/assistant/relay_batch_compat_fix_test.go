@@ -85,18 +85,20 @@ func TestRelayBatchSurvivesOldWriterReplacingFirstKey(t *testing.T) {
 
 	res, err = event(restarted, "example-monitor", `{"key":"a","title":"Latest version of a"}`)
 	if err != nil || res.Delivery != assistantwire.EventReplaced {
-		t.Fatalf("replace both waiting versions of a: %+v %v", res, err)
+		t.Fatalf("replace the batched version of a: %+v %v", res, err)
 	}
 	after = queueOf(restarted, "conv1")
-	if len(after) != 1 || !slices.Equal(partTitles(after[0]), []string{"Latest version of a", "Newer b"}) ||
+	// The old queue format cannot say whether the standalone update was queued with replace:false.
+	if len(after) != 2 || !slices.Equal(partTitles(after[0]), []string{"Latest version of a", "Newer b"}) || after[1].Text != updated.Text ||
 		!slices.Equal(after, storedRelayState(t, st).Queue["conv1"]) {
-		t.Fatalf("queue %+v, want only the updated batch in memory and storage", after)
+		t.Fatalf("queue %+v, want the updated batch and the standalone event in memory and storage", after)
 	}
 	mainStatus(f, proto.StatusIdle)
 	drainRelayTest(t, restarted, batchIdle)
-	if sent := f.sentTexts("conv1"); len(sent) != 1 || !strings.Contains(sent[0], "Latest version of a") ||
-		!strings.Contains(sent[0], "Newer b") || strings.Contains(sent[0], updated.Title) || len(queueOf(restarted, "conv1")) != 0 {
-		t.Fatalf("sent %q, want only the batch with the latest a and b", sent)
+	drainRelayTest(t, restarted, batchIdle)
+	if sent := f.sentTexts("conv1"); len(sent) != 2 || !strings.Contains(sent[0], "Latest version of a") ||
+		!strings.Contains(sent[0], "Newer b") || sent[1] != updated.Text || len(queueOf(restarted, "conv1")) != 0 {
+		t.Fatalf("sent %q, want the updated batch followed by the standalone event", sent)
 	}
 }
 

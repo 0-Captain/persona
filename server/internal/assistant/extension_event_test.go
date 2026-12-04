@@ -296,9 +296,7 @@ func TestExtensionEventQueueIsBounded(t *testing.T) {
 // An idle conversation whose node cannot take the message now: the event waits, and goes in when it can.
 func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -337,7 +335,7 @@ func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 		t.Fatalf("SessionsChanged bypassed relayRetryGap backoff: draining=%v sent=%d queue=%d", drainingNow(s, "conv1"), f.sent(), len(queueOf(s, "conv1")))
 	}
 
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.SessionsChanged(context.Background(), idle)
 	waitFor(t, "the queued event to go in", func() bool { return f.sent() == 1 })
 	waitFor(t, "the queue to empty", func() bool { return len(queueOf(s, "conv1")) == 0 })
@@ -371,9 +369,7 @@ func (g *gatedHub) Snapshot(ctx context.Context, snap Snapshot) (SnapshotResult,
 func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T) {
 	t.Run("transient_error", func(t *testing.T) {
 		s, f := eventService(t)
-		gap := relayRetryGap
-		relayRetryGap = time.Hour
-		t.Cleanup(func() { relayRetryGap = gap })
+		setRelayRetryGap(s, time.Hour)
 		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 		var attempts []string
@@ -415,9 +411,7 @@ func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T)
 
 	t.Run("role_change_busy", func(t *testing.T) {
 		s, f := eventService(t)
-		gap := relayRetryGap
-		relayRetryGap = time.Hour
-		t.Cleanup(func() { relayRetryGap = gap })
+		setRelayRetryGap(s, time.Hour)
 		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 		var attempts int
@@ -506,9 +500,7 @@ func TestExtensionEventDirectFailureDoesNotStallConcurrentHead(t *testing.T) {
 		},
 	}
 
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	type eventOutcome struct {
@@ -565,9 +557,7 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 		},
 	}
 
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -599,7 +589,7 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.SessionsChanged(context.Background(), DeviceSessions{
 		MachineID: "server",
 		Sessions:  []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}},
@@ -651,9 +641,7 @@ func TestExtensionEventGoneDoesNotQueueOrArmTimer(t *testing.T) {
 // error clears, even without an unrelated SessionsChanged event.
 func TestExtensionEventDirectFailureRetriesOnTimer(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = 20 * time.Millisecond
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 20*time.Millisecond)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	var attempts int
@@ -687,9 +675,7 @@ func TestExtensionEventDirectFailureRetriesOnTimer(t *testing.T) {
 // If an in-memory retry timer is lost, drainHeldRelays still picks up a queued extension event with failedAt recorded.
 func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -704,7 +690,7 @@ func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.drainHeldRelays(context.Background(), time.Now())
 	waitFor(t, "drainHeldRelays to deliver failed extension event", func() bool {
 		return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1")
@@ -715,9 +701,7 @@ func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 // snapshot rather than the pre-tryDirectRelay snapshot.
 func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	s.hub = &gatedHub{

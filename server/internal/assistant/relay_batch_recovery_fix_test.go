@@ -2,9 +2,12 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +23,8 @@ func approvalRecoveryService(t *testing.T, st Store, status string) (*Service, *
 	f.ownModels = true // Keep the retry clock independent of socket I/O in synctest.
 	f.known["conv1"] = true
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	run := t.Context()
+	s.running.Store(&run)
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
 	mainStatus(f, status)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
@@ -92,6 +97,71 @@ func TestApprovalHandoffLostSaveReplyRetriesThroughQueue(t *testing.T) {
 	}
 }
 
+func TestApprovalHandoffRetriesDirectAttemptAfterFailedSave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &countingFailStore{countingRelayStore: newCountingRelayStore()}
+		s, f := approvalRecoveryService(t, st, proto.StatusIdle)
+		first := approvalJournalEntry{ID: "ixa", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
+			Status: "denied", Result: "Denied a.", Finalized: true, UpdatedAt: time.Now().UTC()}
+		directID := relayMsgID(first.SessionID, first.relayMessage())
+		if err := st.PutSetting(t.Context(), approvalJournalKey, []approvalJournalEntry{first}); err != nil {
+			t.Fatal(err)
+		}
+		tries := relayTries(f, first.SessionID)
+		s.hubMu.Lock()
+		s.hub = &gatedHub{Hub: f, onSend: func(ctx context.Context, call DeviceCall) (json.RawMessage, error, bool) {
+			if f.sent() != 0 {
+				return nil, nil, false
+			}
+			if _, err := f.DeviceCall(ctx, call); err != nil {
+				return nil, err, true
+			}
+			sent := f.lastSend(t)
+			text, _ := sent["text"].(string)
+			id, _ := sent["once_id"].(string)
+			f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: text, TS: time.Now(),
+				ClientMsgID: proto.SegmentOnceIDPrefix + id})
+			mainStatus(f, proto.StatusWorking)
+			// The direct send has its own queue bookkeeping before it reaches the node.
+			// Fail the fallback save only after the node has taken the message.
+			st.failWith(errors.New("relay queue write failed"))
+			return nil, context.DeadlineExceeded, true
+		}}
+		s.hubMu.Unlock()
+
+		s.deliverApprovalResults()
+		if got := triesOf(f, tries); !slices.Equal(got, []string{directID}) || len(queueOf(s, first.SessionID)) != 0 {
+			t.Fatalf("after failed save: tried %v, queue %+v, want one direct attempt and no handoff", got, queueOf(s, first.SessionID))
+		}
+		st.failWith(nil)
+		queueApprovalResult(t, s, "ixb", "Denied b.")
+		waiting := queueOf(s, first.SessionID)
+		if len(waiting) != 1 {
+			t.Fatalf("queue %+v, want the second result waiting on its own", waiting)
+		}
+		secondID := relayMsgID(first.SessionID, waiting[0])
+		time.Sleep(approvalResultRetryDelay)
+		synctest.Wait()
+		q := storedRelayState(t, st).Queue[first.SessionID]
+		if len(q) != 2 || q[1].Parts != "" || !q[1].Attempted || q[1].TriedAt.IsZero() || relayMsgID(first.SessionID, q[1]) != directID {
+			t.Fatalf("after retry: queue %+v, want the original direct attempt waiting separately", q)
+		}
+
+		mainStatus(f, proto.StatusIdle)
+		for range 2 {
+			drainIdle(s)
+			synctest.Wait()
+		}
+		if got := triesOf(f, tries); !slices.Equal(got, []string{directID, secondID}) || len(queueOf(s, first.SessionID)) != 0 {
+			t.Fatalf("tried %v, queue %+v, want only the initial send and the second result", got, queueOf(s, first.SessionID))
+		}
+		if texts := f.sentTexts(first.SessionID); len(texts) != 2 ||
+			strings.Count(strings.Join(texts, "\n"), first.Result) != 1 || !strings.Contains(texts[1], "Denied b.") {
+			t.Fatalf("sent %q, want each result exactly once", texts)
+		}
+	})
+}
+
 func TestApprovalBatchRecoveryAfterQueueHandoff(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -137,6 +207,8 @@ func TestApprovalBatchRecoveryAfterQueueHandoff(t *testing.T) {
 			mainStatus(f, proto.StatusIdle)
 			restart := func() *Service {
 				s := New(Options{Hub: f, Store: func() Store { return st }})
+				run := t.Context()
+				s.running.Store(&run)
 				t.Cleanup(func() { stopRelayTimer(s, entry.SessionID) })
 				return s
 			}
@@ -187,19 +259,69 @@ func TestApprovalJournalCleanupRetriesWithoutResending(t *testing.T) {
 		if err := st.PutSetting(t.Context(), approvalJournalKey, []approvalJournalEntry{entry}); err != nil {
 			t.Fatal(err)
 		}
-		st.err = errors.New("journal cleanup failed")
+		st.failWith(errors.New("journal cleanup failed"))
 		s.deliverApprovalResults()
 		var journal []approvalJournalEntry
 		if _, err := st.Setting(t.Context(), approvalJournalKey, &journal); err != nil || len(journal) != 1 || f.sent() != 1 {
 			t.Fatalf("after failed cleanup: journal %+v, err %v, sends %d", journal, err, f.sent())
 		}
-		st.err = nil
+		st.failWith(nil)
 		time.Sleep(approvalResultRetryDelay)
 		synctest.Wait()
 		if _, err := st.Setting(t.Context(), approvalJournalKey, &journal); err != nil || len(journal) != 0 || f.sent() != 1 {
 			t.Fatalf("after cleanup retry: journal %+v, err %v, sends %d", journal, err, f.sent())
 		}
 	})
+}
+
+func TestRelayRetryTimerSkipsStoppedRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, f := approvalRecoveryService(t, &memStore{}, proto.StatusWorking)
+		run, stop := context.WithCancel(t.Context())
+		defer stop()
+		s.running.Store(&run)
+		queueEvent(t, s, "a")
+		s.drainAfter("server", "conv1", time.Second)
+		mainStatus(f, proto.StatusIdle)
+		stop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if f.sent() != 0 || len(queueOf(s, "conv1")) != 1 {
+			t.Fatalf("stopped run sent %d messages and kept %d queued, want the original event queued", f.sent(), len(queueOf(s, "conv1")))
+		}
+	})
+}
+
+func TestExtensionBatchReplacementKeepsIndependentlyQueuedEvent(t *testing.T) {
+	s, f := batchService(t)
+	queueEvent(t, s, "a")
+	for i := 1; i < relayBatchMost; i++ {
+		queueEvent(t, s, fmt.Sprintf("b%d", i))
+	}
+	res, err := event(s, "example-monitor", `{"key":"a","title":"Independent a","replace":false}`)
+	if err != nil || res.Delivery != assistantwire.EventQueued {
+		t.Fatalf("independent a: %+v %v, want queued", res, err)
+	}
+	before := queueOf(s, "conv1")
+	if len(before) != 2 || len(before[0].parts("conv1")) != relayBatchMost || before[1].Parts != "" || before[1].Title != "Independent a" {
+		t.Fatalf("queue %+v, want a full batch and the independent event", before)
+	}
+	res, err = event(s, "example-monitor", `{"key":"a","title":"Latest a","replace":true}`)
+	if err != nil || res.Delivery != assistantwire.EventReplaced {
+		t.Fatalf("replacement: %+v %v, want replaced", res, err)
+	}
+	after := queueOf(s, "conv1")
+	if len(after) != 2 || after[1] != before[1] || !slices.Equal(after, storedRelayState(t, s.store()).Queue["conv1"]) {
+		t.Fatalf("queue %+v, want the replacement and the independent event in memory and storage", after)
+	}
+	mainStatus(f, proto.StatusIdle)
+	for range 2 {
+		drainRelayTest(t, s, batchIdle)
+	}
+	if texts := f.sentTexts("conv1"); len(texts) != 2 || !strings.Contains(texts[0], "Latest a") ||
+		strings.Contains(texts[0], "Event a") || !strings.Contains(texts[1], "Independent a") || len(queueOf(s, "conv1")) != 0 {
+		t.Fatalf("sent %q, want the updated batch followed by the independent event", texts)
+	}
 }
 
 func TestExtensionBatchTimeoutRequiresItsOwnTranscriptID(t *testing.T) {
