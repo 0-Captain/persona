@@ -1,4 +1,4 @@
-package assistant
+package source
 
 import (
 	"context"
@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -95,6 +94,9 @@ func TestOwnerSenderIsAnEarlierToolCallElsewhere(t *testing.T) {
 		{"the session's own call", ownerToolUse(1, at.Add(-time.Minute), "Bash", map[string]any{"command": quoted}), "mbp", "lane", "", false, ownerSourceTyped},
 		{"a call before the lookback", ownerToolUse(1, at.Add(-ownerLookback-time.Minute), "Bash", map[string]any{"command": quoted}), "mbp", "main", "", false, ownerSourceTyped},
 		{"agent_send from the assistant", ownerToolUse(1, at.Add(-3*time.Second), "mcp__persona__agent_send", map[string]any{"session_id": "lane", "text": words}), "hub", "persona", "", false, ownerSourceAgent},
+		// The owner lets the assistant type into Agents with herdr itself: its own Bash call, on the hub's computer,
+		// names it as the sender of a line on another computer, as agent_send does.
+		{"the assistant's own herdr, from another computer", ownerToolUse(1, at.Add(-2*time.Second), "Bash", map[string]any{"command": "herdr agent prompt w2:p1 '" + words + "'"}), "hub", "persona", "", false, ownerSourceAgent},
 		{"an unrelated call", ownerToolUse(1, at.Add(-time.Minute), "Bash", map[string]any{"command": "git status"}), "mbp", "main", "", false, ownerSourceTyped},
 		{"the caller's Agent prefix", ownerToolUse(1, at.Add(-time.Minute), "Bash", map[string]any{"command": "ls"}), "mbp", "main", `车道 \S+：`, false, ownerSourceAgent},
 		{"the owner's app record wins", ownerToolUse(1, at.Add(-time.Minute), "Bash", map[string]any{"command": quoted}), "mbp", "main", "", true, ownerSourceApp},
@@ -139,12 +141,10 @@ func TestOwnerShortLines(t *testing.T) {
 // typed, whichever order they come in.
 func TestOwnerRecordsProveOneLineEach(t *testing.T) {
 	words := "Ship it after the review."
-	events := []db.WorkEvent{
-		{At: ownerT0.Add(-time.Second), MachineID: "mbp", SessionID: "a", Kind: ownerAgentInputEvent, Detail: map[string]any{"text": words}},
-		{At: ownerT0.Add(time.Minute), MachineID: "mbp", SessionID: "a", Kind: ownerAgentInputEvent, Detail: map[string]any{"text": words}},
-		{At: ownerT0, MachineID: "mbp", SessionID: "a", Kind: "triaged", Detail: map[string]any{"line": words}},
-	}
-	records := ownerRecordsOf(events, func(m string) string { return m })
+	records := ownerRecordBook{}
+	records.add("mbp", "a", ownerT0.Add(-time.Second), words)
+	records.add("mbp", "a", ownerT0.Add(time.Minute), words)
+	records.add("mbp", "b", ownerT0, words) // another session's: proves nothing here
 	target := &ownerTarget{machine: "mbp", machineName: "MBP", session: "a", title: "web"}
 	sc := &ownerScan{disk: ownerDisk{searched: map[string]bool{"mbp": true}}}
 	for i, d := range []time.Duration{0, time.Minute, 2 * time.Minute} {
@@ -277,66 +277,130 @@ func TestOwnerTime(t *testing.T) {
 	}
 }
 
-// The tool end to end over a fake fleet: every machine's Agent sessions changed since the window began are read, the
-// health space's, subagents and quiet sessions are not, an offline computer is listed as unread, and the counts cover
-// every source while the rows are filtered and paged.
-func TestOwnerMessagesTool(t *testing.T) {
-	ft := newFleetTestNoStore(t)
-	ft.d.add("studio", "Studio").away = true
-	old := ft.d.add("old", "Old box")
-	from := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	in := from.Add(36 * time.Hour)
-	ft.d.setSessions("mac", []proto.Session{
-		{SessionID: "web", Title: "Web", Cwd: "/home/u/code/web", UpdatedAt: in, PaneID: "w1:p2"},
-		{SessionID: "lane", Title: "Lane", Cwd: "/home/u/code/lane", UpdatedAt: in},
-		{SessionID: "health", Title: "Health", Cwd: "/home/u/code/x", Space: SpaceHealth, UpdatedAt: in},
-		{SessionID: "sub", Title: "Sub", Cwd: "/home/u/code/web", IsSubagent: true, UpdatedAt: in},
-		{SessionID: "quiet", Title: "Quiet", Cwd: "/home/u/code/old", UpdatedAt: from.Add(-48 * time.Hour)},
-	})
-	ft.d.setSessions("studio", []proto.Session{{SessionID: "api", Title: "API", Cwd: "/home/u/api", UpdatedAt: in}})
-	ft.d.setSessions("old", []proto.Session{{SessionID: "box", Title: "Box", Cwd: "/home/u/box", UpdatedAt: in}})
-	words := "Check the login redirect on the staging server first."
-	fromGoneLane := "Then run the web build and send me the screenshots."
-	pages := &ownerPages{items: map[string][]proto.Item{
-		"mac/web": {
-			ownerText(1, in, "Rename the settings tab to Preferences everywhere."),
-			ownerText(2, in.Add(time.Minute), fromGoneLane),
-			ownerText(3, in.Add(2*time.Minute), words),
-		},
-		"mac/lane": {ownerToolUse(1, in.Add(2*time.Minute-10*time.Second), "Bash", map[string]any{"command": "herdr agent prompt w1:p3 '" + words + "'"})},
-		"old/box":  {ownerText(1, in, "Please double-check the cron schedule on this box.")},
-	}}
-	var asked []string
-	ft.s.ownerMsgs.read = func(ctx context.Context, machine, session string, before int) (ownerPage, error) {
-		asked = append(asked, machine+"/"+session)
-		return pages.read(ctx, machine, session, before)
+// fakeHost is a fleet for the tool's tests: computers with the sessions their nodes list, pages served by ownerPages,
+// a node search per computer, and the owner's app sends.
+type fakeHost struct {
+	machines []fakeMachine
+	persona  []proto.Session
+	pages    *ownerPages
+	senders  map[string]func(proto.SendersRequest) (proto.SendersResult, error)
+	reads    []string
+	diskAsks []proto.SenderQuery
+}
+
+type fakeMachine struct {
+	id, name  string
+	reachable bool
+	sessions  []proto.Session
+}
+
+func (h *fakeHost) Location(context.Context) *time.Location { return time.UTC }
+func (h *fakeHost) Machines(each func(id, name string, reachable bool)) {
+	for _, m := range h.machines {
+		each(m.id, m.name, m.reachable)
 	}
-	// The Mac's node finds the lane that sent one line on its disk; the old box's node does not know the method.
-	var diskAsked []proto.SenderQuery
-	ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
-		if method != proto.MethodSessionsSenders {
-			return map[string]any{}, nil
+}
+func (h *fakeHost) Canonical(id string) string { return id }
+func (h *fakeHost) MachineName(id string) string {
+	for _, m := range h.machines {
+		if m.id == id {
+			return m.name
 		}
-		var req proto.SendersRequest
-		if err := json.Unmarshal(params, &req); err != nil || !req.Valid() {
-			t.Fatalf("sessions.senders request %s", params)
-		}
-		diskAsked = append(diskAsked, req.Lines...)
-		res := proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: true}}
-		for _, l := range req.Lines {
-			if senderCarriesAny(fromGoneLane, l.Windows) {
-				res.Senders = append(res.Senders, proto.SenderMatch{ID: l.ID, Session: "gone-lane", Tool: "Bash", Pane: "w1:p2", DelayMS: 2000})
+	}
+	return id
+}
+func (h *fakeHost) PersonaConversations(context.Context, time.Time) []proto.Session { return h.persona }
+func (h *fakeHost) AgentSessions(machine string, since time.Time) []proto.Session {
+	var out []proto.Session
+	for _, m := range h.machines {
+		for _, c := range m.sessions {
+			if m.id == machine && !c.UpdatedAt.Before(since) {
+				out = append(out, c)
 			}
 		}
-		return res, nil
 	}
-	old.call = func(method string, _ json.RawMessage) (any, error) {
-		return nil, errors.New("unknown method " + method)
+	return out
+}
+func (h *fakeHost) SessionLinks(context.Context) func(machine, session string, persona bool) string {
+	return func(machine, session string, _ bool) string {
+		return "https://persona.example/s/" + machine + "/" + session
 	}
+}
+func (h *fakeHost) SessionItems(ctx context.Context, machine, session string, before, _ int) ([]proto.Item, bool, error) {
+	h.reads = append(h.reads, machine+"/"+session)
+	p, err := h.pages.read(ctx, machine, session, before)
+	return p.Items, p.HasMore, err
+}
+func (h *fakeHost) OwnerAppInputs(context.Context, time.Time, func(time.Time, string, string, string)) error {
+	return nil
+}
+func (h *fakeHost) Senders(_ context.Context, machine string, req proto.SendersRequest) (proto.SendersResult, error) {
+	if !req.Valid() {
+		return proto.SendersResult{}, errors.New("invalid request")
+	}
+	h.diskAsks = append(h.diskAsks, req.Lines...)
+	if f := h.senders[machine]; f != nil {
+		return f(req)
+	}
+	return proto.SendersResult{}, errors.New("unknown method " + proto.MethodSessionsSenders)
+}
+func (h *fakeHost) Session(machine, session string) (proto.Session, bool) {
+	for _, m := range h.machines {
+		for _, c := range m.sessions {
+			if m.id == machine && c.SessionID == session {
+				return c, true
+			}
+		}
+	}
+	return proto.Session{}, false
+}
+func (h *fakeHost) Logf(string, ...any) {}
+
+// The tool end to end over a fake fleet: every computer's Agent sessions changed since the window began are read, an
+// offline computer is listed as unread, a node that finds a gone lane on its disk names it, an older node leaves its
+// computer's unproven lines unverified, and the counts cover every source while the rows are filtered and paged from
+// one read.
+func TestOwnerMessagesTool(t *testing.T) {
+	from := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	in := from.Add(36 * time.Hour)
+	words := "Check the login redirect on the staging server first."
+	fromGoneLane := "Then run the web build and send me the screenshots."
+	h := &fakeHost{
+		machines: []fakeMachine{
+			{id: "mac", name: "Mac", reachable: true, sessions: []proto.Session{
+				{SessionID: "web", Title: "Web", Cwd: "/home/u/code/web", UpdatedAt: in, PaneID: "w1:p2"},
+				{SessionID: "lane", Title: "Lane", Cwd: "/home/u/code/lane", UpdatedAt: in},
+				{SessionID: "quiet", Title: "Quiet", Cwd: "/home/u/code/old", UpdatedAt: from.Add(-48 * time.Hour)},
+			}},
+			{id: "studio", name: "Studio", sessions: []proto.Session{{SessionID: "api", Title: "API", Cwd: "/home/u/api", UpdatedAt: in}}},
+			{id: "old", name: "Old box", reachable: true, sessions: []proto.Session{{SessionID: "box", Title: "Box", Cwd: "/home/u/box", UpdatedAt: in}}},
+		},
+		pages: &ownerPages{items: map[string][]proto.Item{
+			"mac/web": {
+				ownerText(1, in, "Rename the settings tab to Preferences everywhere."),
+				ownerText(2, in.Add(time.Minute), fromGoneLane),
+				ownerText(3, in.Add(2*time.Minute), words),
+			},
+			"mac/lane": {ownerToolUse(1, in.Add(2*time.Minute-10*time.Second), "Bash", map[string]any{"command": "herdr agent prompt w1:p3 '" + words + "'"})},
+			"old/box":  {ownerText(1, in, "Please double-check the cron schedule on this box.")},
+		}},
+		senders: map[string]func(proto.SendersRequest) (proto.SendersResult, error){
+			"mac": func(req proto.SendersRequest) (proto.SendersResult, error) {
+				res := proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: true}}
+				for _, l := range req.Lines {
+					if senderCarriesAny(fromGoneLane, l.Windows) {
+						res.Senders = append(res.Senders, proto.SenderMatch{Key: l.Key, Session: "gone-lane", Tool: "Bash", Pane: "w1:p2", DelayMS: 2000})
+					}
+				}
+				return res, nil
+			},
+		},
+	}
+	r := New(h)
 	call := func(args map[string]any) ownerResult {
 		t.Helper()
 		raw, _ := json.Marshal(args)
-		out, err := ft.s.toolOwnerMessages(context.Background(), "mac", "main", raw)
+		out, err := r.Answer(context.Background(), raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -350,38 +414,39 @@ func TestOwnerMessagesTool(t *testing.T) {
 	if res.Counts[ownerSourceTyped] != 1 || res.Counts[ownerSourceAgent] != 2 || res.Counts[ownerSourceUnverified] != 1 || res.Total != 2 {
 		t.Fatalf("counts %v total %d", res.Counts, res.Total)
 	}
-	if len(res.Messages) != 1 || res.Messages[0].Machine != "Mac" || res.Messages[0].Title != "Web" || res.NextCursor != "1" {
+	if len(res.Messages) != 1 || res.Messages[0].Machine != "Mac" || res.Messages[0].Title != "Web" || res.NextCursor != "1" ||
+		res.Messages[0].Link != "https://persona.example/s/mac/web" {
 		t.Fatalf("first page %+v next %q", res.Messages, res.NextCursor)
 	}
 	if strings.Join(res.Unread, "|") != "Studio: offline" {
 		t.Fatalf("unread %q", res.Unread)
 	}
-	for _, s := range asked {
+	for _, s := range h.reads {
 		if s != "mac/web" && s != "mac/lane" && s != "old/box" {
 			t.Fatalf("read %s", s)
 		}
 	}
 	// Only the lines nothing read proves went to the disk, with the receiving session's pane.
-	if len(diskAsked) != 2 || diskAsked[0].Session != "web" || diskAsked[0].Pane != "w1:p2" || diskAsked[0].Lookback != 1800 {
-		t.Fatalf("asked the disk about %+v", diskAsked)
+	if len(h.diskAsks) != 3 || h.diskAsks[0].Session != "web" || h.diskAsks[0].Pane != "w1:p2" || h.diskAsks[0].Lookback != 1800 {
+		t.Fatalf("asked the disk about %+v", h.diskAsks)
 	}
-	reads := len(asked)
+	reads := len(h.reads)
 	next := call(map[string]any{"since": "2026-11-20T00:00:00Z", "until": "2026-12-04T00:00:00Z", "sources": []string{ownerSourceAgent}, "limit": 1, "cursor": res.NextCursor})
 	if len(next.Messages) != 1 || next.Messages[0].Text == res.Messages[0].Text || next.NextCursor != "" {
 		t.Fatalf("second page %+v next %q", next.Messages, next.NextCursor)
 	}
-	if len(asked) != reads {
-		t.Fatalf("the second page read the fleet again (%d reads, then %d)", reads, len(asked))
+	if len(h.reads) != reads {
+		t.Fatalf("the second page read the fleet again (%d reads, then %d)", reads, len(h.reads))
 	}
 	byText := map[string]ownerRow{}
-	for _, r := range call(map[string]any{"since": "2026-11-20T00:00:00Z", "until": "2026-12-04T00:00:00Z"}).Messages {
-		byText[r.Text] = r
+	for _, row := range call(map[string]any{"since": "2026-11-20T00:00:00Z", "until": "2026-12-04T00:00:00Z"}).Messages {
+		byText[row.Text] = row
 	}
-	if r := byText[fromGoneLane]; r.Source != ownerSourceAgent || !strings.Contains(r.Why, "no longer listed") || !strings.Contains(r.Why, "w1:p2") {
-		t.Errorf("the gone lane's line: %+v", r)
+	if row := byText[fromGoneLane]; row.Source != ownerSourceAgent || !strings.Contains(row.Why, "no longer listed") || !strings.Contains(row.Why, "w1:p2") {
+		t.Errorf("the gone lane's line: %+v", row)
 	}
-	if r := byText["Please double-check the cron schedule on this box."]; r.Source != ownerSourceUnverified || !strings.Contains(r.Why, "older") {
-		t.Errorf("the old box's line: %+v", r)
+	if row := byText["Please double-check the cron schedule on this box."]; row.Source != ownerSourceUnverified || !strings.Contains(row.Why, "older") {
+		t.Errorf("the old box's line: %+v", row)
 	}
 
 	for _, bad := range []map[string]any{
@@ -390,9 +455,10 @@ func TestOwnerMessagesTool(t *testing.T) {
 		{"since": "2026-11-20", "until": "2026-11-21", "sources": []string{"phone"}},
 		{"since": "2026-11-20", "until": "2026-11-21", "machine": "nowhere"},
 		{"since": "2026-11-20", "until": "2026-11-21", "agent_prefix": "("},
+		{"since": "2026-11-20", "until": "2026-11-21", "extra": true},
 	} {
 		raw, _ := json.Marshal(bad)
-		if _, err := ft.s.toolOwnerMessages(context.Background(), "mac", "main", raw); err == nil {
+		if _, err := r.Answer(context.Background(), raw); err == nil {
 			t.Errorf("%v was accepted", bad)
 		}
 	}

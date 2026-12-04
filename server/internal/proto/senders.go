@@ -1,6 +1,10 @@
 package proto
 
-import "time"
+import (
+	"strings"
+	"time"
+	"unicode"
+)
 
 // MethodSessionsSenders asks a node which of its sessions sent some lines into its Agents (#22324): owner_messages
 // cannot tell an Agent typing into another Agent's pane from the owner typing there, except by the sender's own tool
@@ -9,6 +13,56 @@ import "time"
 // with the sender's session, its tool, the pane it targeted and how long before the line it ran: never a transcript's
 // words. A node from before the method answers it as an unknown method (docs/protocol/rolling-upgrade-compatibility.md).
 const MethodSessionsSenders = "sessions.senders"
+
+// The rule a line's sender is looked for by (#22324), one copy for the manager and the node: a sender's tool call ran
+// in the SenderLookback before the line arrived (only before: an Agent often copies the owner's words into a report
+// afterwards) and carries one of the line's runs of SenderWindowRunes runes, whitespace taken out (a shell may have
+// quoted or wrapped them). A line shorter than a run is matched whole, only within SenderShortLookback: sends arrive
+// within seconds, and a short line is in many calls. One under SenderShortMinRunes ("ok") is never matched.
+const (
+	SenderLookback      = 30 * time.Minute
+	SenderShortLookback = 2 * time.Minute
+	SenderWindowRunes   = 24
+	SenderShortMinRunes = 6
+)
+
+// SenderWindows are the runs of words a sender's call must carry one of (the first, middle and last SenderWindowRunes
+// runes without whitespace, or the whole of a shorter line) and how long before the line the call may have run; none
+// for a line under SenderShortMinRunes.
+func SenderWindows(words string) ([]string, time.Duration) {
+	squashed := []rune(strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, words))
+	n := len(squashed)
+	switch {
+	case n < SenderShortMinRunes:
+		return nil, 0
+	case n <= SenderWindowRunes:
+		return []string{string(squashed)}, SenderShortLookback
+	}
+	mid := (n - SenderWindowRunes) / 2
+	out := []string{string(squashed[:SenderWindowRunes])}
+	for _, w := range []string{string(squashed[mid : mid+SenderWindowRunes]), string(squashed[n-SenderWindowRunes:])} {
+		if w != out[len(out)-1] {
+			out = append(out, w)
+		}
+	}
+	return out, SenderLookback
+}
+
+// SenderQueryFor is the query for one line, key, that arrived at at in session (running in pane, "" when not known), by its
+// words as the line's own text has them (before any masking: the sender's call has the original); false when the
+// words are too short to tell a sender by. Only the runs leave the caller, never the words.
+func SenderQueryFor(key string, at time.Time, session, pane, words string) (SenderQuery, bool) {
+	windows, lookback := SenderWindows(words)
+	if len(windows) == 0 {
+		return SenderQuery{}, false
+	}
+	return SenderQuery{Key: key, At: at, Session: session, Pane: pane, Windows: windows, Lookback: int(lookback / time.Second)}, true
+}
 
 // SendersMaxLines and SendersMaxWindows bound one request.
 const (
@@ -21,11 +75,11 @@ type SendersRequest struct {
 	Lines []SenderQuery `json:"lines"`
 }
 
-// SenderQuery is one line: an id the caller gives it, when it arrived, in which session (never its own sender) and,
+// SenderQuery is one line: a key the caller gives it (to find its answer by), when it arrived, in which session (never its own sender) and,
 // when known, the pane that session runs in (a call aimed at that pane is preferred); the runs of its words without
 // whitespace a sender's call must carry one of; how long before the line the call may have run.
 type SenderQuery struct {
-	ID       string    `json:"id"`
+	Key      string    `json:"key"`
 	At       time.Time `json:"at"`
 	Session  string    `json:"session"`
 	Pane     string    `json:"pane,omitempty"`
@@ -33,13 +87,13 @@ type SenderQuery struct {
 	Lookback int       `json:"lookback_s"`
 }
 
-// Valid: within the bounds, each line with an id, a time, a positive lookback and one to SendersMaxWindows runs.
+// Valid: within the bounds, each line with a key, a time, a positive lookback and one to SendersMaxWindows runs.
 func (r SendersRequest) Valid() bool {
 	if len(r.Lines) == 0 || len(r.Lines) > SendersMaxLines {
 		return false
 	}
 	for _, l := range r.Lines {
-		if l.ID == "" || l.At.IsZero() || l.Lookback <= 0 || len(l.Windows) == 0 || len(l.Windows) > SendersMaxWindows {
+		if l.Key == "" || l.At.IsZero() || l.Lookback <= 0 || len(l.Windows) == 0 || len(l.Windows) > SendersMaxWindows {
 			return false
 		}
 		for _, w := range l.Windows {
@@ -57,10 +111,10 @@ type SendersResult struct {
 	Stats   SendersStats  `json:"stats"`
 }
 
-// SenderMatch is the session that sent line ID, the tool it sent it with, the pane that tool aimed at ("" when the
+// SenderMatch is the session that sent the line of Key, the tool it sent it with, the pane that tool aimed at ("" when the
 // call names none) and how long before the line it ran.
 type SenderMatch struct {
-	ID      string `json:"id"`
+	Key     string `json:"key"`
 	Session string `json:"session"`
 	Tool    string `json:"tool"`
 	Pane    string `json:"pane,omitempty"`

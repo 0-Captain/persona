@@ -995,9 +995,6 @@ func (n *Node) markHubServing(method string) {
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
-	if method == proto.MethodSessionsSenders { // no session of its own (senders.go)
-		return n.sessionsSenders(ctx, params)
-	}
 	if strings.HasPrefix(method, "agentbot.") {
 		return n.handleAgentBot(ctx, method, params)
 	}

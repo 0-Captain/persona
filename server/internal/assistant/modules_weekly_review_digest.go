@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"slices"
 	"strings"
 	"time"
@@ -57,7 +58,7 @@ func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, li
 	for _, r := range rows {
 		title, ok := titles[[2]string{r.MachineID, r.SessionID}]
 		text := strings.TrimSpace(r.Body)
-		if !ok || notOwnerWords(text) { // owner_messages leaves out the same (owner_messages_source.go)
+		if !ok || source.NotOwnerWords(text) { // owner_messages leaves out the same (ownerwords/source)
 			continue
 		}
 		out = append(out, modapi.WeeklyReviewWords{At: r.TS, Conversation: title, Text: textfmt.Clip(text, weeklyReviewWordsMax)})

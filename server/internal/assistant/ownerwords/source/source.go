@@ -1,4 +1,4 @@
-package assistant
+package source
 
 import (
 	"encoding/json"
@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// Where a user line came from, for owner_messages (owner_messages.go, #22324).
+// Where a user line came from, for owner_messages (reader.go, #22324).
 //
 // Whether a line is the owner's words at all is the chat search index's rule (chatsearch.IndexText, #22046), the one
 // the weekly review's OwnerWords reads: what it leaves out is sorted only by why (ownerElsewhere). Of what it keeps, a
@@ -29,7 +29,7 @@ import (
 //     typing into a pane with herdr or tmux, or sending through Persona's API), or a prefix the caller says Agents
 //     write: agent. Only calls before it count: an Agent often copies the owner's words into a report afterwards;
 //   - such a call in a transcript on the receiving computer's disk, of a session its node may no longer list (a lane
-//     closed days ago), which that node finds itself (owner_messages_disk.go): agent;
+//     closed days ago), which that node finds itself (disk.go): agent;
 //   - the send route's client message id without the owner's record (#22055): persona_send;
 //   - nothing at all, on a computer whose disk was searched: owner_typed (typed at the computer, or sent from the app
 //     before Persona kept the record); on one whose node could not search it (an older node): unverified.
@@ -49,12 +49,10 @@ const (
 var ownerSources = []string{ownerSourceApp, ownerSourceTyped, ownerSourceRoute, ownerSourceRelay, ownerSourceAgent, ownerSourceSystem, ownerSourceUnverified}
 
 const (
-	ownerLookback      = 30 * time.Minute // how long before a line another session's tool call may have sent it
-	ownerShortLookback = 2 * time.Minute  // the same for a line shorter than a window: sends arrive within seconds
-	ownerWindowRunes   = 24               // the run of a line's words, whitespace taken out, a tool call must carry
-	ownerShortMinRunes = 6                // a shorter line is never matched: "ok" is in too many calls
-	ownerEvidenceMax   = 32 << 10         // bytes of one tool call's words kept for matching
-	ownerTextMax       = weeklyReviewWordsMax
+	ownerLookback    = proto.SenderLookback    // how long before a line another session's tool call may have sent it
+	ownerWindowRunes = proto.SenderWindowRunes // the run of a line's words, whitespace taken out, a tool call must carry
+	ownerEvidenceMax = 32 << 10                // bytes of one tool call's words kept for matching
+	ownerTextMax     = 1500                    // the most of one message a row shows, as the weekly review reads (its weeklyReviewWordsMax)
 )
 
 // ownerLine is one user line owner_messages read: where it is, and whether its session is a Persona conversation.
@@ -89,7 +87,7 @@ func judgeOwnerLine(l ownerLine) ownerVerdict {
 		}
 		return ownerVerdict{source: source, why: why, text: textfmt.Clip(strings.TrimSpace(it.Text), ownerTextMax)}
 	}
-	if notOwnerWords(words) {
+	if NotOwnerWords(words) {
 		return ownerVerdict{skip: true}
 	}
 	text := textfmt.Clip(words, ownerTextMax)
@@ -104,9 +102,9 @@ func judgeOwnerLine(l ownerLine) ownerVerdict {
 	return ownerVerdict{source: ownerSourceTyped, why: "no other sender found: typed at the computer, or sent from the app before Persona recorded app sends", text: text, words: words}
 }
 
-// notOwnerWords: words the index keeps that are still not the owner's to read back: a command, or Persona's words for
-// the model that came with an app's id. The weekly review's OwnerWords leaves them out the same way.
-func notOwnerWords(text string) bool {
+// NotOwnerWords: words the chat search index keeps that are still not the owner's to read back: a command, or
+// Persona's words for the model that came with an app's id. The weekly review's OwnerWords leaves them out with it.
+func NotOwnerWords(text string) bool {
 	text = strings.TrimSpace(text)
 	return text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil
 }
@@ -247,25 +245,9 @@ func ownerAgo(d time.Duration) string {
 }
 
 // ownerWindows are the runs of a line's words a sender's tool call is looked for by, and how long before the line it
-// may be: the first, middle and last ownerWindowRunes of the words without whitespace (a shell may have quoted one of
-// them), or the whole of a shorter line, matched only within ownerShortLookback.
+// may be: proto.SenderWindows, the one rule the node's transcript search uses too.
 func ownerWindows(words string) ([]string, time.Duration) {
-	squashed := []rune(ownerSquash(words))
-	n := len(squashed)
-	switch {
-	case n < ownerShortMinRunes:
-		return nil, 0
-	case n <= ownerWindowRunes:
-		return []string{string(squashed)}, ownerShortLookback
-	}
-	mid := (n - ownerWindowRunes) / 2
-	out := []string{string(squashed[:ownerWindowRunes])}
-	for _, w := range []string{string(squashed[mid : mid+ownerWindowRunes]), string(squashed[n-ownerWindowRunes:])} {
-		if w != out[len(out)-1] {
-			out = append(out, w)
-		}
-	}
-	return out, ownerLookback
+	return proto.SenderWindows(words)
 }
 
 // ownerSquash is s without whitespace.

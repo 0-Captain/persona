@@ -359,7 +359,6 @@ type Service struct {
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
-	ownerMsgs        ownerMessagesBook      // owner_messages.go
 	kbDisk           kbDiskUse              // kb_stats.go: the data directory's size, measured again every kbStatsDiskEvery
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
@@ -670,6 +669,7 @@ func New(o Options) *Service {
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
+	reg.Register(ownerWordsModule{s: s}) // owner_messages, a component of its own (owner_messages_wire.go)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()

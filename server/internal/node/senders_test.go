@@ -65,7 +65,7 @@ func sendersQuery(t *testing.T, x *senderIndex, roots senderRoots, lines ...prot
 
 func senderOf(res proto.SendersResult, id string) (proto.SenderMatch, bool) {
 	for _, s := range res.Senders {
-		if s.ID == id {
+		if s.Key == id {
 			return s, true
 		}
 	}
@@ -96,15 +96,15 @@ func TestSendersNameTheSessionNeverTheWords(t *testing.T) {
 	)
 	var x senderIndex
 	res := sendersQuery(t, &x, roots,
-		proto.SenderQuery{ID: "inline", At: sendersT0, Session: "main", Windows: []string{sendersWindow(inline)}, Lookback: 1800},
-		proto.SenderQuery{ID: "file", At: sendersT0.Add(5*time.Minute + time.Second), Session: "main", Windows: []string{sendersWindow(fromFile)}, Lookback: 1800},
-		proto.SenderQuery{ID: "codex", At: sendersT0.Add(10 * time.Minute), Session: "other", Windows: []string{sendersWindow(codexWords)}, Lookback: 1800},
-		proto.SenderQuery{ID: "nobody", At: sendersT0, Session: "main", Windows: []string{sendersWindow("Words nobody's call carried at all, typed by hand.")}, Lookback: 1800},
+		proto.SenderQuery{Key: "inline", At: sendersT0, Session: "main", Windows: []string{sendersWindow(inline)}, Lookback: 1800},
+		proto.SenderQuery{Key: "file", At: sendersT0.Add(5*time.Minute + time.Second), Session: "main", Windows: []string{sendersWindow(fromFile)}, Lookback: 1800},
+		proto.SenderQuery{Key: "codex", At: sendersT0.Add(10 * time.Minute), Session: "other", Windows: []string{sendersWindow(codexWords)}, Lookback: 1800},
+		proto.SenderQuery{Key: "nobody", At: sendersT0, Session: "main", Windows: []string{sendersWindow("Words nobody's call carried at all, typed by hand.")}, Lookback: 1800},
 	)
 	for id, want := range map[string]proto.SenderMatch{
-		"inline": {ID: "inline", Session: "lane-session", Tool: "Bash", Pane: "w1:p2", DelayMS: 60000},
-		"file":   {ID: "file", Session: "lane-session", Tool: "Bash", Pane: "w1:p3", DelayMS: 1000},
-		"codex":  {ID: "codex", Session: thread, Tool: "exec_command", Pane: "w2:p1", DelayMS: 2000},
+		"inline": {Key: "inline", Session: "lane-session", Tool: "Bash", Pane: "w1:p2", DelayMS: 60000},
+		"file":   {Key: "file", Session: "lane-session", Tool: "Bash", Pane: "w1:p3", DelayMS: 1000},
+		"codex":  {Key: "codex", Session: thread, Tool: "exec_command", Pane: "w2:p1", DelayMS: 2000},
 	} {
 		if got, ok := senderOf(res, id); !ok || got != want {
 			t.Errorf("%s: got %+v (found %v), want %+v", id, got, ok, want)
@@ -140,9 +140,9 @@ func TestSendersRules(t *testing.T) {
 	w := []string{sendersWindow(words)}
 	var x senderIndex
 	res := sendersQuery(t, &x, roots,
-		proto.SenderQuery{ID: "pane A", At: sendersT0, Session: "receiver", Pane: "w1:pA", Windows: w, Lookback: 1800},
-		proto.SenderQuery{ID: "no pane", At: sendersT0, Session: "receiver", Windows: w, Lookback: 1800},
-		proto.SenderQuery{ID: "short lookback", At: sendersT0, Session: "receiver", Pane: "w1:pA", Windows: w, Lookback: 300},
+		proto.SenderQuery{Key: "pane A", At: sendersT0, Session: "receiver", Pane: "w1:pA", Windows: w, Lookback: 1800},
+		proto.SenderQuery{Key: "no pane", At: sendersT0, Session: "receiver", Windows: w, Lookback: 1800},
+		proto.SenderQuery{Key: "short lookback", At: sendersT0, Session: "receiver", Pane: "w1:pA", Windows: w, Lookback: 300},
 	)
 	for id, want := range map[string]string{"pane A": "older", "no pane": "newer", "short lookback": "newer"} {
 		if got, ok := senderOf(res, id); !ok || got.Session != want {
@@ -162,7 +162,7 @@ func TestSendersReadThroughShellEscapes(t *testing.T) {
 	r := []rune(senderSquash(words, 1<<20))
 	mid := string(r[10:34]) // a run with a quote in it
 	res := sendersQuery(t, &x, senderRoots{claude: []string{projects}},
-		proto.SenderQuery{ID: "l", At: sendersT0, Session: "receiver", Windows: []string{mid}, Lookback: 120})
+		proto.SenderQuery{Key: "l", At: sendersT0, Session: "receiver", Windows: []string{mid}, Lookback: 120})
 	if got, ok := senderOf(res, "l"); !ok || got.Tool != "Bash" || got.Pane != "main:1" {
 		t.Fatalf("got %+v (found %v)", got, ok)
 	}
@@ -179,7 +179,7 @@ func TestSendersReadOnlyWhatChanged(t *testing.T) {
 	sendersWrite(t, lane, claudeToolLine(t, sendersT0.Add(-time.Minute), "/home/u", "Bash", map[string]any{"command": "herdr agent prompt w1:p2 '" + first + "'"}))
 	sendersWrite(t, filepath.Join(projects, "-p", "quiet.jsonl"), `{"type":"user","timestamp":"2026-11-25T08:00:00Z"}`+"\n")
 	q := func(id, words string, at time.Time) proto.SenderQuery {
-		return proto.SenderQuery{ID: id, At: at, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
+		return proto.SenderQuery{Key: id, At: at, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
 	}
 	var x senderIndex
 	res := sendersQuery(t, &x, roots, q("1", first, sendersT0))
@@ -204,13 +204,13 @@ func TestSendersReadOnlyWhatChanged(t *testing.T) {
 }
 
 func TestSendersRequestBounds(t *testing.T) {
-	ok := proto.SenderQuery{ID: "a", At: sendersT0, Windows: []string{"abc"}, Lookback: 60}
+	ok := proto.SenderQuery{Key: "a", At: sendersT0, Windows: []string{"abc"}, Lookback: 60}
 	for name, req := range map[string]proto.SendersRequest{
 		"no lines":       {},
 		"no id":          {Lines: []proto.SenderQuery{{At: sendersT0, Windows: []string{"abc"}, Lookback: 60}}},
-		"no window":      {Lines: []proto.SenderQuery{{ID: "a", At: sendersT0, Lookback: 60}}},
-		"four windows":   {Lines: []proto.SenderQuery{{ID: "a", At: sendersT0, Windows: []string{"a", "b", "c", "d"}, Lookback: 60}}},
-		"no lookback":    {Lines: []proto.SenderQuery{{ID: "a", At: sendersT0, Windows: []string{"abc"}}}},
+		"no window":      {Lines: []proto.SenderQuery{{Key: "a", At: sendersT0, Lookback: 60}}},
+		"four windows":   {Lines: []proto.SenderQuery{{Key: "a", At: sendersT0, Windows: []string{"a", "b", "c", "d"}, Lookback: 60}}},
+		"no lookback":    {Lines: []proto.SenderQuery{{Key: "a", At: sendersT0, Windows: []string{"abc"}}}},
 		"too many lines": {Lines: make([]proto.SenderQuery, proto.SendersMaxLines+1)},
 	} {
 		if req.Valid() {
@@ -223,6 +223,10 @@ func TestSendersRequestBounds(t *testing.T) {
 	n, _ := testNode(t)
 	if _, err := n.handleMethod(context.Background(), proto.MethodSessionsSenders, json.RawMessage(`{"lines":[]}`)); err == nil {
 		t.Error("an empty request was answered")
+	}
+	res, err := n.handleMethod(context.Background(), proto.MethodSessionsSenders, json.RawMessage(`{"lines":[{"key":"a","at":"2026-11-25T09:00:00Z","session":"s","windows":["abcdef"],"lookback_s":60}]}`))
+	if got, ok := res.(proto.SendersResult); err != nil || !ok || !got.Stats.Complete {
+		t.Errorf("through the method table: %#v, %v", res, err)
 	}
 }
 
@@ -248,17 +252,17 @@ func TestSendersSeekToTheWindow(t *testing.T) {
 	info, _ := os.Stat(path)
 	var x senderIndex
 	roots := senderRoots{claude: []string{projects}}
-	res := sendersQuery(t, &x, roots, proto.SenderQuery{ID: "new", At: sendersT0, Session: "main", Windows: []string{sendersWindow(newWords)}, Lookback: 1800})
+	res := sendersQuery(t, &x, roots, proto.SenderQuery{Key: "new", At: sendersT0, Session: "main", Windows: []string{sendersWindow(newWords)}, Lookback: 1800})
 	if _, ok := senderOf(res, "new"); !ok || res.Stats.Bytes >= info.Size()/4 {
 		t.Fatalf("read %d of %d bytes for a window at the end: %+v", res.Stats.Bytes, info.Size(), res)
 	}
 	first := res.Stats.Bytes
 	oldAt := sendersT0.Add(-72*time.Hour + 200*time.Minute + time.Second)
-	res = sendersQuery(t, &x, roots, proto.SenderQuery{ID: "old", At: oldAt, Session: "main", Windows: []string{sendersWindow(oldWords)}, Lookback: 1800})
+	res = sendersQuery(t, &x, roots, proto.SenderQuery{Key: "old", At: oldAt, Session: "main", Windows: []string{sendersWindow(oldWords)}, Lookback: 1800})
 	if _, ok := senderOf(res, "old"); !ok || first+res.Stats.Bytes > info.Size()+1<<20 {
 		t.Fatalf("an earlier window: %+v (read %d before)", res, first)
 	}
-	res = sendersQuery(t, &x, roots, proto.SenderQuery{ID: "new", At: sendersT0, Session: "main", Windows: []string{sendersWindow(newWords)}, Lookback: 1800})
+	res = sendersQuery(t, &x, roots, proto.SenderQuery{Key: "new", At: sendersT0, Session: "main", Windows: []string{sendersWindow(newWords)}, Lookback: 1800})
 	if _, ok := senderOf(res, "new"); !ok || res.Stats.Bytes != 0 {
 		t.Fatalf("both parts read, then: %+v", res)
 	}
@@ -272,7 +276,7 @@ func TestSendersCacheOutlivesARestart(t *testing.T) {
 	sendersWrite(t, filepath.Join(projects, "-p", "lane.jsonl"),
 		claudeToolLine(t, sendersT0.Add(-time.Minute), "/home/u", "Bash", map[string]any{"command": "herdr agent prompt w1:p2 '" + words + "'"}))
 	roots := senderRoots{claude: []string{projects}}
-	q := proto.SenderQuery{ID: "l", At: sendersT0, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
+	q := proto.SenderQuery{Key: "l", At: sendersT0, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
 	cache := filepath.Join(dir, "persona", sendersCacheFile)
 	first := sendersQuery(t, &senderIndex{path: cache}, roots, q)
 	if _, ok := senderOf(first, "l"); !ok || first.Stats.Read != 1 {
@@ -291,5 +295,52 @@ func TestSendersCacheOutlivesARestart(t *testing.T) {
 	}
 	if res := sendersQuery(t, &senderIndex{path: cache}, roots, q); res.Stats.Read != 1 {
 		t.Fatalf("an unreadable cache was trusted: %+v", res)
+	}
+}
+
+// findSenders is the node's one matcher for its own callers: queries built with proto.SenderQueryFor, the same answer
+// as the method, and lines it cannot look for left out rather than refused.
+func TestFindSendersForNodeCallers(t *testing.T) {
+	n, home := testNode(t)
+	projects := filepath.Join(home, ".claude", "projects")
+	words := "Lane report: the owner-line queue drains on reconnect, tested twice."
+	sendersWrite(t, filepath.Join(projects, "-p", "lane.jsonl"),
+		claudeToolLine(t, sendersT0.Add(-20*time.Second), "/home/u", "Bash", map[string]any{"command": "herdr pane run w1:p4 '" + words + "'"}))
+	q, ok := proto.SenderQueryFor("line-1", sendersT0, "receiver", "w1:p4", words)
+	if !ok {
+		t.Fatal("no query for a full line")
+	}
+	if _, ok := proto.SenderQueryFor("short", sendersT0, "receiver", "", "ok ok"); ok {
+		t.Fatal("a line too short to tell was given a query")
+	}
+	var x senderIndex
+	roots := senderRoots{claude: []string{projects}}
+	direct := x.query(context.Background(), proto.SendersRequest{Lines: []proto.SenderQuery{q}}, roots, sendersT0.Add(time.Hour))
+	got := n.findSenders(context.Background(), []proto.SenderQuery{q, {Key: "no windows", At: sendersT0, Lookback: 60}})
+	if len(got.Senders) != 1 || got.Senders[0] != (proto.SenderMatch{Key: "line-1", Session: "lane", Tool: "Bash", Pane: "w1:p4", DelayMS: 20000}) ||
+		len(direct.Senders) != 1 || direct.Senders[0] != got.Senders[0] {
+		t.Fatalf("findSenders %+v, query %+v", got, direct)
+	}
+}
+
+// Complete says whether every transcript in the window was read through: a last line still being written (no newline
+// yet) leaves it false, and the next query, once the line is whole, reads on from where this one stopped.
+func TestSendersCompleteOnlyWhenEverythingWasRead(t *testing.T) {
+	projects := filepath.Join(t.TempDir(), "projects")
+	path := filepath.Join(projects, "-p", "lane.jsonl")
+	words := "Lane partial: this report is still being written when the search reads."
+	line := claudeToolLine(t, sendersT0.Add(-time.Second), "/home/u", "Bash", map[string]any{"command": "herdr agent prompt w1:p2 '" + words + "'"})
+	sendersWrite(t, path, line[:len(line)/2])
+	roots := senderRoots{claude: []string{projects}}
+	q := proto.SenderQuery{Key: "l", At: sendersT0, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
+	var x senderIndex
+	res := sendersQuery(t, &x, roots, q)
+	if res.Stats.Complete || len(res.Senders) != 0 {
+		t.Fatalf("a half-written line: %+v", res)
+	}
+	sendersAppend(t, path, line[len(line)/2:])
+	res = sendersQuery(t, &x, roots, q)
+	if !res.Stats.Complete || len(res.Senders) != 1 {
+		t.Fatalf("the whole line: %+v", res)
 	}
 }

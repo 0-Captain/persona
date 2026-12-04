@@ -105,11 +105,37 @@ type senderRoots struct {
 	claude, codex []string
 }
 
-// sessionsSenders answers sessions.senders, on a thread of its own at background priority.
-func (n *Node) sessionsSenders(ctx context.Context, raw json.RawMessage) (proto.SendersResult, error) {
-	var req proto.SendersRequest
-	if err := json.Unmarshal(raw, &req); err != nil || !req.Valid() {
-		return proto.SendersResult{}, errors.New("sessions.senders: want 1 to 5000 lines, each with an id, a time, a lookback and 1 to 3 runs of words")
+func init() { nodeRPC(proto.MethodSessionsSenders, (*Node).sessionsSenders) } // a node method of no session's
+
+// sessionsSenders answers sessions.senders: the manager's owner_messages asking about lines nothing it read proves.
+func (n *Node) sessionsSenders(ctx context.Context, req proto.SendersRequest) (proto.SendersResult, error) {
+	if !req.Valid() {
+		return proto.SendersResult{}, errors.New("sessions.senders: want 1 to 5000 lines, each with a key, a time, a lookback and 1 to 3 runs of words")
+	}
+	return n.findSenders(ctx, req.Lines), nil
+}
+
+// findSenders is this computer's one sender matcher, for every caller in the node (sessions.senders, the owner-line
+// report): for each line (proto.SenderQueryFor builds one), the latest tool call of another session in its lookback
+// whose words carry one of its runs, one aimed at the line's pane first, from every Claude Code and Codex transcript
+// on this disk; the answer names the sender's session, tool, pane and delay, never words. It reads only what changed
+// since it last read (kept in memory and in sendersCacheFile), on a thread of its own at background priority; calls
+// wait for one another. Lines beyond proto.SendersMaxLines or without runs are not looked for.
+//
+// A sender's call is in its transcript before the line it sends arrives: Claude Code and Codex write a tool call down
+// when the model makes it, before the tool runs, and in the transcripts measured the call was on disk ahead of the
+// line, often in the same second. So a line can be asked about at once. What can still be missed is a call in a line
+// being written while the search reads (no newline yet), a transcript that cannot be read, or one left unread at the
+// caller's deadline: each makes Stats.Complete false, and such a line is worth asking about again shortly.
+func (n *Node) findSenders(ctx context.Context, lines []proto.SenderQuery) proto.SendersResult {
+	lines = slices.DeleteFunc(slices.Clone(lines), func(l proto.SenderQuery) bool {
+		return l.Key == "" || l.At.IsZero() || l.Lookback <= 0 || len(l.Windows) == 0
+	})
+	if len(lines) > proto.SendersMaxLines {
+		lines = lines[:proto.SendersMaxLines]
+	}
+	if len(lines) == 0 {
+		return proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: true}}
 	}
 	roots := senderRoots{claude: n.projectDirs()}
 	for _, home := range []string{n.codexHome(), n.legacyCodexHome()} {
@@ -122,6 +148,7 @@ func (n *Node) sessionsSenders(ctx context.Context, raw json.RawMessage) (proto.
 		n.senders.path = filepath.Join(n.dir, sendersCacheFile)
 	}
 	n.senders.mu.Unlock()
+	req := proto.SendersRequest{Lines: lines}
 	done := make(chan proto.SendersResult, 1)
 	go func() {
 		// Never unlocked: the thread ends with this goroutine, and its lowered priority with it.
@@ -129,7 +156,7 @@ func (n *Node) sessionsSenders(ctx context.Context, raw json.RawMessage) (proto.
 		lowerThreadPriority()
 		done <- n.senders.query(ctx, req, roots, time.Now())
 	}()
-	return <-done, nil
+	return <-done
 }
 
 // query finds a sender for each line it can, reading what changed since the earliest line's lookback first.
@@ -168,7 +195,8 @@ func (x *senderIndex) query(ctx context.Context, req proto.SendersRequest, roots
 			stats.Bytes += read
 			changed = true
 		}
-		if err != nil && ctx.Err() != nil {
+		// A transcript that could not be read, or whose last line is still being written, may hold the call.
+		if f := x.files[t.path]; err != nil || f == nil || f.Offset < t.size {
 			stats.Complete = false
 		}
 	}
@@ -196,7 +224,7 @@ func (x *senderIndex) query(ctx context.Context, req proto.SendersRequest, roots
 	out := proto.SendersResult{Senders: []proto.SenderMatch{}}
 	for _, l := range req.Lines {
 		if c, ok := senderFor(calls, l); ok {
-			out.Senders = append(out.Senders, proto.SenderMatch{ID: l.ID, Session: c.session, Tool: c.Tool, Pane: c.Pane,
+			out.Senders = append(out.Senders, proto.SenderMatch{Key: l.Key, Session: c.session, Tool: c.Tool, Pane: c.Pane,
 				DelayMS: l.At.Sub(c.At).Milliseconds()})
 		}
 	}
