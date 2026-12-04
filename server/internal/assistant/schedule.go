@@ -2345,8 +2345,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.searchLoop(ctx)         // the chat search index (search_index.go)
 	go s.historyLoop(ctx)        // durable assistant history, on by default
 	go s.machineHandoffsLoop(ctx)
-	go s.undeliveredLoop(ctx) // the owner's messages that could not go in (undelivered.go)
-	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
+	go s.interactiveTurnsLoop(ctx) // accepted app starts and Inbox handoffs
+	go s.undeliveredLoop(ctx)      // the owner's messages that could not go in (undelivered.go)
+	go s.captureLoop(ctx)          // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
@@ -2983,7 +2984,21 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 		}
 		run.ConversationReason = "source_unavailable"
 	}
-	ex, err := s.taskExecution(ctx, t, true, model.effective)
+	machine := s.taskMachine(ctx, t)
+	binding := model.effective
+	if machine != "" && machine == s.settings(ctx).MachineID && t.SessionID == "" && t.Tier == "" && model.override == (ModelBinding{}) {
+		// Recover only an inherited launcher at dispatch, not when reading settings or continuing a source chat.
+		resolved, err := s.recoverTaskLauncher(ctx, machine, binding)
+		if err != nil {
+			return s.failTaskRun(ctx, t, run, err, false)
+		}
+		if resolved.Provider != binding.Provider {
+			// A substitute is temporary and must not use the grant or legacy compatibility of the usual route.
+			clean, legacyExecution, t.runGrantBasis = false, false, ""
+		}
+		binding = resolved
+	}
+	ex, err := s.taskExecutionOn(ctx, t, machine, true, binding)
 	run.Execution = &ex
 	if err != nil {
 		return s.failTaskRun(ctx, t, run, err, false)
@@ -3717,7 +3732,7 @@ func (s *Service) hasPendingTransientWake(machine, sid string) bool {
 		return false
 	}
 	e, exists := s.workEntry([2]string{machine, sid})
-	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil
+	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero()
 }
 
 // limitRetryWait is how long the retry of a run a usage limit stopped waits: until a minute or so after the reset
@@ -3887,7 +3902,7 @@ func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, o
 			continue // not read: no sight of idle (and the debounce does not count it)
 		}
 		if c.Status != proto.StatusOffline && c.Assistant && turnErrorTransient(c) && s.triageSwitches(ctx).transientOn() {
-			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil {
+			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero() {
 				// Recovery continues this conversation. Never let the schedule
 				// watcher replay the task prompt while a model retry is pending.
 				ran, idle = true, 0
@@ -4153,6 +4168,7 @@ func (s *Service) taskViews(ctx context.Context) []TaskView {
 // check scheduleReadable first.
 func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 	sc := s.loadSchedule(ctx)
+	ctx = withTaskViewMemo(ctx)
 	loc, lang := s.location(ctx), s.requestCtxLang(ctx)
 	machine := s.settings(ctx).MachineID
 	now := time.Now()
@@ -4205,10 +4221,9 @@ func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 }
 
 func (s *Service) taskView(ctx context.Context, id string) (Task, bool) {
-	for _, t := range s.tasksView(ctx, nil) {
-		if t.ID == id {
-			return t, true
-		}
+	tasks := s.tasksView(ctx, func(t Task) bool { return t.ID == id })
+	if len(tasks) > 0 {
+		return tasks[0], true
 	}
 	return Task{}, false
 }
