@@ -30,10 +30,11 @@ import (
 )
 
 // wireCorpus are the wire types whose messages cross versions (a hub, manager, node or app of one release with one of
-// another), by name. A type added here is recorded with the next release.
+// another), by name. A type added here is recorded with the next release. proto.Session is not here: its messages
+// carry a pre-rename key, which only registered compatibility carriers may hold (scripts/compatibility-identifiers.json),
+// and proto's compatibility tests check it.
 func wireCorpus() map[string]any {
 	return map[string]any{
-		"proto.Session":              proto.Session{},              // a node's sessions.list rows; the hub's sessions to the apps
 		"proto.Item":                 proto.Item{},                 // a conversation's items: node → hub → apps
 		"proto.Machine":              proto.Machine{},              // /api/v1/machines and machine events: hub → apps
 		"proto.NodeInfo":             proto.NodeInfo{},             // node.info's answer, the node handshake: node → manager

@@ -646,9 +646,11 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 `TestWireCorpusReplay` (`server/internal/compatprobe/wire_replay_test.go`) runs with the server's ordinary Go tests,
 without a database, network or a build of an older release. The corpus is one message of each wire type that crosses
-versions (sessions, items, machines, the node handshake, questions and their answers, the manager's hello, the requests
-the hub relays to a manager), with every field filled, as the previous release writes it. It is recorded from that
-release's own code into `server/internal/compatprobe/testdata/wire-corpus-<tag>.json`. The test checks both directions:
+versions (conversation items, machines, the node handshake, questions and their answers, the manager's hello, the
+requests the hub relays to a manager), with every field filled, as the previous release writes it. It is recorded from
+that release's own code into `server/internal/compatprobe/testdata/wire-corpus-<tag>.json`. Session rows are left
+out, because they carry a pre-rename key that only registered compatibility carriers may hold; proto's compatibility
+tests check them. The test checks both directions:
 
 - Today's code reads each recorded message without an error and writes back every field the release sent, under the
   same key and with the same value. A zero value may be omitted. Nothing is renamed, retyped or refused, and a hub that
