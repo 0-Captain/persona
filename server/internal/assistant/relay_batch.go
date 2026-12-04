@@ -36,6 +36,9 @@ const (
 	// relayBatchRunes is the most characters the members' texts add up to. A message that would take the turn past it
 	// is queued as its own. An extension event is up to ~5,000 characters.
 	relayBatchRunes = 16000
+	// Event writers trim their keys, so they cannot replace a batch under this key. Older managers keep Key when
+	// saving the queue, so the member JSON there survives even when they drop Parts.
+	relayBatchKeyPrefix = "\nrelay-batch:"
 )
 
 // relayPart is one member of a joined message.
@@ -118,6 +121,7 @@ func (base relayMsg) composed(parts []relayPart) relayMsg {
 		panic(err) // only strings and a time
 	}
 	m.Parts = string(raw)
+	m.Key = relayBatchKeyPrefix + m.Parts
 	var names, titles []string
 	for _, p := range parts {
 		if p.FromTitle != "" && !slices.Contains(names, p.FromTitle) {
@@ -186,22 +190,25 @@ func (b *relayBook) coalesceLocked(to string, msg relayMsg) (target int, before 
 	return 0, relayMsg{}, false
 }
 
-// replacePartLocked has event msg take the place of the member of queued message q[i] with its extension and key: msg
-// goes in the member's place and the text is rendered again. When that would take the turn past its budget, the old
-// member leaves instead and msg is to be queued as it is (left false). b.mu is held. found: q[i] had such a member.
-func (b *relayBook) replacePartLocked(to string, i int, msg relayMsg) (found, replaced bool) {
-	q := b.st.Queue[to]
-	parts := q[i].parts(to)
-	k := slices.IndexFunc(parts, func(p relayPart) bool { return p.From == msg.From && p.Key == msg.Key })
+// replacePart finds a waiting member with the same extension and key that is no newer than msg. A direct send can
+// take long enough for a newer event to queue. The member is removed if msg needs to wait separately to preserve
+// its original send state or keep the batch within its budget.
+func (m relayMsg) replacePart(to string, msg relayMsg) (next relayMsg, found, joined bool) {
+	parts := m.parts(to)
+	if len(parts) < 2 {
+		return m, false, false
+	}
+	k := slices.IndexFunc(parts, func(p relayPart) bool {
+		return p.From == msg.From && p.Key == msg.Key && !p.At.After(msg.At)
+	})
 	if k < 0 {
-		return false, false
+		return m, false, false
 	}
-	swapped := slices.Clone(parts)
-	swapped[k] = partOf(to, msg)
-	if partsRunes(swapped) <= relayBatchRunes {
-		q[i] = q[i].composed(swapped)
-		return true, true
+	if msg.untried() {
+		parts[k] = partOf(to, msg)
+		if partsRunes(parts) <= relayBatchRunes {
+			return m.composed(parts), true, true
+		}
 	}
-	q[i] = q[i].composed(slices.Delete(slices.Clone(parts), k, k+1))
-	return true, false
+	return m.composed(slices.Delete(parts, k, k+1)), true, false
 }

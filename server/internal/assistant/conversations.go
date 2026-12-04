@@ -297,7 +297,7 @@ type relayMsg struct {
 	// (extension_event.go: info | warning | critical); "" for other relays.
 	State string `json:"state,omitempty"`
 	// Key and Title are an extension event's key and title (extension_event.go; From is the extension's id and FromTitle
-	// its name); "" for other relays.
+	// its name). A joined relay reserves its key for the members' metadata so older managers keep it on save.
 	Key   string `json:"key,omitempty"`
 	Title string `json:"title,omitempty"`
 	// Card identifies the card behind a quiet task's needs notice or a standalone permission relay.
@@ -382,9 +382,8 @@ type relayMsg struct {
 	// A version that does not know it drops it on its next save: the message may then take a later one into it.
 	Attempted bool `json:"attempted,omitempty"`
 	// Parts: the messages this one stands for when several extension events, or several approval results, were joined
-	// at queue time (relay_batch.go): JSON, since a message is compared with ==. A version that does not know it drops it
-	// on its next save: the joined text is still sent whole, but a member can no longer be replaced, counted or
-	// recognized as already queued.
+	// at queue time (relay_batch.go): JSON, since a message is compared with ==. Older managers drop this field on save;
+	// relayLocked recovers it from the reserved Key.
 	Parts string `json:"parts,omitempty"`
 }
 
@@ -403,6 +402,8 @@ type relayState struct {
 
 	Queue map[string][]relayMsg `json:"queue,omitempty"` // by receiver
 	Hops  map[string]relayHop   `json:"hops,omitempty"`  // by conversation: the hop of the message it is working on
+	// ApprovalHandoffs keeps ownership of a result even after its batch leaves the queue.
+	ApprovalHandoffs map[string]bool `json:"approval_handoffs,omitempty"`
 	// SupervisePending: gathered supervision signals not yet delivered or admitted to Queue. It closes the restart
 	// window for states (notably needs_user) that the watch cannot reconstruct (#5732).
 	SupervisePending map[string]superviseSignal `json:"supervise_pending,omitempty"`
@@ -538,6 +539,9 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if rs.LegacyBackground == nil {
 		rs.LegacyBackground = map[string]bool{}
 	}
+	if rs.ApprovalHandoffs == nil {
+		rs.ApprovalHandoffs = map[string]bool{}
+	}
 	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
 	// unrelated error cannot join a retractable condition; the existing dedup fingerprint stays unchanged.
 	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
@@ -552,6 +556,18 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	rs.SupervisePending = pending
 	for to, q := range rs.Queue {
 		for i := range q {
+			if parts, ok := strings.CutPrefix(q[i].Key, relayBatchKeyPrefix); ok {
+				q[i].Parts = parts
+			} else if q[i].Parts != "" {
+				q[i].Key = relayBatchKeyPrefix + q[i].Parts
+			}
+			if q[i].relayBatchKind() == askAnswerTool {
+				// Older queues may still share members with the journal. Keep their
+				// ownership even if the drain runs before journal recovery.
+				for _, part := range q[i].parts(to) {
+					rs.ApprovalHandoffs[part.ID] = true
+				}
+			}
 			if q[i].Continuation && q[i].OnceID == "" {
 				// Keep the ID an older manager may already have sent. New
 				// continuations are pinned before delivery in deliverApprovalResult.
@@ -1205,9 +1221,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Logical delivery receipts are internal to the transport. Keep the supervision
-	// attempt ID in the transcript envelope so a delayed read can identify it.
-	if msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	// Keep the delivery ID in the transcript when the text alone cannot identify the send.
+	if msg.Tool == superviseTool || msg.isExtensionBatch() || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)

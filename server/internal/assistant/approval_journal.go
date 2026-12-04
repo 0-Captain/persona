@@ -564,6 +564,8 @@ func (s *Service) deliverApprovalResults() {
 			if len(b.list) != before {
 				if err := s.saveApprovalJournalLocked(context.Background()); err != nil {
 					s.logf("remove handed-off approval result %s: %v", a.ID, err)
+				} else {
+					s.pruneApprovalHandoffsLocked()
 				}
 			}
 			b.mu.Unlock()
@@ -630,6 +632,13 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	} else if deleted {
 		return errApprovalConversationGone
 	}
+	msg := a.relayMessage()
+	if msg.relayBatchKind() == askAnswerTool {
+		owned, err := s.approvalRelayOwned(ctx, a.SessionID, msg)
+		if err != nil || owned {
+			return err
+		}
+	}
 	var res struct {
 		OK bool `json:"ok"`
 	}
@@ -640,19 +649,6 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		// session.get reads the manager's current cache. A restart, an offline
 		// node, or a list that has not arrived yet says nothing about deletion.
 		return errors.New("the originating conversation is not currently listed")
-	}
-	title := "Approval result"
-	if a.Kind == proto.IxQuestion {
-		title = "Question result"
-	}
-	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
-		Text: a.Result, ApprovalResultMarker: a.resultMarker(), At: a.UpdatedAt, Private: a.Private,
-		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
-	if msg.At.IsZero() {
-		msg.At = time.Now().UTC()
-	}
-	if msg.Continuation && msg.OnceID == "" {
-		msg.OnceID = relayMsgID(a.SessionID, msg)
 	}
 	working, placeholder := false, false
 	if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
@@ -673,6 +669,27 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		}
 	}
 	return s.queueApprovalResult(a.MachineID, a.SessionID, msg)
+}
+
+func (a approvalJournalEntry) relayMessage() relayMsg {
+	title := "Approval result"
+	if a.Kind == proto.IxQuestion {
+		title = "Question result"
+	}
+	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
+		Text: a.Result, ApprovalResultMarker: a.resultMarker(), At: a.UpdatedAt, Private: a.Private,
+		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
+	if msg.At.IsZero() {
+		// A legacy result without a timestamp still needs the same receipt after restart.
+		if !msg.Continuation {
+			msg.OnceID = relayMsgID(a.SessionID, msg)
+		}
+		msg.At = time.Now().UTC()
+	}
+	if msg.Continuation {
+		msg.OnceID = relayMsgID(a.SessionID, msg)
+	}
+	return msg
 }
 
 func (a approvalJournalEntry) resultMarker() string {
@@ -721,6 +738,56 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 	return s.tryQueuedRelayText(ctx, machine, to, original, msg)
 }
 
+// approvalRelayOwned checks before a replay can take the direct path.
+func (s *Service) approvalRelayOwned(ctx context.Context, to string, msg relayMsg) (bool, error) {
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.relayLocked(ctx) {
+		return false, errors.New("the relay queue is unavailable")
+	}
+	return b.st.ApprovalHandoffs[relayMsgID(to, msg)], nil
+}
+
+// saveApprovalHandoffLocked gives the relay ownership in the same write that
+// admits the result to the queue. The journal can then retry cleanup separately.
+func (s *Service) saveApprovalHandoffLocked(id string) error {
+	b := &s.relays
+	if id != "" {
+		b.st.ApprovalHandoffs[id] = true
+	}
+	if err := s.saveRelayLocked(); err != nil {
+		if id != "" {
+			delete(b.st.ApprovalHandoffs, id)
+			b.loaded = false // The next reader must check whether the write committed.
+		}
+		return fmt.Errorf("persist approval result relay: %w", err)
+	}
+	return nil
+}
+
+// pruneApprovalHandoffsLocked runs after saving the journal without the completed
+// result. Any receipts left by a restart during cleanup can go at the next relay save.
+func (s *Service) pruneApprovalHandoffsLocked() {
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.loaded || len(b.st.ApprovalHandoffs) == 0 {
+		return
+	}
+	keep := make(map[string]bool, len(s.approvals.list))
+	for _, a := range s.approvals.list {
+		if a.Result != "" && !a.Continuation {
+			keep[relayMsgID(a.SessionID, a.relayMessage())] = true
+		}
+	}
+	for id := range b.st.ApprovalHandoffs {
+		if !keep[id] {
+			delete(b.st.ApprovalHandoffs, id)
+		}
+	}
+}
+
 // queueApprovalResult deduplicates by the stable once_id before persisting.
 func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 	if msg.Continuation && msg.OnceID == "" {
@@ -733,8 +800,16 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 		return errors.New("the relay queue is unavailable")
 	}
 	id := relayMsgID(to, msg)
+	handoff := ""
+	if msg.relayBatchKind() == askAnswerTool {
+		handoff = id
+	}
+	if b.st.ApprovalHandoffs[id] {
+		b.mu.Unlock()
+		return nil
+	}
 	for _, old := range b.st.Queue[to] {
-		// A message that stands for several results is queued under the id of its joined text: each member's own id counts too.
+		// A joined message also owns each member's standalone ID.
 		if relayMsgID(to, old) == id || sameLegacyContinuationRelay(old, msg) || old.holdsID(to, id) {
 			b.mu.Unlock()
 			return nil
@@ -745,7 +820,7 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 		msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
 		b.st.Queue[to] = append(b.st.Queue[to], msg)
 	}
-	if err := s.saveRelayLocked(); err != nil {
+	if err := s.saveApprovalHandoffLocked(handoff); err != nil {
 		// The journal still owns this result. Do not acknowledge an in-memory-only
 		// queue entry that a restart could lose; let the durable journal retry it.
 		q := b.st.Queue[to]
@@ -758,7 +833,7 @@ func (s *Service) queueApprovalResult(machine, to string, msg relayMsg) error {
 			b.st.Queue[to] = q[:len(q)-1]
 		}
 		b.mu.Unlock()
-		return fmt.Errorf("persist approval result relay: %w", err)
+		return err
 	}
 	b.mu.Unlock()
 	if c, ok := s.session(context.Background(), machine, to); ok {

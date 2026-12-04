@@ -195,7 +195,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 		}
 		directFailed, directErr = true, err
 		msg.Attempted = true // the node may know this text: nothing is joined into it (relay_batch.go)
-		s.logf("extension %s: event %q: %v; queued", req.Extension, ev.Key, err)
+		s.logf("extension %s: direct send of event %q: %v", req.Extension, ev.Key, err)
 	}
 	bg := backgroundRunning(c)
 	if directFailed {
@@ -220,7 +220,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 }
 
 // queueExtensionEvent queues msg behind conversation to's turn: in the place of the same extension's queued event with
-// the same key when replace (assistant.event's replace; the one going in right now is left), else after the others,
+// the same key when replace (assistant.event's replace; only older, untried events can be replaced), else after the others,
 // unless the extension already has extEventQueueMost waiting. When directFailed is true and the queued message lands at
 // the head of a non-draining queue, failure backoff (failedAt, stuck, roleChange) and drainAfterLocked are applied
 // atomically under b.mu before s.publish runs; if another message is already ahead at q[0], shouldDrain requests a
@@ -237,38 +237,62 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 		return "", false, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: assistantwire.MethodAssistantEvent + ": the relay queue could not be read, try again"}
 	}
 
+	inDoubt := directFailed && relayInDoubt(directErr)
 	var queuedCopy relayMsg
 	if replace {
 		q := b.st.Queue[to]
-		for i := range q {
-			if q[i].Tool != extensionEventTool {
+		for i, old := range q {
+			// The node may know the original text. Look for a later queue entry that can still be replaced.
+			if old.Tool != extensionEventTool || !old.untried() || i == 0 && b.draining[to] {
 				continue
 			}
-			inFlight := i == 0 && b.draining[to]
-			if q[i].Parts == "" {
-				if q[i].From == msg.From && q[i].Key == msg.Key && !inFlight {
+			if old.Parts == "" {
+				if old.From == msg.From && old.Key == msg.Key && !old.At.After(msg.At) {
 					q[i] = msg
 					s.saveRelayBestEffortLocked()
-					queuedCopy = q[i]
+					queuedCopy = msg
 					delivery = assistantwire.EventReplaced
 					break
 				}
 				continue
 			}
-			// A message that stands for several events: one of them is replaced in its place, unless a send of the message
-			// was tried or is under way (the node knows its text; it is left as it is and the new event waits as its own).
-			if !slices.ContainsFunc(q[i].parts(to), func(p relayPart) bool { return p.From == msg.From && p.Key == msg.Key }) {
+			next, found, joined := old.replacePart(to, msg)
+			if !found {
 				continue
 			}
-			if inFlight || q[i].Attempted || !q[i].untried() {
+			if joined {
+				q[i] = next
+				s.saveRelayBestEffortLocked()
+				queuedCopy = next
+				delivery = assistantwire.EventReplaced
 				break
 			}
-			_, replaced := b.replacePartLocked(to, i, msg)
-			s.saveRelayBestEffortLocked()
-			if replaced {
-				queuedCopy = q[i]
-				delivery = assistantwire.EventReplaced
+
+			// Save the reduced batch and its standalone replacement together.
+			msg.QueuedAt, msg.Depth = time.Now().UTC(), len(q)+1
+			updated := make([]relayMsg, len(q)+1)
+			copy(updated, q)
+			updated[i], updated[len(q)] = next, msg
+			b.st.Queue[to] = updated
+			if inDoubt {
+				// The node may have accepted the direct send. Keep its attempt in the live queue so a write error
+				// cannot make the caller retry it under a new delivery ID.
+				s.saveRelayBestEffortLocked()
+			} else if err := s.saveRelayLocked(); err != nil {
+				b.st.Queue[to] = q
+				// A lost reply can hide a committed replacement. Reload before deciding whether to ask for a retry.
+				b.loaded = false
+				ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
+				loaded := s.relayLocked(ctx)
+				cancel()
+				id := relayMsgID(to, msg)
+				if !loaded || !slices.ContainsFunc(b.st.Queue[to], func(m relayMsg) bool { return relayMsgID(to, m) == id }) {
+					b.mu.Unlock()
+					return "", false, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: assistantwire.MethodAssistantEvent + ": the relay queue could not be saved, try again"}
+				}
 			}
+			queuedCopy = msg
+			delivery = assistantwire.EventQueued
 			break
 		}
 	}
@@ -296,7 +320,7 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 		q := b.st.Queue[to]
 		if !b.draining[to] && len(q) > 0 && q[0] == queuedCopy {
 			wait := relayRetryGap
-			if relayInDoubt(directErr) {
+			if inDoubt {
 				wait = relayLookGap
 				delete(b.stuck, to)
 				delete(b.failedAt, to)

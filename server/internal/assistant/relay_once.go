@@ -98,6 +98,10 @@ func relayInDoubt(err error) bool {
 // clock against the manager's.
 const relayClockSlack = 30 * time.Second
 
+func (msg relayMsg) isExtensionBatch() bool {
+	return msg.Tool == extensionEventTool && msg.Parts != ""
+}
+
 // relayWords is a line's or a relay's own words: its context blocks left out.
 func relayWords(s string) string {
 	return strings.TrimSpace(compat.StripContextBlocks(s, "", true))
@@ -124,7 +128,7 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	}
 	fromConversation := msg.Tool == "conversation_send" || msg.Tool == "conversation_new"
 	var onceID string
-	if want == "" {
+	if want == "" || msg.isExtensionBatch() {
 		onceID = relayMsgID(to, msg)
 	}
 	for _, it := range res.Items {
@@ -132,6 +136,13 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 			continue
 		}
 		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
+			continue
+		}
+		if msg.isExtensionBatch() {
+			// Recurring events can render the same frames in different deliveries.
+			if it.From == "" && (it.ClientMsgID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+onceID) && prompts.RelayMessageID(it.Text) == onceID {
+				return true, nil
+			}
 			continue
 		}
 		// New supervision sends carry a delivery ID. A different attempt
