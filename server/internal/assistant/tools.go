@@ -2074,7 +2074,8 @@ func (s *Service) findAgentFor(ctx context.Context, callerMachine, callerSession
 					continue
 				}
 				targetSpace := runSpace(c)
-				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead {
+				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead &&
+					(action == custody.ActionList() || action == custody.ActionRead() || action == custody.ActionSend() || action == custody.ActionModes()) {
 					continue
 				}
 				access := s.custodyAuthorize(ctx, callerMachine, callerSession, m.ID, c.SessionID, targetSpace, action)
@@ -2320,7 +2321,8 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 					continue
 				}
 				targetSpace := runSpace(c)
-				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead {
+				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead &&
+					(action == custody.ActionList() || action == custody.ActionRead() || action == custody.ActionSend() || action == custody.ActionModes()) {
 					continue
 				}
 				if source := [2]string{childMid, c.SessionID}; c.FoldedUnder() != "" {
