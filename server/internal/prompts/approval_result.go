@@ -157,6 +157,22 @@ func IsApprovalResult(in *proto.Injected) bool {
 	return in != nil && in.Kind == proto.InjectedSystem && (in.State == approvalResultsState || strings.HasPrefix(in.State, "approval_"))
 }
 
+// LocalizedApprovalResultBatch re-renders an already classified batch for a viewer. The original item and its
+// injection are shared by clients in different languages, so return a copy only when the display changes.
+func LocalizedApprovalResultBatch(lang i18n.Lang, it proto.Item) *proto.Injected {
+	in := it.Injected
+	if in == nil || in.Kind != proto.InjectedSystem || in.State != approvalResultsState {
+		return nil
+	}
+	localized := ParseInjectedForLanguage(it.Text, lang)
+	if localized == nil || localized.State != approvalResultsState || (localized.Line == in.Line && localized.Detail == in.Detail) {
+		return nil
+	}
+	result := *in
+	result.Line, result.Detail = localized.Line, localized.Detail
+	return &result
+}
+
 // ApprovalResultLine localizes the status and appends any safe display summary.
 func ApprovalResultLine(lang i18n.Lang, in *proto.Injected) string {
 	line := i18n.T(lang, "injected."+in.State)

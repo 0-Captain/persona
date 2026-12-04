@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,7 +40,7 @@ func TestRelayBatchSurvivesOldWriterReplacingFirstKey(t *testing.T) {
 	if _, err := st.Setting(ctx, relayKey, &old); err != nil {
 		t.Fatal(err)
 	}
-	updated := oldEvent{Tool: extensionEventTool, From: "example-monitor", Key: "a", Title: "Newer a", State: "info", At: time.Now().UTC()}
+	updated := oldEvent{Tool: extensionEventTool, From: "example-monitor", Key: "a", Title: "Rollback update of a", State: "info", At: before[0].At.Add(time.Nanosecond)}
 	updated.Text = prompts.RenderExtensionEvent(prompts.ExtensionEvent{
 		ID: updated.From, Name: "Example Monitor", Key: updated.Key, Title: updated.Title, Severity: updated.State,
 	})
@@ -59,7 +61,7 @@ func TestRelayBatchSurvivesOldWriterReplacingFirstKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restarted, _ := batchServiceOn(t, st)
+	restarted, f := batchServiceOn(t, st)
 	after := queueOf(restarted, "conv1")
 	if len(after) != 2 || after[1].Text != updated.Text || after[0].Text != before[0].Text ||
 		relayMsgID("conv1", after[0]) != relayMsgID("conv1", before[0]) {
@@ -79,6 +81,22 @@ func TestRelayBatchSurvivesOldWriterReplacingFirstKey(t *testing.T) {
 	}
 	if titles := partTitles(after[0]); len(titles) != 2 || titles[0] != "Event a" || titles[1] != "Newer b" {
 		t.Fatalf("batch titles %v, want Event a and Newer b", titles)
+	}
+
+	res, err = event(restarted, "example-monitor", `{"key":"a","title":"Latest version of a"}`)
+	if err != nil || res.Delivery != assistantwire.EventReplaced {
+		t.Fatalf("replace both waiting versions of a: %+v %v", res, err)
+	}
+	after = queueOf(restarted, "conv1")
+	if len(after) != 1 || !slices.Equal(partTitles(after[0]), []string{"Latest version of a", "Newer b"}) ||
+		!slices.Equal(after, storedRelayState(t, st).Queue["conv1"]) {
+		t.Fatalf("queue %+v, want only the updated batch in memory and storage", after)
+	}
+	mainStatus(f, proto.StatusIdle)
+	drainRelayTest(t, restarted, batchIdle)
+	if sent := f.sentTexts("conv1"); len(sent) != 1 || !strings.Contains(sent[0], "Latest version of a") ||
+		!strings.Contains(sent[0], "Newer b") || strings.Contains(sent[0], updated.Title) || len(queueOf(restarted, "conv1")) != 0 {
+		t.Fatalf("sent %q, want only the batch with the latest a and b", sent)
 	}
 }
 
@@ -106,6 +124,19 @@ func TestRelayBatchHistoryShowsMixedApprovalStatuses(t *testing.T) {
 	if !prompts.IsApprovalResult(in) || in.Kind != proto.InjectedSystem || in.State != "approvals" ||
 		in.Line != "Approval results" || in.Detail != wantDetail {
 		t.Fatalf("history %+v, want one approval summary with detail %q", in, wantDetail)
+	}
+	item := proto.Item{Role: "user", Kind: proto.KindText, Text: text, Injected: in}
+	for _, viewer := range []i18n.Lang{i18n.Ja, i18n.ZhHans} {
+		got := prompts.LocalizedApprovalResultBatch(viewer, item)
+		wantLine := i18n.T(viewer, "injected.approvals")
+		want := i18n.T(viewer, "injected.approval_denied") + "\n" + denied.Text + "\n\n" +
+			i18n.T(viewer, "injected.approval_applied") + "\n" + applied.Text
+		if got == nil || got.Line != wantLine || got.Detail != want {
+			t.Fatalf("history in %s: %+v, want %q with detail %q", viewer, got, wantLine, want)
+		}
+	}
+	if in.Line != "Approval results" || in.Detail != wantDetail || item.Text != text {
+		t.Fatalf("localizing history changed the original item: %+v", item)
 	}
 	if in := prompts.ParseInjected(prompts.ProtectUserMessage(text)); in != nil {
 		t.Fatalf("pasted results were classified as a system message: %+v", in)

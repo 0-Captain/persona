@@ -176,8 +176,11 @@ func TestExtensionEventWaitsBehindARunningTurnAndFoldsSameKey(t *testing.T) {
 	// The turn ends: the first goes in, with its source. The queue survives a restart as it is.
 	st := s.store()
 	restarted := New(Options{Hub: f, Store: func() Store { return st }})
-	if q := queueOf(restarted, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 4 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
+	if q = queueOf(restarted, "conv1"); len(q) != 1 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" {
 		t.Fatalf("restored queue %+v", q)
+	}
+	if p := q[0].parts("conv1"); len(p) != 4 || p[0].Key != "disk" || p[1].Key != "cpu" || p[2].Key != "disk" || p[3].Key != "disk" {
+		t.Fatalf("restored members %+v", p)
 	}
 	mainStatus(f, proto.StatusIdle)
 	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}})

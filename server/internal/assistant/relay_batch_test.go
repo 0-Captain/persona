@@ -57,6 +57,11 @@ func queueEvent(t *testing.T, s *Service, key string) {
 	}
 }
 
+// Critical bodies of this size stay within eventActionBytes. Four rendered events exceed relayBatchRunes.
+func largeInlineEventParams(key, title string) string {
+	return fmt.Sprintf(`{"key":%q,"title":%q,"severity":"critical","body":%q}`, key, title, strings.Repeat("b", 3900))
+}
+
 func approvalResultMsg(id, result string, at time.Time) relayMsg {
 	return relayMsg{From: approvalResultFrom + id, FromTitle: "Approval result", Tool: askAnswerTool, Text: result,
 		ApprovalResultMarker: prompts.ApprovalResultMarker(id, "denied", "approval", ""), At: at}
@@ -380,17 +385,16 @@ func TestRelayBatchReplacesAMemberByKey(t *testing.T) {
 // A replacement that takes the turn past its budget lets the old member go and queues the new event as its own.
 func TestRelayBatchReplacementPastTheBudgetIsQueuedAlone(t *testing.T) {
 	s, _ := batchService(t)
-	big := strings.Repeat("b", 3900)
 	queueEvent(t, s, "a")
 	for _, k := range []string{"b", "c", "d"} {
-		if _, err := event(s, "example-monitor", fmt.Sprintf(`{"key":%q,"title":"Event %s","body":%q}`, k, k, big)); err != nil {
+		if _, err := event(s, "example-monitor", largeInlineEventParams(k, "Event "+k)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if q := queueOf(s, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 4 {
 		t.Fatalf("queue %+v, want one turn of four", q)
 	}
-	res, err := event(s, "example-monitor", fmt.Sprintf(`{"key":"a","title":"Event a","body":%q}`, big))
+	res, err := event(s, "example-monitor", largeInlineEventParams("a", "Event a"))
 	if err != nil || res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("%+v %v", res, err)
 	}

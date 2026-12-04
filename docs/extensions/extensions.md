@@ -1591,8 +1591,8 @@ Params are strict: an unknown field, a missing `key` or `title`, an unknown `sev
   `</persona-context>` included, from standing as part of the message. The assistant decides whether and how to tell the user: `info` only when it matters to what they are doing, `warning` briefly with a suggestion,
   `critical` now. The answer to a `warning` or `critical` event is pushed to the user's devices whatever its length; an `info` one's goes by the device's setting.
 - **Who is speaking** is the manager's word: the extension's id and name come from its registration, never from the params, and an event is not a hop of a chain between conversations.
-- **Limits.** At most 20 calls per extension in 10 minutes (refused ones count too), then `rate_limited` with `data.retry_after` in seconds; and at most 10 events of one extension waiting in the queue, then `queue_full`
-  (a replacement still goes through). They stop a faulty extension from filling the main conversation; a monitor that tells what changed is far below them.
+- **Limits.** At most 20 calls per extension in 10 minutes (refused ones count too), then `rate_limited` with `data.retry_after` in seconds. Each extension has 10 queue slots per conversation. A direct send in progress reserves a slot in case it needs to wait.
+  When all slots are in use, new events get `queue_full` and replacements still go through. These limits keep a faulty extension from filling the conversation.
 - **Errors**: `permission_denied` (`{scope: "assistant.events"}`), `invalid_params`, `no_main_conversation` (when targeting main and the user has none; do not retry until they have one), `not_found` (when an explicit `conversation_id` does not match an active owner assistant conversation), `rate_limited`, `queue_full`, `assistant_offline` and `machine_offline` (try again).
 
 ```json

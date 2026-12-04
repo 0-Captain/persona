@@ -449,6 +449,8 @@ type relayBook struct {
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
+	// approvalQueueRetries fences direct sends after an uncertain handoff until a relay save settles it.
+	approvalQueueRetries map[string]bool
 	// drainActive counts drainRelays goroutines still running for each conversation, including post-unlock
 	// callbacks (such as reportSupervisionUnconfirmed) after draining[id] is cleared. In memory.
 	drainActive map[string]int
@@ -719,6 +721,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 		s.logf("save conversation relay: %v", err)
 	} else {
 		s.relays.saveRetry = nil
+		s.relays.approvalQueueRetries = nil
 	}
 	return err
 }

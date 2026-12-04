@@ -490,28 +490,18 @@ func (s *Service) deliverApprovalResults() {
 	b.delivering = true
 	for {
 		b.again = false
+		failed := false
+		if err := s.cleanAcceptedApprovalResultsLocked(); err != nil {
+			failed = true
+			s.logf("clean handed-off approval results: %v", err)
+		}
 		var due []approvalJournalEntry
-		kept := b.list[:0]
-		cleaned := false
 		for _, a := range b.list {
-			if a.Accepted {
-				// Versions before result cleanup retained handed-off entries forever.
-				cleaned = true
-				continue
-			}
-			kept = append(kept, a)
-			if a.Result != "" {
+			if !a.Accepted && a.Result != "" {
 				due = append(due, a)
 			}
 		}
-		b.list = kept
-		if cleaned {
-			if err := s.saveApprovalJournalLocked(context.Background()); err != nil {
-				s.logf("clean handed-off approval results: %v", err)
-			}
-		}
 		b.mu.Unlock()
-		failed := false
 		for _, a := range due {
 			if !a.Finalized {
 				// A live finalizer and startup recovery share this boundary. Do not
@@ -556,17 +546,15 @@ func (s *Service) deliverApprovalResults() {
 				continue
 			}
 			b.mu.Lock()
-			before := len(b.list)
-			b.list = slices.DeleteFunc(b.list, func(x approvalJournalEntry) bool {
-				return x.ID == a.ID && x.CreatedAt.Equal(a.CreatedAt) && x.Fingerprint == a.Fingerprint &&
-					x.UpdatedAt.Equal(a.UpdatedAt) && x.Result == a.Result
-			})
-			if len(b.list) != before {
-				if err := s.saveApprovalJournalLocked(context.Background()); err != nil {
-					s.logf("remove handed-off approval result %s: %v", a.ID, err)
-				} else {
-					s.pruneApprovalHandoffsLocked()
+			for i, x := range b.list {
+				if x.ID == a.ID && x.CreatedAt.Equal(a.CreatedAt) && x.Fingerprint == a.Fingerprint &&
+					x.UpdatedAt.Equal(a.UpdatedAt) && x.Result == a.Result {
+					b.list[i].Accepted = true
 				}
+			}
+			if err := s.cleanAcceptedApprovalResultsLocked(); err != nil {
+				failed = true
+				s.logf("remove handed-off approval result %s: %v", a.ID, err)
 			}
 			b.mu.Unlock()
 		}
@@ -580,6 +568,24 @@ func (s *Service) deliverApprovalResults() {
 			return
 		}
 	}
+}
+
+// cleanAcceptedApprovalResultsLocked removes handed-off entries, including those
+// retained by older managers. On write failure they stay accepted for cleanup retry.
+func (s *Service) cleanAcceptedApprovalResultsLocked() error {
+	b := &s.approvals
+	accepted := func(a approvalJournalEntry) bool { return a.Accepted }
+	if !slices.ContainsFunc(b.list, accepted) {
+		return nil
+	}
+	before := b.list
+	b.list = slices.DeleteFunc(slices.Clone(before), accepted)
+	if err := s.saveApprovalJournalLocked(context.Background()); err != nil {
+		b.list = before
+		return err
+	}
+	s.pruneApprovalHandoffsLocked()
+	return nil
 }
 
 // approvalResultRetryDelay is how long a transient delivery failure waits before the next pass
@@ -634,9 +640,12 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	}
 	msg := a.relayMessage()
 	if msg.relayBatchKind() == askAnswerTool {
-		owned, err := s.approvalRelayOwned(ctx, a.SessionID, msg)
+		owned, retryQueued, err := s.approvalRelayStatus(ctx, a, msg)
 		if err != nil || owned {
 			return err
+		}
+		if retryQueued {
+			return s.queueApprovalResult(a.MachineID, a.SessionID, msg)
 		}
 	}
 	var res struct {
@@ -738,15 +747,35 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 	return s.tryQueuedRelayText(ctx, machine, to, original, msg)
 }
 
-// approvalRelayOwned checks before a replay can take the direct path.
-func (s *Service) approvalRelayOwned(ctx context.Context, to string, msg relayMsg) (bool, error) {
+// approvalRelayStatus checks before a replay can take the direct path.
+func (s *Service) approvalRelayStatus(ctx context.Context, a approvalJournalEntry, msg relayMsg) (owned, retryQueued bool, err error) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.relayLocked(ctx) {
-		return false, errors.New("the relay queue is unavailable")
+		return false, false, errors.New("the relay queue is unavailable")
 	}
-	return b.st.ApprovalHandoffs[relayMsgID(to, msg)], nil
+	id := relayMsgID(a.SessionID, msg)
+	if b.st.ApprovalHandoffs[id] {
+		return true, false, nil
+	}
+	if a.UpdatedAt.IsZero() {
+		// Older managers used the wall clock for this missing timestamp. Only
+		// a still-queued copy supplies the exact result with its original time.
+		for _, old := range b.st.Queue[a.SessionID] {
+			if old.relayBatchKind() != askAnswerTool || old.Private != msg.Private {
+				continue
+			}
+			for _, part := range old.parts(a.SessionID) {
+				if part.From == msg.From && part.Text == msg.Text && part.Marker == msg.ApprovalResultMarker &&
+					!part.At.Before(a.CreatedAt) {
+					b.st.ApprovalHandoffs[id] = true // A later drain save carries the recovered ownership.
+					return true, false, nil
+				}
+			}
+		}
+	}
+	return false, b.approvalQueueRetries[id], nil
 }
 
 // saveApprovalHandoffLocked gives the relay ownership in the same write that
@@ -759,7 +788,12 @@ func (s *Service) saveApprovalHandoffLocked(id string) error {
 	if err := s.saveRelayLocked(); err != nil {
 		if id != "" {
 			delete(b.st.ApprovalHandoffs, id)
-			b.loaded = false // The next reader must check whether the write committed.
+			// The write may have committed. Retry through the queue until a save
+			// settles it, so a direct send cannot race the durable batch.
+			if b.approvalQueueRetries == nil {
+				b.approvalQueueRetries = map[string]bool{}
+			}
+			b.approvalQueueRetries[id] = true
 		}
 		return fmt.Errorf("persist approval result relay: %w", err)
 	}

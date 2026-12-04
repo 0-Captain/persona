@@ -2,22 +2,107 @@ package assistant
 
 import (
 	"context"
+	"errors"
+	"io"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func approvalRecoveryService(t *testing.T, st Store, status string) (*Service, *fakeHub) {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	f.ownModels = true // Keep the retry clock independent of socket I/O in synctest.
+	f.known["conv1"] = true
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
+	mainStatus(f, status)
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	return s, f
+}
+
+func TestApprovalHandoffSaveFailurePreservesAcknowledgedEvents(t *testing.T) {
+	for _, delivery := range []string{assistantwire.EventQueued, assistantwire.EventReplaced} {
+		t.Run(delivery, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := &countingFailStore{countingRelayStore: newCountingRelayStore()}
+				s, _ := approvalRecoveryService(t, st, proto.StatusWorking)
+				if delivery == assistantwire.EventReplaced {
+					queueEvent(t, s, "a")
+					queueApprovalResult(t, s, "ixa", "Denied a.")
+				}
+				st.failWith(context.DeadlineExceeded)
+				res, err := event(s, "example-monitor", `{"key":"a","title":"Updated a"}`)
+				if err != nil || res.Delivery != delivery {
+					t.Fatalf("event = %+v, %v, want %s", res, err, delivery)
+				}
+				before := queueOf(s, "conv1")
+				msg := approvalResultMsg("ixb", "Denied b.", time.Now().UTC())
+				if err := s.queueApprovalResult("server", "conv1", msg); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("approval handoff = %v, want deadline exceeded", err)
+				}
+				if q := queueOf(s, "conv1"); !slices.Equal(q, before) {
+					t.Fatalf("live queue = %+v, want the queue before approval admission: %+v", q, before)
+				}
+				synctest.Wait()
+				st.failWith(nil)
+				time.Sleep(relayWriteBackoff)
+				synctest.Wait()
+				stored := storedRelayState(t, st)
+				if !slices.Equal(stored.Queue["conv1"], before) || stored.ApprovalHandoffs[relayMsgID("conv1", msg)] {
+					t.Fatalf("relay save retry must persist the acknowledged event without the failed handoff: %+v", stored)
+				}
+			})
+		})
+	}
+}
+
+func TestApprovalHandoffLostSaveReplyRetriesThroughQueue(t *testing.T) {
+	st := &lostRelayWriteReplyStore{countingRelayStore: newCountingRelayStore()}
+	s, f := batchServiceOn(t, st)
+	queueApprovalResult(t, s, "ixa", "Denied a.")
+	entry := approvalJournalEntry{ID: "ixb", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
+		Status: "denied", Result: "Denied b.", Finalized: true, UpdatedAt: time.Now().UTC()}
+	tries := relayTries(f, entry.SessionID)
+	st.loseReply.Store(true)
+	if err := s.deliverApprovalResult(entry); !errors.Is(err, io.EOF) {
+		t.Fatalf("approval handoff = %v, want a lost reply", err)
+	}
+	stored := storedRelayState(t, st)
+	q := stored.Queue[entry.SessionID]
+	memberID := relayMsgID(entry.SessionID, entry.relayMessage())
+	if len(q) != 1 || !q[0].holdsID(entry.SessionID, memberID) || !stored.ApprovalHandoffs[memberID] {
+		t.Fatalf("lost reply must leave the committed batch and receipt: %+v", stored)
+	}
+	batchID := relayMsgID(entry.SessionID, q[0])
+	mainStatus(f, proto.StatusIdle)
+	if err := s.deliverApprovalResult(entry); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the retried approval batch to drain", func() bool {
+		return !drainingNow(s, entry.SessionID) && len(queueOf(s, entry.SessionID)) == 0
+	})
+	if got := triesOf(f, tries); !slices.Equal(got, []string{batchID}) {
+		t.Fatalf("tried delivery IDs %v, want only batch %s", got, batchID)
+	}
+}
+
 func TestApprovalBatchRecoveryAfterQueueHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		drained bool
-		legacy  bool
+		name        string
+		drained     bool
+		legacy      bool
+		legacyClock bool
 	}{
 		{name: "batch still queued"},
 		{name: "batch already drained", drained: true},
 		{name: "legacy batch drains before journal recovery", drained: true, legacy: true},
+		{name: "legacy timestamp-less result still queued", legacy: true, legacyClock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := batchService(t)
@@ -25,16 +110,25 @@ func TestApprovalBatchRecoveryAfterQueueHandoff(t *testing.T) {
 			queueApprovalResult(t, s, "ixa", "Denied a.")
 			entry := approvalJournalEntry{ID: "ixb", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
 				Status: "denied", Result: "Denied b.", Finalized: true, UpdatedAt: time.Now().UTC()}
+			queued := entry.relayMessage()
+			if tc.legacyClock {
+				entry.UpdatedAt = time.Time{}
+			}
 			if err := st.PutSetting(t.Context(), approvalJournalKey, []approvalJournalEntry{entry}); err != nil {
 				t.Fatal(err)
 			}
 			// Stop after handoff, before the journal can remove its copy.
-			if err := s.deliverApprovalResult(entry); err != nil {
+			handoff := func() error { return s.deliverApprovalResult(entry) }
+			if tc.legacyClock {
+				// The old time fallback became the member ID, with no timestamp in the journal.
+				handoff = func() error { return s.queueApprovalResult(entry.MachineID, entry.SessionID, queued) }
+			}
+			if err := handoff(); err != nil {
 				t.Fatal(err)
 			}
 			stored := storedRelayState(t, st)
 			q := stored.Queue[entry.SessionID]
-			memberID := relayMsgID(entry.SessionID, approvalResultMsg(entry.ID, entry.Result, entry.UpdatedAt))
+			memberID := relayMsgID(entry.SessionID, queued)
 			if len(q) != 1 || !q[0].holdsID(entry.SessionID, memberID) || !stored.ApprovalHandoffs[memberID] {
 				t.Fatalf("expected the member and its handoff in the same saved queue: %+v", stored)
 			}
@@ -82,6 +176,30 @@ func TestApprovalBatchRecoveryAfterQueueHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApprovalJournalCleanupRetriesWithoutResending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &failPutKeyStore{memStore: &memStore{}, key: approvalJournalKey}
+		s, f := approvalRecoveryService(t, st, proto.StatusIdle)
+		entry := approvalJournalEntry{ID: "ixa", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
+			Status: "denied", Result: "Denied a.", Finalized: true, UpdatedAt: time.Now().UTC()}
+		if err := st.PutSetting(t.Context(), approvalJournalKey, []approvalJournalEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		st.err = errors.New("journal cleanup failed")
+		s.deliverApprovalResults()
+		var journal []approvalJournalEntry
+		if _, err := st.Setting(t.Context(), approvalJournalKey, &journal); err != nil || len(journal) != 1 || f.sent() != 1 {
+			t.Fatalf("after failed cleanup: journal %+v, err %v, sends %d", journal, err, f.sent())
+		}
+		st.err = nil
+		time.Sleep(approvalResultRetryDelay)
+		synctest.Wait()
+		if _, err := st.Setting(t.Context(), approvalJournalKey, &journal); err != nil || len(journal) != 0 || f.sent() != 1 {
+			t.Fatalf("after cleanup retry: journal %+v, err %v, sends %d", journal, err, f.sent())
+		}
+	})
 }
 
 func TestExtensionBatchTimeoutRequiresItsOwnTranscriptID(t *testing.T) {

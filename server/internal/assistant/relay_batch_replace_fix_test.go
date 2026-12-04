@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -100,14 +99,13 @@ func loseDirectEventReply(t *testing.T, s *Service, f *fakeHub, enqueue func()) 
 
 func queueOversizedReplacementFixture(t *testing.T, s *Service) string {
 	t.Helper()
-	big := strings.Repeat("b", 3900)
 	queueEvent(t, s, "a")
 	for _, key := range []string{"b", "c", "d", "e"} {
-		if _, err := event(s, "example-monitor", fmt.Sprintf(`{"key":%q,"title":"Event %s","body":%q}`, key, key, big)); err != nil {
+		if _, err := event(s, "example-monitor", largeInlineEventParams(key, "Event "+key)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return fmt.Sprintf(`{"key":"a","title":"New event a","body":%q}`, big)
+	return largeInlineEventParams("a", "New event a")
 }
 
 func TestRelayBatchOversizedReplacementCommitsOnce(t *testing.T) {
@@ -142,7 +140,48 @@ func TestRelayBatchOversizedReplacementCommitsOnce(t *testing.T) {
 	}
 }
 
-func TestRelayBatchOversizedReplacementReloadsAfterLostWriteReply(t *testing.T) {
+func TestRelayBatchRejectedReplacementKeepsPendingSave(t *testing.T) {
+	st := &countingFailStore{countingRelayStore: newCountingRelayStore()}
+	s, f := batchServiceOn(t, st)
+	run := t.Context()
+	s.running.Store(&run)
+	f.mu.Lock()
+	f.known["conv-side"] = true
+	f.mu.Unlock()
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
+		proto.Session{SessionID: "conv-side", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
+	)
+	params := queueOversizedReplacementFixture(t, s)
+	before := queueOf(s, "conv1")
+	st.failWith(context.DeadlineExceeded)
+	res, err := event(s, "example-monitor", `{"key":"side","title":"Side event","conversation_id":"conv-side"}`)
+	if err != nil || res.Delivery != assistantwire.EventQueued {
+		t.Fatalf("side event: %+v %v, want queued pending a save retry", res, err)
+	}
+	side := queueOf(s, "conv-side")
+	if len(side) != 1 || len(storedRelayState(t, st).Queue["conv-side"]) != 0 {
+		t.Fatal("expected a side event accepted in memory while writes fail")
+	}
+
+	res, err = event(s, "example-monitor", params)
+	if convCode(err) != assistantwire.CodeAssistantOffline || res.Delivery != "" {
+		t.Fatalf("replacement: %+v %v, want assistant_offline", res, err)
+	}
+	if !slices.Equal(queueOf(s, "conv1"), before) || !slices.Equal(queueOf(s, "conv-side"), side) {
+		t.Fatal("checking the failed replacement changed an existing queue")
+	}
+
+	st.failWith(nil)
+	waitFor(t, "the original retry to save the side event", func() bool {
+		return slices.Equal(storedRelayState(t, st).Queue["conv-side"], side)
+	})
+	if !slices.Equal(storedRelayState(t, st).Queue["conv1"], before) {
+		t.Fatal("retry saved the rejected replacement")
+	}
+}
+
+func TestRelayBatchOversizedReplacementRecognizesLostWriteReply(t *testing.T) {
 	st := &lostRelayWriteReplyStore{countingRelayStore: newCountingRelayStore()}
 	s, f := batchServiceOn(t, st)
 	params := queueOversizedReplacementFixture(t, s)
@@ -274,5 +313,39 @@ func TestRelayBatchDelayedDirectSendKeepsNewerUpdate(t *testing.T) {
 				t.Fatalf("tries %v, sent %q, want the newer A delivered and the original send confirmed", ids, texts)
 			}
 		})
+	}
+}
+
+func TestRelayBatchQueueReservesSlotForDirectAttempt(t *testing.T) {
+	st := newCountingRelayStore()
+	s, f := batchServiceOn(t, st)
+	mainStatus(f, proto.StatusIdle)
+	tries := relayTries(f, "conv1")
+	loseDirectEventReply(t, s, f, func() {
+		queueEvent(t, s, "a")
+		for i := range extEventQueueMost - 2 {
+			queueEvent(t, s, fmt.Sprintf("b%d", i))
+		}
+		if _, err := event(s, "example-monitor", `{"key":"extra","title":"Extra event"}`); convCode(err) != assistantwire.CodeQueueFull {
+			t.Fatalf("event past the reserved slot: %v, want queue_full", err)
+		}
+	})
+
+	res, err := event(s, "example-monitor", `{"key":"a","title":"Direct event a"}`)
+	if err != nil || res.Delivery != assistantwire.EventQueued {
+		t.Fatalf("direct event: %+v %v, want queued", res, err)
+	}
+	q := storedRelayState(t, st).Queue["conv1"]
+	ids := triesOf(f, tries)
+	if n := queuedEventsLocked(q, "example-monitor"); n != extEventQueueMost {
+		t.Fatalf("saved %d events, want %d", n, extEventQueueMost)
+	}
+	if !slices.Contains(partTitles(q[0]), "Event a") {
+		t.Fatal("the newer A was displaced")
+	}
+	attempt := q[len(q)-1]
+	if len(ids) != 1 || attempt.Title != "Direct event a" || attempt.Parts != "" || !attempt.Attempted ||
+		attempt.TriedAt.IsZero() || relayMsgID("conv1", attempt) != ids[0] {
+		t.Fatalf("direct tries %v, saved tail %+v, want the original direct attempt", ids, attempt)
 	}
 }
