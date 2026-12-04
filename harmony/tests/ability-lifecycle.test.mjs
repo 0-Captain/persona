@@ -40,6 +40,9 @@ registerHooks({
    export const nativeLiveView={setBackgroundGraceMs(){},async startOrUpdateRecording(){},async stopRecording(){},async receiveFleetEvent(){},async stopNow(){}};
    export const DeviceFeatures={onVoiceLifecycle:undefined};
    export const deviceFeatures={voiceActive:false,async background(){},async foreground(){},async stopBackgroundVoiceIfCancelled(){}};
+   export const UrgentCallCenter={onUrgentCallLifecycle:undefined};
+   export const urgentCallCenter={hasActiveCall(){return false;},async hangUp(){s.urgentCallHangups=(s.urgentCallHangups||0)+1;}};
+   export const nativeVoipCall={async cleanup(){s.voipCleanups=(s.voipCleanups||0)+1;}};
    export const NativeDictation={cancelActive(){s.dictationStops++;}};
    export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;}};
    export const NativeRecording={onCaptureLifecycle:undefined,onPlaybackLifecycle:undefined};

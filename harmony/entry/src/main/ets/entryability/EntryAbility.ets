@@ -5,6 +5,8 @@ import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
 import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
+import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
+import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
 import { IntentSuggestionsService } from '../xiaoyi/IntentSuggestionsService';
 import { ShareReceiver } from '../xiaoyi/ShareReceiver';
@@ -76,6 +78,9 @@ export default class EntryAbility extends UIAbility {
       }
       if (activeKinds.includes('voip')) {
         deviceFeatures.stopBackgroundVoiceIfCancelled().catch(() => {});
+        if (!this.visible && urgentCallCenter.hasActiveCall()) {
+          urgentCallCenter.hangUp().catch(() => {});
+        }
         if (!this.visible) client.suspendBackgroundTransport();
       }
     });
@@ -259,7 +264,15 @@ export default class EntryAbility extends UIAbility {
         nativeBackgroundContinuity.acquireContinuousTask('voice:active', 'voip', tr('background_task_voice_title')).catch(() => {});
       } else {
         nativeBackgroundContinuity.releaseContinuousTask('voice:active').catch(() => {});
-        if (!this.visible) client.suspendBackgroundTransport();
+        if (!this.visible && !urgentCallCenter.hasActiveCall()) client.suspendBackgroundTransport();
+      }
+    };
+    UrgentCallCenter.onUrgentCallLifecycle = (active: boolean, title?: string): void => {
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask('urgent_call:active', 'voip', title || tr('background_task_voice_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask('urgent_call:active').catch(() => {});
+        if (!this.visible && !deviceFeatures.voiceActive) client.suspendBackgroundTransport();
       }
     };
   }
@@ -299,7 +312,7 @@ export default class EntryAbility extends UIAbility {
     this.lifecycle++;
     deviceLook.bind(undefined).catch(() => {});
     const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
-    const keepVoiceAlive = deviceFeatures.voiceActive && nativeBackgroundContinuity.hasActiveMode('voip');
+    const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
     nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
       await Promise.all([
         KnowledgeRecording.backgroundAll(keepRecordingAlive).then(() => {
@@ -338,12 +351,15 @@ export default class EntryAbility extends UIAbility {
     KnowledgeRecording.onRecordingLiveEvent = undefined;
     KnowledgeRecording.onUploadLifecycle = undefined;
     DeviceFeatures.onVoiceLifecycle = undefined;
+    UrgentCallCenter.onUrgentCallLifecycle = undefined;
     try { this.callee.off('refreshWidget'); } catch (_) {}
     IntentSuggestionsService.resetSchedule();
     phoneTextSize.detach();
     nativeHandPreference.detach();
     nativeHarmonyShare.unregisterAll();
     nativeReadAloud.shutdown().catch(() => {});
+    urgentCallCenter.hangUp().catch(() => {});
+    nativeVoipCall.cleanup().catch(() => {});
     nativeEnvironment.foreground = false;
     nativeLiveView.stopRecording().catch(() => {});
     nativeLiveView.stopNow().catch(() => {});
