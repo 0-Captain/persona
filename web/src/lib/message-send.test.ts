@@ -10,7 +10,7 @@ vi.mock("./api", () => ({ credentialOwner: () => fake.owner, getToken: () => "sy
 vi.mock("./format", () => ({ activityOf: (s: Session) => s.state ?? s.status }));
 vi.mock("./manager-choice", () => ({ MANAGER_HEADER: "X-Persona-Manager", managerHeaderFor: () => fake.manager, shownManager: () => fake.manager, onManagerChoice: (f: () => void) => fake.managers.push(f) }));
 vi.mock("./store", () => ({ getSession: () => fake.row, onHubEvent: (name: string, f: (event: Record<string, unknown>) => void) => fake.events.set(name, f), send: fake.send, subscribe: (f: () => void) => fake.changes.push(f) }));
-import { beginMessageSend, configureMessageFeedback, messageFeedback, observeMessageItems, receiveMessageSend, resetMessageFeedback, settleMessageEcho, stopMessageFeedback } from "./message-send";
+import { beginMessageSend, configureMessageFeedback, markMessageQueued, messageFeedback, observeMessageItems, receiveMessageSend, resetMessageFeedback, resumeMessageHandoff, settleMessageEcho, stopMessageFeedback } from "./message-send";
 configureMessageFeedback({ getSession: () => fake.row, onHubEvent: (name, f) => fake.events.set(name, f), send: fake.send, subscribe: f => fake.changes.push(f), receiptsAllowed: () => fake.receipts, watchCursor: (mid, sid) => mid === "example" && sid === "chat" ? fake.cursor : undefined });
 const event = (state: string, at = "2026-11-12T10:00:00.000000001Z", extra = {}) => ({ type: "message_send_state", machine_id: "example", session_id: "chat", client_msg_id: "message", state, at, ...extra });
 const feedback = () => messageFeedback("example", "chat", "message");
@@ -272,5 +272,46 @@ describe("per-message hub feedback", () => {
   it("uses HTTP as the older-hub fallback without requiring a receipt", () => {
     const flight = beginMessageSend("example", "chat", "message");
     expect(feedback()).toBe("sending"); flight.finish("delivered"); expect(feedback()).toBe("processing");
+  });
+  it("pauses Processing while queued and resumes Processing across dequeue-to-echo handoff even while working", () => {
+    fake.row = { ...fake.row!, state: "working", state_since: "2026-11-12T09:00:00Z", queued: [] } as unknown as Session;
+    const flight = beginMessageSend("example", "chat", "message", "Follow up");
+    flight.finish("queued");
+    expect(feedback()).toBe("");
+    fake.row = { ...fake.row!, state: "working", queued: ["Follow up"] } as unknown as Session;
+    markMessageQueued("example", "chat", "message");
+    expect(feedback()).toBe("");
+    fake.row = { ...fake.row!, state: "working", queued: [] } as unknown as Session;
+    resumeMessageHandoff("example", "chat", "message", "Follow up");
+    expect(feedback()).toBe("processing");
+    fake.changes.forEach(f => f());
+    expect(feedback()).toBe("processing");
+    observeMessageItems("example", "chat", [{ id: "u2", seq: 2, role: "user", kind: "text", client_msg_id: "message", text: "Follow up" }]);
+    fake.changes.forEach(f => f());
+    expect(feedback()).toBe("");
+  });
+  it("resumes Processing even if queued WS arrives after delivered HTTP under existing Working", () => {
+    fake.row = { ...fake.row!, state: "working", state_since: "2026-11-12T09:00:00Z", queued: [] } as unknown as Session;
+    const flight = beginMessageSend("example", "chat", "message", "Follow up");
+    flight.finish("delivered");
+    markMessageQueued("example", "chat", "message");
+    resumeMessageHandoff("example", "chat", "message", "Follow up");
+    expect(feedback()).toBe("processing");
+  });
+  it("preserves handoff Processing if finish(\"queued\") arrives after dequeue WS", () => {
+    fake.row = { ...fake.row!, state: "working", state_since: "2026-11-12T09:00:00Z", queued: [] } as unknown as Session;
+    const flight = beginMessageSend("example", "chat", "message", "Follow up");
+    expect(flight.accepted()).toBe(false);
+    expect(feedback()).toBe("sending");
+    markMessageQueued("example", "chat", "message");
+    expect(flight.accepted()).toBe(true);
+    expect(flight.echoed()).toBe(false);
+    resumeMessageHandoff("example", "chat", "message", "Follow up");
+    expect(feedback()).toBe("sending");
+    flight.finish("queued");
+    expect(feedback()).toBe("processing");
+    observeMessageItems("example", "chat", [{ id: "u2", seq: 2, role: "user", kind: "text", client_msg_id: "message", text: "Follow up" }]);
+    expect(flight.echoed()).toBe(true);
+    expect(feedback()).toBe("");
   });
 });
