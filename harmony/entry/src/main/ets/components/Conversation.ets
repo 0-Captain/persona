@@ -43,6 +43,7 @@ import { ConversationPlanCard } from './ConversationPlanCard';
 import { onlyPlanUpdates, planPinned, planPosition } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { ConversationWork } from './ConversationWork';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { SessionRevision, SessionRevisionOutcome } from '../models/SessionRevision';
 import type { SessionRevisionRestore } from '../core/SessionRevision';
@@ -3275,10 +3276,27 @@ export struct Conversation {
     });
   }
   private async createTodoFromSelection(selectedText: string): Promise<void> {
-    const created = await this.model.createTodoFromText(selectedText, this.model.selected.title || tr('persona'));
+    const prefill = await NativeNlpEntities.extractTodoPrefill(selectedText);
+    // Only auto-attach due date/location in 1-click chat-to-todo when extracted by native NaturalLanguageKit;
+    // heuristic fallback prefill remains interactive inside TodoWorkspacePage editor chips so users review it first.
+    const applyAuto = prefill.source === 'native_nlp';
+    const dueDate = applyAuto ? prefill.dueDate : '';
+    const dueAt = applyAuto ? prefill.dueAt : '';
+    const location = applyAuto ? prefill.location : '';
+    const created = await this.model.createTodoFromText(
+      selectedText,
+      this.model.selected.title || tr('persona'),
+      dueDate,
+      dueAt,
+      location,
+      tr('nlp_location_note_prefix')
+    );
     if (created) {
       Haptics.success();
-      toastCenter.success(tr('todo_created_toast'));
+      const dueShown = dueAt ? dueAt.slice(0, 16).replace('T', ' ') : dueDate;
+      toastCenter.success(dueShown
+        ? tr('todo_created_with_due_toast').replace('{value}', dueShown)
+        : tr('todo_created_toast'));
     } else {
       Haptics.error();
       toastCenter.error(tr('failed'));

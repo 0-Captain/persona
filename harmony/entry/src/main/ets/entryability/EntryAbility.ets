@@ -42,6 +42,8 @@ import { nativeHandPreference } from '../platform/NativeHandPreference';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
+import { documentScanBridge } from '../platform/NativeVisionTools';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -155,7 +157,8 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
         return;
       }
-      const route = parseXiaoYiWant(uri, params);
+      const deepLink = Wire.text(params, 'deep_link');
+      const route = parseXiaoYiWant(uri || deepLink, params);
       if (route) { this.pendingXiaoYiRoute = JSON.stringify(route); return; }
       if (!uri && params['personaPage'] === 'projects') client.projectsRequested = true;
     }
@@ -304,6 +307,8 @@ export default class EntryAbility extends UIAbility {
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
   onBackground(): void {
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
     nativeEnvironment.foreground = false;
     nativeHandPreference.onBackground();
     nativeHarmonyShare.suspend();
@@ -335,7 +340,11 @@ export default class EntryAbility extends UIAbility {
     nativeNotifications.refresh().then(async (): Promise<void> => {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
-      if (this.visible && epoch === this.lifecycle) { this.dispatchNotification(); this.dispatchXiaoYiRoute(); }
+      if (this.visible && epoch === this.lifecycle) {
+        this.dispatchNotification();
+        this.dispatchXiaoYiRoute();
+        clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
+      }
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });
     deviceFeatures.foreground().catch(() => {});
   }
@@ -365,6 +374,8 @@ export default class EntryAbility extends UIAbility {
     nativeLiveView.stopNow().catch(() => {});
     nativeBackgroundContinuity.stopAll().catch(() => {});
     NativeDictation.cancelActive();
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
     nativeEnvironment.unbindWindow();
     this.visible = false;
     this.lifecycle++;
